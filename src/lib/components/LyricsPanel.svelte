@@ -287,6 +287,7 @@
     position: relative;
     flex: 1;
     min-height: 0;
+    -webkit-mask-image: linear-gradient(transparent 0%, black 22%, black 78%, transparent 100%);
     mask-image: linear-gradient(transparent 0%, black 22%, black 78%, transparent 100%);
     -webkit-mask-image: linear-gradient(transparent 0%, black 22%, black 78%, transparent 100%);
   }
@@ -442,6 +443,7 @@
       #ffffff var(--wfill, 0%),
       rgba(255, 255, 255, 0.38) var(--wfill, 0%)
     );
+    -webkit-background-clip: text;
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;

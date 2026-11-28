@@ -3763,6 +3763,7 @@
   .brand-name {
     background: linear-gradient(135deg, #ffffff 30%, color-mix(in srgb, var(--accent) 65%, #ffffff));
     -webkit-background-clip: text;
+    -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
   }
@@ -3851,6 +3852,7 @@
     flex-shrink: 0;
     border-right: 1px solid var(--border-subtle);
     background: rgba(16, 16, 21, 0.78);
+    -webkit-backdrop-filter: blur(14px);
     backdrop-filter: blur(14px);
     padding: 10px 9px;
     display: flex;

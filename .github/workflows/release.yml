@@ -16,6 +16,9 @@ jobs:
       matrix:
         include:
           - platform: windows-latest
+            args: ""
+          - platform: macos-latest
+            args: --target universal-apple-darwin
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -29,6 +32,12 @@ jobs:
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Add macOS universal targets
+        if: matrix.platform == 'macos-latest'
+        run: |
+          rustup target add aarch64-apple-darwin
+          rustup target add x86_64-apple-darwin
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
@@ -44,10 +53,11 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
+          args: ${{ matrix.args }}
           tagName: v__VERSION__
           releaseName: 'Flowly v__VERSION__'
           releaseBody: |
-            ## Что нового в Flowly v0.1.5
+            ## Что нового в Flowly v0.1.6
 
             **Новое**
             - 🎬 Вкладка **«Тренды»** — новинки, чарты, плейлисты и рекомендации прямо из Яндекса
@@ -69,8 +79,10 @@ jobs:
             **Ускорено**
             - Проверка ИИ и загрузка текстов оптимизированы, тяжёлые анимации отключаются в режиме экономии
 
+            **Первый билд под macOS** 🍎 — `.dmg` под Apple Silicon и Intel. Сборка не подписана: при первом запуске правый клик по приложению → «Открыть».
+
             ---
-            **Скачать:** установщик Windows ниже (`.msi` / `.exe`). Обновление с прошлых версий — через встроенный апдейтер.
+            **Скачать:** установщик Windows ниже (`.msi` / `.exe`), для macOS — `.dmg`. Обновление Windows с прошлых версий — через встроенный апдейтер.
 
           releaseDraft: false
           prerelease: false

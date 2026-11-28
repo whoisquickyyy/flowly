@@ -2005,6 +2005,7 @@
     background: rgba(16, 16, 22, 0.96);
     border: 1px solid var(--border-subtle);
     box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65);
+    -webkit-backdrop-filter: blur(18px);
     backdrop-filter: blur(18px);
     z-index: 40;
     display: flex;
@@ -2622,6 +2623,7 @@
     border-radius: 50%;
     border: 1px solid rgba(255, 255, 255, 0.14);
     background: rgba(15, 20, 32, 0.52);
+    -webkit-backdrop-filter: blur(12px);
     backdrop-filter: blur(12px);
     color: var(--text-primary);
     display: grid;
@@ -2816,6 +2818,7 @@
     border-radius: 18px;
     border: 1px solid rgba(255, 255, 255, 0.12);
     background: rgba(255, 255, 255, 0.05);
+    -webkit-backdrop-filter: blur(16px);
     backdrop-filter: blur(16px);
     text-align: left;
     cursor: pointer;
