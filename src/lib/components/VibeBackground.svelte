@@ -628,7 +628,10 @@ void main() {
       gl.uniform1f(u.opacity, 0.8 * cubicBezier(0.42, 0.0, 0.58, 1.0, fade));
       gl.uniform1f(u.circles, 3);
       // Центр пятна — за обложкой «Сейчас играет»; fallback — центр экрана
-      const art = document.querySelector('.artwork-img')?.getBoundingClientRect();
+      // Якорь — обложка текущего макета: обычная сцена или ТВ-режим (кинозал)
+      const artEl =
+        document.querySelector('.artwork-img') ?? document.querySelector('.tv-cover');
+      const art = artEl?.getBoundingClientRect();
       let cx: number;
       let cy: number;
       let coverHalf: number;

@@ -651,6 +651,24 @@
               <Quote size={14} />
             </button>
           </div>
+          <div class="tv-volume">
+            <button type="button" class="tv-vol-btn" onclick={toggleMute} aria-label="Mute">
+              {#if volume === 0}
+                <VolumeX size={14} />
+              {:else}
+                <Volume2 size={14} />
+              {/if}
+            </button>
+            <input
+              type="range"
+              min="0"
+              max="100"
+              value={volume}
+              aria-label="Громкость"
+              oninput={(e) => onVolumeChange(Number((e.target as HTMLInputElement).value))}
+            />
+            <span class="tv-vol-pct">{volume}%</span>
+          </div>
         </div>
       {/if}
     </div>
@@ -2707,6 +2725,45 @@
     flex-direction: column;
     gap: 12px;
     transition: opacity 0.45s ease;
+  }
+
+  /* Громкость в ТВ-режиме — та же капсула, что на обычной сцене */
+  .tv-volume {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: min(460px, 100%);
+    margin: 2px auto 0;
+    padding: 6px 14px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .tv-vol-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    padding: 2px;
+    flex-shrink: 0;
+  }
+
+  .tv-volume input[type='range'] {
+    flex: 1;
+    min-width: 0;
+    height: 4px;
+    cursor: pointer;
+  }
+
+  .tv-vol-pct {
+    font-size: 11px;
+    color: var(--text-secondary);
+    min-width: 34px;
+    text-align: right;
+    font-variant-numeric: tabular-nums;
   }
 
   .tv-transport {
