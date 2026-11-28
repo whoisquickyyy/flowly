@@ -92,3 +92,15 @@ input[type='range']:focus-visible {
     animation: none;
   }
 }
+
+/* Режим экономии ОЗУ/ЦП/ГПУ: заморозить все CSS-анимации и переходы в приложении
+   (эквалайзер-бары, пульсации, спиннеры, мерцания) — главный потребитель GPU/CPU в простое */
+html.power-save *,
+html.power-save *::before,
+html.power-save *::after {
+  animation-play-state: paused !important;
+  animation-duration: 0s !important;
+  transition: none !important;
+}
+
+/* Текстовые карусели в паузе не тратят ничего дополнительно — уже paused через props */

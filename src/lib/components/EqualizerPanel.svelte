@@ -16,6 +16,7 @@
     mix: MixConfig;
     isPlaying: boolean;
     accentColor: string;
+    powerSave?: boolean;
     onChange: (next: AudioEffectsConfig) => Promise<void>;
     onMixChange: (next: MixConfig) => void;
   }
@@ -25,6 +26,7 @@
     mix,
     isPlaying,
     accentColor,
+    powerSave = false,
     onChange,
     onMixChange,
   }: Props = $props();
@@ -301,13 +303,17 @@
       <span>Живой спектр (FFT)</span>
       <span class="preset-badge">{effects.preset}</span>
     </div>
-    <SpectrumVisualizer
-      {isPlaying}
-      {accentColor}
-      bands={effects.bands}
-      eqEnabled={effects.eq_enabled}
-      height={64}
-    />
+    {#if powerSave}
+      <div class="spectrum-power-save">Спектр отключён в режиме экономии</div>
+    {:else}
+      <SpectrumVisualizer
+        {isPlaying}
+        {accentColor}
+        bands={effects.bands}
+        eqEnabled={effects.eq_enabled}
+        height={64}
+      />
+    {/if}
   </div>
 
   <!-- Пресеты -->
@@ -672,6 +678,17 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
+  }
+
+  .spectrum-power-save {
+    height: 64px;
+    display: grid;
+    place-items: center;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px dashed var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 11px;
   }
 
   .spectrum-head {

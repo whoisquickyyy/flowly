@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Mic, Download, Cpu, Search, Palette, Layers, Headphones, Info, User } from 'lucide-svelte';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Mic, Download, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
+  import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
   import AccountModal from './AccountModal.svelte';
   import RadixSelect from './ui/RadixSelect.svelte';
@@ -257,7 +258,7 @@
     { id: 'appearance', label: 'Оформление', keywords: 'тема css стиль цвета шрифт погода динамическая тема' },
     { id: 'sound', label: 'Звук', keywords: 'кроссфейд микс dj переход радио ведущий голос озвучка' },
     { id: 'network', label: 'Сеть и DoH', keywords: 'doh dns cloudflare google прокси сеть' },
-    { id: 'integrations', label: 'Интеграции', keywords: 'активность кодинг игры spicy lyrics тексты discord rpc' },
+    { id: 'integrations', label: 'Интеграции', keywords: 'активность кодинг игры discord rpc' },
     { id: 'account', label: 'Профиль', keywords: 'аккаунт профиль flowly аватар облако вход' },
     { id: 'general', label: 'Система', keywords: 'закрытие трей озу память обновления ota обучение' },
     { id: 'about', label: 'О программе', keywords: 'о программе версия создатель telegram правовая информация' },
@@ -426,7 +427,6 @@
   let netLyrics = $state<NetworkLyricsSettings>({
     doh_enabled: true,
     doh_provider: 'cloudflare',
-    spicy_lyrics_key: '',
     discord_rpc_enabled: true,
     discord_client_id: '',
     close_to_tray: false,
@@ -794,6 +794,87 @@
     </div>
   </div>
 
+  <!-- Обход цензуры (FckCensorData) -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="card-title">
+        <Ban size={16} />
+        <span class="net-title">Обход цензуры (FckCensorData)</span>
+      </div>
+      <RadixSwitch
+        checked={behavior.censorBypass}
+        ariaLabel="Обход цензуры"
+        onCheckedChange={(v) => updateBehavior({ censorBypass: v })}
+      />
+    </div>
+    <p class="active-src-desc">
+      Цензурные версии треков Яндекса автоматически заменяются на версии без цензуры из базы FckCensorData (обновляется раз в сутки). Работает для воспроизведения и предзагрузки; собственные замены звука имеют приоритет над базой.
+    </p>
+    <div class="card-top" style="margin-top: 10px">
+      <span class="active-src-desc" style="margin: 0">Показывать плашку «без цензуры» / «с цензурой» в плеере</span>
+      <RadixSwitch
+        checked={behavior.censorBadge}
+        ariaLabel="Метка цензуры"
+        onCheckedChange={(v) => updateBehavior({ censorBadge: v })}
+      />
+    </div>
+  </div>
+
+  <!-- ИИ-музыка (Slopless) -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="card-title">
+        <Bot size={16} />
+        <span class="net-title">ИИ-музыка (Slopless)</span>
+      </div>
+      <RadixSwitch
+        checked={behavior.aiLabels}
+        ariaLabel="Метки ИИ-музыки"
+        onCheckedChange={(v) => updateBehavior({ aiLabels: v })}
+      />
+    </div>
+    <p class="active-src-desc">
+      Помечает треки ИИ-артистов красной меткой AI в списках, плеере и на странице артиста (проверка через slopless.art, результаты кэшируются).
+    </p>
+    <div class="card-top" style="margin-top: 10px">
+      <span class="active-src-desc" style="margin: 0">Автоматически дизлайкать и пропускать ИИ-треки</span>
+      <RadixSwitch
+        checked={behavior.aiAutoSkip}
+        ariaLabel="Автоскип ИИ-треков"
+        onCheckedChange={(v) => updateBehavior({ aiAutoSkip: v })}
+      />
+    </div>
+  </div>
+
+  <!-- Восстановление после перезапуска -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="card-title">
+        <History size={16} />
+        <span class="net-title">Восстановление после перезапуска</span>
+      </div>
+    </div>
+    <p class="active-src-desc">
+      Сохраняет очередь, текущий трек и позицию воспроизведения — после перезапуска Flowly восстанавливает сессию один в один, как в момент закрытия.
+    </p>
+    <div class="card-top" style="margin-top: 10px">
+      <span class="active-src-desc" style="margin: 0">Восстанавливать очередь и трек</span>
+      <RadixSwitch
+        checked={behavior.resumeSession}
+        ariaLabel="Восстанавливать сессию"
+        onCheckedChange={(v) => updateBehavior({ resumeSession: v })}
+      />
+    </div>
+    <div class="card-top" style="margin-top: 10px">
+      <span class="active-src-desc" style="margin: 0">Автозапуск восстановленного трека</span>
+      <RadixSwitch
+        checked={behavior.resumeAutoplay}
+        ariaLabel="Автозапуск восстановленного трека"
+        onCheckedChange={(v) => updateBehavior({ resumeAutoplay: v })}
+      />
+    </div>
+  </div>
+
   <!-- Режим экономии ОЗУ -->
   <div class="service-card">
     <div class="card-top">
@@ -808,7 +889,7 @@
       />
     </div>
     <p class="active-src-desc">
-      Отключает предзагрузку второго трека в память, немедленно очищает буфер неактивной аудио-деки и убирает фоновые анимации и погодные эффекты.
+      Отключает предзагрузку второго трека в память, немедленно очищает буфер неактивной аудио-деки, выгружает скрытые вкладки (библиотека и поиск монтируются только при открытии) и убирает фоновые анимации и погодные эффекты.
     </p>
   </div>
 
@@ -1244,43 +1325,6 @@
   {/if}
 
   {#if settingsTab === 'integrations'}
-  <!-- Spicy Lyrics -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Sparkles size={16} />
-        <span class="net-title">Spicy Lyrics (Синхронизированные тексты)</span>
-      </div>
-    </div>
-    <p class="active-src-desc">
-      Подключите API-ключ Spicy Lyrics для расширенных построчных текстов и караоке-подсветки.
-    </p>
-    <div class="auth-box">
-      <div class="auth-row">
-        <input
-          type="password"
-          bind:value={netLyrics.spicy_lyrics_key}
-          placeholder="Свой API-ключ (опционально, по умолчанию встроенный Flowly)"
-        />
-        <button class="btn-accent" disabled={busy.netLyrics} onclick={() => saveNetLyrics()}>
-          <KeyRound size={13} />
-          <span>Сохранить</span>
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          onclick={() => api.openExternalUrl('https://developers.spicylyrics.org/')}
-        >
-          <ExternalLink size={12} />
-          <span>Получить ключ</span>
-        </button>
-      </div>
-      {#if netLyricsFeedback}
-        <div class="feedback">{netLyricsFeedback}</div>
-      {/if}
-    </div>
-  </div>
-
   <!-- Discord Rich Presence -->
   <div class="service-card">
     <div class="card-top">
@@ -1709,7 +1753,7 @@
         <FlowlyLogo size={38} />
         <div>
           <h3>Flowly</h3>
-          <span class="about-settings-ver">Версия 0.1.2 · Desktop Music Client</span>
+          <span class="about-settings-ver">Версия {__APP_VERSION__} · Desktop Music Client</span>
         </div>
       </div>
       <button type="button" class="btn-sm" onclick={onOpenWhatsNew}>
@@ -2283,9 +2327,9 @@
   }
 
   .src-toggle-pill.on {
-    color: var(--text-primary);
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
   }
 
   .src-state {

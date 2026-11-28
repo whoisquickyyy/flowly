@@ -1,6 +1,9 @@
 <script lang="ts">
   import { Search, Play, Sparkles, Heart, Clock, X } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
+  import AiBadge from './AiBadge.svelte';
+  import { behavior } from '../behavior.svelte';
+  import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
   import * as api from '../api';
   import { fuzzySearchTracks, hasCyrillic, transliterateRuToEn } from '../fuzzySearch';
   import type { AuthStatus, GroupedSearchResult, SourceKind, Track } from '../types';
@@ -11,7 +14,7 @@
     authStatuses?: AuthStatus[];
     likedIds?: Set<string>;
     localLibrary?: Track[];
-    onPlayTrack: (track: Track, queue: Track[]) => void;
+    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
     onOpenAuth?: () => void;
@@ -104,6 +107,12 @@
   });
 
   const quickTracks = $derived(localLibrary.slice(0, 8));
+
+  // AI-проверка результатов поиска (для меток AI)
+  $effect(() => {
+    if (!behavior.aiLabels) return;
+    ensureAiTracks(mergedTracks.slice(0, 60).map((t) => t.id));
+  });
 
   const mergedTracks = $derived.by(() => {
     const out: Track[] = [];
@@ -338,7 +347,7 @@
               <button
                 type="button"
                 class="quick-track-card"
-                onclick={() => onPlayTrack(tr, quickTracks)}
+                onclick={() => onPlayTrack(tr, quickTracks, 'Из поиска')}
               >
                 <div class="qt-cover">
                   <img src={tr.artwork} alt={tr.title} loading="lazy" />
@@ -376,13 +385,16 @@
       <div class="group-tracks">
         {#each localFuzzyMatches as track (track.id)}
           <div class="s-row">
-            <button class="s-cover" onclick={() => onPlayTrack(track, localFuzzyMatches)} aria-label="Слушать">
+            <button class="s-cover" onclick={() => onPlayTrack(track, localFuzzyMatches, 'Из поиска')} aria-label="Слушать">
               <img src={track.artwork} alt={track.title} />
               <span class="s-play"><Play size={13} fill="currentColor" /></span>
             </button>
-            <button class="s-meta" onclick={() => onPlayTrack(track, localFuzzyMatches)}>
+            <button class="s-meta" onclick={() => onPlayTrack(track, localFuzzyMatches, 'Из поиска')}>
               <div class="s-title">{track.title}</div>
-              <div class="s-sub">{track.artist} · {track.album}</div>
+              <div class="s-sub">
+                {track.artist} · {track.album}
+                <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+              </div>
             </button>
             <SourceBadge source={track.source} showLabel={false} />
             <span class="s-dur">{formatDuration(track.duration)}</span>
@@ -423,11 +435,11 @@
             class:featured={idx === 0 && mergedTracks.length > 3}
             role="button"
             tabindex="0"
-            onclick={() => onPlayTrack(track, mergedTracks)}
+            onclick={() => onPlayTrack(track, mergedTracks, 'Из поиска')}
             onkeydown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
-                onPlayTrack(track, mergedTracks);
+                onPlayTrack(track, mergedTracks, 'Из поиска');
               }
             }}
           >
@@ -453,7 +465,10 @@
             <div class="s-bento-play"><Play size={17} fill="currentColor" /></div>
             <div class="s-bento-meta">
               <div class="s-bento-title">{track.title}</div>
-              <div class="s-bento-sub">{track.artist}</div>
+              <div class="s-bento-sub">
+                {track.artist}
+                <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+              </div>
             </div>
           </div>
         {/each}

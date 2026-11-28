@@ -2,6 +2,7 @@
   import { Loader2, Music } from 'lucide-svelte';
   import * as api from '../api';
   import type { LyricsResponse, Track } from '../types';
+  import { behavior, type LyricsSourceMode } from '../behavior.svelte';
 
   interface Props {
     track: Track;
@@ -23,13 +24,45 @@
   let lineEls = $state<(HTMLButtonElement | null)[]>([]);
   let smoothMs = $state(0);
 
-  let lastTrackId = '';
+  let lastKey = '';
 
-  // Плавное обновление времени (~20 fps вместо 60-144 fps) чтобы не нагружать WebView2
+  // Точки в инструментальных паузах, как в Apple Music (порт из yamusic-client):
+  // паузы от 4с — задержка 700мс, заливка точек по очереди, «схлопывание» за 450мс до строки
+  const DOTS_MIN_GAP = 4000;
+  const DOTS_LEAD = 700;
+  const DOTS_TAIL = 450;
+
+  let dotsFill = $state(0);
+  let dotsOut = $state(false);
+
+  function gapProgress(elapsed: number, total: number): number {
+    const usable = total - DOTS_LEAD - DOTS_TAIL;
+    if (usable <= 0) return 0;
+    return Math.min(100, Math.max(0, ((elapsed - DOTS_LEAD) / usable) * 100));
+  }
+
+  function dotLevel(n: number): number {
+    // заливка точки n (0..2) — три точки заполняются по очереди
+    return Math.min(1, Math.max(0, (dotsFill / 100) * 3 - n));
+  }
+
+  // Источники текста (как в yandex-music-client): auto = lrclib → genius;
+  // яндекс подключается вручную отдельным режимом
+  const sourceModes: { id: LyricsSourceMode; label: string }[] = [
+    { id: 'auto', label: 'Авто' },
+    { id: 'lrclib', label: 'LRCLIB' },
+    { id: 'genius', label: 'Genius' },
+    { id: 'yandex', label: 'Яндекс' },
+  ];
+
+  // Плавное обновление времени: RAF крутится ТОЛЬКО для играющего синхронного текста
+  // (как tickOn в yamusic-client) — иначе пустой цикл жжет CPU впустую
   $effect(() => {
     const baseMs = positionSec * 1000;
     smoothMs = baseMs;
     if (!isPlaying) return;
+    const synced = !!lyrics?.synced && lyrics.lines.length > 0;
+    if (!synced) return;
 
     const startPerf = performance.now();
     let lastPush = startPerf;
@@ -38,6 +71,7 @@
       if (now - lastPush >= 50) {
         lastPush = now;
         smoothMs = baseMs + Math.min(980, now - startPerf);
+        updateDots();
       }
       raf = requestAnimationFrame(tick);
     }
@@ -45,10 +79,40 @@
     return () => cancelAnimationFrame(raf);
   });
 
+  function updateDots() {
+    const list = lyrics?.lines ?? [];
+    if (!lyrics?.synced || list.length === 0) {
+      dotsFill = 0;
+      return;
+    }
+    // текущая строка для smoothMs — та же логика, что в activeIdx
+    let idx = -1;
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i].timeMs;
+      if (t !== null && t <= smoothMs + 180) idx = i;
+      else if (t !== null) break;
+    }
+    if (idx < 0) {
+      // Вступление до первой строки
+      const first = list[0]?.timeMs ?? 0;
+      dotsFill = first > 0 ? gapProgress(smoothMs, first) : 0;
+    } else if ((list[idx]?.text ?? '') === '') {
+      // инструментальная пауза
+      const start = list[idx].timeMs ?? 0;
+      const end = list[idx + 1]?.timeMs ?? start + 4200;
+      dotsFill = gapProgress(smoothMs - start, end - start);
+    } else {
+      dotsFill = 0;
+    }
+    dotsOut = dotsFill >= 100;
+  }
+
   $effect(() => {
     const current = track;
-    if (!current || current.id === lastTrackId) return;
-    lastTrackId = current.id;
+    const mode = behavior.lyricsSource;
+    const key = `${current?.id ?? ''}|${mode}`;
+    if (!current || key === lastKey) return;
+    lastKey = key;
     let cancelled = false;
     loading = true;
     lyrics = null;
@@ -56,10 +120,10 @@
     const timeoutPromise = new Promise<LyricsResponse>((resolve) => {
       timeoutId = setTimeout(
         () => resolve({ synced: false, source: 'Таймаут', lines: [] }),
-        9000
+        12000
       );
     });
-    Promise.race([api.getTrackLyrics(current), timeoutPromise])
+    Promise.race([api.getTrackLyrics(current, mode), timeoutPromise])
       .then((res) => {
         if (!cancelled) lyrics = res;
       })
@@ -89,6 +153,17 @@
     return idx;
   });
 
+  const introDots = $derived(
+    !!lyrics?.synced && activeIdx < 0 && (lyrics.lines[0]?.timeMs ?? 0) >= DOTS_MIN_GAP,
+  );
+
+  function lineDotsAllowed(i: number): boolean {
+    const list = lyrics?.lines ?? [];
+    const next = list[i + 1];
+    const cur = list[i];
+    return !!next && !!cur && cur.timeMs !== null && next.timeMs !== null && next.timeMs - cur.timeMs >= DOTS_MIN_GAP;
+  }
+
   const activeProgressPct = $derived.by(() => {
     if (!lyrics || !lyrics.synced || activeIdx < 0) return 100;
     const cur = lyrics.lines[activeIdx]?.timeMs ?? 0;
@@ -109,6 +184,23 @@
 </script>
 
 <div class="lyrics-panel">
+  <!-- Выбор источника текста (как в yandex-music-client) -->
+  <div class="l-sources">
+    {#each sourceModes as m (m.id)}
+      <button
+        type="button"
+        class="l-src"
+        class:active={behavior.lyricsSource === m.id}
+        onclick={() => (behavior.lyricsSource = m.id)}
+      >
+        {m.label}
+      </button>
+    {/each}
+    {#if lyrics && lyrics.lines.length > 0}
+      <span class="l-origin">{lyrics.source}</span>
+    {/if}
+  </div>
+
   {#if loading}
     <div class="l-state">
       <Loader2 size={18} class="spin" />
@@ -120,44 +212,61 @@
       <span>Текст для этого трека не найден</span>
     </div>
   {:else}
-    <div class="l-scroll" bind:this={scrollEl}>
-      <div class="l-spacer"></div>
-      {#each lyrics.lines as line, idx (idx)}
-        {@const isActive = lyrics.synced && idx === activeIdx}
-        {@const dist = activeIdx >= 0 ? Math.abs(idx - activeIdx) : 0}
-        {@const words = line.text.split(' ')}
-        <button
-          type="button"
-          bind:this={lineEls[idx]}
-          class="l-line"
-          class:active={isActive}
-          class:past={lyrics.synced && activeIdx >= 0 && idx < activeIdx}
-          class:far={lyrics.synced && dist >= 2}
-          class:clickable={line.timeMs !== null}
-          onclick={() => {
-            if (line.timeMs !== null) {
-              onSeek(Math.floor(line.timeMs / 1000));
-            }
-          }}
-        >
-          {#if isActive && words.length > 0}
-            {#each words as word, wIdx (wIdx)}
-              {@const wStart = (wIdx / words.length) * 100}
-              {@const wEnd = ((wIdx + 1) / words.length) * 100}
-              {@const wFill = Math.max(0, Math.min(100, ((activeProgressPct - wStart) / Math.max(1, wEnd - wStart)) * 100))}
-              <span
-                class="l-word"
-                class:lit={wFill > 20}
-                style="--wfill: {wFill.toFixed(1)}%"
-              >{word}{wIdx < words.length - 1 ? ' ' : ''}</span>
-            {/each}
-          {:else}
-            {line.text}
-          {/if}
-        </button>
-      {/each}
-      <div class="l-source">Источник: {lyrics.source}{lyrics.synced ? ' · Synced' : ''}</div>
-      <div class="l-spacer"></div>
+    <div class="l-fade">
+      <div class="l-scroll" bind:this={scrollEl}>
+        <div class="l-spacer"></div>
+        {#if introDots}
+          <div class="l-line l-dots-row intro">
+            <span class="l-dots live" class:out={dotsOut}>
+              <i style="--f: {dotLevel(0)}"></i>
+              <i style="--f: {dotLevel(1)}"></i>
+              <i style="--f: {dotLevel(2)}"></i>
+            </span>
+          </div>
+        {/if}
+        {#each lyrics.lines as line, idx (idx)}
+          {@const isActive = lyrics.synced && idx === activeIdx}
+          {@const dist = activeIdx >= 0 ? Math.abs(idx - activeIdx) : 0}
+          {@const words = line.text.split(' ')}
+          <button
+            type="button"
+            bind:this={lineEls[idx]}
+            class="l-line"
+            class:active={isActive}
+            class:past={lyrics.synced && activeIdx >= 0 && idx < activeIdx}
+            class:far={lyrics.synced && dist >= 2}
+            class:clickable={line.timeMs !== null}
+            onclick={() => {
+              if (line.timeMs !== null) {
+                onSeek(Math.floor(line.timeMs / 1000));
+              }
+            }}
+          >
+            {#if line.text === '' && lyrics.synced && lineDotsAllowed(idx)}
+              <span class="l-dots" class:live={isActive} class:out={isActive && dotsOut}>
+                <i style="--f: {isActive ? dotLevel(0) : 0}"></i>
+                <i style="--f: {isActive ? dotLevel(1) : 0}"></i>
+                <i style="--f: {isActive ? dotLevel(2) : 0}"></i>
+              </span>
+            {:else if isActive && words.length > 0}
+              {#each words as word, wIdx (wIdx)}
+                {@const wStart = (wIdx / words.length) * 100}
+                {@const wEnd = ((wIdx + 1) / words.length) * 100}
+                {@const wFill = Math.max(0, Math.min(100, ((activeProgressPct - wStart) / Math.max(1, wEnd - wStart)) * 100))}
+                <span
+                  class="l-word"
+                  class:lit={wFill > 20}
+                  style="--wfill: {wFill.toFixed(1)}%"
+                >{word}{wIdx < words.length - 1 ? ' ' : ''}</span>
+              {/each}
+            {:else if line.text !== ''}
+              {line.text}
+            {/if}
+          </button>
+        {/each}
+        <div class="l-source">Источник: {lyrics.source}{lyrics.synced ? ' · Synced' : ''}</div>
+        <div class="l-spacer"></div>
+      </div>
     </div>
   {/if}
 </div>
@@ -170,13 +279,21 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
+  }
+
+  /* Затухание краёв — только у скроллящегося текста: маска на всей панели
+     срезала верх, где лежит ряд источников текста */
+  .l-fade {
+    position: relative;
+    flex: 1;
+    min-height: 0;
     mask-image: linear-gradient(transparent 0%, black 22%, black 78%, transparent 100%);
     -webkit-mask-image: linear-gradient(transparent 0%, black 22%, black 78%, transparent 100%);
   }
 
   .l-scroll {
     position: relative;
-    flex: 1;
+    height: 100%;
     overflow-y: auto;
     padding: 0 18px;
     display: flex;
@@ -191,8 +308,10 @@
   }
 
   .l-spacer {
-    height: 52px;
-    flex-shrink: 0;
+    /* Растягиваются, когда текст короче слота: блок центрируется по вертикали
+       вместо «прилипания» к выбору источника и пустоты снизу; при переполнении
+       остаются по 52px и работают как обычные отступы скролла */
+    flex: 1 0 52px;
   }
 
   .l-line {
@@ -236,6 +355,83 @@
     transform: scale(1.04);
     opacity: 1;
     color: rgba(255, 255, 255, 0.96);
+    animation: lyric-focus 0.56s cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+
+  @keyframes lyric-focus {
+    from {
+      opacity: 0.5;
+      transform: translateY(7px) scale(0.99);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1.04);
+    }
+  }
+
+  /* Точки в инструментальных паузах (как в Apple Music / yamusic-client) */
+  .l-dots {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3em;
+    height: 1em;
+    vertical-align: middle;
+    transition: opacity 0.4s ease;
+  }
+
+  .l-dots i {
+    --f: 0;
+    width: 0.34em;
+    height: 0.34em;
+    border-radius: 50%;
+    background: #fff;
+    opacity: calc(0.28 + 0.72 * var(--f));
+    transform: scale(calc(0.8 + 0.2 * var(--f)));
+    transition:
+      opacity 0.12s linear,
+      transform 0.12s linear;
+  }
+
+  .l-dots.live {
+    animation:
+      lDotsIn 0.6s cubic-bezier(0.2, 0.8, 0.2, 1) 0.35s both,
+      lDotsBreath 2.6s ease-in-out 0.95s infinite;
+  }
+
+  .l-dots.live.out {
+    animation: lDotsOut 0.45s cubic-bezier(0.4, 0, 0.2, 1) forwards;
+  }
+
+  @keyframes lDotsIn {
+    from {
+      opacity: 0;
+      transform: scale(0.4);
+    }
+    to {
+      opacity: 1;
+      transform: scale(1);
+    }
+  }
+
+  @keyframes lDotsBreath {
+    0%,
+    100% {
+      scale: 1;
+    }
+    50% {
+      scale: 1.14;
+    }
+  }
+
+  @keyframes lDotsOut {
+    from {
+      opacity: 1;
+      transform: scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: scale(0.4);
+    }
   }
 
   .l-word {
@@ -259,6 +455,45 @@
     font-size: 9px;
     color: rgba(255, 255, 255, 0.45);
     margin-top: 4px;
+  }
+
+  .l-sources {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .l-src {
+    padding: 3px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .l-src:hover:not(.active) {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
+  }
+
+  .l-src.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+
+  .l-origin {
+    margin-left: auto;
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
   }
 
   .l-state {

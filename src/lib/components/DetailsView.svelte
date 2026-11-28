@@ -15,7 +15,6 @@
     VolumeX,
     Sparkles,
     ChevronDown,
-    ChevronUp,
     Heart,
     ThumbsDown,
     RotateCcw,
@@ -34,6 +33,10 @@
   } from 'lucide-svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import SourceBadge from './SourceBadge.svelte';
+  import AiBadge from './AiBadge.svelte';
+  import { behavior } from '../behavior.svelte';
+  import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
+  import { getOverride, hasOverride, setOverride, clearOverride } from '../censorOverrides';
   import LyricsPanel from './LyricsPanel.svelte';
   import ProgressBarMD3 from './ProgressBarMD3.svelte';
   import * as api from '../api';
@@ -50,6 +53,8 @@
     Track,
     WaveConfig,
     WaveMood,
+    WaveSettingGroupUI,
+    WaveSettingOption,
   } from '../types';
 
   interface Props {
@@ -57,6 +62,10 @@
     queue: Track[];
     shuffleOrder?: string[];
     waveActive?: boolean;
+    jamActive?: boolean;
+    sourceLabel?: string;
+    censorReplaced?: boolean;
+    censorAvailable?: boolean;
     waveTracks?: Track[];
     waveConfig?: WaveConfig;
     enabledSources?: SourceKind[];
@@ -83,9 +92,8 @@
     onToggleShuffle?: () => void;
     onCycleRepeat?: () => void;
     onCyclePlaybackMode?: () => void;
-    onPlayTrack: (track: Track, queue?: Track[]) => void;
-    onStartWave: (sourceFilter: SourceKind | null) => Promise<void>;
-    onStartStation?: (kind: api.StationKind) => Promise<void> | void;
+    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
+    onStartWave: (sourceFilter: SourceKind | null, seeds?: string[]) => Promise<void>;
     onResetWave?: () => Promise<void>;
     onWaveConfigChange?: (next: WaveConfig) => void;
     onToggleLike: (track: Track) => void;
@@ -104,6 +112,10 @@
     queue,
     shuffleOrder = [],
     waveActive = false,
+    jamActive = false,
+    sourceLabel = 'Из коллекции',
+    censorReplaced = false,
+    censorAvailable = false,
     waveTracks = [],
     waveConfig = { sourceFilter: null, mood: 'mix' },
     enabledSources = ['yandex', 'soundcloud'],
@@ -131,7 +143,6 @@
     onCycleRepeat = () => {},
     onCyclePlaybackMode = () => {},
     onPlayTrack,
-    onStartStation,
     onStartWave,
     onResetWave = async () => {},
     onWaveConfigChange = () => {},
@@ -149,11 +160,11 @@
   let prevVolume = $state(80);
   let waveBusy = $state(false);
   let showWaveSettings = $state(false);
-  let dockTab = $state<'liked' | 'recent' | 'queue'>('liked');
-  let dockCollapsed = $state(false);
-  let showVolPop = $state(false);
   let showMoreMenu = $state(false);
   let showLyrics = $state(false);
+  // Свой звук без цензуры (override) для текущего трека
+  let showCensorOverride = $state(false);
+  let overrideInput = $state('');
   let showSamples = $state(false);
   let samplesLoading = $state(false);
   let samplesTrackId = $state<string | null>(null);
@@ -179,6 +190,8 @@
     return [...map.values()];
   });
 
+  // Подпись источника приходит из App (комната > тренды/поиск/плейлист > волна > коллекция)
+
   function playRandomFromCollection() {
     if (collectionTracks.length === 0) return;
     const pool =
@@ -187,7 +200,7 @@
         : collectionTracks;
     const picked = pool[Math.floor(Math.random() * pool.length)] ?? collectionTracks[0];
     const shuffled = [...collectionTracks].sort(() => Math.random() - 0.5);
-    onPlayTrack(picked, shuffled);
+    onPlayTrack(picked, shuffled, 'Из коллекции');
   }
   let tvFullscreen = $state(false);
   let tvNow = $state(new Date());
@@ -246,12 +259,16 @@
     void track?.id;
     showSamples = false;
     showMoreMenu = false;
-    showVolPop = false;
+  });
+
+  // AI-проверка: текущий трек + панель «Далее» (для меток AI)
+  $effect(() => {
+    if (!behavior.aiLabels) return;
+    ensureAiTracks([...upNext.map((t) => t.id), track?.id, ...queue.slice(0, 40).map((t) => t.id)]);
   });
 
   async function toggleSamplesPopover() {
     showSamples = !showSamples;
-    showVolPop = false;
     showMoreMenu = false;
     if (!showSamples || !track) return;
     if (samplesTrackId === track.id && samplesData) return;
@@ -289,6 +306,77 @@
     { id: 'discovery', label: 'Открытия' },
     { id: 'favorites', label: 'Любимое' },
   ];
+
+  // ── Настройки «Моей волны» с сервера (rotor/wave/settings, как в yamusic-rs):
+  // «Под занятие», «По характеру» (diversity), «Под настроение» (moodEnergy), «По языку»
+  let waveGroups = $state<WaveSettingGroupUI[]>([]);
+  let selectedSeeds = $state<Record<string, string>>({});
+  let waveGroupsLoaded = false;
+  let showWaveTuning = $state(false);
+
+  function parseWaveGroups(raw: Record<string, unknown>): WaveSettingGroupUI[] {
+    const v = raw as Record<string, any>;
+    const groups: WaveSettingGroupUI[] = [];
+    const acts: WaveSettingOption[] = [];
+    for (const b of (v?.blocks ?? []) as Record<string, any>[]) {
+      if (b?.type !== 'contexts') continue;
+      for (const it of b.items ?? []) {
+        if (!it?.name || !it?.id?.tag) continue;
+        acts.push({
+          name: it.name,
+          seed: `${it.id.type ?? 'activity'}:${it.id.tag}`,
+          image: it.fullImageUrl ? String(it.fullImageUrl).replace('%%', '48x48') : undefined,
+        });
+      }
+    }
+    if (acts.length > 0) groups.push({ name: 'Под занятие', options: acts });
+    const restrictions = (v?.settingRestrictions ?? {}) as Record<string, any>;
+    for (const key of ['diversity', 'moodEnergy', 'language']) {
+      const g = restrictions[key];
+      if (!g) continue;
+      const options: WaveSettingOption[] = (g.possibleValues ?? [])
+        .map((o: Record<string, any>) => ({
+          name: o?.name ?? '',
+          seed: o?.serializedSeed ?? '',
+          image: o?.imageUrl ? String(o.imageUrl).replace('%%', '48x48') : undefined,
+        }))
+        .filter((o: WaveSettingOption) => o.seed && o.name);
+      if (options.length > 0) groups.push({ name: g.name ?? key, options });
+    }
+    return groups;
+  }
+
+  $effect(() => {
+    if (waveGroupsLoaded || !enabledSources.includes('yandex')) return;
+    waveGroupsLoaded = true;
+    void api.waveSettingGroups().then((res) => {
+      if (res) waveGroups = parseWaveGroups(res);
+    });
+  });
+
+  // Восстановить выбор из сохранённой конфигурации, когда группы загрузились
+  $effect(() => {
+    if (waveGroups.length === 0) return;
+    const saved = waveConfig.seeds ?? [];
+    const restored: Record<string, string> = {};
+    for (const g of waveGroups) {
+      for (const o of g.options) {
+        if (saved.includes(o.seed)) restored[g.name] = o.seed;
+      }
+    }
+    selectedSeeds = restored;
+  });
+
+  function toggleWaveSeed(group: string, seed: string) {
+    const next = { ...selectedSeeds };
+    if (next[group] === seed) {
+      delete next[group];
+    } else {
+      next[group] = seed;
+    }
+    selectedSeeds = next;
+    onWaveConfigChange({ ...waveConfig, seeds: Object.values(next) });
+  }
 
   const djPresetLabels: Record<MixPreset, string> = {
     auto: 'Auto',
@@ -341,15 +429,6 @@
     return [...allowed.slice(idx + 1), ...allowed.slice(0, idx)].slice(0, 15);
   });
 
-  const dockItems = $derived.by(() => {
-    const allowedLiked = likedTracks.filter((t) => enabledSources.includes(t.source));
-    const allowedRecent = recentTracks.filter((t) => enabledSources.includes(t.source));
-    const allowedQueue = queue.filter((t) => enabledSources.includes(t.source));
-    if (dockTab === 'liked') return allowedLiked.length ? allowedLiked.slice(0, 24) : allowedQueue;
-    if (dockTab === 'recent') return allowedRecent.length ? allowedRecent.slice(0, 24) : allowedQueue;
-    return allowedQueue;
-  });
-
   function toggleMute() {
     if (volume > 0) {
       prevVolume = volume;
@@ -362,7 +441,7 @@
   async function launchWave() {
     waveBusy = true;
     try {
-      await onStartWave(waveConfig.sourceFilter);
+      await onStartWave(waveConfig.sourceFilter, Object.values(selectedSeeds));
       showWaveSettings = false;
     } finally {
       waveBusy = false;
@@ -510,6 +589,9 @@
     onpointermove={bumpTvActivity}
     onclick={bumpTvActivity}
   >
+    <!-- Затемнение фона: в кинорежиме фон всегда тусклее, в idle уходит почти в чёрный -->
+    <div class="tv-dim" aria-hidden="true"></div>
+
     <button
       type="button"
       class="tv-fs-btn"
@@ -590,7 +672,7 @@
             <div class="tv-weather">{tvWeatherLabel}</div>
           {/if}
           {#if upNext[0]}
-            <button type="button" class="tv-upnext" onclick={() => onPlayTrack(upNext[0])}>
+            <button type="button" class="tv-upnext" onclick={() => onPlayTrack(upNext[0], undefined, 'Из очереди')}>
               <img src={upNext[0].artwork} alt={upNext[0].title} />
               <div>
                 <span class="tv-un-lbl">Далее в очереди</span>
@@ -605,9 +687,33 @@
   </section>
 {:else}
 <div class="details-root">
-  <section class="sc-stage tab-enter">
-    <!-- Левая колонка: Моя волна и Медиатека -->
-    <aside class="side-panel">
+  {#snippet waveSettings()}
+    {#if waveGroups.length === 0}
+      <div class="wave-set-loading">Загружаем настройки волны...</div>
+    {/if}
+    {#each waveGroups as g (g.name)}
+      <div class="wave-set-group">
+        <span class="wave-set-name">{g.name}</span>
+        <div class="wave-set-row">
+          {#each g.options as o (o.seed)}
+            <button
+              type="button"
+              class="wave-set-pill"
+              class:active={selectedSeeds[g.name] === o.seed}
+              title={o.name}
+              onclick={() => toggleWaveSeed(g.name, o.seed)}
+            >
+              {o.name}
+            </button>
+          {/each}
+        </div>
+      </div>
+    {/each}
+  {/snippet}
+  <section class="sc-stage tab-enter" class:jam-stage={jamActive}>
+    {#if !jamActive}
+      <!-- Левая колонка: Моя волна и Медиатека (скрывается в Jam-комнате) -->
+      <aside class="side-panel">
         {#if !waveActive}
           <div class="wave-stub">
             <div class="wave-stub-icon">
@@ -648,49 +754,18 @@
               </div>
             {/if}
 
-            <div class="wave-moods">
-              {#each waveMoods as m (m.id)}
-                <button
-                  type="button"
-                  class:active={waveConfig.mood === m.id}
-                  onclick={() => onWaveConfigChange({ ...waveConfig, mood: m.id })}
-                >
-                  {m.label}
-                </button>
-              {/each}
-            </div>
+            <button type="button" class="wave-tune-toggle" onclick={() => (showWaveTuning = !showWaveTuning)}>
+              <ChevronDown size={12} class={showWaveTuning ? 'open' : ''} />
+              <span>Настроить волну{Object.keys(selectedSeeds).length > 0 ? ` (${Object.keys(selectedSeeds).length})` : ''}</span>
+            </button>
+            {#if showWaveTuning}
+              {@render waveSettings()}
+            {/if}
 
             <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={launchWave}>
               <Sparkles size={14} />
               <span>{waveBusy ? 'Подбираем треки...' : 'Включить волну'}</span>
             </button>
-
-            <div class="wave-moods station-row">
-              <button
-                type="button"
-                disabled={waveBusy}
-                onclick={() => onStartStation?.('deep_cuts')}
-                title="Малослушанное из лайков"
-              >
-                Deep Cuts
-              </button>
-              <button
-                type="button"
-                disabled={waveBusy}
-                onclick={() => onStartStation?.('fresh_drops')}
-                title="Свежие релизы в лайках"
-              >
-                Новинки
-              </button>
-              <button
-                type="button"
-                disabled={waveBusy}
-                onclick={() => onStartStation?.('same_artist')}
-                title="Треки текущего артиста"
-              >
-                Этот артист
-              </button>
-            </div>
           </div>
         {:else}
           <div class="wave-stub active-wave">
@@ -759,17 +834,9 @@
               </div>
             {/if}
 
-            <div class="wave-moods">
-              {#each waveMoods as m (m.id)}
-                <button
-                  type="button"
-                  class:active={waveConfig.mood === m.id}
-                  onclick={() => onWaveConfigChange({ ...waveConfig, mood: m.id })}
-                >
-                  {m.label}
-                </button>
-              {/each}
-            </div>
+            {#if showWaveSettings}
+              {@render waveSettings()}
+            {/if}
 
             <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={launchWave}>
               <Sparkles size={14} />
@@ -805,16 +872,35 @@
           </button>
         </div>
       </aside>
+    {/if}
 
     <!-- Центральная сцена -->
     <div class="now-center">
       {#if track}
-        <div class="np-caption">Сейчас играет</div>
+        <div class="np-caption">{sourceLabel}</div>
         {#key track.id}
-          <h1 class="np-heading">{track.title}</h1>
+          <h1 class="np-heading">
+            {track.title}
+            <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+          </h1>
         {/key}
 
-        <div class="artwork-wrap" class:playing={isPlaying} class:compact-art={layoutStyle === 'wave-dock' && !dockCollapsed} class:lyrics-art={showLyrics}>
+        {#if track.source === 'yandex' && (censorReplaced || censorAvailable)}
+          <div class="np-censor">
+            {#if censorReplaced}
+              <span class="censor-tag" title="Оригинал заменён на версию без цензуры из FckCensorData">без цензуры</span>
+            {:else}
+              <span
+                class="censor-tag muted"
+                title="В базе FckCensorData есть версия без цензуры — включи «Обход цензуры» в настройках, чтобы играть её"
+              >
+                с цензурой
+              </span>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="artwork-wrap" class:playing={isPlaying} class:lyrics-art={showLyrics}>
           <div class="artwork-glow"></div>
           {#key track.id}
             <img class="artwork-img" src={track.artwork} alt={track.title} />
@@ -832,6 +918,7 @@
               {track.artist}
             </button>
             <SourceBadge source={track.source} showLabel={true} />
+            <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
           </div>
         {/key}
 
@@ -881,49 +968,6 @@
             {onSeek}
           />
 
-          {#if layoutStyle === 'wave-dock'}
-          <div class="vol-pop-wrap">
-            <button
-              type="button"
-              class="circle-act"
-              class:on={showVolPop}
-              onclick={() => {
-                showVolPop = !showVolPop;
-                showMoreMenu = false;
-              }}
-              title="Громкость: {volume}%"
-              aria-label="Громкость"
-            >
-              {#if volume === 0}
-                <VolumeX size={14} />
-              {:else}
-                <Volume2 size={14} />
-              {/if}
-            </button>
-
-            {#if showVolPop}
-              <div class="vol-popover">
-                <button type="button" class="vol-mute" onclick={toggleMute} aria-label="Mute">
-                  {#if volume === 0}
-                    <VolumeX size={14} />
-                  {:else}
-                    <Volume2 size={14} />
-                  {/if}
-                </button>
-                <input
-                  type="range"
-                  min="0"
-                  max="100"
-                  value={volume}
-                  aria-label="Громкость"
-                  oninput={(e) => onVolumeChange(Number((e.target as HTMLInputElement).value))}
-                />
-                <span class="vol-pct">{volume}%</span>
-              </div>
-            {/if}
-          </div>
-          {/if}
-
           <button
             type="button"
             class="circle-act"
@@ -946,7 +990,6 @@
                 } else {
                   showMoreMenu = !showMoreMenu;
                 }
-                showVolPop = false;
               }}
               title="Ещё"
               aria-label="Ещё действия"
@@ -1034,6 +1077,54 @@
                   <ExternalLink size={13} />
                   <span>Открыть в источнике</span>
                 </button>
+                {#if track.source === 'yandex'}
+                  <button
+                    type="button"
+                    class="pl-pop-item"
+                    class:on={showCensorOverride}
+                    onclick={() => {
+                      showCensorOverride = !showCensorOverride;
+                      overrideInput = getOverride(track.id)?.source ?? '';
+                    }}
+                  >
+                    <Music2 size={13} />
+                    <span>{hasOverride(track.id) ? 'Изменить свой звук' : 'Звук без цензуры…'}</span>
+                  </button>
+                  {#if showCensorOverride}
+                    <div class="censor-override-box">
+                      <input
+                        type="text"
+                        bind:value={overrideInput}
+                        placeholder="URL или путь к файлу (mp3/flac)"
+                        spellcheck="false"
+                      />
+                      <div class="override-actions">
+                        <button
+                          type="button"
+                          onclick={() => {
+                            setOverride(track.id, overrideInput, 'Свой звук');
+                            showCensorOverride = false;
+                          }}
+                        >
+                          Сохранить
+                        </button>
+                        <button
+                          type="button"
+                          onclick={() => {
+                            clearOverride(track.id);
+                            overrideInput = '';
+                            showCensorOverride = false;
+                          }}
+                        >
+                          Убрать замену
+                        </button>
+                      </div>
+                      <p class="override-hint">
+                        Свой звук играет вместо цензурной версии и имеет приоритет над базой. Применится при следующем воспроизведении трека.
+                      </p>
+                    </div>
+                  {/if}
+                {/if}
                 {#if localPlaylists.length > 0}
                   <div class="more-sep"></div>
                   <div class="pl-pop-title">В плейлист</div>
@@ -1099,26 +1190,24 @@
           </div>
         </div>
 
-        {#if layoutStyle !== 'wave-dock'}
-          <div class="stage-volume">
-            <button type="button" class="vol-mute" onclick={toggleMute} aria-label="Mute">
-              {#if volume === 0}
-                <VolumeX size={14} />
-              {:else}
-                <Volume2 size={14} />
-              {/if}
-            </button>
-            <input
-              type="range"
-              min="0"
-              max="100"
-              value={volume}
-              aria-label="Громкость"
-              oninput={(e) => onVolumeChange(Number((e.target as HTMLInputElement).value))}
-            />
-            <span class="vol-pct">{volume}%</span>
-          </div>
-        {/if}
+        <div class="stage-volume">
+          <button type="button" class="vol-mute" onclick={toggleMute} aria-label="Mute">
+            {#if volume === 0}
+              <VolumeX size={14} />
+            {:else}
+              <Volume2 size={14} />
+            {/if}
+          </button>
+          <input
+            type="range"
+            min="0"
+            max="100"
+            value={volume}
+            aria-label="Громкость"
+            oninput={(e) => onVolumeChange(Number((e.target as HTMLInputElement).value))}
+          />
+          <span class="vol-pct">{volume}%</span>
+        </div>
 
         {#if showLyrics}
           <div class="inline-lyrics-slot">
@@ -1150,36 +1239,18 @@
       <div class="panel-head">{waveActive ? 'Далее в волне' : 'Далее'}</div>
       <div class="track-stack">
         {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 1) : upNext) as item (item.id)}
-          <button type="button" class="stack-item" onclick={() => onPlayTrack(item)}>
+          <button type="button" class="stack-item" onclick={() => onPlayTrack(item, undefined, 'Из очереди')}>
             <img src={item.artwork} alt={item.title} />
             <div class="s-meta">
               <div class="s-title">{item.title}</div>
-              <div class="s-artist">{item.artist}</div>
+              <div class="s-artist">
+                {item.artist}
+                <AiBadge show={behavior.aiLabels && isAiTrack(item.id)} />
+              </div>
             </div>
             <span class="s-dur">{formatDuration(item.duration)}</span>
           </button>
         {/each}
-      </div>
-
-      <div class="dsp-box">
-        <div class="dsp-head">
-          <span>Настройки звука</span>
-        </div>
-        <div class="dsp-pills">
-          <button type="button" class="dsp-pill" class:on={effects.eq_enabled} onclick={onToggleEq}>
-            <Sliders size={12} />
-            <span>EQ: {effects.eq_enabled ? effects.preset : 'Выкл'}</span>
-          </button>
-          <button type="button" class="dsp-pill" class:on={effects.normalize_volume} onclick={onOpenEqTab}>
-            <span>Нормализация</span>
-          </button>
-          <button type="button" class="dsp-pill" class:on={effects.spatial_audio} onclick={onOpenEqTab}>
-            <span>3D-сцена</span>
-          </button>
-          <button type="button" class="dsp-pill" class:on={mix.enabled} onclick={onOpenEqTab}>
-            <span>{mix.enabled ? `Mix: ${djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]}` : 'Mix Выкл'}</span>
-          </button>
-        </div>
       </div>
 
       {#if track && primaryArtistName}
@@ -1269,6 +1340,27 @@
           {/if}
         </div>
       {/if}
+
+      <div class="dsp-box">
+        <div class="dsp-head">
+          <span>Настройки звука</span>
+        </div>
+        <div class="dsp-pills">
+          <button type="button" class="dsp-pill" class:on={effects.eq_enabled} onclick={onToggleEq}>
+            <Sliders size={12} />
+            <span>EQ: {effects.eq_enabled ? effects.preset : 'Выкл'}</span>
+          </button>
+          <button type="button" class="dsp-pill" class:on={effects.normalize_volume} onclick={onOpenEqTab}>
+            <span>Нормализация</span>
+          </button>
+          <button type="button" class="dsp-pill" class:on={effects.spatial_audio} onclick={onOpenEqTab}>
+            <span>3D-сцена</span>
+          </button>
+          <button type="button" class="dsp-pill" class:on={mix.enabled} onclick={onOpenEqTab}>
+            <span>{mix.enabled ? `Mix: ${djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]}` : 'Mix Выкл'}</span>
+          </button>
+        </div>
+      </div>
     </aside>
   </section>
 
@@ -1278,80 +1370,6 @@
     onended={stopArtistPreview}
     onerror={stopArtistPreview}
   ></audio>
-
-  <!-- Нижняя полка Wave Dock -->
-  {#if layoutStyle === 'wave-dock'}
-    <section class="bottom-dock" class:collapsed={dockCollapsed}>
-      <div class="dock-tabs">
-        <div class="dock-pills">
-          <button type="button" class:active={dockTab === 'liked'} onclick={() => (dockTab = 'liked')}>
-            Любимые треки
-          </button>
-          <button type="button" class:active={dockTab === 'recent'} onclick={() => (dockTab = 'recent')}>
-            Недавние
-          </button>
-          <button type="button" class:active={dockTab === 'queue'} onclick={() => (dockTab = 'queue')}>
-            Очередь волны
-          </button>
-        </div>
-        <button
-          type="button"
-          class="dock-collapse"
-          onclick={() => (dockCollapsed = !dockCollapsed)}
-          aria-label={dockCollapsed ? 'Развернуть полку' : 'Свернуть полку'}
-        >
-          {#if dockCollapsed}
-            <ChevronUp size={15} />
-          {:else}
-            <ChevronDown size={15} />
-          {/if}
-        </button>
-      </div>
-
-      {#if !dockCollapsed}
-        <div
-          class="dock-strip"
-          onwheel={(e) => {
-            if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
-              e.preventDefault();
-              e.currentTarget.scrollLeft += e.deltaY;
-            }
-          }}
-        >
-          {#each dockItems as item (item.id)}
-            {@const active = track?.id === item.id}
-            <button
-              type="button"
-              class="dock-card"
-              class:active
-              onclick={() => {
-                const fullPool =
-                  dockTab === 'liked'
-                    ? likedTracks.filter((t) => enabledSources.includes(t.source))
-                    : dockTab === 'recent'
-                      ? recentTracks.filter((t) => enabledSources.includes(t.source))
-                      : queue.filter((t) => enabledSources.includes(t.source));
-                onPlayTrack(item, fullPool.length ? fullPool : dockItems);
-              }}
-              title="{item.title} — {item.artist}"
-            >
-              <img src={item.artwork} alt={item.title} loading="lazy" />
-              <span class="dock-heart">
-                <Heart size={10} fill="currentColor" />
-              </span>
-              <span class="dock-src">
-                <SourceBadge source={item.source} showLabel={false} />
-              </span>
-              <div class="dock-overlay">
-                <div class="dock-t">{item.title}</div>
-                <div class="dock-a">{item.artist}</div>
-              </div>
-            </button>
-          {/each}
-        </div>
-      {/if}
-    </section>
-  {/if}
 </div>
 {/if}
 
@@ -1372,6 +1390,15 @@
     gap: 18px;
     padding: 14px 20px 10px;
     align-items: stretch;
+  }
+
+  /* В Jam-комнате левая панель скрыта — зеркальная пустая колонка держит сцену по центру окна */
+  .sc-stage.jam-stage {
+    grid-template-columns: 258px 1fr 258px;
+  }
+
+  .sc-stage.jam-stage .now-center {
+    grid-column: 2;
   }
 
   .inline-lyrics-slot {
@@ -1414,9 +1441,9 @@
   }
 
   .wave-sources button.active {
-    background: color-mix(in srgb, var(--accent) 18%, var(--bg-elevated));
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-    color: var(--text-primary);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
   }
 
   .track-stack {
@@ -1508,8 +1535,6 @@
     font-size: 11px;
     font-weight: 700;
     color: var(--text-secondary);
-    text-transform: uppercase;
-    letter-spacing: 0.04em;
   }
 
   .artist-open-link {
@@ -1724,7 +1749,7 @@
     align-items: center;
     justify-content: space-between;
     font-size: 11px;
-    font-weight: 600;
+    font-weight: 700;
     color: var(--text-secondary);
   }
 
@@ -1749,9 +1774,9 @@
   }
 
   .dsp-pill.on {
-    color: var(--text-primary);
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
   }
 
   .now-center {
@@ -1765,9 +1790,11 @@
   }
 
   .np-caption {
-    font-size: 11px;
-    font-weight: 600;
+    font-size: 10.5px;
+    font-weight: 700;
     color: rgba(255, 255, 255, 0.72);
+    text-transform: uppercase;
+    letter-spacing: 0.14em;
     text-shadow: 0 1px 10px rgba(0, 0, 0, 0.65);
   }
 
@@ -1781,6 +1808,36 @@
     margin-bottom: 6px;
     text-shadow: 0 2px 16px rgba(0, 0, 0, 0.65);
     animation: trackTextIn 220ms cubic-bezier(0.25, 1, 0.5, 1) both;
+  }
+
+  /* Плашка цензуры под названием на главной */
+  .np-censor {
+    display: flex;
+    justify-content: center;
+    margin-top: -2px;
+    margin-bottom: 4px;
+  }
+
+  .censor-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 6px;
+    border: 1px solid rgb(52, 211, 153);
+    border-radius: 4px;
+    background: rgba(52, 211, 153, 0.12);
+    color: rgb(52, 211, 153);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.6;
+    letter-spacing: 0.02em;
+    cursor: default;
+    white-space: nowrap;
+  }
+
+  .censor-tag.muted {
+    border-color: var(--border-subtle, rgba(255, 255, 255, 0.14));
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-secondary, rgba(255, 255, 255, 0.6));
   }
 
   /* Смена трека: заголовок и артист мягко всплывают (элементы пересоздаются {#key track.id}) */
@@ -1808,11 +1865,6 @@
     display: grid;
     place-items: center;
     transition: width 0.2s ease, height 0.2s ease;
-  }
-
-  .artwork-wrap.compact-art {
-    width: 224px;
-    height: 224px;
   }
 
   .artwork-wrap.lyrics-art {
@@ -1958,6 +2010,59 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+
+  .censor-override-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .censor-override-box input {
+    width: 100%;
+    padding: 7px 10px;
+    border-radius: 9px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(0, 0, 0, 0.3);
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .censor-override-box input:focus {
+    border-color: var(--accent);
+  }
+
+  .override-actions {
+    display: flex;
+    gap: 6px;
+  }
+
+  .override-actions button {
+    flex: 1;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .override-actions button:hover {
+    background: var(--bg-hover, rgba(255, 255, 255, 0.09));
+  }
+
+  .override-hint {
+    margin: 0;
+    font-size: 10.5px;
+    line-height: 1.45;
+    color: var(--text-secondary);
   }
 
   .samples-list {
@@ -2146,15 +2251,65 @@
     max-width: 200px;
   }
 
-  .wave-moods {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: center;
-    gap: 5px;
-    width: 100%;
+  /* Свёрнутый блок настроек волны («Настроить волну») */
+  .wave-tune-toggle {
+    margin-top: 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
   }
 
-  .wave-moods button {
+  .wave-tune-toggle:hover {
+    color: var(--text-primary);
+  }
+
+  .wave-tune-toggle :global(svg) {
+    transition: transform 0.16s ease;
+  }
+
+  .wave-tune-toggle :global(svg.open) {
+    transform: rotate(180deg);
+  }
+
+  /* Группы настроек волны с сервера (Под занятие / По характеру / Под настроение / По языку) */
+  .wave-set-group {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 12px;
+    min-width: 0;
+  }
+
+  .wave-set-name {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+    margin-bottom: 2px;
+  }
+
+  .wave-set-row {
+    display: flex;
+    gap: 7px;
+    flex-wrap: wrap;
+    max-height: 96px;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+
+  .wave-set-row::-webkit-scrollbar {
+    display: none;
+  }
+
+  .wave-set-pill {
     padding: 4px 8px;
     border-radius: 999px;
     border: 1px solid var(--border-subtle);
@@ -2163,18 +2318,24 @@
     font-size: 10px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.14s ease;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
   }
 
-  .wave-moods button.active {
+  .wave-set-pill:hover:not(.active) {
+    background: rgba(255, 255, 255, 0.06);
     color: var(--text-primary);
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    background: color-mix(in srgb, var(--accent) 18%, transparent);
   }
 
-  /* Локальные станции под кнопкой волны — те же чипы, отступ сверху */
-  .station-row {
-    margin-top: 4px;
+  .wave-set-pill.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+
+  .wave-set-loading {
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
   }
 
   .wave-start-btn {
@@ -2258,29 +2419,6 @@
     position: relative;
   }
 
-  .vol-popover {
-    position: absolute;
-    bottom: 42px;
-    right: 0;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 14px;
-    border-radius: 999px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-strong);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.65);
-    z-index: 35;
-    width: 232px;
-  }
-
-  .vol-popover input[type='range'] {
-    flex: 1;
-    min-width: 110px;
-    height: 4px;
-    cursor: pointer;
-  }
-
   .transport {
     display: grid;
     grid-template-columns: 1fr auto 1fr;
@@ -2336,8 +2474,7 @@
     box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 28%, transparent);
   }
 
-  .more-popover,
-  .vol-popover {
+  .more-popover {
     animation: pop-in 0.16s cubic-bezier(0.22, 1, 0.36, 1);
     transform-origin: bottom right;
   }
@@ -2422,144 +2559,6 @@
     cursor: pointer;
   }
 
-  /* Нижняя полка Wave Dock */
-  .bottom-dock {
-    flex-shrink: 0;
-    padding: 8px 20px 12px;
-    border-top: 1px solid var(--border-subtle);
-    background: rgba(11, 11, 14, 0.55);
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .dock-tabs {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .dock-pills {
-    display: flex;
-    gap: 6px;
-  }
-
-  .dock-pills button {
-    padding: 5px 12px;
-    border-radius: 999px;
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .dock-pills button.active {
-    background: var(--text-primary);
-    color: var(--bg-graphite);
-  }
-
-  .dock-collapse {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    border: none;
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--text-secondary);
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-  }
-
-  .dock-strip {
-    display: flex;
-    gap: 10px;
-    overflow-x: auto;
-    padding-bottom: 4px;
-  }
-
-  .dock-card {
-    position: relative;
-    width: 92px;
-    height: 92px;
-    flex-shrink: 0;
-    border-radius: 10px;
-    overflow: hidden;
-    border: 1px solid var(--border-subtle);
-    padding: 0;
-    background: var(--bg-surface);
-    cursor: pointer;
-    transition: transform 0.14s ease, border-color 0.14s ease;
-  }
-
-  .dock-card:hover {
-    transform: translateY(-2px);
-    border-color: var(--border-strong);
-  }
-
-  .dock-card.active {
-    border: 2px solid var(--accent);
-  }
-
-  .dock-card img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-
-  .dock-heart {
-    position: absolute;
-    top: 5px;
-    left: 5px;
-    width: 18px;
-    height: 18px;
-    border-radius: 50%;
-    background: rgba(11, 11, 14, 0.72);
-    color: var(--text-primary);
-    display: grid;
-    place-items: center;
-  }
-
-  .dock-src {
-    position: absolute;
-    top: 5px;
-    right: 5px;
-  }
-
-  .dock-overlay {
-    position: absolute;
-    inset: auto 0 0 0;
-    padding: 14px 6px 5px;
-    background: linear-gradient(transparent, rgba(0, 0, 0, 0.85));
-    text-align: left;
-    opacity: 0;
-    transition: opacity 0.15s ease;
-  }
-
-  .dock-card:hover .dock-overlay,
-  .dock-card.active .dock-overlay {
-    opacity: 1;
-  }
-
-  .dock-t {
-    font-size: 10px;
-    font-weight: 600;
-    color: #fff;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .dock-a {
-    font-size: 9px;
-    color: rgba(255, 255, 255, 0.7);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
   .empty-stage {
     text-align: center;
     color: var(--text-secondary);
@@ -2571,7 +2570,6 @@
 
   @media (prefers-reduced-motion: reduce) {
     .artwork-img,
-    .dock-card,
     .t-play {
       animation: none;
       transition: none;
@@ -2579,10 +2577,6 @@
   }
 
   @media (max-height: 780px) {
-    .artwork-wrap.compact-art {
-      width: 184px;
-      height: 184px;
-    }
     .artwork-wrap.lyrics-art {
       width: 152px;
       height: 152px;
@@ -2593,8 +2587,12 @@
   }
 
   @media (max-width: 980px) {
-    .sc-stage {
+    .sc-stage,
+    .sc-stage.jam-stage {
       grid-template-columns: 1fr;
+    }
+    .sc-stage.jam-stage .now-center {
+      grid-column: auto;
     }
     .side-panel {
       display: none;
@@ -2644,6 +2642,7 @@
     text-align: center;
     gap: 18px;
     min-width: 0;
+    transition: opacity 0.5s ease;
   }
 
   .tv-cover-wrap {
@@ -2715,14 +2714,46 @@
     gap: 14px;
   }
 
+  /* ── Затухание в idle ─────────────────────────────────────
+     Фон сильно темнеет, обложка с текстом и часы/«далее» держатся
+     ярче кнопок. Гаснет всё медленно (~9с), просыпается быстро. */
+  .tv-dim {
+    position: absolute;
+    inset: 0;
+    background: #000;
+    opacity: 0.35;
+    pointer-events: none;
+    transition: opacity 0.45s ease;
+  }
+
+  .tv-cover-wrap,
+  .tv-meta,
+  .tv-lounge {
+    transition: opacity 0.45s ease;
+  }
+
+  .tv-stage.tv-idle .tv-dim {
+    opacity: 0.78;
+    transition: opacity 9s ease;
+  }
+
+  .tv-stage.tv-idle .tv-cover-wrap,
+  .tv-stage.tv-idle .tv-meta,
+  .tv-stage.tv-idle .tv-lounge {
+    opacity: 0.55;
+    transition: opacity 9s ease;
+  }
+
   .tv-stage.tv-idle .tv-controls,
   .tv-stage.tv-idle .tv-fs-btn {
-    opacity: 0.14;
+    opacity: 0.22;
+    transition: opacity 9s ease;
   }
 
   .tv-stage.tv-idle .tv-controls:hover,
   .tv-stage.tv-idle .tv-fs-btn:hover {
     opacity: 1;
+    transition: opacity 0.45s ease;
   }
 
   .tv-right {
@@ -2744,7 +2775,8 @@
     max-width: 460px;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
+    align-items: center;
+    text-align: center;
     gap: 12px;
   }
 
@@ -2832,10 +2864,6 @@
     .tv-stage {
       grid-template-columns: 1fr;
       overflow-y: auto;
-    }
-    .tv-lounge {
-      align-items: center;
-      text-align: center;
     }
   }
 

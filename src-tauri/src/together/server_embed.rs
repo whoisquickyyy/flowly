@@ -9,7 +9,8 @@ use tokio::sync::watch;
 use crate::together::log;
 
 pub struct RelayServerState {
-    shutdown: Mutex<Option<watch::Sender<bool>>>,
+    // (shutdown-канал, порт) — порт храним, чтобы старт был идемпотентным
+    shutdown: Mutex<Option<(watch::Sender<bool>, u16)>>,
 }
 
 impl Default for RelayServerState {
@@ -32,10 +33,15 @@ pub async fn relay_server_start(
     state: State<'_, RelayServerState>,
     port: u16,
 ) -> Result<RelayServerInfo, String> {
+    // Уже запущен — идемпотентно возвращаем существующий сервер, чтобы кнопка
+    // «поднять релей» работала и после пересоздания UI (перезагрузки вебвью)
     {
         let guard = state.shutdown.lock().unwrap();
-        if guard.is_some() {
-            return Err("Релей уже запущен".into());
+        if let Some((_, running_port)) = guard.as_ref() {
+            return Ok(RelayServerInfo {
+                address: format!("0.0.0.0:{running_port}"),
+                port: *running_port,
+            });
         }
     }
 
@@ -55,7 +61,15 @@ pub async fn relay_server_start(
     let (tx, rx) = watch::channel(false);
     {
         let mut guard = state.shutdown.lock().unwrap();
-        *guard = Some(tx);
+        // Стоп мог happen-после-старта (два параллельных запроса): глушим лишний бинд
+        if let Some((_, running_port)) = guard.as_ref() {
+            drop(server);
+            return Ok(RelayServerInfo {
+                address: format!("0.0.0.0:{running_port}"),
+                port: *running_port,
+            });
+        }
+        *guard = Some((tx, port));
     }
 
     let shutdown = async move {
@@ -82,17 +96,34 @@ pub async fn relay_server_start(
 }
 
 #[tauri::command]
-pub fn relay_server_stop(state: State<'_, RelayServerState>) -> Result<(), String> {
-    let mut guard = state.shutdown.lock().unwrap();
-    if let Some(tx) = guard.take() {
+pub async fn relay_server_stop(state: State<'_, RelayServerState>) -> Result<(), String> {
+    let entry = {
+        let mut guard = state.shutdown.lock().unwrap();
+        guard.take()
+    };
+    if let Some((tx, port)) = entry {
         let _ = tx.send(true);
+        // Ждём фактического освобождения порта (serve выходит в пределах ~200 мс),
+        // чтобы следующий «поднять релей» не упёрся в занятый порт
+        for _ in 0..30 {
+            match std::net::TcpListener::bind(("0.0.0.0", port)) {
+                Ok(probe) => {
+                    drop(probe);
+                    return Ok(());
+                }
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+            }
+        }
     }
     Ok(())
 }
 
 #[tauri::command]
-pub fn relay_server_running(state: State<'_, RelayServerState>) -> bool {
-    state.shutdown.lock().unwrap().is_some()
+pub fn relay_server_running(state: State<'_, RelayServerState>) -> Option<u16> {
+    let guard = state.shutdown.lock().unwrap();
+    guard.as_ref().map(|(_, port)| *port)
 }
 
 // Локальный IP для подстановки в адрес релея (как local_ip из wire.rs)

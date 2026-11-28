@@ -1,6 +1,7 @@
 <script lang="ts">
   import {
     Check,
+    ChevronDown,
     Copy,
     Crown,
     Globe,
@@ -20,6 +21,9 @@
   
     XCircle,} from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
+  import AiBadge from './AiBadge.svelte';
+  import { behavior } from '../behavior.svelte';
+  import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
   import RadixSelect, { type SelectOption } from './ui/RadixSelect.svelte';
   import { pickDiverseSample, type JamRoomState, type PublicJamRoomInfo } from '../jamRoom';
   import { ROLE_BADGES } from '../supabase';
@@ -29,6 +33,7 @@
 
   interface Props {
     room: JamRoomState;
+    inviteHint?: string;
     likedTracks: Track[];
     playlists: Playlist[];
     defaultName: string;
@@ -60,6 +65,7 @@
 
   let {
     room,
+    inviteHint = '',
     likedTracks,
     playlists,
     defaultName,
@@ -80,12 +86,13 @@
   let displayName = $state('');
   let joinCode = $state('');
   let roomTitle = $state('');
-  let isPrivateRoom = $state(false);
   let transport = $state<'mashiro' | 'lan'>('mashiro');
+  // Режим сервера: свой (встроенный в окно) или внешний (интернет-релей)
+  let hostMode = $state<'self' | 'external'>('self');
+  let showAdvanced = $state(false);
   let mashiroAddr = $state('wss://your-relay.example/ws');
   let inviteCode = $state('');
   let lanPort = $state(7331);
-  let lanHost = $state('192.168.0.100:7331');
   let embeddedRelay = $state(false);
   let tasteSource = $state<'liked' | 'recap' | string>('liked');
   let copied = $state(false);
@@ -138,10 +145,30 @@
   }
 
   let embeddedRelayStarting = false;
+  let relayError = $state('');
+
+  // Синхронизация с фактическим состоянием релея: компонент пересоздаётся при
+  // каждом заходе на вкладку, а релей в Rust продолжает жить между ними
+  $effect(() => {
+    void (async () => {
+      const runningPort = await relayApi.serverRunning().catch(() => null);
+      if (runningPort) {
+        if (!embeddedRelay) {
+          const ip = (await relayApi.serverLocalIp().catch(() => null)) ?? '127.0.0.1';
+          lanPort = runningPort;
+          mashiroAddr = `ws://${ip}:${runningPort}/ws`;
+          embeddedRelay = true;
+        }
+      } else if (embeddedRelay) {
+        embeddedRelay = false;
+      }
+    })();
+  });
 
   async function toggleEmbeddedRelay() {
     if (embeddedRelayStarting) return;
     embeddedRelayStarting = true;
+    relayError = '';
 
     if (embeddedRelay) {
       embeddedRelay = false;
@@ -153,15 +180,41 @@
     try {
       const info = await relayApi.serverStart(lanPort);
       const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
+      lanPort = info.port;
       mashiroAddr = `ws://${ip}:${info.port}/ws`;
       embeddedRelay = true;
     } catch (e) {
       console.error('[embedded relay] ошибка запуска:', e);
+      relayError = `Релей не поднялся: ${e}`;
     }
     embeddedRelayStarting = false;
   }
 
   async function handleCreate() {
+    relayError = '';
+    // Свой сервер: поднимаем автоматически, чтобы создание было одним действием
+    if (transport === 'mashiro' && hostMode === 'self') {
+      try {
+        const runningPort = await relayApi.serverRunning().catch(() => null);
+        if (!runningPort) {
+          const info = await relayApi.serverStart(lanPort);
+          const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
+          lanPort = info.port;
+          mashiroAddr = `ws://${ip}:${info.port}/ws`;
+          embeddedRelay = true;
+        } else {
+          lanPort = runningPort;
+          const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
+          mashiroAddr = `ws://${ip}:${runningPort}/ws`;
+          embeddedRelay = true;
+        }
+      } catch (e) {
+        console.error('[embedded relay] автозапуск не удался:', e);
+        relayError = `Сервер не поднялся: ${e}`;
+        return;
+      }
+      inviteCode = ''; // код сгенерируется автоматически
+    }
     const cleanName = displayName.trim() || 'Хост';
     const taste = await resolveTasteBundle();
     onCreateRoom(cleanName, transport, mashiroAddr.trim(), inviteCode.trim(), lanPort, taste.tracks);
@@ -187,15 +240,46 @@
     }
   }
 
-  function copyCode() {
-    if (!room.roomCode) return;
-    navigator.clipboard?.writeText(room.roomCode).catch(() => {});
+  // Отображаемый и копируемый код: roomCode, а если он пуст — актуальные слова-приглашение
+  const displayCode = $derived(room.roomCode || inviteHint);
+
+  async function copyCode() {
+    const text = displayCode.trim();
+    if (!text) return;
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('clipboard api недоступна');
+      await navigator.clipboard.writeText(text);
+    } catch {
+      // Fallback для Tauri WebView: скрытая textarea + execCommand
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        document.execCommand('copy');
+      } catch {
+        // ignore — пользователь выделит код вручную
+      }
+      ta.remove();
+    }
     copied = true;
     setTimeout(() => (copied = false), 1500);
   }
 
   const votesNeeded = $derived(Math.max(1, Math.ceil(room.members.length / 2)));
   const alreadyVoted = $derived(room.skipVotes.includes(room.myId));
+
+  // AI-проверка очереди комнаты (для меток AI)
+  $effect(() => {
+    if (!behavior.aiLabels) return;
+    ensureAiTracks([
+      room.currentTrack?.id,
+      ...room.queue.slice(0, 60).map((q) => q.track.id),
+    ]);
+  });
 </script>
 
 <section class="room-view tab-enter">
@@ -224,118 +308,32 @@
   </div>
 
   {#if !room.connected}
-    <div class="lobby-grid">
-      <div class="lobby-card">
-        <h3>Профиль и источник вкусов</h3>
-        <label class="field">
-          <span>Твоё имя в комнате</span>
-          <input type="text" bind:value={displayName} placeholder="Например: Квики" />
-        </label>
-
-        <div class="field">
-          <span>Что добавить в общий микс</span>
-          <RadixSelect
-            value={tasteSource}
-            options={tasteOptions}
-            onValueChange={(val) => handleChangeTaste(val)}
-          />
-        </div>
-
-        <div class="field">
-          <span>Транспорт комнаты</span>
-          <div class="preset-row">
-            <button
-              type="button"
-              class="preset-pill"
-              class:active={transport === 'mashiro'}
-              onclick={() => (transport = 'mashiro')}
-            >
-              Релей mashiro (интернет)
-            </button>
-            <button
-              type="button"
-              class="preset-pill"
-              class:active={transport === 'lan'}
-              onclick={() => (transport = 'lan')}
-            >
-              Локальная сеть / Radmin
-            </button>
-          </div>
-        </div>
-        {#if transport === 'mashiro'}
-          <button
-            type="button"
-            class="preset-pill"
-            class:active={embeddedRelay}
-            onclick={toggleEmbeddedRelay}
-          >
-            {embeddedRelay ? 'Релей запущен в этом окне' : 'Поднять релей в этом окне'}
-          </button>
-          <label class="field">
-            <span>Адрес релея (wss://...)</span>
-            <input
-              type="text"
-              bind:value={mashiroAddr}
-              placeholder="wss://your-relay.example/ws"
-            />
-          </label>
-          <label class="field">
-            <span>Код-приглашение (пусто — создаст новая комната)</span>
-            <input
-              type="text"
-              bind:value={inviteCode}
-              placeholder="voyage sample crisp fever mimic rally"
-            />
-          </label>
-        {:else}
-          <label class="field">
-            <span>Порт комнаты (по умолчанию 7331)</span>
-            <input type="number" bind:value={lanPort} min={1} max={65535} />
-          </label>
-        {/if}
-      </div>
-
-      <div class="lobby-card actions-card">
-        <h3>Создать или войти</h3>
+    <div class="lobby-grid single">
+      <div class="lobby-card connect-card">
+        <h3>Комната</h3>
         <p class="hint">
-          Права в комнате: <b>управляет только хост</b> — он запускает, переключает и ставит треки на
-          паузу, а остальные слушают синхронно.
+          Управляет только хост — он запускает, переключает и ставит треки на паузу, остальные слушают синхронно.
         </p>
 
-        <div class="field">
-          <span>Доступ к комнате</span>
-          <div class="preset-row">
-            <button
-              type="button"
-              class="preset-pill"
-              class:active={!isPrivateRoom}
-              onclick={() => (isPrivateRoom = false)}
-            >
-              <Globe size={13} />
-              <span>Общая</span>
-            </button>
-            <button
-              type="button"
-              class="preset-pill"
-              class:active={isPrivateRoom}
-              onclick={() => (isPrivateRoom = true)}
-            >
-              <Lock size={13} />
-              <span>Приватная (по коду)</span>
-            </button>
+        <div class="connect-cols">
+          <label class="field">
+            <span>Твоё имя</span>
+            <input type="text" bind:value={displayName} placeholder="Например: Квики" />
+          </label>
+
+          <div class="field">
+            <span>Что добавить в общий микс</span>
+            <RadixSelect
+              value={tasteSource}
+              options={tasteOptions}
+              onValueChange={(val) => handleChangeTaste(val)}
+            />
           </div>
         </div>
 
-        {#if !isPrivateRoom}
-          <label class="field">
-            <span>Название комнаты (необязательно)</span>
-            <input type="text" bind:value={roomTitle} placeholder="Например: Ночной чилл" />
-          </label>
-        {/if}
-
-        <button type="button" class="btn-primary" disabled={loadingTaste} onclick={handleCreate}>
-          <Sparkles size={15} />
-          <span>{loadingTaste ? 'Подготовка...' : 'Создать комнату'}</span>
+        <button type="button" class="btn-primary create-btn" disabled={loadingTaste} onclick={handleCreate}>
+          <Sparkles size={16} />
+          <span>{loadingTaste ? 'Подготовка...' : 'Поднять комнату'}</span>
         </button>
 
         <div class="divider"><span>или войти к другу</span></div>
@@ -356,6 +354,98 @@
             Войти
           </button>
         </form>
+
+        <button type="button" class="adv-toggle" onclick={() => (showAdvanced = !showAdvanced)}>
+          <ChevronDown size={13} class={showAdvanced ? 'open' : ''} />
+          <span>Дополнительно</span>
+        </button>
+
+        {#if showAdvanced}
+          <div class="adv-body">
+            <div class="field">
+              <span>Режим подключения</span>
+              <div class="preset-row">
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={transport === 'mashiro' && hostMode === 'self'}
+                  onclick={() => {
+                    transport = 'mashiro';
+                    hostMode = 'self';
+                  }}
+                >
+                  Свой сервер в этом окне
+                </button>
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={transport === 'mashiro' && hostMode === 'external'}
+                  onclick={() => {
+                    transport = 'mashiro';
+                    hostMode = 'external';
+                  }}
+                >
+                  Внешний сервер (интернет)
+                </button>
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={transport === 'lan'}
+                  onclick={() => (transport = 'lan')}
+                >
+                  Прямая связь LAN / Radmin
+                </button>
+              </div>
+            </div>
+
+            {#if transport !== 'lan'}
+              {#if hostMode === 'self'}
+                <div class="adv-status">
+                  {#if embeddedRelay}
+                    <span class="ok-dot"></span>
+                    <span class="adv-addr">Сервер запущен: {mashiroAddr}</span>
+                    <button type="button" class="preset-pill" onclick={toggleEmbeddedRelay}>
+                      Остановить
+                    </button>
+                  {:else}
+                    <span class="adv-addr">Сервер поднимется автоматически при создании комнаты</span>
+                  {/if}
+                </div>
+              {:else}
+                <label class="field">
+                  <span>Адрес сервера</span>
+                  <input
+                    type="text"
+                    bind:value={mashiroAddr}
+                    placeholder="wss://адрес-сервера/ws"
+                  />
+                </label>
+                <label class="field">
+                  <span>Код комнаты (необязательно — пусто сгенерируем сами)</span>
+                  <input
+                    type="text"
+                    bind:value={inviteCode}
+                    placeholder="voyage sample crisp fever mimic rally"
+                  />
+                </label>
+              {/if}
+            {:else}
+              <label class="field">
+                <span>Порт комнаты (по умолчанию 7331)</span>
+                <input type="number" bind:value={lanPort} min={1} max={65535} />
+              </label>
+            {/if}
+
+            <label class="field">
+              <span>Название комнаты (необязательно)</span>
+              <input type="text" bind:value={roomTitle} placeholder="Например: Ночной чилл" />
+            </label>
+          </div>
+        {/if}
+
+        {#if relayError}
+          <div class="relay-error">{relayError}</div>
+        {/if}
 
         {#if room.statusText}
           <div class="status-msg">{room.statusText}</div>
@@ -379,7 +469,7 @@
         </span>
         <span class="code-lbl">Код</span>
         <div class="code-val-row">
-          <strong>{room.roomCode}</strong>
+          <strong>{displayCode}</strong>
           <button type="button" class="icon-btn" onclick={copyCode} title="Скопировать код">
             {#if copied}
               <Check size={14} />
@@ -537,7 +627,10 @@
                 <img src={item.track.artwork} alt={item.track.title} />
                 <div class="q-meta">
                   <div class="q-title">{item.track.title}</div>
-                  <div class="q-sub">{item.track.artist}</div>
+                  <div class="q-sub">
+                    {item.track.artist}
+                    <AiBadge show={behavior.aiLabels && isAiTrack(item.track.id)} />
+                  </div>
                 </div>
                 <span class="q-reason" class:gold={item.matchCount >= 2}>{item.reason}</span>
                 <SourceBadge source={item.track.source} showLabel={false} />
@@ -552,7 +645,10 @@
                 <img src={item.track.artwork} alt={item.track.title} />
                 <div class="q-meta">
                   <div class="q-title">{item.track.title}</div>
-                  <div class="q-sub">{item.track.artist}</div>
+                  <div class="q-sub">
+                    {item.track.artist}
+                    <AiBadge show={behavior.aiLabels && isAiTrack(item.track.id)} />
+                  </div>
                 </div>
                 <span class="q-reason" class:gold={item.matchCount >= 2}>{item.reason}</span>
                 <SourceBadge source={item.track.source} showLabel={false} />
@@ -690,6 +786,87 @@
     gap: 16px;
   }
 
+  .lobby-grid.single {
+    grid-template-columns: 1fr;
+  }
+
+  .connect-card .hint {
+    margin: 0 0 4px;
+  }
+
+  .connect-cols {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+
+  .create-btn {
+    width: 100%;
+    margin-top: 14px;
+    padding: 13px 16px;
+    font-size: 14px;
+  }
+
+  .adv-toggle {
+    margin-top: 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .adv-toggle:hover {
+    color: var(--text-primary);
+  }
+
+  .adv-toggle :global(svg) {
+    transition: transform 0.16s ease;
+  }
+
+  .adv-toggle :global(svg.open) {
+    transform: rotate(180deg);
+  }
+
+  .adv-body {
+    margin-top: 10px;
+    padding: 12px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .adv-status {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    flex-wrap: wrap;
+  }
+
+  .adv-addr {
+    min-width: 0;
+    word-break: break-all;
+  }
+
+  .ok-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: rgb(52, 211, 153);
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
+    flex: 0 0 auto;
+  }
+
   .lobby-card {
     padding: 18px 20px;
     border-radius: 16px;
@@ -738,17 +915,31 @@
     color: var(--text-secondary);
     font-size: 11px;
     cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .preset-pill:hover:not(.active) {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
   }
 
   .preset-pill.active {
+    background: var(--accent);
     border-color: var(--accent);
-    color: var(--text-primary);
+    color: #fff;
+    font-weight: 600;
   }
 
   .hint {
     font-size: 12.5px;
     line-height: 1.5;
     color: var(--text-secondary);
+  }
+
+  .relay-error {
+    font-size: 12px;
+    line-height: 1.45;
+    color: #f87171;
   }
 
   .btn-primary {
@@ -848,6 +1039,10 @@
   .code-val-row strong {
     font-size: 15px;
     letter-spacing: 0.06em;
+    max-width: 440px;
+    white-space: normal;
+    word-break: break-word;
+    line-height: 1.3;
   }
 
   .icon-btn {

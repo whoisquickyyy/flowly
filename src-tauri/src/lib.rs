@@ -1,5 +1,8 @@
 mod activity;
+mod ai;
 mod auth;
+mod genius;
+mod landing;
 pub mod together;
 mod commands;
 mod discord_rpc;
@@ -127,6 +130,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_library_section,
             commands::search_grouped,
+            ai::ai_check_tracks,
+            ai::censor_fetch_list,
+            commands::wave_setting_groups,
+            commands::update_wave_settings,
+            commands::clear_restored_session,
+            landing::trends_skeleton,
+            landing::trends_block,
+            landing::trends_playlist_tracks,
             commands::get_player_state,
             commands::play_track,
             commands::get_liked_ids,

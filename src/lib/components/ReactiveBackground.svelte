@@ -1,6 +1,5 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
-  import { audioEngine } from '../audioEngine';
   import type { CoverPalette } from '../colorExtract';
   import * as api from '../api';
   import type { BackgroundMode, LyricsLine, Track } from '../types';
@@ -15,11 +14,6 @@
   }
 
   let { mode, track, palette, isPlaying, positionSec, proxyPort }: Props = $props();
-
-  let canvasEl: HTMLCanvasElement | undefined = $state();
-  let rafId = 0;
-  let mouseX = 0;
-  let mouseY = 0;
 
   // Для «Живой типографики» (всплывающие слова в тайминг с разными шрифтами и размерами)
   interface KineticWord {
@@ -251,143 +245,12 @@
     }
   });
 
-  function readBassEnergy(): number {
-    if (!isPlaying) return 0;
-    const freq = audioEngine.getFrequencyData();
-    if (!freq || freq.length < 8) return 0;
-    let sum = 0;
-    for (let i = 0; i < 6; i++) sum += freq[i];
-    return sum / (6 * 255);
-  }
-
-  $effect(() => {
-    const isCanvasMode = mode === 'rain-glass' || mode === 'starfield';
-    if (!isCanvasMode || !canvasEl) {
-      cancelAnimationFrame(rafId);
-      return;
-    }
-
-    const canvas = canvasEl;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const resize = () => {
-      canvas.width = window.innerWidth;
-      canvas.height = window.innerHeight;
-    };
-    resize();
-    window.addEventListener('resize', resize);
-
-    const onPointer = (e: PointerEvent) => {
-      mouseX = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
-      mouseY = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
-    };
-    window.addEventListener('pointermove', onPointer, { passive: true });
-
-    // Инициализация частиц для дождя и космоса
-    const drops = Array.from({ length: 85 }, () => ({
-      x: Math.random() * canvas.width,
-      y: Math.random() * canvas.height,
-      len: 10 + Math.random() * 24,
-      speed: 2.5 + Math.random() * 5.5,
-      r: 1 + Math.random() * 2,
-    }));
-
-    const starCols = [palette.primary, palette.secondary, palette.tertiary, palette.quaternary, '#ffffff'];
-    const stars = Array.from({ length: 140 }, (_, i) => ({
-      x: (Math.random() - 0.5) * 2,
-      y: (Math.random() - 0.5) * 2,
-      z: Math.random(),
-      color: starCols[i % starCols.length],
-    }));
-
-    let lastRender = 0;
-
-    const render = (now: number = performance.now()) => {
-      if (document.hidden || now - lastRender < 33) {
-        rafId = requestAnimationFrame(render);
-        return;
-      }
-      lastRender = now;
-      const w = canvas.width;
-      const h = canvas.height;
-      const bass = readBassEnergy();
-
-      ctx.clearRect(0, 0, w, h);
-
-      if (mode === 'rain-glass') {
-        for (const d of drops) {
-          const jitter = bass > 0.35 ? (Math.random() - 0.5) * bass * 5 : 0;
-          d.y += d.speed * (1 + bass * 0.9);
-          if (d.y > h + 30) {
-            d.y = -30;
-            d.x = Math.random() * w;
-          }
-          ctx.strokeStyle = `rgba(210, 230, 255, ${0.18 + bass * 0.28})`;
-          ctx.lineWidth = d.r * 0.75;
-          ctx.beginPath();
-          ctx.moveTo(d.x + jitter, d.y);
-          ctx.lineTo(d.x + jitter, d.y + d.len);
-          ctx.stroke();
-
-          ctx.fillStyle = `rgba(255, 255, 255, ${0.25 + bass * 0.35})`;
-          ctx.beginPath();
-          ctx.arc(d.x + jitter, d.y + d.len, d.r * 0.8, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      } else if (mode === 'starfield') {
-        const speed = 0.002 + bass * 0.009;
-        for (const s of stars) {
-          s.z -= speed;
-          if (s.z <= 0.02) {
-            s.z = 1;
-            s.x = (Math.random() - 0.5) * 2;
-            s.y = (Math.random() - 0.5) * 2;
-          }
-          const px = (s.x / s.z) * (w * 0.45) + w / 2 - mouseX * (1 - s.z) * 42;
-          const py = (s.y / s.z) * (h * 0.45) + h / 2 - mouseY * (1 - s.z) * 42;
-          const rad = Math.max(0.6, (1 - s.z) * 3.2 * (1 + bass * 0.5));
-          if (px >= -10 && px <= w + 10 && py >= -10 && py <= h + 10) {
-            ctx.globalAlpha = Math.min(1, (1 - s.z) * 1.15);
-            ctx.fillStyle = s.color;
-            ctx.beginPath();
-            ctx.arc(px, py, rad, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-        ctx.globalAlpha = 1;
-      }
-
-      rafId = requestAnimationFrame(render);
-    };
-
-    rafId = requestAnimationFrame(render);
-    return () => {
-      cancelAnimationFrame(rafId);
-      window.removeEventListener('resize', resize);
-      window.removeEventListener('pointermove', onPointer);
-    };
-  });
-
   onDestroy(() => {
-    cancelAnimationFrame(rafId);
     clearWordTimers();
   });
 </script>
 
-{#if mode === 'rain-glass'}
-  {#if track?.artwork}
-    <div class="rb-layer rb-blur-dark" style={`background-image: url('${track.artwork}')`}></div>
-  {/if}
-  <canvas class="rb-layer rb-canvas" bind:this={canvasEl}></canvas>
-{:else if mode === 'starfield'}
-  <div class="rb-layer rb-space-bg"></div>
-  <canvas class="rb-layer rb-canvas" bind:this={canvasEl}></canvas>
-{:else if mode === 'fog-grain'}
-  <div class="rb-layer rb-fog" class:playing={isPlaying}></div>
-  <div class="rb-layer rb-grain"></div>
-  <div class="rb-layer rb-vignette"></div>
-{:else if mode === 'dynamic-lyrics'}
+{#if mode === 'dynamic-lyrics'}
   <div
     class="rb-layer rb-lyrics-ambient"
     class:playing={isPlaying}
@@ -411,50 +274,6 @@
     inset: 0;
     pointer-events: none;
     z-index: 0;
-  }
-
-  .rb-canvas {
-    width: 100%;
-    height: 100%;
-  }
-
-  .rb-blur-dark {
-    inset: -40px;
-    background-size: cover;
-    background-position: center;
-    filter: blur(44px) brightness(0.32) saturate(1.25);
-  }
-
-  .rb-space-bg {
-    background:
-      radial-gradient(circle at 25% 30%, color-mix(in srgb, var(--ambient-2) 18%, transparent), transparent 55%),
-      radial-gradient(circle at 75% 70%, color-mix(in srgb, var(--ambient-1) 16%, transparent), transparent 55%),
-      #05050a;
-  }
-
-  .rb-fog {
-    inset: -50px;
-    background:
-      radial-gradient(circle 480px at 30% 35%, color-mix(in srgb, var(--ambient-1) 42%, transparent), transparent 70%),
-      radial-gradient(circle 440px at 70% 60%, color-mix(in srgb, var(--ambient-2) 38%, transparent), transparent 70%),
-      radial-gradient(circle 380px at 50% 80%, color-mix(in srgb, var(--ambient-4) 32%, transparent), transparent 72%);
-    filter: blur(48px) saturate(1.2);
-    opacity: 0.85;
-  }
-
-  .rb-fog.playing {
-    animation: rb-fog-drift 16s ease-in-out infinite alternate;
-  }
-
-  .rb-grain {
-    opacity: 0.14;
-    background-image: radial-gradient(rgba(255, 255, 255, 0.45) 1px, transparent 0);
-    background-size: 3px 3px;
-    mix-blend-mode: overlay;
-  }
-
-  .rb-vignette {
-    background: radial-gradient(circle at 50% 50%, transparent 45%, rgba(0, 0, 0, 0.78) 100%);
   }
 
   .rb-lyrics-bg {

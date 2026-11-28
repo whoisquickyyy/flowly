@@ -9,7 +9,7 @@
     isPlaying?: boolean;
     likedIds?: Set<string>;
     onCreatePlaylist: (title: string) => Promise<void>;
-    onPlayTrack: (track: Track, queue: Track[]) => void;
+    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onRemoveTrack: (playlistId: string, trackId: string) => Promise<void>;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
@@ -138,7 +138,7 @@
       const j = Math.floor(Math.random() * (i + 1));
       [copy[i], copy[j]] = [copy[j], copy[i]];
     }
-    onPlayTrack(copy[0], copy);
+    onPlayTrack(copy[0], copy, 'Из плейлиста');
   }
 </script>
 
@@ -271,7 +271,7 @@
               <button
                 type="button"
                 class="btn-hero-play"
-                onclick={() => onPlayTrack(activePlaylist.tracks[0], activePlaylist.tracks)}
+                onclick={() => onPlayTrack(activePlaylist.tracks[0], activePlaylist.tracks, 'Из плейлиста')}
               >
                 <Play size={14} fill="currentColor" />
                 <span>Слушать</span>
@@ -323,7 +323,7 @@
               <button
                 type="button"
                 class="col-num-btn"
-                onclick={() => onPlayTrack(track, visibleTracks)}
+                onclick={() => onPlayTrack(track, visibleTracks, 'Из плейлиста')}
                 aria-label={`Воспроизвести ${track.title}`}
               >
                 {#if isCurrent && isPlaying}
@@ -338,7 +338,7 @@
                 <button
                   type="button"
                   class="pl-cover-btn"
-                  onclick={() => onPlayTrack(track, visibleTracks)}
+                  onclick={() => onPlayTrack(track, visibleTracks, 'Из плейлиста')}
                 >
                   <img src={track.artwork} alt={track.title} loading="lazy" />
                 </button>
@@ -346,7 +346,7 @@
                   <button
                     type="button"
                     class="pl-t"
-                    onclick={() => onPlayTrack(track, visibleTracks)}
+                    onclick={() => onPlayTrack(track, visibleTracks, 'Из плейлиста')}
                   >
                     {track.title}
                   </button>

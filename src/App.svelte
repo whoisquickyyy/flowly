@@ -25,7 +25,9 @@
     Settings,
     Palette,
     LayoutGrid,
+    CircuitBoard,
     BarChart3,
+    Flame,
     Radio,
     User,
     Heart,
@@ -44,6 +46,7 @@
   import SearchView from './lib/components/SearchView.svelte';
   import PlaylistsView from './lib/components/PlaylistsView.svelte';
   import SourceBadge from './lib/components/SourceBadge.svelte';
+  import AiBadge from './lib/components/AiBadge.svelte';
   import FlowlyLogo from './lib/components/FlowlyLogo.svelte';
   import ArtistView from './lib/components/ArtistView.svelte';
   import AccountModal from './lib/components/AccountModal.svelte';
@@ -56,7 +59,6 @@
   import type { FlowlyProfile, SupabaseSession } from './lib/supabase';
   import {
     buildBlendedQueue,
-    generateRoomCode,
     trackMatchKey,
     type BlendedTrack,
     type JamChatMessage,
@@ -69,6 +71,10 @@
   import type { JamSyncPayload } from './lib/jamSync';
   import { audioEngine } from './lib/audioEngine';
   import { getTrackAudioFeatures, getHarmonicCrossfadeSec, camelotCompatibility, LiveAudioAnalyzer } from './lib/camelot';
+  import { behavior } from './lib/behavior.svelte';
+  import { ensureCensorList, censorUrl, isCensored, prefersOriginal, censorVersion } from './lib/censor.svelte';
+  import { overrideUrl } from './lib/censorOverrides';
+  import { ensureAiTracks, isAiTrack } from './lib/aiTag.svelte';
   import { extractCoverPalette, type CoverPalette } from './lib/colorExtract';
   import * as api from './lib/api';
   import type {
@@ -89,7 +95,7 @@
     ActivityConfig,
   } from './lib/types';
 
-  type TabId = 'details' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'settings';
+  type TabId = 'details' | 'trends' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'settings';
 
   const ALL_SOURCES: import('./lib/types').SourceKind[] = ['yandex', 'soundcloud'];
 
@@ -148,6 +154,15 @@
   let audioB: HTMLAudioElement | undefined = $state();
   let activeDeck = $state<'A' | 'B'>('A');
   let lastLoadedUrl = $state<string | null>(null);
+  // Трек, который реально загружен в деку сейчас (для guard'а подмены цензуры посреди игры)
+  let lastLoadedTrackId: string | null = null;
+  // Нереактивный: играет ли СЕЙЧАС в деке версия без цензуры. Эффект плеера его
+  // читает, но НЕ должен читать реактивный censorReplacedNow — иначе цикл
+  // effect_update_depth_exceeded (эффект пишет то же состояние, что читает)
+  let censorSwapActive = false;
+  // Состояние цензуры текущего трека — для плашек «без цензуры»/«с цензурой»
+  let censorReplacedNow = $state(false);
+  let censorAvailableNow = $state(false);
   let crossfadeTriggeredForId = $state<string | null>(null);
   let isNaturalEndTransition = false;
   let switchToken = 0;
@@ -176,7 +191,7 @@
   let availableUpdateDate = $state<string | null>(null);
   let showUpdateModal = $state(false);
   let showWhatsNewModal = $state(false);
-  let whatsNewVersion = $state('0.1.2');
+  let whatsNewVersion = $state('0.1.5');
   let whatsNewNotes = $state('');
   let whatsNewDate = $state<string | null>(null);
   let installingOta = $state(false);
@@ -373,6 +388,9 @@
   let activeDjPreset = $state<MixPreset>('auto');
 
   let waveActive = $state(false);
+  // Откуда запустили текущее воспроизведение: тренды/поиск/плейлист/артист…
+  // Явные запуски перезаписывают, волна/комната перекрываются в метке
+  let playSource = $state<string | null>(null);
   let waveTracks = $state<Track[]>([]);
   let waveConfig = $state<WaveConfig>(
     (() => {
@@ -461,14 +479,19 @@
     (() => {
       const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('flowly_layout_style') : null;
       if (raw === 'studio-split') return 'tv-mode';
+      if (raw === 'wave-dock' || raw === 'editorial') return 'modern-analog';
       return (raw as LayoutStyle | null) || 'modern-analog';
     })()
   );
+  const BG_MODES: BackgroundMode[] = ['ambient', 'vibe', 'blur-cover', 'aurora', 'spotlight', 'graphite', 'dynamic-lyrics'];
   let bgMode = $state<BackgroundMode>(
-    (typeof localStorage !== 'undefined' &&
-      (localStorage.getItem('ma_bg_mode') as BackgroundMode | null)) ||
-      'ambient'
+    (() => {
+      const raw = typeof localStorage !== 'undefined' ? (localStorage.getItem('ma_bg_mode') as BackgroundMode | null) : null;
+      return raw && BG_MODES.includes(raw) ? raw : 'ambient';
+    })()
   );
+  // Полный (нередуцированный) фон — только на вкладке плеера; на остальных — дымка
+  let bgFullView = $derived(activeTab === 'details' && !activeArtist);
   let activeCssThemeId = $state<string>(
     (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_css_theme_id')) || 'default'
   );
@@ -498,7 +521,6 @@
 
   const layoutOptions: { id: LayoutStyle; label: string; desc: string }[] = [
     { id: 'modern-analog', label: 'Студия', desc: 'Чистая 3-колоночная сцена без лишних панелей' },
-    { id: 'wave-dock', label: 'Витрина', desc: 'Классический экран с нижней полкой треков' },
     { id: 'tv-mode', label: 'Кинозал', desc: 'Широкоформатный режим для монитора и ТВ' },
   ];
 
@@ -538,25 +560,15 @@
     })()
   );
 
-  const bgBasicOptions: { id: BackgroundMode; label: string; desc: string }[] = [
+  const bgOptions: { id: BackgroundMode; label: string; desc: string }[] = [
     { id: 'ambient', label: 'Ambient Light', desc: 'Мягкое свечение из цветов обложки' },
     { id: 'blur-cover', label: 'Размытая обложка', desc: 'Атмосферный фон из арта трека' },
     { id: 'aurora', label: 'Аврора', desc: 'Плавный живой градиент' },
     { id: 'spotlight', label: 'Студийный свет', desc: 'Сфокусированный верхний прожектор' },
     { id: 'graphite', label: 'Чистый графит', desc: 'Минимализм без лишних эффектов' },
-  ];
-
-  const bgReactiveOptions: { id: BackgroundMode; label: string; desc: string }[] = [
-    { id: 'rain-glass', label: 'Дождь на стекле', desc: 'Капли дождя реагируют на бас' },
-    { id: 'starfield', label: 'Глубокий космос', desc: 'Параллакс-звёзды в цветах обложки' },
-    { id: 'fog-grain', label: 'Туманный лес', desc: 'Плёночное зерно и мягкий туман' },
     { id: 'dynamic-lyrics', label: 'Живая типографика', desc: 'Крупный текст песни на фоне' },
     { id: 'vibe', label: 'Вайб Яндекса', desc: 'Пятно официальной волны: шум, искры, отклик на звук' },
   ];
-
-  let bgMenuTab = $state<'basic' | 'reactive'>(
-    bgReactiveOptions.some((o) => o.id === bgMode) ? 'reactive' : 'basic'
-  );
 
   function selectBgMode(mode: BackgroundMode) {
     bgMode = mode;
@@ -954,6 +966,23 @@
     }
 
     api.setTrackCacheEnabled(!ramSaverEnabled);
+    // База цензуры нужна всегда: плашка «с цензурой» должна показываться и при выключенном обходе
+    void ensureCensorList();
+
+    // Восстановление сессии после перезапуска (как в yandex-music-client):
+    // трек и позиция уже подтянуты из Rust — решаем, запускать ли автоматически
+    setTimeout(() => {
+      if (!behavior.resumeSession) {
+        void api.clearRestoredSession().then((next) => {
+          player = next;
+          waveActive = false;
+        });
+        return;
+      }
+      if (behavior.resumeAutoplay && player.current_track && !player.is_playing) {
+        void handleToggle();
+      }
+    }, 2000);
 
     if (api.isTauri()) {
       void listen('media:toggle', () => {
@@ -1164,16 +1193,89 @@
     audioEngine.applyEffects(effects);
   });
 
+  // ── Обход цензуры: свой звук (override) > база FckCensorData > как есть ──
+  function censorSourceFor(
+    tr: { id: string; source: string } | null | undefined,
+  ): string | null {
+    if (!tr || tr.source !== 'yandex') return null;
+    const custom = overrideUrl(tr.id);
+    if (custom) return custom;
+    if (!behavior.censorBypass || prefersOriginal(tr.id)) return null;
+    return censorUrl(tr.id);
+  }
+
+  // Горячая подмена звука играющей деки (цензура вкл/выкл на лету):
+  // меняем src с сохранением позиции и продолжаем играть с того же места
+  function hotSwapCensor(active: HTMLAudioElement, url: string, resume: boolean) {
+    const pos = active.currentTime;
+    const onMeta = () => {
+      active.removeEventListener('loadedmetadata', onMeta);
+      try {
+        active.currentTime = pos;
+      } catch {
+        // поток ещё не готов к сикам — играем с начала
+      }
+      if (resume) {
+        void active.play().catch(() => {});
+      }
+    };
+    active.addEventListener('loadedmetadata', onMeta);
+    active.src = url;
+    active.load();
+  }
+
   $effect(() => {
     if (!audioA || !audioB) return;
-    const rawUrl = player.current_track?.playbackUrl ?? null;
-    const srcKind = player.current_track?.source ?? 'yandex';
+    const tr = player.current_track;
+    // Реакция на дозагрузку списка цензуры (пересоздать URL, если трек ещё не в деке)
+    void censorVersion.n;
+    const replacement = censorSourceFor(tr);
+    // Подмена применяется при ЗАГРУЗКЕ трека или если горячий свап уже активен
+    // (censorSwapActive нереактивный — не триггерит этот же эффект)
+    const useReplacement =
+      Boolean(replacement) && (lastLoadedTrackId !== tr?.id || censorSwapActive);
+    const rawUrl = useReplacement && replacement ? replacement : (tr?.playbackUrl ?? null);
+    const srcKind = tr?.source ?? 'yandex';
     const url =
       rawUrl && audioProxyPort > 0 && rawUrl.startsWith('local://')
         ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(rawUrl.slice(8))}`
         : rawUrl && audioProxyPort > 0 && rawUrl.startsWith('http')
           ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${srcKind}&url=${encodeURIComponent(rawUrl)}`
           : rawUrl;
+
+    // Тот же трек уже в деке — но статус цензуры изменился (включили обход / догрузилась
+    // база / выключили обход). Меняем звук на месте, позицию не теряем.
+    // Условия и запись — через нереактивный censorSwapActive, чтобы эффект не зацикливался
+    const activeNow = getActiveAudio();
+    if (tr && lastLoadedTrackId === tr.id && activeNow && audioProxyPort > 0) {
+      const toProxy = (u: string) =>
+        u.startsWith('http')
+          ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${tr.source}&url=${encodeURIComponent(u)}`
+          : u;
+      // Замена появилась (включили обход / догрузилась база) — играем без цензуры
+      if (replacement && !censorSwapActive) {
+        const swapUrl = toProxy(replacement);
+        censorAvailableNow = true;
+        if (swapUrl !== lastLoadedUrl) {
+          hotSwapCensor(activeNow, swapUrl, !activeNow.paused);
+          lastLoadedUrl = swapUrl;
+          censorSwapActive = true;
+        }
+        censorReplacedNow = censorSwapActive;
+        return;
+      }
+      // Замена исчезла (выключили обход / выбрали «оригинал») — возвращаем оригинал
+      if (!replacement && censorSwapActive && tr.playbackUrl) {
+        const swapUrl = toProxy(tr.playbackUrl);
+        if (swapUrl !== lastLoadedUrl) {
+          hotSwapCensor(activeNow, swapUrl, !activeNow.paused);
+          lastLoadedUrl = swapUrl;
+          censorSwapActive = false;
+        }
+        censorReplacedNow = false;
+        return;
+      }
+    }
 
     if (url !== lastLoadedUrl) {
       const prevDeck = getActiveAudio();
@@ -1189,6 +1291,10 @@
       const outgoingTrackForMix = lastTrackForMix;
       lastTrackForMix = player.current_track ?? null;
       lastLoadedUrl = url;
+      lastLoadedTrackId = player.current_track?.id ?? null;
+      censorSwapActive = useReplacement;
+      censorReplacedNow = useReplacement;
+      censorAvailableNow = player.current_track ? isCensored(player.current_track.id) : false;
       crossfadeTriggeredForId = null;
       stallAttempts = {};
 
@@ -1204,6 +1310,20 @@
         const wasPreloaded = incoming.src === url;
         if (!wasPreloaded) {
           incoming.src = url;
+          // Восстановление позиции после перезапуска (player.position_sec ≠ 0 только
+          // после рестарта или сика) — как restoreSession в yandex-music-client
+          const resumeAt = Number(player.position_sec ?? 0);
+          if (resumeAt > 3) {
+            const onMeta = () => {
+              incoming.removeEventListener('loadedmetadata', onMeta);
+              try {
+                incoming.currentTime = resumeAt;
+              } catch {
+                // поток ещё не готов к сикам
+              }
+            };
+            incoming.addEventListener('loadedmetadata', onMeta);
+          }
         }
         console.info(
           `[load] дека ${targetDeck} ← "${player.current_track?.title}" (preload=${wasPreloaded}, кроссфейд=${canCrossfade}, xf=${xfTargetSec.toFixed(1)}с)`
@@ -1306,7 +1426,7 @@
     player = hasActiveAudio ? { ...next, position_sec: player.position_sec } : next;
   }
 
-  async function handlePlayTrack(track: Track, queue?: Track[]) {
+  async function handlePlayTrack(track: Track, queue?: Track[], source?: string) {
     if (jamRoom.connected) {
       if (!jamRoom.isHost) {
         jamRoom.statusText = 'В Jam-комнате треками управляет хост';
@@ -1315,6 +1435,7 @@
       jamPlayTrack(track);
       return;
     }
+    if (source !== undefined) playSource = source;
     const token = ++switchToken;
     await audioEngine.resume();
     crossfadeTriggeredForId = null;
@@ -1355,37 +1476,20 @@
     joinJamRoom(target, name, transport, invite, lanPort, tracks);
   }
 
-  async function handleStartWave(sourceFilter: import('./lib/types').SourceKind | null) {
+  async function handleStartWave(sourceFilter: import('./lib/types').SourceKind | null, seeds?: string[]) {
     const token = ++switchToken;
     await audioEngine.resume();
     const effectiveFilter =
       sourceFilter ?? (enabledSources.length === 1 ? enabledSources[0] : null);
     try {
-      const nextState = await api.startMyWave(effectiveFilter);
+      const nextState = await api.startMyWave(effectiveFilter, seeds);
       if (token !== switchToken) return;
       player = nextState;
       waveActive = true;
+      playSource = null;
       waveTracks = nextState.queue.filter((t) => enabledSources.includes(t.source));
     } catch (e) {
       console.error('Ошибка запуска волны:', e);
-    }
-  }
-
-  // Локальные станции: deep_cuts / fresh_drops / same_artist
-  async function handleStartStation(kind: api.StationKind) {
-    const token = ++switchToken;
-    advanceInFlight = true;
-    await audioEngine.resume();
-    try {
-      const next = await api.startStation(kind);
-      if (token !== switchToken) return;
-      player = next;
-      waveActive = false;
-      waveTracks = [];
-      advanceInFlight = false;
-    } catch (e) {
-      if (token === switchToken) advanceInFlight = false;
-      console.error('Ошибка запуска станции:', e);
     }
   }
 
@@ -1394,6 +1498,7 @@
     await audioEngine.resume();
     waveActive = false;
     waveTracks = [];
+    playSource = null;
     const effectiveFilter = enabledSources.length === 1 ? enabledSources[0] : null;
     try {
       const next = await api.resetWaveToLibrary(effectiveFilter);
@@ -1527,7 +1632,11 @@
   });
   let jamTransportKind = $state<'mashiro' | 'lan'>('mashiro');
   let jamServerAddr = $state('');
-  let jamInvite = $state('');
+  // Слова-приглашение: персистим в localStorage, чтобы код комнаты выживал
+  // перезагрузку вебвью (релей в Rust при этом продолжает жить)
+  let jamInvite = $state(
+    (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_jam_invite')) || '',
+  );
   let jamLanPort = $state(7331);
   let jamLanTarget = $state('');
   let jamPhxRef = 1;
@@ -1535,6 +1644,8 @@
   let jamPlayedKeys = new Set<string>();
   // Синхронизация (порт Together из yandex-music-client)
   let jamApplying = false;
+  // true, пока соединение рвётся штатно (выход/удаление комнаты) — глушит IO-ошибку 10053
+  let jamExpectedClose = false;
   let jamHolding = false;
   let jamResumeAfterHold = false;
   let jamWaiting = new Map<string, string>();
@@ -1547,6 +1658,13 @@
   let jamRefillBusy = false;
   let jamLastAlignMs = 0;
   let jamLastHostHeartbeatMs = 0;
+
+  // Подпись «откуда играет» на главной: комната > явный источник (тренды/поиск/плейлист…) > волна > коллекция
+  const npSourceLabel = $derived(
+    jamRoom.connected
+      ? 'Из комнаты'
+      : (playSource ?? (waveActive ? 'Из волны' : 'Из коллекции')),
+  );
 
   async function refillJamQueueIfNeeded() {
     if (!jamRoom.connected || !jamRoom.isHost || jamRefillBusy) return;
@@ -1814,11 +1932,24 @@
     });
     void onRelayClosed(({ reason }) => {
       jamRoom.connected = false;
-      jamRoom.statusText = reason;
+      if (jamExpectedClose) {
+        // Штатный выход/удаление комнаты: статус уже установлен, не пугаем IO-ошибкой
+        jamExpectedClose = false;
+        return;
+      }
+      jamRoom.statusText = reason?.includes('10053')
+        ? 'Связь с релеем прервана (релей остановлен или недоступен)'
+        : reason || 'Связь с релеем прервана';
     });
     void onTogetherClosed(({ reason }) => {
       jamRoom.connected = false;
-      jamRoom.statusText = reason;
+      if (jamExpectedClose) {
+        jamExpectedClose = false;
+        return;
+      }
+      jamRoom.statusText = reason?.includes('10053')
+        ? 'Связь прервана (хост недоступен)'
+        : reason || 'Связь прервана';
     });
   }
 
@@ -1861,6 +1992,10 @@
     if (!st.connected) return;
     console.info('[jam transport] connected:', JSON.stringify(st));
     jamRoom.connected = true;
+    // Страховка: код комнаты = слова-приглашение (если что-то сбросило roomCode)
+    if (!jamRoom.roomCode && jamTransportKind === 'mashiro' && jamInvite) {
+      jamRoom.roomCode = jamInvite;
+    }
     jamRoom.isHost = st.isHost;
     jamRoom.myId = String(st.selfId);
     jamRoom.members = st.peers.map((p) => ({
@@ -1879,6 +2014,8 @@
     name: string,
     tracks: Track[]
   ) {
+    jamExpectedClose = false;
+    playSource = null;
     jamRoom = {
       ...jamRoom,
       roomCode: code,
@@ -1964,10 +2101,14 @@
   }
 
   $effect(() => {
-    // Локдаун: в комнате разрешена только главная вкладка
-    if (jamRoom.connected && activeTab !== 'details' && activeTab !== 'room') {
-      activeTab = 'details';
-      activeArtist = null;
+    // Локдаун: в комнате разрешены только главная, Jam-комната, эквалайзер, профиль и настройки
+    if (jamRoom.connected) {
+      if (activeArtist) {
+        activeArtist = null;
+      }
+      if (!['details', 'room', 'equalizer', 'settings'].includes(activeTab)) {
+        activeTab = 'details';
+      }
     }
   });
 
@@ -1994,8 +2135,10 @@
       }
     }
     jamInvite = invite;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_jam_invite', invite);
     jamLanPort = lanPort;
-    void jamConnect(generateRoomCode(), true, name, tracks);
+    // Код комнаты = слова-приглашение: именно они копируются в UI и вводятся гостем.
+    void jamConnect(invite, true, name, tracks);
   }
 
   function joinJamRoom(
@@ -2008,6 +2151,7 @@
   ) {
     jamTransportKind = transport;
     jamInvite = invite;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_jam_invite', invite);
     jamLanPort = lanPort;
     jamLanTarget = transport === 'lan' ? target : '';
     void jamConnect(transport === 'mashiro' ? jamInvite : target, false, name, tracks);
@@ -2025,11 +2169,16 @@
   }
 
   function leaveJamRoom() {
+    // Штатный разрыв соединения: закрытие сокета не должно выглядеть как авария
+    jamExpectedClose = true;
+    setTimeout(() => (jamExpectedClose = false), 3000);
     if (jamTransportKind === 'mashiro') {
       void relayApi.leave().catch(() => {});
     } else {
       void lanApi.leave().catch(() => {});
     }
+    jamInvite = '';
+    if (typeof localStorage !== 'undefined') localStorage.removeItem('flowly_jam_invite');
     if (jamSyncTimer) {
       clearInterval(jamSyncTimer);
       jamSyncTimer = null;
@@ -2178,12 +2327,17 @@
     );
 
     try {
-      let rawUrl = tr.playbackUrl;
-      try {
-        const fresh = await api.revalidatePlaybackUrl(tr);
-        if (fresh) rawUrl = fresh;
-      } catch (e) {
-        console.error('[deck] пере-резолв не удался, пробуем прежний URL:', e);
+      // Подмена цензуры сохраняется и при восстановлении деки: без неё стал-рестарт
+      // вернул бы цензурную версию посреди прослушивания
+      const replacement = censorSourceFor(tr);
+      let rawUrl = replacement ?? tr.playbackUrl;
+      if (!replacement) {
+        try {
+          const fresh = await api.revalidatePlaybackUrl(tr);
+          if (fresh) rawUrl = fresh;
+        } catch (e) {
+          console.error('[deck] пере-резолв не удался, пробуем прежний URL:', e);
+        }
       }
 
       const proxy =
@@ -2292,15 +2446,18 @@
       api
         .preloadNextTrack()
         .then((nextTr) => {
-          if (!nextTr?.playbackUrl || preloadedForTrackId !== trackId) return;
+          if (!nextTr || preloadedForTrackId !== trackId) return;
+          const nextReplacement = censorSourceFor(nextTr);
+          const nextRaw = nextReplacement ?? nextTr.playbackUrl;
+          if (!nextRaw || preloadedForTrackId !== trackId) return;
           const inactive = activeDeck === 'A' ? audioB : audioA;
           if (!inactive || !inactive.paused) return;
           const nextProxy =
-            audioProxyPort > 0 && nextTr.playbackUrl.startsWith('local://')
-              ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(nextTr.playbackUrl.slice(8))}`
-              : audioProxyPort > 0 && nextTr.playbackUrl.startsWith('http')
-                ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${nextTr.source}&url=${encodeURIComponent(nextTr.playbackUrl)}`
-                : nextTr.playbackUrl;
+            audioProxyPort > 0 && nextRaw.startsWith('local://')
+              ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(nextRaw.slice(8))}`
+              : audioProxyPort > 0 && nextRaw.startsWith('http')
+                ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${nextTr.source}&url=${encodeURIComponent(nextRaw)}`
+                : nextRaw;
           inactive.preload = 'auto';
           inactive.src = nextProxy;
         })
@@ -2432,7 +2589,29 @@
     });
   }
 
-  const TAB_ORDER: TabId[] = ['details', 'library', 'playlists', 'search', 'recap', 'room', 'equalizer', 'settings'];
+  const TAB_ORDER: TabId[] = ['details', 'trends', 'library', 'playlists', 'search', 'recap', 'room', 'equalizer', 'settings'];
+
+  // AI-проверка текущего трека (для бейджа в плеере) + автодизлайк и скип ИИ-треков
+  const aiSkippedIds = new Set<string>();
+  $effect(() => {
+    // Режим экономии: глобальная заморозка CSS-анимаций (GPU/CPU)
+    document.documentElement.classList.toggle('power-save', ramSaverEnabled);
+    if (!behavior.aiLabels && !behavior.aiAutoSkip) return;
+    const tr = player.current_track;
+    if (!tr || tr.source !== 'yandex') return;
+    ensureAiTracks([tr.id]);
+    if (
+      behavior.aiAutoSkip &&
+      isAiTrack(tr.id) &&
+      player.is_playing &&
+      !aiSkippedIds.has(tr.id) &&
+      !(jamRoom.connected && !jamRoom.isHost)
+    ) {
+      aiSkippedIds.add(tr.id);
+      void api.dislikeTrack(tr);
+      void handleNext(true);
+    }
+  });
 
   // Направление анимации перехода вкладок (для .tab-enter в app.css)
   function setTabDirection(dir: 1 | -1) {
@@ -2504,9 +2683,12 @@
 
 <div
   class="shell"
+  class:list-tab={!bgFullView}
   style="--accent: {accentColor}; --ambient-1: {palette.primary}; --ambient-2: {palette.secondary}; --ambient-3: {palette.tertiary}; --ambient-4: {palette.quaternary}; --ambient-5: {palette.quinary}"
 >
-  {#if bgMode === 'vibe'}
+  {#if bgMode === 'vibe' && bgFullView && !ecoMode && !ramSaverEnabled}
+    <!-- Вайб живёт только на вкладке плеера: на остальных вкладках при нём —
+         чистый графит. В режимах экономии тоже не рендерится -->
     <VibeBackground
       color={palette.primary}
       playing={player.is_playing}
@@ -2527,7 +2709,11 @@
     <div class="bg-layer bg-aurora" class:playing={player.is_playing}></div>
   {:else if bgMode === 'spotlight'}
     <div class="bg-layer bg-spotlight"></div>
-  {:else if bgMode !== 'graphite' && !ecoMode && !ramSaverEnabled && (bgMode !== 'dynamic-lyrics' || (!activeArtist && activeTab === 'details'))}
+  {:else if bgMode === 'dynamic-lyrics' && !bgFullView}
+    <!-- На вкладках-списках «Живая типографика» превращается в палитровую подсветку -->
+    <div class="bg-layer bg-ambient" class:playing={player.is_playing}></div>
+    <div class="bg-layer bg-ambient-orb" class:playing={player.is_playing}></div>
+  {:else if bgMode !== 'graphite' && !ecoMode && !ramSaverEnabled}
     <ReactiveBackground
       mode={bgMode}
       track={player.current_track}
@@ -2548,7 +2734,7 @@
   {/if}
 
   <!-- Верхняя панель -->
-  <header class="topbar" data-tauri-drag-region>
+  <header class="topbar" class:jam-lock={jamRoom.connected} data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
       <FlowlyLogo size={20} />
       <span class="brand-name">Flowly</span>
@@ -2564,25 +2750,37 @@
       {/if}
     </div>
 
-    <form
-      class="top-search"
-      onsubmit={(e) => {
-        e.preventDefault();
-        activeTab = 'search';
-      }}
-    >
-      <Search size={14} />
-      <input
-        type="text"
-        bind:value={quickSearch}
-        placeholder="Что хочешь послушать?"
-        onfocus={() => {
-          if (quickSearch.trim()) activeTab = 'search';
+    {#if !jamRoom.connected}
+      <form
+        class="top-search"
+        onsubmit={(e) => {
+          e.preventDefault();
+          activeTab = 'search';
         }}
-      />
-    </form>
+      >
+        <Search size={14} />
+        <input
+          type="text"
+          bind:value={quickSearch}
+          placeholder="Что хочешь послушать?"
+          onfocus={() => {
+            if (quickSearch.trim()) activeTab = 'search';
+          }}
+        />
+      </form>
+    {/if}
 
     <div class="win-controls">
+      <button
+        type="button"
+        class="win-btn ram-btn"
+        class:active={ramSaverEnabled}
+        onclick={() => updateRamSaver(!ramSaverEnabled)}
+        title={ramSaverEnabled ? 'Экономия ОЗУ: вкл' : 'Экономия ОЗУ: выкл'}
+        aria-label="Режим экономии ОЗУ"
+      >
+        <CircuitBoard size={13} />
+      </button>
       <div class="bg-picker-wrap">
         <button
           type="button"
@@ -2630,23 +2828,8 @@
         </button>
         {#if showBgMenu}
           <div class="bg-popover">
-            <div class="bg-pop-tabs">
-              <button
-                type="button"
-                class:active={bgMenuTab === 'basic'}
-                onclick={() => (bgMenuTab = 'basic')}
-              >
-                Базовые
-              </button>
-              <button
-                type="button"
-                class:active={bgMenuTab === 'reactive'}
-                onclick={() => (bgMenuTab = 'reactive')}
-              >
-                Реактивные
-              </button>
-            </div>
-            {#each bgMenuTab === 'basic' ? bgBasicOptions : bgReactiveOptions as opt (opt.id)}
+            <div class="bg-pop-title">Фон плеера</div>
+            {#each bgOptions as opt (opt.id)}
               <button
                 type="button"
                 class="bg-opt"
@@ -2704,49 +2887,65 @@
         <span class="rail-icon"><Disc3 size={18} /></span>
         <span class="rail-label">Сейчас играет</span>
       </button>
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'library'}
-        onclick={() => goTab('library')}
-        data-tip="Библиотека"
-      >
-        <span class="rail-icon"><Library size={18} /></span>
-        <span class="rail-label">Библиотека</span>
-      </button>
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'playlists'}
-        onclick={() => goTab('playlists')}
-        data-tip="Плейлисты"
-      >
-        <span class="rail-icon"><ListMusic size={18} /></span>
-        <span class="rail-label">Плейлисты</span>
-      </button>
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'search'}
-        onclick={() => goTab('search')}
-        data-tip="Поиск"
-      >
-        <span class="rail-icon"><Search size={18} /></span>
-        <span class="rail-label">Поиск</span>
-      </button>
+      {#if !jamRoom.connected}
+        <button
+          type="button"
+          class="rail-btn"
+          class:active={!activeArtist && activeTab === 'trends'}
+          onclick={() => goTab('trends')}
+          data-tip="Тренды и новинки"
+        >
+          <span class="rail-icon"><Flame size={18} /></span>
+          <span class="rail-label">Тренды</span>
+        </button>
+      {/if}
+      {#if !jamRoom.connected}
+        <button
+          type="button"
+          class="rail-btn"
+          class:active={!activeArtist && activeTab === 'library'}
+          onclick={() => goTab('library')}
+          data-tip="Библиотека"
+        >
+          <span class="rail-icon"><Library size={18} /></span>
+          <span class="rail-label">Библиотека</span>
+        </button>
+        <button
+          type="button"
+          class="rail-btn"
+          class:active={!activeArtist && activeTab === 'playlists'}
+          onclick={() => goTab('playlists')}
+          data-tip="Плейлисты"
+        >
+          <span class="rail-icon"><ListMusic size={18} /></span>
+          <span class="rail-label">Плейлисты</span>
+        </button>
+        <button
+          type="button"
+          class="rail-btn"
+          class:active={!activeArtist && activeTab === 'search'}
+          onclick={() => goTab('search')}
+          data-tip="Поиск"
+        >
+          <span class="rail-icon"><Search size={18} /></span>
+          <span class="rail-label">Поиск</span>
+        </button>
+      {/if}
 
       <div class="rail-divider"></div>
 
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'recap'}
-        onclick={() => goTab('recap')}
-        data-tip="Итоги прослушивания"
-      >
-        <span class="rail-icon"><BarChart3 size={18} /></span>
-        <span class="rail-label">Итоги</span>
-      </button>
+      {#if !jamRoom.connected}
+        <button
+          type="button"
+          class="rail-btn"
+          class:active={!activeArtist && activeTab === 'recap'}
+          onclick={() => goTab('recap')}
+          data-tip="Итоги прослушивания"
+        >
+          <span class="rail-icon"><BarChart3 size={18} /></span>
+          <span class="rail-label">Итоги</span>
+        </button>
+      {/if}
       <button
         type="button"
         class="rail-btn"
@@ -2838,6 +3037,7 @@
           artistName={activeArtist}
           currentTrackId={player.current_track?.id ?? null}
           {likedIds}
+          {enabledSources}
           onBack={() => {
             setTabDirection(-1);
             saveCurrentScroll();
@@ -2850,40 +3050,44 @@
         />
       {/if}
 
-      <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'library'}>
-        <LibraryView
-          currentTrackId={player.current_track?.id ?? null}
-          {localPlaylists}
-          {likedIds}
-          {enabledSources}
-          {authStatuses}
-          onPlayTrack={handlePlayTrack}
-          onAddToPlaylist={handleAddToPlaylist}
-          onToggleLike={handleToggleLike}
-          onOpenArtist={handleOpenArtist}
-          onOpenAuth={() => {
-            settingsInitialTab = 'services';
-            goTab('settings');
-          }}
-        />
-      </div>
+      {#if !jamRoom.connected && (!ramSaverEnabled || (!activeArtist && activeTab === 'library'))}
+        <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'library'}>
+          <LibraryView
+            currentTrackId={player.current_track?.id ?? null}
+            {localPlaylists}
+            {likedIds}
+            {enabledSources}
+            {authStatuses}
+            onPlayTrack={handlePlayTrack}
+            onAddToPlaylist={handleAddToPlaylist}
+            onToggleLike={handleToggleLike}
+            onOpenArtist={handleOpenArtist}
+            onOpenAuth={() => {
+              settingsInitialTab = 'services';
+              goTab('settings');
+            }}
+          />
+        </div>
+      {/if}
 
-      <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'search'}>
-        <SearchView
-          initialQuery={quickSearch}
-          {enabledSources}
-          {authStatuses}
-          {likedIds}
-          localLibrary={[...likedTracks, ...recentTracks, ...localTracks]}
-          onPlayTrack={handlePlayTrack}
-          onToggleLike={handleToggleLike}
-          onOpenArtist={handleOpenArtist}
-          onOpenAuth={() => {
-            settingsInitialTab = 'services';
-            goTab('settings');
-          }}
-        />
-      </div>
+      {#if !jamRoom.connected && (!ramSaverEnabled || (!activeArtist && activeTab === 'search'))}
+        <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'search'}>
+          <SearchView
+            initialQuery={quickSearch}
+            {enabledSources}
+            {authStatuses}
+            {likedIds}
+            localLibrary={[...likedTracks, ...recentTracks, ...localTracks]}
+            onPlayTrack={handlePlayTrack}
+            onToggleLike={handleToggleLike}
+            onOpenArtist={handleOpenArtist}
+            onOpenAuth={() => {
+              settingsInitialTab = 'services';
+              goTab('settings');
+            }}
+          />
+        </div>
+      {/if}
 
       {#if !activeArtist && activeTab === 'details'}
         <DetailsView
@@ -2891,6 +3095,10 @@
           queue={player.queue}
           shuffleOrder={player.shuffle_order ?? []}
           {waveActive}
+          jamActive={jamRoom.connected}
+          sourceLabel={npSourceLabel}
+          censorReplaced={censorReplacedNow}
+          censorAvailable={censorAvailableNow}
           {waveTracks}
           {waveConfig}
           {enabledSources}
@@ -2919,7 +3127,6 @@
           onCyclePlaybackMode={cyclePlaybackMode}
           onPlayTrack={handlePlayTrack}
           onStartWave={handleStartWave}
-          onStartStation={handleStartStation}
           onResetWave={handleResetWave}
           onWaveConfigChange={updateWaveConfig}
           onToggleLike={handleToggleLike}
@@ -2958,6 +3165,7 @@
         {#await import('./lib/components/RoomView.svelte') then { default: RoomView }}
           <RoomView
             room={jamRoom}
+            inviteHint={jamInvite}
             {likedTracks}
             playlists={playlists}
             defaultName={sbProfile?.username || sources.find((s) => s.auth.connected)?.auth.account_name || ''}
@@ -2981,6 +3189,7 @@
               mix={mixConfig}
               isPlaying={player.is_playing}
               {accentColor}
+              powerSave={ramSaverEnabled}
               onChange={saveEffects}
               onMixChange={updateMixConfig}
             />
@@ -3034,6 +3243,19 @@
               }
             }}
           />
+        {/await}
+      {/if}
+
+      <!-- Тренды: держится смонтированным после первой загрузки (tab-keep),
+           иначе вкладка заново скелет + все блоки на каждом переключении -->
+      {#if !jamRoom.connected && (!ramSaverEnabled || activeTab === 'trends')}
+        {#await import('./lib/components/TrendsView.svelte') then { default: TrendsView }}
+          <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'trends'}>
+            <TrendsView
+              onPlayTrack={handlePlayTrack}
+              onOpenArtist={handleOpenArtist}
+            />
+          </div>
         {/await}
       {/if}
     </main>
@@ -3198,6 +3420,12 @@
               <div class="np-sub">
                 <span>{player.current_track.artist}</span>
                 <SourceBadge source={player.current_track.source} showLabel={false} />
+                {#if behavior.censorBadge && censorReplacedNow}
+                  <span class="censor-tag" title="Оригинал заменён на версию без цензуры из FckCensorData">без цензуры</span>
+                {:else if behavior.censorBadge && censorAvailableNow}
+                  <span class="censor-tag muted" title="Играет версия с цензурой. Без цензуры доступна в базе FckCensorData — включи обход в настройках">с цензурой</span>
+                {/if}
+                <AiBadge show={behavior.aiLabels && isAiTrack(player.current_track.id)} />
               </div>
             </div>
           {:else}
@@ -3313,6 +3541,11 @@
     pointer-events: none;
     z-index: 0;
     transition: opacity 0.8s ease, background 0.9s ease;
+  }
+
+  /* На вкладках-списках палитровые слои притушаются, чтобы не спорить с контентом */
+  .shell.list-tab :global(.bg-layer) {
+    opacity: 0.5;
   }
 
   .bg-dynamic-tint {
@@ -3465,32 +3698,6 @@
     padding: 4px 8px;
   }
 
-  .bg-pop-tabs {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px;
-    padding: 3px;
-    margin-bottom: 6px;
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.05);
-  }
-
-  .bg-pop-tabs button {
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 700;
-    padding: 5px 8px;
-    border-radius: 7px;
-    cursor: pointer;
-  }
-
-  .bg-pop-tabs button.active {
-    background: var(--accent);
-    color: #0b0b0e;
-  }
-
   .bg-opt {
     display: flex;
     flex-direction: column;
@@ -3536,6 +3743,11 @@
     grid-template-columns: clamp(190px, 18vw, 270px) 1fr clamp(190px, 18vw, 270px);
     align-items: center;
     gap: 14px;
+  }
+
+  /* В Jam-комнате поиск скрыт — окно контролов прижимается к правому краю */
+  .topbar.jam-lock {
+    grid-template-columns: clamp(190px, 18vw, 270px) 1fr;
   }
 
   .brand {
@@ -3588,6 +3800,11 @@
     color: var(--text-primary);
     font-size: clamp(12.5px, 0.92vw, 14px);
     outline: none;
+  }
+
+  .win-btn.ram-btn.active {
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
   }
 
   .win-controls {
@@ -3920,6 +4137,31 @@
     gap: 6px;
     font-size: 11px;
     color: var(--text-secondary);
+  }
+
+  /* Плашка «без цензуры»/«с цензурой» у текущего трека */
+  .censor-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 5px;
+    border: 1px solid rgb(52, 211, 153);
+    border-radius: 4px;
+    background: rgba(52, 211, 153, 0.12);
+    color: rgb(52, 211, 153);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.5;
+    letter-spacing: 0.02em;
+    vertical-align: middle;
+    flex: 0 0 auto;
+    cursor: default;
+    white-space: nowrap;
+  }
+
+  .censor-tag.muted {
+    border-color: var(--border-subtle, rgba(255, 255, 255, 0.14));
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-secondary, rgba(255, 255, 255, 0.6));
   }
 
   .np-empty {

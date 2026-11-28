@@ -404,6 +404,8 @@ async fn play_track_inner(
             let mut vault = state.vault.write().await;
             vault.data.last_track = Some(track);
             vault.data.last_queue = player.queue.iter().take(2500).cloned().collect();
+            vault.data.last_position_sec = Some(0);
+            vault.data.last_is_playing = Some(true);
             let _ = vault.save();
         }
         player.clone()
@@ -625,6 +627,43 @@ async fn build_station_tracks(
 }
 
 /// Запуск локальной станции: собирает очередь из лайков/истории и играет.
+/// Сброс восстановленной сессии (переключатель «Восстанавливать после перезапуска» выключен)
+#[tauri::command]
+pub async fn clear_restored_session(state: State<'_, AppState>) -> Result<PlayerState, String> {
+    let mut player = state.player.write().await;
+    player.current_track = None;
+    player.queue = Vec::new();
+    player.position_sec = 0;
+    player.is_playing = false;
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.last_track = None;
+        vault.data.last_queue = Vec::new();
+        vault.data.last_position_sec = None;
+        let _ = vault.save();
+    }
+    Ok(player.clone())
+}
+
+#[tauri::command]
+pub async fn wave_setting_groups(state: State<'_, AppState>) -> Result<serde_json::Value, String> {    let registry = state.registry.read().await;
+    registry
+        .yandex
+        .fetch_wave_setting_groups()
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn update_wave_settings(
+    state: State<'_, AppState>,
+    seeds: Vec<String>,
+) -> Result<(), String> {
+    let mut registry = state.registry.write().await;
+    registry.yandex.set_wave_tuned_seeds(seeds);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn start_station(
     state: State<'_, AppState>,
@@ -850,6 +889,11 @@ pub async fn seek_to(state: State<'_, AppState>, position_sec: u32) -> Result<Pl
     let mut player = state.player.write().await;
     if let Some(duration) = player.current_track.as_ref().map(|t| t.duration) {
         player.position_sec = position_sec.min(duration);
+    }
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.last_position_sec = Some(player.position_sec);
+        let _ = vault.save();
     }
     let snapshot = player.clone();
     state.discord_rpc.update_from_player(&snapshot);
@@ -1531,6 +1575,7 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
 pub async fn start_my_wave(
     state: State<'_, AppState>,
     source_filter: Option<SourceKind>,
+    seeds: Option<Vec<String>>,
 ) -> Result<PlayerState, String> {
     ensure_sc_token_fresh(&state).await;
     let exclude_ids = {
@@ -1543,6 +1588,10 @@ pub async fn start_my_wave(
     };
     let wave_tracks = {
         let mut registry = state.registry.write().await;
+        // Явно выбранные настройки волны применяются к сессии ротора до генерации очереди
+        if let Some(seeds) = seeds {
+            registry.yandex.set_wave_tuned_seeds(seeds);
+        }
         registry
             .generate_wave_queue_excluding(source_filter, &exclude_ids, None)
             .await
@@ -1599,7 +1648,6 @@ pub async fn reset_wave_to_library(
 pub struct NetworkLyricsSettings {
     pub doh_enabled: bool,
     pub doh_provider: String,
-    pub spicy_lyrics_key: String,
     #[serde(default)]
     pub discord_rpc_enabled: bool,
     #[serde(default)]
@@ -1624,7 +1672,6 @@ pub async fn get_network_lyrics_settings(
             .doh_provider
             .clone()
             .unwrap_or_else(|| "cloudflare".to_string()),
-        spicy_lyrics_key: vault.data.spicy_lyrics_key.clone().unwrap_or_default(),
         discord_rpc_enabled: vault.data.discord_rpc_enabled.unwrap_or(true),
         discord_client_id: vault.data.discord_client_id.clone().unwrap_or_default(),
         close_to_tray: vault.data.close_to_tray.unwrap_or(false),
@@ -1651,11 +1698,6 @@ pub async fn update_network_lyrics_settings(
         let mut vault = state.vault.write().await;
         vault.data.doh_enabled = Some(settings.doh_enabled);
         vault.data.doh_provider = Some(settings.doh_provider.clone());
-        vault.data.spicy_lyrics_key = if settings.spicy_lyrics_key.trim().is_empty() {
-            None
-        } else {
-            Some(settings.spicy_lyrics_key.trim().to_string())
-        };
         vault.data.discord_rpc_enabled = Some(settings.discord_rpc_enabled);
         vault.data.discord_client_id = if clean_dc_id.is_empty() {
             None
@@ -1967,27 +2009,19 @@ pub async fn test_doh_server(provider: String) -> Result<u64, String> {
 pub async fn get_track_lyrics(
     state: State<'_, AppState>,
     track: Track,
+    mode: Option<String>,
 ) -> Result<LyricsResponse, String> {
-    let (client, ym_token, spicy_key) = {
+    let (client, ym_token) = {
         let registry = state.registry.read().await;
         let vault = state.vault.read().await;
-        let resolved_spicy = vault
-            .data
-            .spicy_lyrics_key
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(crate::lyrics::DEFAULT_SPICY_LYRICS_KEY)
-            .to_string();
         (
             registry.yandex.client().clone(),
             vault.data.yandex_token.clone(),
-            Some(resolved_spicy),
         )
     };
     let res = tokio::time::timeout(
-        std::time::Duration::from_secs(8),
-        fetch_lyrics(&client, ym_token.as_deref(), spicy_key.as_deref(), &track),
+        std::time::Duration::from_secs(12),
+        fetch_lyrics(&client, ym_token.as_deref(), mode.as_deref().unwrap_or("auto"), &track),
     )
     .await
     .unwrap_or(LyricsResponse {
@@ -2088,7 +2122,8 @@ pub async fn scan_local_tracks(state: State<'_, AppState>) -> Result<Vec<Track>,
 }
 
 #[tauri::command]
-pub fn update_smtc_state(
+pub async fn update_smtc_state(
+    state: State<'_, AppState>,
     smtc: State<'_, crate::media_controls::SmtcHandle>,
     title: String,
     artist: String,
@@ -2097,7 +2132,7 @@ pub fn update_smtc_state(
     duration_sec: u32,
     playing: bool,
     position_sec: u32,
-) {
+) -> Result<(), String> {
     smtc.send(crate::media_controls::SmtcCommand::Metadata {
         title,
         artist,
@@ -2109,6 +2144,31 @@ pub fn update_smtc_state(
         playing,
         position_sec,
     });
+
+    // Персист сессии для восстановления после перезапуска (как persistSession в
+    // yandex-music-client): позиция и «играло ли», не чаще раза в 5 секунд
+    let due = {
+        let mut save_at = state.session_save_at.lock().unwrap();
+        let now = std::time::Instant::now();
+        let due = match *save_at {
+            Some(t) => now.duration_since(t).as_secs() >= 5,
+            None => true,
+        };
+        if due {
+            *save_at = Some(now);
+        }
+        due
+    };
+    if !due {
+        return Ok(());
+    }
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.last_position_sec = Some(position_sec);
+        vault.data.last_is_playing = Some(playing);
+        let _ = vault.save();
+    }
+    Ok(())
 }
 
 fn wave_track_score(t: &Track, weights: &std::collections::HashMap<String, f32>) -> f32 {

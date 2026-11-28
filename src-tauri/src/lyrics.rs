@@ -41,6 +41,16 @@ fn parse_lrc(lrc: &str) -> Vec<LyricsLine> {
         }
         let text = rest.trim().to_string();
         if text.is_empty() {
+            // Пустые строки с валидным таймкодом = инструментальные паузы — нужны для
+            // Apple Music-точек между строками; метатеги без таймкода отсеются ниже
+            if !timestamps.is_empty() {
+                for ts in timestamps {
+                    lines.push(LyricsLine {
+                        time_ms: Some(ts),
+                        text: String::new(),
+                    });
+                }
+            }
             continue;
         }
         if timestamps.is_empty() {
@@ -95,84 +105,10 @@ fn parse_plain(plain: &str) -> Vec<LyricsLine> {
         .collect()
 }
 
-pub const DEFAULT_SPICY_LYRICS_KEY: &str = "sl_sk_jUt9n2OY-tACouA9yP9A7_34f3nYYrfbbtsr60WJpro";
-
-async fn fetch_spicy_lyrics(
-    client: &Client,
-    api_key: &str,
-    track: &Track,
-    primary_artist: &str,
-) -> Option<LyricsResponse> {
-    let mut target_id: Option<String> = None;
-
-    if target_id.is_none() {
-        let search_resp = client
-            .get("https://api.spicylyrics.org/v1/tracks/search")
-            .bearer_auth(api_key)
-            .query(&[("title", track.title.as_str()), ("artist", primary_artist)])
-            .send()
-            .await
-            .ok()?;
-        if search_resp.status().is_success() {
-            if let Ok(json) = search_resp.json::<Value>().await {
-                target_id = json["Body"]["id"]
-                    .as_str()
-                    .or_else(|| json["id"].as_str())
-                    .or_else(|| json["tracks"][0]["id"].as_str())
-                    .or_else(|| json[0]["id"].as_str())
-                    .map(|s| s.to_string());
-            }
-        }
-    }
-
-    let id = target_id?;
-    let resp = client
-        .get(format!("https://api.spicylyrics.org/v1/lyrics/{}", id))
-        .bearer_auth(api_key)
-        .send()
-        .await
-        .ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let json = resp.json::<Value>().await.ok()?;
-    let content = json["Body"]["Content"].as_array()?;
-    let mut lines = Vec::new();
-    for item in content {
-        let start_sec = item["StartTime"].as_f64();
-        let text = if let Some(syllables) = item["Syllables"].as_array() {
-            syllables
-                .iter()
-                .filter_map(|s| s["Text"].as_str())
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            item["Text"].as_str().unwrap_or("").to_string()
-        };
-        let clean = text.trim().to_string();
-        if !clean.is_empty() {
-            lines.push(LyricsLine {
-                time_ms: start_sec.map(|s| (s * 1000.0) as u64),
-                text: clean,
-            });
-        }
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        let synced = lines.iter().any(|l| l.time_ms.is_some());
-        Some(LyricsResponse {
-            synced,
-            source: "Spicy Lyrics".into(),
-            lines,
-        })
-    }
-}
-
 pub async fn fetch_lyrics(
     ym_client: &Client,
     ym_token: Option<&str>,
-    spicy_key: Option<&str>,
+    mode: &str,
     track: &Track,
 ) -> LyricsResponse {
     let doh = crate::network::proxy::shared_doh();
@@ -186,31 +122,74 @@ pub async fn fetch_lyrics(
 
     let primary_artist = track
         .artist
-        .split(&[',', '&'][..])
+        .split(&[',', '&', '/'][..])
         .next()
         .unwrap_or(&track.artist)
         .trim()
         .to_string();
 
-    // 0. Spicy Lyrics API (с коротким таймаутом 3.5с, чтобы не вешать загрузку текста)
-    if let Some(key) = spicy_key.map(str::trim).filter(|k| !k.is_empty()) {
-        let spicy_client = Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(4))
-            .timeout(std::time::Duration::from_secs(5))
-            .dns_resolver(doh)
-            .user_agent("FlowlyMusicPlayer/0.1.0")
-            .build()
-            .unwrap_or_else(|_| lrc_client.clone());
-        if let Some(spicy) = fetch_spicy_lyrics(&spicy_client, key, track, &primary_artist).await {
-            return spicy;
+    // Порядок источников: auto → lrclib ∥ genius (Яндекс в auto не участвует,
+    // подключается вручную), как в yandex-music-client
+    match mode {
+        "lrclib" => {
+            if let Some(res) = lrclib_lyrics(&lrc_client, track, &primary_artist).await {
+                return res;
+            }
+        }
+        "genius" => {
+            if let Some(res) = crate::genius::genius_lyrics(genius_client(doh), track.clone()).await {
+                return res;
+            }
+        }
+        "yandex" => {
+            if let Some(res) = yandex_lyrics(ym_client, ym_token, track).await {
+                return res;
+            }
+        }
+        _ => {
+            // auto: lrclib и genius идут параллельно — раньше genius доставался
+            // только остаток 12с-бюджета после двух секвенциальных запросов lrclib,
+            // и он фактически не успевал; приоритет результата — за lrclib (синхронный текст)
+            let genius_task =
+                tokio::spawn(crate::genius::genius_lyrics(genius_client(doh), track.clone()));
+            if let Some(res) = lrclib_lyrics(&lrc_client, track, &primary_artist).await {
+                return res;
+            }
+            if let Ok(Some(res)) = genius_task.await {
+                return res;
+            }
         }
     }
 
+    LyricsResponse {
+        synced: false,
+        source: "Не найдено".into(),
+        lines: Vec::new(),
+    }
+}
+
+fn genius_client(doh: std::sync::Arc<crate::network::doh::DohResolver>) -> Client {
+    Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(6))
+        .dns_resolver(doh)
+        .user_agent(
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
+        )
+        .build()
+        .unwrap_or_else(|_| Client::new())
+}
+
+async fn lrclib_lyrics(
+    lrc_client: &Client,
+    track: &Track,
+    primary_artist: &str,
+) -> Option<LyricsResponse> {
     // 1. LRCLIB exact match
     if let Ok(resp) = lrc_client
         .get("https://lrclib.net/api/get")
         .query(&[
-            ("artist_name", primary_artist.as_str()),
+            ("artist_name", primary_artist),
             ("track_name", track.title.as_str()),
             ("album_name", track.album.as_str()),
             ("duration", &track.duration.to_string()),
@@ -223,21 +202,21 @@ pub async fn fetch_lyrics(
                 if let Some(synced) = json["syncedLyrics"].as_str().filter(|s| !s.trim().is_empty()) {
                     let lines = parse_lrc(synced);
                     if !lines.is_empty() {
-                        return LyricsResponse {
+                        return Some(LyricsResponse {
                             synced: true,
                             source: "LRCLIB".into(),
                             lines,
-                        };
+                        });
                     }
                 }
                 if let Some(plain) = json["plainLyrics"].as_str().filter(|s| !s.trim().is_empty()) {
                     let lines = parse_plain(plain);
                     if !lines.is_empty() {
-                        return LyricsResponse {
+                        return Some(LyricsResponse {
                             synced: false,
                             source: "LRCLIB".into(),
                             lines,
-                        };
+                        });
                     }
                 }
             }
@@ -261,11 +240,11 @@ pub async fn fetch_lyrics(
                     if let Some(s) = best_synced["syncedLyrics"].as_str() {
                         let lines = parse_lrc(s);
                         if !lines.is_empty() {
-                            return LyricsResponse {
+                            return Some(LyricsResponse {
                                 synced: true,
                                 source: "LRCLIB".into(),
                                 lines,
-                            };
+                            });
                         }
                     }
                 }
@@ -276,11 +255,11 @@ pub async fn fetch_lyrics(
                     if let Some(p) = best_plain["plainLyrics"].as_str() {
                         let lines = parse_plain(p);
                         if !lines.is_empty() {
-                            return LyricsResponse {
+                            return Some(LyricsResponse {
                                 synced: false,
                                 source: "LRCLIB".into(),
                                 lines,
-                            };
+                            });
                         }
                     }
                 }
@@ -288,38 +267,39 @@ pub async fn fetch_lyrics(
         }
     }
 
-    // 3. Yandex Music supplement fallback
-    if track.source == SourceKind::Yandex {
-        if let Some(tok) = ym_token {
-            let raw_id = track.id.strip_prefix("ym:").unwrap_or(&track.id);
-            if let Ok(resp) = ym_client
-                .get(format!("https://api.music.yandex.net/tracks/{}/supplement", raw_id))
-                .header("Authorization", format!("OAuth {}", tok))
-                .send()
-                .await
-            {
-                if let Ok(json) = resp.json::<Value>().await {
-                    if let Some(full) = json["result"]["lyrics"]["fullLyrics"]
-                        .as_str()
-                        .filter(|s| !s.trim().is_empty())
-                    {
-                        let lines = parse_plain(full);
-                        if !lines.is_empty() {
-                            return LyricsResponse {
-                                synced: false,
-                                source: "Yandex Music".into(),
-                                lines,
-                            };
-                        }
-                    }
-                }
-            }
-        }
-    }
+    None
+}
 
-    LyricsResponse {
+async fn yandex_lyrics(
+    ym_client: &Client,
+    ym_token: Option<&str>,
+    track: &Track,
+) -> Option<LyricsResponse> {
+    if track.source != SourceKind::Yandex {
+        return None;
+    }
+    let tok = ym_token?;
+    let raw_id = track.id.strip_prefix("ym:").unwrap_or(&track.id);
+    let resp = ym_client
+        .get(format!(
+            "https://api.music.yandex.net/tracks/{}/supplement",
+            raw_id
+        ))
+        .header("Authorization", format!("OAuth {}", tok))
+        .send()
+        .await
+        .ok()?;
+    let json = resp.json::<Value>().await.ok()?;
+    let full = json["result"]["lyrics"]["fullLyrics"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())?;
+    let lines = parse_plain(full);
+    if lines.is_empty() {
+        return None;
+    }
+    Some(LyricsResponse {
         synced: false,
-        source: "Не найдено".into(),
-        lines: Vec::new(),
-    }
+        source: "Яндекс".into(),
+        lines,
+    })
 }

@@ -27,6 +27,9 @@ pub struct YandexMusicProvider {
     rotor_deferred: Vec<serde_json::Value>,
     /// Настройки волны («По характеру»/«Под настроение») из rotor/wave/last, кэш
     rotor_settings: Option<Vec<String>>,
+    /// Явно выбранные в Flowly настройки волны (serializedSeed'ы из rotor/wave/settings).
+    /// Some — перекрывает rotor_settings (пустой vec = «любое» по всем группам)
+    wave_tuned_seeds: Option<Vec<String>>,
     /// Кэш резолвов playback_url: preload и advance должны получить ОДИН И ТОТ ЖЕ
     /// URL (Яндекс ротирует CDN-хосты — два резолва давали разные ссылки и убивали
     /// предзагрузку). Ограничен, чистится при смене кредов.
@@ -42,6 +45,7 @@ impl YandexMusicProvider {
             rotor_batch_id: None,
             rotor_deferred: Vec::new(),
             rotor_settings: None,
+            wave_tuned_seeds: None,
             resolve_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             proxy,
             client,
@@ -96,7 +100,71 @@ impl YandexMusicProvider {
         Ok(uid)
     }
 
-    fn parse_track(t: &Value) -> Option<Track> {
+    /// Явные настройки волны из Flowly: перекрывают настройки из других клиентов.
+    /// Сессия ротора сбрасывается, чтобы новый пакет волны завёлся с новыми seeds
+    pub fn set_wave_tuned_seeds(&mut self, seeds: Vec<String>) {
+        self.wave_tuned_seeds = Some(seeds);
+        self.reset_rotor();
+    }
+
+    /// Какие настройки есть у «Моей волны»: названия, картинки и seeds приходят
+    /// с сервера (/rotor/wave/settings → settingRestrictions + blocks[contexts])
+    pub async fn fetch_wave_setting_groups(&self) -> Result<Value, ProviderError> {
+        let v = self.yandex_get("/rotor/wave/settings").await?;
+        Ok(v["result"].clone())
+    }
+
+    /// Обычный GET к API Яндекса с авторизацией (для лендинга и прочих «плоских» запросов)
+    pub async fn yandex_get(&self, path: &str) -> Result<Value, ProviderError> {        let mut req = self
+            .client
+            .get(format!("https://api.music.yandex.net{path}"))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621");
+        if let Some(ref token) = self.token {
+            req = req.header("Authorization", format!("OAuth {}", token));
+        }
+        let resp = req.send().await?.error_for_status()?;
+        Ok(resp.json::<Value>().await?)
+    }
+
+    /// Скелет «Для вас и Тренды» + вкладки (отдельный запрос по uri блока /tabs)
+    pub async fn fetch_landing_skeleton(&self) -> Result<(Value, Option<Value>), ProviderError> {
+        let sk = self.yandex_get("/landing/skeleton/main?showWizard=false").await?;
+        let tabs_uri = sk
+            .pointer("/blocks")
+            .and_then(|b| b.as_array())
+            .and_then(|a| {
+                a.iter().find_map(|b| {
+                    b.pointer("/data/source/uri")
+                        .and_then(|u| u.as_str())
+                        .filter(|u| u.ends_with("/tabs"))
+                })
+            })
+            .map(String::from);
+        let tabs = match tabs_uri {
+            Some(u) => self.yandex_get(&u).await.ok(),
+            None => None,
+        };
+        Ok((sk, tabs))
+    }
+
+    /// Треки плейлиста по владельцу и kind (для карточек playlist:UID:KIND)
+    pub async fn fetch_landing_playlist_tracks(&self, uid: &str, kind: &str) -> Result<Vec<Track>, ProviderError> {
+        let json = self
+            .yandex_get(&format!("/users/{uid}/playlists/{kind}/with-tracks"))
+            .await?;
+        let mut tracks = Vec::new();
+        if let Some(arr) = json.pointer("/result/tracks").and_then(|t| t.as_array()) {
+            for t in arr {
+                if let Some(parsed) = Self::parse_track(t.get("track").unwrap_or(t)) {
+                    tracks.push(parsed);
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
+    pub(crate) fn parse_track(t: &Value) -> Option<Track> {
         let id = t["id"].as_u64().map(|n| n.to_string()).or_else(|| t["id"].as_str().map(String::from))?;
         let title = t["title"].as_str()?.to_string();
         let artist = t["artists"]
@@ -341,6 +409,7 @@ impl YandexMusicProvider {
     /// Настройки волны («По характеру»/«Под настроение»/«По языку»), выбранные в
     /// любом клиенте Яндекса: seeds `setting…` из rotor/wave/last, если последняя
     /// волна была «Моей». Кэшируется на жизнь провайдера.
+    /// Перекрывается явным выбором из Flowly (wave_tuned_seeds).
     async fn rotor_settings_seeds(&mut self) -> Vec<String> {
         if let Some(ref s) = self.rotor_settings {
             return s.clone();
@@ -412,7 +481,11 @@ impl YandexMusicProvider {
 
         let settings = self.rotor_settings_seeds().await;
         let mut seeds = vec!["user:onyourwave".to_string()];
-        seeds.extend(settings);
+        match self.wave_tuned_seeds.clone() {
+            // Явный выбор из Flowly сильнее настроек из других клиентов Яндекса
+            Some(tuned) => seeds.extend(tuned.into_iter().filter(|s| !s.is_empty())),
+            None => seeds.extend(settings),
+        }
         let mut body = serde_json::json!({
             "seeds": seeds,
             "includeTracksInResponse": true,
@@ -834,9 +907,11 @@ impl YandexMusicProvider {
             .filter(|s| !s.is_empty())
             .unwrap_or(trimmed);
 
-        let mut candidates = vec![trimmed.to_string()];
+        // Сначала основной артист (до запятой/&) — поиск по полной строке
+        // вида «euro91, Someone» даёт чужую страницу
+        let mut candidates = vec![primary.to_string()];
         if primary != trimmed {
-            candidates.push(primary.to_string());
+            candidates.push(trimmed.to_string());
         }
 
         let mut found_artist: Option<Value> = None;
@@ -854,17 +929,32 @@ impl YandexMusicProvider {
                 if let Ok(ok_r) = resp.error_for_status() {
                     if let Ok(json) = ok_r.json::<Value>().await {
                         if let Some(arr) = json["result"]["artists"]["results"].as_array() {
+                            // Берём ТОЛЬКО совпадение по имени (точное или явное вхождение):
+                            // вслепую брать первый результат поиска = открыть чужого артиста
                             let ql = query.to_lowercase();
-                            let exact = arr.iter().find(|a| {
-                                a["name"]
-                                    .as_str()
-                                    .map(|n| n.to_lowercase() == ql)
-                                    .unwrap_or(false)
-                            });
-                            if let Some(a) = exact.or_else(|| arr.first()) {
+                            let mut best: Option<&Value> = None;
+                            let mut best_score = 0i32;
+                            for a in arr {
+                                let name = a["name"].as_str().unwrap_or("").trim().to_lowercase();
+                                if name.is_empty() {
+                                    continue;
+                                }
+                                let mut points = 0i32;
+                                if name == ql {
+                                    points = 3;
+                                } else if name.contains(&ql) || ql.contains(&name) {
+                                    points = 2;
+                                }
+                                if points > best_score {
+                                    best_score = points;
+                                    best = Some(a);
+                                }
+                            }
+                            if let Some(a) = best.filter(|_| best_score >= 2) {
                                 found_artist = Some(a.clone());
                                 break;
                             }
+                            // Совпадения нет — пробуем следующий кандидат, а не чужого артиста
                         }
                     }
                 }

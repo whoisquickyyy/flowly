@@ -4,6 +4,8 @@ import type {
   AudioEffectsConfig,
   ArtistYandexInfo,
   GroupedSearchResult,
+  LandingBlock,
+  LandingSkeleton,
   ListeningRecap,
   RadioHostResult,
   RecapPeriod,
@@ -45,8 +47,29 @@ export async function playTrack(track: Track, queue?: Track[]): Promise<PlayerSt
   return invoke<PlayerState>('play_track', { track, queue: queue ?? null });
 }
 
-export async function startMyWave(sourceFilter: SourceKind | null = null): Promise<PlayerState> {
-  return invoke<PlayerState>('start_my_wave', { sourceFilter });
+export async function startMyWave(
+  sourceFilter: SourceKind | null = null,
+  seeds?: string[],
+): Promise<PlayerState> {
+  return invoke<PlayerState>('start_my_wave', { sourceFilter, seeds: seeds ?? null });
+}
+
+export async function waveSettingGroups(): Promise<Record<string, unknown> | null> {
+  if (!isTauri()) return null;
+  return invoke<Record<string, unknown>>('wave_setting_groups').catch((e) => {
+    console.warn('[wave] настройки волны не загрузились:', e);
+    return null;
+  });
+}
+
+export async function censorFetchList(): Promise<Record<string, string>> {
+  if (!isTauri()) return {};
+  return invoke<Record<string, string>>('censor_fetch_list').catch(() => ({}));
+}
+
+export async function updateWaveSettings(seeds: string[]): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('update_wave_settings', { seeds }).catch(() => {});
 }
 
 export async function getLikedIds(): Promise<string[]> {
@@ -101,6 +124,10 @@ export type StationKind = 'deep_cuts' | 'fresh_drops' | 'same_artist';
 
 export async function startStation(kind: StationKind): Promise<PlayerState> {
   return invoke<PlayerState>('start_station', { kind });
+}
+
+export async function clearRestoredSession(): Promise<PlayerState> {
+  return invoke<PlayerState>('clear_restored_session');
 }
 
 export async function rotorTrackStarted(track: Track): Promise<void> {
@@ -237,8 +264,8 @@ export async function testDohServer(provider: string): Promise<number> {
   return invoke<number>('test_doh_server', { provider });
 }
 
-export async function getTrackLyrics(track: Track): Promise<LyricsResponse> {
-  return invoke<LyricsResponse>('get_track_lyrics', { track });
+export async function getTrackLyrics(track: Track, mode?: string): Promise<LyricsResponse> {
+  return invoke<LyricsResponse>('get_track_lyrics', { track, mode: mode ?? null });
 }
 
 export async function getAudioProxyPort(): Promise<number> {
@@ -361,6 +388,49 @@ export async function updateSmtcState(params: {
 export async function setTrackCacheEnabled(enabled: boolean): Promise<void> {
   if (!isTauri()) return;
   await invoke('set_track_cache_enabled', { enabled }).catch(() => {});
+}
+
+export interface AiTrackResult {
+  id: string;
+  ai: boolean;
+  score: number | null;
+}
+
+let aiCheckWarned = false;
+
+export async function aiCheckTracks(ids: string[]): Promise<AiTrackResult[]> {
+  if (!isTauri() || ids.length === 0) return [];
+  return invoke<AiTrackResult[]>('ai_check_tracks', { ids }).catch((e) => {
+    // Команда появилась в этом билде Rust: если её нет в бинаре — подсказка в консоль
+    if (!aiCheckWarned) {
+      aiCheckWarned = true;
+      console.warn('[ai] проверка ИИ недоступна (нужен перезапуск tauri dev?):', e);
+    }
+    return [];
+  });
+}
+
+// ── Вкладка «Тренды» ─────────────────────────────────────────
+
+export async function trendsSkeleton(): Promise<LandingSkeleton | null> {
+  if (!isTauri()) return null;
+  return invoke<LandingSkeleton>('trends_skeleton').catch((e) => {
+    console.warn('[trends] скелет не загрузился:', e);
+    return null;
+  });
+}
+
+export async function trendsBlock(kind: string, uri: string): Promise<LandingBlock | null> {
+  if (!isTauri()) return null;
+  return invoke<LandingBlock>('trends_block', { kind, uri }).catch((e) => {
+    console.warn('[trends] блок не загрузился:', kind, e);
+    return null;
+  });
+}
+
+export async function trendsPlaylistTracks(uid: string, kind: string): Promise<Track[]> {
+  if (!isTauri()) return [];
+  return invoke<Track[]>('trends_playlist_tracks', { uid, kind }).catch(() => []);
 }
 
 export async function reportWaveFeedback(

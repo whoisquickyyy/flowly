@@ -8,11 +8,8 @@ export type BackgroundMode =
   | 'aurora'
   | 'spotlight'
   | 'graphite'
-  | 'rain-glass'
-  | 'starfield'
-  | 'fog-grain'
   | 'dynamic-lyrics';
-export type LayoutStyle = 'wave-dock' | 'modern-analog' | 'tv-mode';
+export type LayoutStyle = 'modern-analog' | 'tv-mode';
 export type MixPreset = 'auto' | 'fade' | 'rise' | 'muffle' | 'bass-swap' | 'bass-cut';
 export type CrossfadeCurve = 'equal-power' | 's-curve' | 'linear';
 export type WaveMood = 'mix' | 'energy' | 'chill' | 'discovery' | 'favorites';
@@ -20,6 +17,20 @@ export type WaveMood = 'mix' | 'energy' | 'chill' | 'discovery' | 'favorites';
 export interface WaveConfig {
   sourceFilter: SourceKind | null;
   mood: WaveMood;
+  /** Явно выбранные настройки волны (serializedSeed'ы rotor/wave/settings) */
+  seeds?: string[];
+}
+
+// Группы настроек «Моей волны» (rotor/wave/settings): Под занятие / По характеру / Под настроение / По языку
+export interface WaveSettingOption {
+  name: string;
+  seed: string;
+  image?: string;
+}
+
+export interface WaveSettingGroupUI {
+  name: string;
+  options: WaveSettingOption[];
 }
 
 export interface MixConfig {
@@ -108,6 +119,65 @@ export interface GroupedSearchResult {
   error: string | null;
 }
 
+// ── Вкладка «Тренды» (лендинг Яндекса) ──────────────────────
+export interface LandingBlockDef {
+  id: string;
+  kind: string;
+  title: string;
+  uri: string | null;
+  more: boolean;
+  more_target: string | null;
+  text: string;
+  lines: number;
+}
+
+export interface LandingTabDef {
+  id: string;
+  title: string;
+  subtitle: string;
+  covers: string[];
+  blocks: LandingBlockDef[];
+}
+
+export interface LandingSkeleton {
+  title: string;
+  head: LandingBlockDef[];
+  tabs: LandingTabDef[];
+  selected: number;
+}
+
+export interface LandingCard {
+  title: string;
+  subtitle: string;
+  sub2: string;
+  extra: string;
+  covers: string[];
+  round: boolean;
+  explicit: boolean;
+  likes: number | null;
+  bg: string | null;
+  fg: string | null;
+  pos: number;
+  /** 1 same, 2 up, 3 down, 4 new */
+  trend: number;
+  target: string;
+}
+
+export interface LandingTabData {
+  title: string;
+  cover: string | null;
+  cards: LandingCard[];
+}
+
+export interface LandingBlock {
+  cards: LandingCard[];
+  tabs: LandingTabData[];
+  tracks: Track[];
+  chart: Array<[number, number]>;
+  cover: string | null;
+  target: string | null;
+}
+
 export interface AudioEffectsConfig {
   eq_enabled: boolean;
   preset: string;
@@ -133,7 +203,6 @@ export interface LyricsResponse {
 export interface NetworkLyricsSettings {
   doh_enabled: boolean;
   doh_provider: string;
-  spicy_lyrics_key: string;
   discord_rpc_enabled: boolean;
   discord_client_id: string;
   close_to_tray: boolean;

@@ -23,7 +23,7 @@
   interface Props {
     currentTrackId: string | null;
     likedIds: Set<string>;
-    onPlayTrack: (track: Track, queue: Track[]) => void;
+    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onToggleLike: (track: Track) => void;
     onOpenArtist: (artist: string) => void;
   }
@@ -76,7 +76,7 @@
   function playTopTracks() {
     if (!recap || recap.topTracks.length === 0) return;
     const list = recap.topTracks.map((t) => t.track);
-    onPlayTrack(list[0], list);
+    onPlayTrack(list[0], list, 'Из итогов');
   }
 
   function startRecapWave() {
@@ -86,7 +86,7 @@
       const j = Math.floor(Math.random() * (i + 1));
       [list[i], list[j]] = [list[j], list[i]];
     }
-    onPlayTrack(list[0], list);
+    onPlayTrack(list[0], list, 'Из итогов');
   }
 
   async function sharePoster() {
@@ -335,7 +335,7 @@
           <button
             type="button"
             class="play-top-btn"
-            onclick={() => onPlayTrack(disc.track, [disc.track])}
+            onclick={() => onPlayTrack(disc.track, [disc.track], 'Из итогов')}
           >
             <Play size={13} fill="currentColor" />
             <span>Слушать</span>
@@ -397,7 +397,7 @@
               <button
                 type="button"
                 class="t-main"
-                onclick={() => onPlayTrack(tr, recap?.topTracks.map((x) => x.track) ?? [tr])}
+                onclick={() => onPlayTrack(tr, recap?.topTracks.map((x) => x.track) ?? [tr], 'Из итогов')}
               >
                 <img src={tr.artwork} alt={tr.title} />
                 <div class="t-meta">

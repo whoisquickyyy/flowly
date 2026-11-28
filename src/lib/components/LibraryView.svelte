@@ -1,6 +1,9 @@
 <script lang="ts">
   import { Play, Plus, ExternalLink, Heart, Search, FolderPlus, RefreshCw, X, LayoutGrid, List } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
+  import AiBadge from './AiBadge.svelte';
+  import { behavior } from '../behavior.svelte';
+  import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
   import * as api from '../api';
   import { fuzzySearchTracks } from '../fuzzySearch';
   import type { AuthStatus, LibrarySection, Playlist, SourceKind, Track } from '../types';
@@ -11,7 +14,7 @@
     likedIds?: Set<string>;
     enabledSources?: SourceKind[];
     authStatuses?: AuthStatus[];
-    onPlayTrack: (track: Track, queue: Track[]) => void;
+    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onAddToPlaylist: (playlistId: string, track: Track) => void;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
@@ -105,6 +108,12 @@
   });
 
   const renderedTracks = $derived(displayedTracks.slice(0, visibleLimit));
+
+  // AI-проверка видимых треков (для меток AI)
+  $effect(() => {
+    if (!behavior.aiLabels) return;
+    ensureAiTracks(renderedTracks.map((t) => t.id));
+  });
 
   const sections: { id: LibrarySection; label: string }[] = [
     { id: 'allTracks', label: 'Все треки' },
@@ -497,11 +506,11 @@
             class:active
             role="button"
             tabindex="0"
-            onclick={() => onPlayTrack(track, displayedTracks)}
+            onclick={() => onPlayTrack(track, displayedTracks, 'Из коллекции')}
             onkeydown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {
                 e.preventDefault();
-                onPlayTrack(track, displayedTracks);
+                onPlayTrack(track, displayedTracks, 'Из коллекции');
               }
             }}
           >
@@ -535,7 +544,10 @@
             </div>
             <div class="bento-meta">
               <div class="bento-title">{track.title}</div>
-              <div class="bento-sub">{track.artist}</div>
+              <div class="bento-sub">
+                {track.artist}
+                <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+              </div>
             </div>
           </div>
         {/each}
@@ -549,11 +561,11 @@
           class:active
           role="button"
           tabindex="0"
-          onclick={() => onPlayTrack(track, displayedTracks)}
+          onclick={() => onPlayTrack(track, displayedTracks, 'Из коллекции')}
           onkeydown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              onPlayTrack(track, displayedTracks);
+              onPlayTrack(track, displayedTracks, 'Из коллекции');
             }
           }}
         >
@@ -563,7 +575,7 @@
             class="play-row-btn"
             onclick={(e) => {
               e.stopPropagation();
-              onPlayTrack(track, displayedTracks);
+              onPlayTrack(track, displayedTracks, 'Из коллекции');
             }}
             aria-label="Слушать"
           >
@@ -572,7 +584,10 @@
           </button>
 
           <div class="main-col">
-            <span class="title-btn">{track.title}</span>
+            <div class="title-line">
+              <span class="title-btn">{track.title}</span>
+              <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+            </div>
             <button
               type="button"
               class="artist-btn"
@@ -799,6 +814,14 @@
     display: flex;
     flex-direction: column;
     align-items: flex-start;
+  }
+
+  .title-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .title-btn {

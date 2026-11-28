@@ -29,6 +29,8 @@ pub struct AppState {
     pub sc_oauth: Arc<RwLock<SoundCloudOAuthState>>,
     /// Сериализует авто-refresh SoundCloud-токена (чтобы не гонять параллельно)
     pub sc_refresh_lock: tokio::sync::Mutex<()>,
+    /// Троттл сохранения сессии (позиция/playing в vault) — не чаще раза в 5 секунд
+    pub session_save_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 impl AppState {
@@ -56,23 +58,21 @@ impl AppState {
             if last.source != SourceKind::Local {
                 last.playback_url = None;
             }
-            player.current_track = Some(last.clone());
+            player.current_track = Some(last);
+            // Сессия восстанавливается 1 в 1: очередь как была, без подмен лайками
             player.queue = if store.data.last_queue.is_empty() {
-                if store.data.liked_tracks.is_empty() {
-                    vec![last]
-                } else {
-                    store.data.liked_tracks.clone()
-                }
-            } else if store.data.last_queue.len() <= 45
-                && store.data.liked_tracks.len() > store.data.last_queue.len()
-            {
-                store.data.liked_tracks.clone()
+                vec![player.current_track.clone().unwrap()]
             } else {
                 store.data.last_queue.clone()
             };
-        } else if !store.data.liked_tracks.is_empty() {
-            player.current_track = Some(store.data.liked_tracks[0].clone());
-            player.queue = store.data.liked_tracks.clone();
+            if let Some(pos) = store.data.last_position_sec {
+                let dur = player
+                    .current_track
+                    .as_ref()
+                    .map(|t| t.duration.saturating_sub(1))
+                    .unwrap_or(0);
+                player.position_sec = pos.min(dur);
+            }
         }
 
         let mut init_bag = Vec::new();
@@ -108,6 +108,7 @@ impl AppState {
             forward_history: RwLock::new(Vec::new()),
             shuffle_bag: RwLock::new(init_bag),
             wave_weights: RwLock::new(std::collections::HashMap::new()),
+            session_save_at: std::sync::Mutex::new(None),
             discord_rpc,
             track_cache,
             sc_oauth: Arc::new(RwLock::new(sc_oauth)),

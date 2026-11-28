@@ -1,64 +1,70 @@
-# Flowly (Aura Music) — Архитектура и структура проекта
+# Flowly
 
-Мультистриминговый десктопный музыкальный плеер на **Tauri v2 (Rust)** + **Svelte 5 (Runes)** + **Vite**.  
-Объединяет **Яндекс Музыку**, **SoundCloud**, локальную библиотеку, **«Мою волну»**, **Jam-комнаты**, 10-полосный эквалайзер и реактивные фоновые сцены.
+<div align="center">
 
----
+**Мультистриминговый десктопный музыкальный плеер**
 
-## Стек и команды сборки
+Tauri v2 (Rust) · Svelte 5 Runes · Web Audio API
 
-- **Фронтенд**: Svelte 5 (`$state`, `$derived`, `$effect`), TypeScript, `bits-ui`, `lucide-svelte`, Web Audio API.
-- **Бэкенд**: Rust (Tauri 2), `tokio`, `reqwest` (Direct / SOCKS5 / HTTP прокси + DoH), `lofty` (метаданные локальных треков), `souvlaki` (SMTC), `discord-rich-presence`.
-- **Проверка и сборка**:
-  ```bash
-  npm run check      # svelte-check --tsconfig ./tsconfig.json
-  npm run build      # vite build
-  cd src-tauri && cargo check
-  ```
+[Скачать последний релиз](https://github.com/whoisquickyyy/flowly/releases/latest) · [Что нового](https://github.com/whoisquickyyy/flowly/releases)
+
+</div>
 
 ---
 
-## Структура директорий
+## Что это
 
-### Фронтенд (`src/`)
+Flowly объединяет **Яндекс Музыку** и **SoundCloud** в одном приложении: общая библиотека, поиск по всем источникам, бесконечная волна под твой вкус, синхронное прослушивание с друзьями и полноценный звуковой движок — 10-полосный эквалайзер, автоматический кроссфейд и пространственный звук.
 
-- `src/App.svelte` — главный оркестратор приложения:
-  - Состояние плеера (`player`), две HTMLAudioElement-деки (`audioA` / `audioB`) для бесшовного кроссфейда и предзагрузки.
-  - Обработка Jam-комнаты (WebSocket / Supabase Realtime, `realtime:jam-<code>` и лобби `realtime:jam-lobby`).
-  - Навигация по вкладкам (`details`, `library`, `playlists`, `search`, `recap`, `room`, `equalizer`, `settings`) и карточке артиста (`activeArtist`).
-- `src/lib/audioEngine.ts` — Web Audio API DSP-движок:
-  - Две входные деки (`deckGainA/B`, `deckFilterA/B`) → `preampGain` → 10-полосный параметрический EQ → `bassFilter` → `compressor` → `makeupGain` → **Spatial 3D-матрица (Mid-Side расширение + бинауральная комната)** → `limiter` → `analyser` (FFT).
-  - Кроссфейды `crossfadeTo(target, durationSec, preset, curve)` (`equal-power`, `s-curve`, `linear`, `rise`) и `beatmatchTransition`.
-- `src/lib/api.ts` — типизированная обёртка над `invoke(...)` для всех Tauri-команд.
-- `src/lib/types.ts` — общие TypeScript-интерфейсы (`Track`, `PlayerState`, `AudioEffectsConfig`, `MixConfig`, `ArtistYandexInfo`, `Playlist`, `SourceStatus` и др.).
-- `src/lib/jamRoom.ts` — чистая логика Jam-комнат: генерация кодов, сборка общего микса (`buildBlendedQueue`), типы состояния комнаты и открытого лобби.
-- `src/lib/camelot.ts` — определение BPM/тональности (колесо Камелота) и расчёт гармонического кроссфейда.
-- `src/lib/colorExtract.ts` — извлечение `CoverPalette` из обложки трека.
-- `src/lib/supabase.ts` — профиль Flowly, Supabase Auth и URL для Supabase Realtime.
-- `src/lib/components/`:
-  - `DetailsView.svelte` — главный экран «Сейчас играет», «Моя волна», быстрый блок «Медиатека», тексты песен, сэмплы, TV-режим.
-  - `ArtistView.svelte` — карточка артиста в стиле Яндекс Музыки (Hero-баннер, табы «Обзор / Треки / Альбомы / Синглы и EP / Похожие», встроенный просмотрщик альбома).
-  - `EqualizerPanel.svelte` — 10-полосный EQ, пресеты, настройки Mix & Auto-Mix переходов, Spatial 3D и Bass Boost.
-  - `RoomView.svelte` — интерфейс Jam-комнаты (общие/приватные комнаты, открытое лобби, вклад в микс, чат).
-  - `SettingsView.svelte` — аккаунты сервисов (Яндекс Музыка, SoundCloud OAuth 2.1 через браузер), прокси для SoundCloud и DoH (вкладка «Сеть и DoH»), темы, звук и обновления.
-  - `LibraryView.svelte`, `PlaylistsView.svelte`, `SearchView.svelte`, `RecapView.svelte`, `ReactiveBackground.svelte`, `ui/` (`RadixSelect`, `RadixSlider`, `RadixSwitch`).
+## Возможности
 
-### Бэкенд (`src-tauri/src/`)
+- **Яндекс Музыка + SoundCloud + локальные файлы** — единая библиотека с поиском и плейлистами
+- **«Моя волна»** — бесконечная рекомендательная лента на ротор-протоколе Яндекса, с настройками «Под занятие / По характеру / Под настроение / По языку»
+- **Jam-комнаты** — синхронное прослушивание с друзьями: шифрованный релей для интернета и прямая связь по локальной сети, управление только у хоста, встраиваемый сервер в один клик
+- **Вкладка «Тренды»** — новинки, чарты, плейлисты и подборки прямо из Яндекса
+- **Тексты песен** — LRCLIB / Genius / Яндекс, режим «Авто», караоке-подсветка строк и точки в инструментальных паузах
+- **Обход цензуры** — цензурные треки автоматически заменяются на версии без мата из базы FckCensorData
+- **Метки ИИ-музыки** — треки ИИ-артистов помечаются по данным Slopless, опционально автодизлайк и скип
+- **Автоматический кроссфейд** — переходы между треками подстраиваются под темп и тональность (Camelot), ручной режим тоже есть
+- **10-полосный эквалайзер**, нормализация, 3D-сцена, компрессор — всё в реальном времени на Web Audio API
+- **Реактивные фоны** — шейдер «вайб» за обложкой, «живая типографика», выбор стиля плеера (Студия / Журнал / ТВ-режим)
+- **Восстановление сессии** — очередь, трек и позиция сохраняются между перезапусками
+- **Режим экономии** — заморозка анимаций, выгрузка фонов и предзагрузок: минимум ОЗУ, ЦП и ГПУ
+- **Встроенное обновление** — приложение само проверяет релизы и показывает «Что нового» понятным языком
 
-- `lib.rs` — инициализация Tauri-плагинов (`updater`, `process`, `opener`), системного трея, `AppState`, локального `proxy_server`, SMTC и регистрация `invoke_handler`.
-- `player.rs` — `AppState` (состояние плеера, `ProviderRegistry`, `SecretStore`, `RecapStore`, `TrackCache`, `sc_oauth`).
-- `auth/mod.rs` — `SecretStore` (`secrets.json` в `app_data_dir`), `SoundCloudOAuthState` и `SoundCloudOAuthStatus` (единый источник правды для OAuth-сессии SoundCloud и `sessionId`).
-- `commands.rs` — все `#[tauri::command]` эндпоинты:
-  - Управление плеером, очередью, «Моей волной», лайками, плейлистами, локальными папками (включая фоновый прогрев `playback_url` последнего трека после холодного старта).
-  - Авторизация Яндекс Музыки и SoundCloud (`start_soundcloud_oauth` с PKCE + Cloudflare Worker `relay/soundcloud-oauth-worker.js` и `tauri-plugin-opener`, `poll_soundcloud_oauth` с опросом каждые 700 мс, `cancel_soundcloud_oauth`, `connect_soundcloud`).
-- `providers/`:
-  - `mod.rs` — `ProviderRegistry` (агрегация поиска, библиотеки, волны и стриминга по источникам).
-  - `yandex.rs` — клиент Яндекс Музыки (поиск, волна, альбомы, `brief-info` артиста, тексты, обложки).
-  - `soundcloud.rs` — клиент SoundCloud (официальный OAuth 2.1 `api.soundcloud.com` с `Bearer`-токеном + fallback на `api-v2`, автоматический `client_id`, лайки, плейлисты, поиск, стримы).
-- `relay/` — внешние ретрансляторы:
-  - `soundcloud-oauth-worker.js` + `wrangler-sc.toml` — Cloudflare Worker (KV `SC_SESSIONS`) для SoundCloud OAuth 2.1 PKCE и проксирования API/стримов SoundCloud (`/sc-proxy`), благодаря чему SoundCloud работает в режиме `Direct` без настройки прокси/VPN.
-  - `worker.js` + `server.mjs` — WebSocket Relay для Jam-комнат.
-- `proxy_server.rs` — локальный HTTP-прокси (`127.0.0.1:<port>`) для стриминга удалённых треков через настроенный прокси/DoH и отдачи локальных файлов (`/local`).
-- `network/` — сборка `reqwest::Client` с SOCKS5/HTTP прокси и DoH-резолвером.
-- `audio/` — зарезервированный модуль `kithara_engine.rs` (на данный момент воспроизведение и DSP работают через Web Audio API в `src/lib/audioEngine.ts`).
-- `lyrics.rs`, `recap.rs`, `samples.rs`, `radio_host.rs`, `discord_rpc.rs`, `media_controls.rs`, `local_library.rs`, `track_cache.rs` — вспомогательные подсистемы.
+## Скриншоты
+
+<p align="center">
+  <img src="docs/screenshots/main.png" width="49%" alt="Главный экран"/>
+  <img src="docs/screenshots/trends.png" width="49%" alt="Тренды"/>
+</p>
+<p align="center">
+  <img src="docs/screenshots/artist.png" width="49%" alt="Страница артиста"/>
+  <img src="docs/screenshots/artist-tracks.png" width="49%" alt="Треки артиста"/>
+</p>
+
+## Скачать
+
+Готовые установщики Windows (`.msi` и `.exe`) лежат в [Releases](https://github.com/whoisquickyyy/flowly/releases/latest). Обновления ставятся прямо из приложения (кнопка «Обновить до v…» в шапке).
+
+## Сборка из исходников
+
+```bash
+npm install
+npm run tauri dev      # запуск в режиме разработки
+npm run tauri build    # релизная сборка + установщики
+```
+
+Требуется Node.js 22+, Rust stable и WebView2 (на Windows уже есть).
+
+## Технологии
+
+- **Фронтенд**: Svelte 5 (runes), TypeScript, Vite, Web Audio API
+- **Бэкенд**: Rust, Tauri 2, tokio, reqwest (прокси + DoH), souvlaki (системные медиа-контролы), discord-rich-presence
+- **Звук**: 10-полосный EQ → компрессор → Mid-Side пространственное расширение → лимитер, две деки для бесшовного кроссфейда
+
+---
+
+<div align="center">
+Сделано с 🎧 и Svelte 5
+</div>

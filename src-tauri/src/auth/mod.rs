@@ -36,6 +36,11 @@ pub struct StoredSecrets {
     pub last_track: Option<Track>,
     #[serde(default)]
     pub last_queue: Vec<Track>,
+    /// Позиция в треке и «играло ли» на момент последнего сохранения (сессия после перезапуска)
+    #[serde(default)]
+    pub last_position_sec: Option<u32>,
+    #[serde(default)]
+    pub last_is_playing: Option<bool>,
     #[serde(default)]
     pub volume: Option<u8>,
     #[serde(default)]
@@ -46,8 +51,6 @@ pub struct StoredSecrets {
     pub doh_enabled: Option<bool>,
     #[serde(default)]
     pub doh_provider: Option<String>,
-    #[serde(default)]
-    pub spicy_lyrics_key: Option<String>,
     #[serde(default)]
     pub discord_rpc_enabled: Option<bool>,
     #[serde(default)]

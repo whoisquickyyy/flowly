@@ -10,15 +10,19 @@
     X,
   } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
+  import AiBadge from './AiBadge.svelte';
+  import { behavior } from '../behavior.svelte';
+  import { ensureAiTracks, isAiArtistByTracks, isAiTrack } from '../aiTag.svelte';
   import * as api from '../api';
-  import type { ArtistRelease, ArtistYandexInfo, GroupedSearchResult, Track } from '../types';
+  import type { ArtistRelease, ArtistYandexInfo, GroupedSearchResult, SourceKind, Track } from '../types';
 
   interface Props {
     artistName: string;
     currentTrackId: string | null;
     likedIds: Set<string>;
+    enabledSources?: SourceKind[];
     onBack: () => void;
-    onPlayTrack: (track: Track, queue: Track[]) => void;
+    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onToggleLike: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
   }
@@ -27,6 +31,7 @@
     artistName,
     currentTrackId,
     likedIds,
+    enabledSources = ['yandex', 'soundcloud'],
     onBack,
     onPlayTrack,
     onToggleLike,
@@ -51,7 +56,7 @@
     try {
       const tracks = await api.getYandexAlbumTracks(rel.id);
       if (tracks.length > 0) {
-        onPlayTrack(tracks[0], tracks);
+        onPlayTrack(tracks[0], tracks, 'От артиста');
       }
     } catch (e) {
       console.error('Ошибка загрузки релиза:', e);
@@ -73,10 +78,31 @@
     }
   }
 
-  const allTracks = $derived(groups.flatMap((g) => g.tracks));
+  // Ключ артиста: основной артист до «,» и «&», lowercase, ё→е — для отсечения
+  // чужих треков из поисковой выдачи (поиск по имени матчит всё подряд)
+  function artistKey(v: string): string {
+    return v
+      .split(/[,&]/)[0]
+      .trim()
+      .toLowerCase()
+      .replace(/ё/g, 'е');
+  }
+
+  const allTracks = $derived.by(() => {
+    const q = artistKey(artistName);
+    return groups
+      .flatMap((g) => g.tracks)
+      .filter((t) => enabledSources.includes(t.source))
+      .filter((t) => {
+        // основной артист трека должен совпадать со страницей артиста
+        // (или имя артиста входит в имя трека — фиты вида «Квики, euro91»)
+        const k = artistKey(t.artist);
+        return k === q || (q.length >= 3 && (k.includes(q) || q.includes(k)));
+      });
+  });
   const popularTracks = $derived(
     yandexInfo?.popularTracks && yandexInfo.popularTracks.length > 0
-      ? yandexInfo.popularTracks
+      ? yandexInfo.popularTracks.filter((t) => enabledSources.includes(t.source))
       : allTracks
   );
   const albums = $derived(yandexInfo?.albums ?? []);
@@ -84,6 +110,34 @@
   const similarArtists = $derived(yandexInfo?.similarArtists ?? []);
   const genres = $derived(yandexInfo?.genres ?? []);
   const heroArt = $derived(yandexInfo?.artwork ?? allTracks[0]?.artwork ?? null);
+  // Артист считается ИИ, если ≥5% его проверенных треков помечены как ИИ (порог Slopless)
+  const artistIsAi = $derived(isAiArtistByTracks(allTracks));
+
+  // Витрина: показывать все популярные треки или только топ-6
+  let showAllTracks = $state(false);
+
+  // Колесо над лентой листает только её вбок (как ленты в Трендах)
+  function hscroll(node: HTMLElement) {
+    const onWheel = (e: WheelEvent) => {
+      if (node.scrollWidth <= node.clientWidth) return;
+      e.preventDefault();
+      node.scrollLeft += e.deltaY + e.deltaX;
+    };
+    node.addEventListener('wheel', onWheel, { passive: false });
+    return {
+      destroy() {
+        node.removeEventListener('wheel', onWheel);
+      },
+    };
+  }
+
+  $effect(() => {
+    if (!behavior.aiLabels) return;
+    ensureAiTracks(popularTracks.slice(0, 40).map((t) => t.id));
+    if (activeTab === 'tracks') {
+      ensureAiTracks(allTracks.slice(0, 120).map((t) => t.id));
+    }
+  });
 
   $effect(() => {
     const query = artistName.trim();
@@ -170,6 +224,7 @@
           {#each genres as g (g)}
             <span class="hero-genre">{g}</span>
           {/each}
+          <AiBadge show={behavior.aiLabels && artistIsAi} />
         </div>
         <h1>{yandexInfo?.name || artistName}</h1>
         {#if yandexInfo?.monthlyListeners != null}
@@ -184,7 +239,7 @@
             type="button"
             class="btn-play-all"
             disabled={popularTracks.length === 0}
-            onclick={() => popularTracks[0] && onPlayTrack(popularTracks[0], popularTracks)}
+            onclick={() => popularTracks[0] && onPlayTrack(popularTracks[0], popularTracks, 'От артиста')}
           >
             <Play size={14} fill="currentColor" />
             <span>Слушать</span>
@@ -195,7 +250,7 @@
             disabled={popularTracks.length === 0}
             onclick={() => {
               const shuffled = [...popularTracks].sort(() => Math.random() - 0.5);
-              if (shuffled[0]) onPlayTrack(shuffled[0], shuffled);
+              if (shuffled[0]) onPlayTrack(shuffled[0], shuffled, 'От артиста');
             }}
           >
             <Sparkles size={14} />
@@ -227,14 +282,16 @@
     >
       Обзор
     </button>
-    <button
-      type="button"
-      class="a-tab"
-      class:active={activeTab === 'tracks'}
-      onclick={() => (activeTab = 'tracks')}
-    >
-      Треки ({popularTracks.length})
-    </button>
+    {#if allTracks.length > 0}
+      <button
+        type="button"
+        class="a-tab"
+        class:active={activeTab === 'tracks'}
+        onclick={() => (activeTab = 'tracks')}
+      >
+        Треки ({allTracks.length})
+      </button>
+    {/if}
     {#if albums.length > 0}
       <button
         type="button"
@@ -283,7 +340,7 @@
               <button
                 type="button"
                 class="btn-play-all"
-                onclick={() => onPlayTrack(openedAlbumTracks[0], openedAlbumTracks)}
+                onclick={() => onPlayTrack(openedAlbumTracks[0], openedAlbumTracks, 'Из альбома')}
               >
                 <Play size={13} fill="currentColor" />
                 <span>Слушать релиз</span>
@@ -322,7 +379,7 @@
               <button
                 type="button"
                 class="t-main"
-                onclick={() => onPlayTrack(tr, openedAlbumTracks)}
+                onclick={() => onPlayTrack(tr, openedAlbumTracks, 'Из альбома')}
               >
                 <span class="t-idx">{i + 1}</span>
                 <div class="t-meta">
@@ -378,13 +435,13 @@
       </div>
     {/if}
 
-    <!-- Популярные треки -->
+    <!-- Популярные треки: витрина крупными карточками в 2 колонки -->
     <div class="section-block">
       <div class="sec-head">
         <h2>Популярные треки</h2>
         {#if popularTracks.length > 6}
-          <button type="button" class="sec-more" onclick={() => (activeTab = 'tracks')}>
-            Смотреть все ({popularTracks.length})
+          <button type="button" class="sec-more" onclick={() => (showAllTracks = !showAllTracks)}>
+            {showAllTracks ? 'Свернуть' : `Смотреть все (${popularTracks.length})`}
           </button>
         {/if}
       </div>
@@ -393,29 +450,30 @@
       {:else if popularTracks.length === 0}
         <div class="state-msg">Треки артиста не найдены.</div>
       {:else}
-        <div class="grp-tracks">
-          {#each popularTracks.slice(0, 6) as tr, idx (tr.id)}
+        {@const showcase = showAllTracks ? popularTracks : popularTracks.slice(0, 6)}
+        <div class="showcase">
+          {#each showcase as tr, idx (tr.id)}
             {@const active = currentTrackId === tr.id}
-            {@const liked = likedIds.has(tr.id)}
-            <div class="t-row" class:active>
-              <button type="button" class="t-main" onclick={() => onPlayTrack(tr, popularTracks)}>
-                <span class="t-idx">{idx + 1}</span>
-                <img src={tr.artwork} alt={tr.title} />
-                <div class="t-meta">
-                  <div class="t-title">{tr.title}</div>
-                  <div class="t-sub">{tr.album}</div>
-                </div>
-              </button>
-              <span class="t-dur">{formatDuration(tr.duration)}</span>
+            <div class="sc-card" class:active>
               <button
                 type="button"
-                class="t-act"
-                class:liked
-                onclick={() => onToggleLike(tr)}
-                aria-label="Лайк"
+                class="sc-cover"
+                onclick={() => onPlayTrack(tr, showcase, 'От артиста')}
+                aria-label={`Слушать ${tr.title}`}
               >
-                <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
+                <img src={tr.artwork} alt={tr.title} loading="lazy" />
+                <span class="sc-play"><Play size={16} fill="currentColor" /></span>
+                {#if active}
+                  <span class="sc-eq"><i></i><i></i><i></i></span>
+                {/if}
               </button>
+              <button type="button" class="sc-title" onclick={() => onPlayTrack(tr, showcase, 'От артиста')}>
+                {tr.title}
+              </button>
+              <div class="sc-sub">
+                {tr.album}
+                <AiBadge show={behavior.aiLabels && isAiTrack(tr.id)} />
+              </div>
             </div>
           {/each}
         </div>
@@ -433,8 +491,8 @@
             </button>
           {/if}
         </div>
-        <div class="releases-grid">
-          {#each albums.slice(0, 8) as alb (alb.id)}
+        <div class="ribbon" use:hscroll>
+          {#each albums.slice(0, 12) as alb (alb.id)}
             <div class="release-card">
               <div class="rc-cover-wrap">
                 <button type="button" class="rc-open-area" onclick={() => openAlbumDrawer(alb)}>
@@ -473,8 +531,8 @@
             </button>
           {/if}
         </div>
-        <div class="releases-grid">
-          {#each singles.slice(0, 8) as sng (sng.id)}
+        <div class="ribbon" use:hscroll>
+          {#each singles.slice(0, 12) as sng (sng.id)}
             <div class="release-card">
               <div class="rc-cover-wrap">
                 <button type="button" class="rc-open-area" onclick={() => openAlbumDrawer(sng)}>
@@ -526,93 +584,63 @@
       </div>
     {/if}
   {:else if activeTab === 'tracks'}
-    <div class="groups-list">
-      {#if popularTracks.length > 0}
-        <div class="grp-block">
-          <div class="grp-head">
-            <span class="grp-label">Популярные треки</span>
-            <span class="grp-count">{popularTracks.length} треков</span>
-          </div>
-          <div class="grp-tracks">
-            {#each popularTracks as tr, idx (tr.id)}
-              {@const active = currentTrackId === tr.id}
-              {@const liked = likedIds.has(tr.id)}
-              <div class="t-row" class:active>
-                <button type="button" class="t-main" onclick={() => onPlayTrack(tr, popularTracks)}>
-                  <span class="t-idx">{idx + 1}</span>
-                  <img src={tr.artwork} alt={tr.title} />
-                  <div class="t-meta">
-                    <div class="t-title">{tr.title}</div>
-                    <div class="t-sub">{tr.album} · {tr.artist}</div>
-                  </div>
-                </button>
-                <span class="t-dur">{formatDuration(tr.duration)}</span>
+    <!-- Все треки артиста единой сеткой, как в библиотеке -->
+    <div class="section-block">
+      <div class="sec-head">
+        <h2>Все треки</h2>
+        <span class="grp-count">{allTracks.length} треков</span>
+      </div>
+      {#if loading && allTracks.length === 0}
+        <div class="state-msg">Загружаем треки...</div>
+      {:else if allTracks.length === 0}
+        <div class="state-msg">Треки артиста не найдены.</div>
+      {:else}
+        <div class="tracks-grid">
+          {#each allTracks as tr (tr.id)}
+            {@const active = currentTrackId === tr.id}
+            {@const liked = likedIds.has(tr.id)}
+            <div class="tk-card" class:active>
+              <div class="tk-cover">
                 <button
                   type="button"
-                  class="t-act"
+                  class="tk-open"
+                  onclick={() => onPlayTrack(tr, allTracks, 'От артиста')}
+                  aria-label={`Слушать ${tr.title}`}
+                >
+                  <img src={tr.artwork} alt={tr.title} loading="lazy" />
+                </button>
+                <button
+                  type="button"
+                  class="tk-play"
+                  onclick={() => onPlayTrack(tr, allTracks, 'От артиста')}
+                  aria-label={`Слушать ${tr.title}`}
+                >
+                  <Play size={15} fill="currentColor" />
+                </button>
+                {#if active}
+                  <span class="tk-eq"><i></i><i></i><i></i></span>
+                {/if}
+                <button
+                  type="button"
+                  class="tk-like"
                   class:liked
                   onclick={() => onToggleLike(tr)}
                   aria-label="Лайк"
                 >
-                  <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
-                </button>
-                <button
-                  type="button"
-                  class="t-act"
-                  onclick={() => api.openExternalUrl(tr.externalUrl)}
-                  aria-label="Открыть в сервисе"
-                >
-                  <ExternalLink size={14} />
+                  <Heart size={12} fill={liked ? 'currentColor' : 'none'} />
                 </button>
               </div>
-            {/each}
-          </div>
+              <button type="button" class="tk-title" onclick={() => onPlayTrack(tr, allTracks, 'От артиста')}>
+                {tr.title}
+              </button>
+              <div class="tk-sub">
+                {tr.album}
+                <AiBadge show={behavior.aiLabels && isAiTrack(tr.id)} />
+              </div>
+            </div>
+          {/each}
         </div>
       {/if}
-
-      {#each groups as grp (grp.source)}
-        {#if grp.tracks.length > 0}
-          <div class="grp-block">
-            <div class="grp-head">
-              <SourceBadge source={grp.source} />
-              <span class="grp-count">{grp.tracks.length} треков</span>
-            </div>
-            <div class="grp-tracks">
-              {#each grp.tracks as tr (tr.id)}
-                {@const active = currentTrackId === tr.id}
-                {@const liked = likedIds.has(tr.id)}
-                <div class="t-row" class:active>
-                  <button type="button" class="t-main" onclick={() => onPlayTrack(tr, grp.tracks)}>
-                    <img src={tr.artwork} alt={tr.title} />
-                    <div class="t-meta">
-                      <div class="t-title">{tr.title}</div>
-                      <div class="t-sub">{tr.album} · {tr.artist}</div>
-                    </div>
-                  </button>
-                  <span class="t-dur">{formatDuration(tr.duration)}</span>
-                  <button
-                    type="button"
-                    class="t-act"
-                    class:liked
-                    onclick={() => onToggleLike(tr)}
-                    aria-label="Лайк"
-                  >
-                    <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
-                  </button>
-                  <button
-                    type="button"
-                    class="t-act"
-                    onclick={() => api.openExternalUrl(tr.externalUrl)}
-                    aria-label="Открыть в сервисе"
-                  >
-                    <ExternalLink size={14} />
-                  </button>
-                </div>
-              {/each}
-            </div>
-          </div>
-        {/if}
-      {/each}
     </div>
   {:else if activeTab === 'albums'}
     <div class="releases-grid full">
@@ -881,6 +909,297 @@
     background: var(--accent);
     color: #0b0b0e;
     border-color: var(--accent);
+  }
+
+
+
+  /* Все треки артиста: сетка плиток как в библиотеке */
+  .tracks-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    gap: 14px;
+  }
+
+  .tk-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .tk-cover {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 12px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .tk-open {
+    width: 100%;
+    height: 100%;
+    padding: 0;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    display: block;
+  }
+
+  .tk-open img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .tk-play {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 0.14s ease, transform 0.14s ease;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+    cursor: pointer;
+  }
+
+  .tk-cover:hover .tk-play,
+  .tk-card.active .tk-play {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .tk-eq {
+    position: absolute;
+    left: 8px;
+    bottom: 8px;
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 14px;
+  }
+
+  .tk-eq i {
+    width: 3px;
+    background: var(--accent);
+    border-radius: 2px;
+    animation: tkEq 0.9s ease-in-out infinite;
+  }
+
+  .tk-eq i:nth-child(1) { height: 6px; animation-delay: 0s; }
+  .tk-eq i:nth-child(2) { height: 12px; animation-delay: 0.15s; }
+  .tk-eq i:nth-child(3) { height: 9px; animation-delay: 0.3s; }
+
+  @keyframes tkEq {
+    0%, 100% { transform: scaleY(0.5); }
+    50% { transform: scaleY(1); }
+  }
+
+  .tk-like {
+    position: absolute;
+    top: 8px;
+    right: 8px;
+    width: 26px;
+    height: 26px;
+    border-radius: 50%;
+    border: none;
+    background: rgba(12, 12, 16, 0.62);
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.14s ease;
+  }
+
+  .tk-card:hover .tk-like,
+  .tk-like.liked {
+    opacity: 1;
+  }
+
+  .tk-like.liked {
+    color: var(--accent);
+  }
+
+  .tk-title {
+    margin-top: 4px;
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 700;
+    text-align: left;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tk-title:hover {
+    text-decoration: underline;
+  }
+
+  .tk-sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Витрина топ-треков: адаптивные плитки ~170-240px (стиль «чистых плиток») */
+  .showcase {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 12px;
+  }
+
+  .sc-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    min-width: 0;
+    padding: 10px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--border-subtle);
+    transition: background-color 0.14s ease;
+  }
+
+  .sc-card:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .sc-card.active {
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+
+  .sc-cover {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1;
+    border: none;
+    padding: 0;
+    border-radius: 10px;
+    overflow: hidden;
+    cursor: pointer;
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .sc-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .sc-play {
+    position: absolute;
+    right: 8px;
+    bottom: 8px;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 0.14s ease, transform 0.14s ease;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.45);
+  }
+
+  .sc-cover:hover .sc-play {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .sc-eq {
+    position: absolute;
+    left: 8px;
+    bottom: 8px;
+    display: flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 14px;
+  }
+
+  .sc-eq i {
+    width: 3px;
+    background: var(--accent);
+    border-radius: 2px;
+    animation: scEq 0.9s ease-in-out infinite;
+  }
+
+  .sc-eq i:nth-child(1) { height: 6px; animation-delay: 0s; }
+  .sc-eq i:nth-child(2) { height: 12px; animation-delay: 0.15s; }
+  .sc-eq i:nth-child(3) { height: 9px; animation-delay: 0.3s; }
+
+  @keyframes scEq {
+    0%, 100% { transform: scaleY(0.5); }
+    50% { transform: scaleY(1); }
+  }
+
+  .sc-title {
+    margin-top: 4px;
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--text-primary);
+    font-size: 13.5px;
+    font-weight: 700;
+    text-align: left;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sc-title:hover {
+    text-decoration: underline;
+  }
+
+  .sc-sub {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Ленты релизов на обзоре: скрытый скроллбар, колесо листает вбок */
+  .ribbon {
+    display: flex;
+    gap: 14px;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    scrollbar-width: none;
+  }
+
+  .ribbon::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ribbon .release-card {
+    flex: 0 0 148px;
+    width: 148px;
   }
 
   .latest-release-card {
@@ -1162,34 +1481,10 @@
     color: var(--text-secondary);
   }
 
-  .groups-list {
-    display: flex;
-    flex-direction: column;
-    gap: 20px;
-  }
 
-  .grp-block {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
 
-  .grp-head {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
 
-  .grp-label {
-    font-size: 14px;
-    font-weight: 700;
-    color: var(--text-primary);
-  }
 
-  .grp-count {
-    font-size: 12px;
-    color: var(--text-muted);
-  }
 
   .grp-tracks {
     display: flex;
@@ -1238,13 +1533,6 @@
     flex-shrink: 0;
   }
 
-  .t-main img {
-    width: 40px;
-    height: 40px;
-    border-radius: 8px;
-    object-fit: cover;
-    flex-shrink: 0;
-  }
 
   .t-meta {
     min-width: 0;
