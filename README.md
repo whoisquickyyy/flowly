@@ -132,7 +132,9 @@ tauri-команды, а звук идёт через локальный про�
 
 ## сборка
 
-нужны node 22+, rust stable и webview2 (в windows 10/11 есть из коробки).
+### windows
+
+нужны node 22+, rust stable; webview2 в windows 10/11 есть из коробки.
 
 ```bash
 npm install
@@ -140,7 +142,34 @@ npm run tauri dev      # разработка
 npm run tauri build    # релиз + установщики
 ```
 
-готовые установщики лежат в
+### macOS
+
+нужны node 22+, rust stable и xcode command line tools
+(`xcode-select --install`).
+
+разработка и обычная сборка:
+
+```bash
+npm install
+npm run tauri dev      # разработка
+npm run tauri build    # .app + .dmg под текущую архитектуру
+```
+
+универсальная сборка (apple silicon + intel в одном файле):
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+npm run tauri build -- --target universal-apple-darwin
+```
+
+результат: `src-tauri/target/<архитектура>/release/bundle/macos/flowly.app`,
+рядом в `bundle/dmg/` — `.dmg` для распространения.
+
+сборка не подписана сертификатом apple developer, поэтому при первом запуске
+gatekeeper предупредит: правый клик по flowly.app → «открыть», либо разрешить
+в системных настройках → безопасность → «всё равно открыть».
+
+готовые установщики обеих платформ лежат в
 [releases](https://github.com/whoisquickyyy/flowly/releases/latest).
 
 ## что стоит учитывать
