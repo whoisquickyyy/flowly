@@ -391,6 +391,11 @@
   // Откуда запустили текущее воспроизведение: тренды/поиск/плейлист/артист…
   // Явные запуски перезаписывают, волна/комната перекрываются в метке
   let playSource = $state<string | null>(null);
+  // Одноразовый флаг: сик на восстановленную позицию разрешён только для
+  // ПЕРВОЙ загрузки деки после старта приложения (рестарт сессии).
+  // Без него переход applyStatePreservingPosition (копирует позицию старого
+  // трека в новый state) заставлял новый трек стартовать с хвоста старого
+  let resumeSeekArmed = false;
   let waveTracks = $state<Track[]>([]);
   let waveConfig = $state<WaveConfig>(
     (() => {
@@ -948,6 +953,9 @@
         api.getLikedIds(),
       ]);
       player = st;
+      // Восстановительный сик вооружается ТОЛЬКО при старте приложения:
+      // position_sec здесь ≠ 0, только если сессия восстановлена из vault
+      resumeSeekArmed = behavior.resumeSession && player.position_sec > 3;
       sources = src;
       effects = eq;
       if (typeof localStorage !== 'undefined') {
@@ -1312,17 +1320,20 @@
           incoming.src = url;
           // Восстановление позиции после перезапуска (player.position_sec ≠ 0 только
           // после рестарта или сика) — как restoreSession в yandex-music-client
-          const resumeAt = Number(player.position_sec ?? 0);
-          if (resumeAt > 3) {
-            const onMeta = () => {
-              incoming.removeEventListener('loadedmetadata', onMeta);
-              try {
-                incoming.currentTime = resumeAt;
-              } catch {
-                // поток ещё не готов к сикам
-              }
-            };
-            incoming.addEventListener('loadedmetadata', onMeta);
+          if (resumeSeekArmed) {
+            resumeSeekArmed = false;
+            const resumeAt = Number(player.position_sec ?? 0);
+            if (resumeAt > 3) {
+              const onMeta = () => {
+                incoming.removeEventListener('loadedmetadata', onMeta);
+                try {
+                  incoming.currentTime = resumeAt;
+                } catch {
+                  // поток ещё не готов к сикам
+                }
+              };
+              incoming.addEventListener('loadedmetadata', onMeta);
+            }
           }
         }
         console.info(
