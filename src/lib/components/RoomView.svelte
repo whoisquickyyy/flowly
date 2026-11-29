@@ -14,6 +14,7 @@
     RefreshCw,
     SkipForward,
     Sparkles,
+    Ticket,
     Users,
     MessageCircle,
     Send,
@@ -34,6 +35,7 @@
   interface Props {
     room: JamRoomState;
     inviteHint?: string;
+    serverAddr?: string;
     likedTracks: Track[];
     playlists: Playlist[];
     defaultName: string;
@@ -66,6 +68,7 @@
   let {
     room,
     inviteHint = '',
+    serverAddr = '',
     likedTracks,
     playlists,
     defaultName,
@@ -84,14 +87,14 @@
   let chatInput = $state('');
 
   let displayName = $state('');
-  let joinCode = $state('');
-  let roomTitle = $state('');
-  let transport = $state<'mashiro' | 'lan'>('mashiro');
-  // Режим сервера: свой (встроенный в окно) или внешний (интернет-релей)
-  let hostMode = $state<'self' | 'external'>('self');
-  let showAdvanced = $state(false);
-  let mashiroAddr = $state('wss://your-relay.example/ws');
-  let inviteCode = $state('');
+  // Сценарий подключения: хост / по приглашению / прямая сеть
+  let mode = $state<'host' | 'invite' | 'lan'>('host');
+  let hostRelay = $state<'self' | 'external'>('self');
+  let showHostOptions = $state(false);
+  let inviteInput = $state('');
+  let lanAddress = $state('');
+  let externalAddr = $state('');
+  let mashiroAddr = $state('');
   let lanPort = $state(7331);
   let embeddedRelay = $state(false);
   let tasteSource = $state<'liked' | 'recap' | string>('liked');
@@ -190,46 +193,113 @@
     embeddedRelayStarting = false;
   }
 
-  async function handleCreate() {
-    relayError = '';
-    // Свой сервер: поднимаем автоматически, чтобы создание было одним действием
-    if (transport === 'mashiro' && hostMode === 'self') {
-      try {
-        const runningPort = await relayApi.serverRunning().catch(() => null);
-        if (!runningPort) {
-          const info = await relayApi.serverStart(lanPort);
-          const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
-          lanPort = info.port;
-          mashiroAddr = `ws://${ip}:${info.port}/ws`;
-          embeddedRelay = true;
-        } else {
-          lanPort = runningPort;
-          const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
-          mashiroAddr = `ws://${ip}:${runningPort}/ws`;
-          embeddedRelay = true;
-        }
-      } catch (e) {
-        console.error('[embedded relay] автозапуск не удался:', e);
-        relayError = `Сервер не поднялся: ${e}`;
-        return;
-      }
-      inviteCode = ''; // код сгенерируется автоматически
-    }
+  async function createRoom(transport: 'mashiro' | 'lan', addr: string) {
     const cleanName = displayName.trim() || 'Хост';
     const taste = await resolveTasteBundle();
-    onCreateRoom(cleanName, transport, mashiroAddr.trim(), inviteCode.trim(), lanPort, taste.tracks);
+    onCreateRoom(cleanName, transport, addr, '', lanPort, taste.tracks); // код сгенерируется сам
   }
 
-  async function handleJoinByCode(rawCode: string) {
-    const code = rawCode.trim();
-    if (!code) return;
+  async function handleCreate() {
+    relayError = '';
+    // Внешний релей: без своего сервера
+    if (hostRelay === 'external') {
+      if (!externalAddr.trim()) {
+        relayError = 'Укажи адрес внешнего релея — например wss://адрес-релея/ws';
+        return;
+      }
+      await createRoom('mashiro', externalAddr.trim());
+      return;
+    }
+    // Свой сервер: поднимаем автоматически, чтобы создание было одним действием
+    try {
+      const runningPort = await relayApi.serverRunning().catch(() => null);
+      if (!runningPort) {
+        const info = await relayApi.serverStart(lanPort);
+        const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
+        lanPort = info.port;
+        mashiroAddr = `ws://${ip}:${info.port}/ws`;
+        embeddedRelay = true;
+      } else {
+        lanPort = runningPort;
+        const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
+        mashiroAddr = `ws://${ip}:${runningPort}/ws`;
+        embeddedRelay = true;
+      }
+    } catch (e) {
+      console.error('[embedded relay] автозапуск не удался:', e);
+      relayError = `Сервер не поднялся: ${e}`;
+      return;
+    }
+    await createRoom('mashiro', mashiroAddr);
+  }
+
+  // LAN-хостинг: прямая комната в локальной сети (или Radmin)
+  async function handleCreateLan() {
+    await createRoom('lan', '');
+  }
+
+  type ParsedInvite =
+    | { kind: 'mashiro'; address: string; code: string }
+    | { kind: 'lan'; address: string }
+    | { kind: 'code-only'; code: string }
+    | { kind: 'junk' };
+
+  // Приглашение — одна строка «адрес код». Голый код без адреса комнату не находит.
+  function parseInvite(raw: string): ParsedInvite {
+    const text = raw.trim().replace(/\s+/g, ' ');
+    if (!text) return { kind: 'junk' };
+
+    const addrMatch = text.match(/wss?:\/\/\S+/i);
+    if (addrMatch) {
+      const address = addrMatch[0];
+      const rest = text.replace(address, '').replace(/[@,;|]+/g, ' ').trim();
+      if (rest) return { kind: 'mashiro', address, code: rest };
+      return address.toLowerCase().endsWith('/ws')
+        ? { kind: 'code-only', code: '' }
+        : { kind: 'lan', address };
+    }
+
+    if (/^[\w.-]+:\d{1,5}$/.test(text)) return { kind: 'lan', address: text };
+
+    if (/^[a-zа-яё\s]+$/i.test(text) && text.split(' ').length >= 3) {
+      return { kind: 'code-only', code: text };
+    }
+
+    return { kind: 'junk' };
+  }
+
+  async function handleJoinInvite() {
+    relayError = '';
+    const parsed = parseInvite(inviteInput);
+    if (parsed.kind === 'junk') {
+      relayError =
+        'Не похоже на приглашение. Вставь строку целиком — её друг копирует кнопкой «Копировать приглашение».';
+      return;
+    }
+    if (parsed.kind === 'code-only') {
+      relayError =
+        'В приглашении нет адреса сервера — без него комнату не найти. Попроси друга ещё раз нажать «Копировать приглашение» и прислать строку целиком.';
+      return;
+    }
     const cleanName = displayName.trim() || 'Гость';
     const taste = await resolveTasteBundle();
-    onJoinRoom(code, cleanName, transport, code, lanPort, taste.tracks);
+    if (parsed.kind === 'lan') {
+      onJoinRoom(parsed.address, cleanName, 'lan', parsed.address, lanPort, taste.tracks);
+      return;
+    }
+    onJoinRoom(parsed.address, cleanName, 'mashiro', parsed.code, lanPort, taste.tracks);
   }
 
-  async function handleJoin() {
-    await handleJoinByCode(joinCode);
+  async function handleJoinLan() {
+    relayError = '';
+    const address = lanAddress.trim();
+    if (!address) {
+      relayError = 'Введи адрес хоста — например 192.168.1.170:7331';
+      return;
+    }
+    const cleanName = displayName.trim() || 'Гость';
+    const taste = await resolveTasteBundle();
+    onJoinRoom(address, cleanName, 'lan', address, lanPort, taste.tracks);
   }
 
   async function handleChangeTaste(nextSource: string) {
@@ -243,8 +313,16 @@
   // Отображаемый и копируемый код: roomCode, а если он пуст — актуальные слова-приглашение
   const displayCode = $derived(room.roomCode || inviteHint);
 
+  // Самодостаточное приглашение: адрес релея + код одной строкой.
+  // Гость вставляет её целиком в «Войти по приглашению» — без адреса комнату не найти.
+  const inviteLine = $derived.by(() => {
+    const code = displayCode.trim();
+    const addr = serverAddr.trim();
+    return addr ? `${addr} ${code}` : code;
+  });
+
   async function copyCode() {
-    const text = displayCode.trim();
+    const text = inviteLine;
     if (!text) return;
     try {
       if (!navigator.clipboard?.writeText) throw new Error('clipboard api недоступна');
@@ -331,75 +409,62 @@
           </div>
         </div>
 
-        <button type="button" class="btn-primary create-btn" disabled={loadingTaste} onclick={handleCreate}>
-          <Sparkles size={16} />
-          <span>{loadingTaste ? 'Подготовка...' : 'Поднять комнату'}</span>
-        </button>
-
-        <div class="divider"><span>или войти к другу</span></div>
-
-        <form
-          class="join-row"
-          onsubmit={(e) => {
-            e.preventDefault();
-            handleJoin();
-          }}
-        >
-          <input
-            type="text"
-            bind:value={joinCode}
-            placeholder={transport === 'mashiro' ? 'Код-приглашение' : 'Адрес хоста (192.168.x.x:7331)'}
-          />
-          <button type="submit" class="btn-secondary" disabled={loadingTaste || !joinCode.trim()}>
-            Войти
+        <div class="scene-tiles">
+          <button type="button" class="scene-tile" class:active={mode === 'host'} onclick={() => (mode = 'host')}>
+            <Radio size={18} />
+            <span class="st-title">Поднять комнату</span>
+            <span class="st-desc">сервер поднимется в этом окне</span>
           </button>
-        </form>
+          <button
+            type="button"
+            class="scene-tile"
+            class:active={mode === 'invite'}
+            onclick={() => (mode = 'invite')}
+          >
+            <Ticket size={18} />
+            <span class="st-title">Войти по приглашению</span>
+            <span class="st-desc">вставь строку от друга</span>
+          </button>
+          <button type="button" class="scene-tile" class:active={mode === 'lan'} onclick={() => (mode = 'lan')}>
+            <Wifi size={18} />
+            <span class="st-title">Напрямую по сети</span>
+            <span class="st-desc">одна сеть или Radmin</span>
+          </button>
+        </div>
 
-        <button type="button" class="adv-toggle" onclick={() => (showAdvanced = !showAdvanced)}>
-          <ChevronDown size={13} class={showAdvanced ? 'open' : ''} />
-          <span>Дополнительно</span>
-        </button>
+        {#if mode === 'host'}
+          <button type="button" class="btn-primary create-btn" disabled={loadingTaste} onclick={handleCreate}>
+            <Sparkles size={16} />
+            <span>{loadingTaste ? 'Подготовка...' : 'Поднять комнату'}</span>
+          </button>
 
-        {#if showAdvanced}
-          <div class="adv-body">
-            <div class="field">
-              <span>Режим подключения</span>
+          <button type="button" class="adv-toggle" onclick={() => (showHostOptions = !showHostOptions)}>
+            <ChevronDown size={13} class={showHostOptions ? 'open' : ''} />
+            <span>Другой сервер</span>
+          </button>
+
+          {#if showHostOptions}
+            <div class="adv-body">
               <div class="preset-row">
                 <button
                   type="button"
                   class="preset-pill"
-                  class:active={transport === 'mashiro' && hostMode === 'self'}
-                  onclick={() => {
-                    transport = 'mashiro';
-                    hostMode = 'self';
-                  }}
+                  class:active={hostRelay === 'self'}
+                  onclick={() => (hostRelay = 'self')}
                 >
                   Свой сервер в этом окне
                 </button>
                 <button
                   type="button"
                   class="preset-pill"
-                  class:active={transport === 'mashiro' && hostMode === 'external'}
-                  onclick={() => {
-                    transport = 'mashiro';
-                    hostMode = 'external';
-                  }}
+                  class:active={hostRelay === 'external'}
+                  onclick={() => (hostRelay = 'external')}
                 >
-                  Внешний сервер (интернет)
-                </button>
-                <button
-                  type="button"
-                  class="preset-pill"
-                  class:active={transport === 'lan'}
-                  onclick={() => (transport = 'lan')}
-                >
-                  Прямая связь LAN / Radmin
+                  Внешний релей (интернет)
                 </button>
               </div>
-            </div>
 
-            {#if transport !== 'lan'}
-              {#if hostMode === 'self'}
+              {#if hostRelay === 'self'}
                 <div class="adv-status">
                   {#if embeddedRelay}
                     <span class="ok-dot"></span>
@@ -413,34 +478,52 @@
                 </div>
               {:else}
                 <label class="field">
-                  <span>Адрес сервера</span>
-                  <input
-                    type="text"
-                    bind:value={mashiroAddr}
-                    placeholder="wss://адрес-сервера/ws"
-                  />
-                </label>
-                <label class="field">
-                  <span>Код комнаты (необязательно — пусто сгенерируем сами)</span>
-                  <input
-                    type="text"
-                    bind:value={inviteCode}
-                    placeholder="voyage sample crisp fever mimic rally"
-                  />
+                  <span>Адрес релея</span>
+                  <input type="text" bind:value={externalAddr} placeholder="wss://адрес-релея/ws" />
                 </label>
               {/if}
-            {:else}
-              <label class="field">
-                <span>Порт комнаты (по умолчанию 7331)</span>
-                <input type="number" bind:value={lanPort} min={1} max={65535} />
-              </label>
-            {/if}
-
-            <label class="field">
-              <span>Название комнаты (необязательно)</span>
-              <input type="text" bind:value={roomTitle} placeholder="Например: Ночной чилл" />
-            </label>
-          </div>
+            </div>
+          {/if}
+        {:else if mode === 'invite'}
+          <form
+            class="join-row"
+            onsubmit={(e) => {
+              e.preventDefault();
+              handleJoinInvite();
+            }}
+          >
+            <input
+              type="text"
+              bind:value={inviteInput}
+              placeholder="Вставь приглашение: ws://192.168.x.x:7331/ws turtle beyond brief..."
+            />
+            <button type="submit" class="btn-secondary" disabled={loadingTaste || !inviteInput.trim()}>
+              Войти
+            </button>
+          </form>
+          <p class="hint">
+            Друг нажимает «Копировать приглашение» рядом с кодом комнаты и присылает строку целиком — в ней адрес сервера и код.
+          </p>
+        {:else}
+          <form
+            class="join-row"
+            onsubmit={(e) => {
+              e.preventDefault();
+              handleJoinLan();
+            }}
+          >
+            <input type="text" bind:value={lanAddress} placeholder="Адрес хоста: 192.168.x.x:7331" />
+            <button type="submit" class="btn-secondary" disabled={loadingTaste || !lanAddress.trim()}>
+              Подключиться
+            </button>
+          </form>
+          <button type="button" class="adv-toggle" onclick={handleCreateLan}>
+            <span>Или поднять комнату в локальной сети</span>
+          </button>
+          <label class="field lan-port">
+            <span>Порт (по умолчанию 7331)</span>
+            <input type="number" bind:value={lanPort} min={1} max={65535} />
+          </label>
         {/if}
 
         {#if relayError}
@@ -467,10 +550,15 @@
             <Globe size={11} /> Общая
           {/if}
         </span>
-        <span class="code-lbl">Код</span>
+        <span class="code-lbl">{room.isHost ? 'Приглашение' : 'Код'}</span>
         <div class="code-val-row">
-          <strong>{displayCode}</strong>
-          <button type="button" class="icon-btn" onclick={copyCode} title="Скопировать код">
+          <strong>{inviteLine}</strong>
+          <button
+            type="button"
+            class="icon-btn"
+            onclick={copyCode}
+            title={room.isHost ? 'Копировать приглашение (адрес + код) — отправь другу целиком' : 'Скопировать код'}
+          >
             {#if copied}
               <Check size={14} />
             {:else}
@@ -478,6 +566,9 @@
             {/if}
           </button>
         </div>
+        {#if room.isHost}
+          <span class="invite-hint">отправь другу целиком — в строке адрес сервера и код</span>
+        {/if}
         <span class="role-badge" class:host={room.isHost}>
           {#if room.isHost}
             <Crown size={12} /> Хост (управление)
@@ -800,6 +891,64 @@
     gap: 12px;
   }
 
+  .scene-tiles {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+    margin-top: 4px;
+  }
+
+  .scene-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    padding: 14px 10px 12px;
+    border-radius: 14px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.02);
+    color: var(--text-secondary);
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .scene-tile:hover {
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-primary);
+  }
+
+  .scene-tile.active {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    color: var(--accent);
+  }
+
+  .st-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    color: inherit;
+  }
+
+  .scene-tile.active .st-title {
+    color: var(--text-primary);
+  }
+
+  .st-desc {
+    font-size: 10.5px;
+    line-height: 1.3;
+    text-align: center;
+    opacity: 0.75;
+  }
+
+  .invite-hint {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .lan-port {
+    max-width: 220px;
+  }
+
   .create-btn {
     width: 100%;
     margin-top: 14px;
@@ -957,22 +1106,6 @@
     cursor: pointer;
   }
 
-  .divider {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .divider::before,
-  .divider::after {
-    content: '';
-    flex: 1;
-    height: 1px;
-    background: var(--border-subtle);
-  }
-
   .join-row {
     display: flex;
     gap: 8px;
@@ -980,7 +1113,6 @@
 
   .join-row input {
     flex: 1;
-    text-transform: uppercase;
   }
 
   .btn-secondary,

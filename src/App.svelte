@@ -2060,7 +2060,10 @@
         console.info('[jam] relay_create/join вернул:', JSON.stringify(status));
       } catch (e) {
         console.error('[jam] relay_create/join ошибка:', e);
-        jamRoom.statusText = `Ошибка подключения: ${e}`;
+        const raw = String(e);
+        jamRoom.statusText = /не удалось подключиться|связь оборвалась/i.test(raw)
+          ? 'Не достучались до сервера: проверь строку приглашения, что вы в одной сети (или Radmin) и что хост держит комнату'
+          : `Ошибка подключения: ${raw}`;
         return;
       }
       jamApplyTransportStatus({
@@ -2165,6 +2168,8 @@
     if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_jam_invite', invite);
     jamLanPort = lanPort;
     jamLanTarget = transport === 'lan' ? target : '';
+    // mashiro-вход идёт на релей ХОСТА: адрес передаём из поля «Адрес сервера»
+    if (transport === 'mashiro') jamServerAddr = target;
     void jamConnect(transport === 'mashiro' ? jamInvite : target, false, name, tracks);
   }
 
@@ -2238,7 +2243,11 @@
 
   async function jamTogglePlay() {
     if (!jamRoom.isHost) return;
-    await handleToggle();
+    // Прямой тогл: handleToggle при активной комнате сам зовёт jamTogglePlay —
+    // взаимная рекурсия здесь устраивала микротаск-петлю, спамившую jam_state
+    // (релей отшивал за флуд: «слишком частые сообщения», 40 страйков)
+    await audioEngine.resume();
+    applyStatePreservingPosition(await api.togglePlayback());
     jamRoom.isPlaying = player.is_playing;
     jamPushState(false);
   }
@@ -3177,6 +3186,7 @@
           <RoomView
             room={jamRoom}
             inviteHint={jamInvite}
+            serverAddr={jamServerAddr}
             {likedTracks}
             playlists={playlists}
             defaultName={sbProfile?.username || sources.find((s) => s.auth.connected)?.auth.account_name || ''}
