@@ -34,6 +34,7 @@
   interface Props {
     currentTrackId: string | null;
     likedIds: Set<string>;
+    volume?: number;
     onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onToggleLike: (track: Track) => void;
     onOpenArtist: (artist: string) => void;
@@ -47,6 +48,7 @@
   let {
     currentTrackId,
     likedIds,
+    volume = 55,
     onPlayTrack,
     onToggleLike,
     onOpenArtist,
@@ -832,6 +834,7 @@
     open={showWrapped}
     {recap}
     {period}
+    {volume}
     onClose={() => (showWrapped = false)}
     onPlayTrack={(t) => onPlayTrack(t)}
     onOpenShareCard={() => void sharePoster()}

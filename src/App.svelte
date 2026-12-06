@@ -3053,6 +3053,7 @@
           <RecapView
             currentTrackId={player.current_track?.id ?? null}
             {likedIds}
+            volume={player.volume}
             onPlayTrack={handlePlayTrack}
             onToggleLike={handleToggleLike}
             onOpenArtist={handleOpenArtist}
@@ -3494,6 +3495,7 @@
       open={showGlobalWrapped}
       recap={globalWrappedRecap}
       period="year"
+      volume={player.volume}
       onClose={() => {
         showGlobalWrapped = false;
         markWrappedSeen();

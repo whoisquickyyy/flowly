@@ -25,6 +25,24 @@ class AudioEngine {
   private initialized = false;
   private pendingSinkId = 'default';
   private beatmatchRaf = new WeakMap<HTMLAudioElement, number>();
+  private extraAttached = new WeakSet<HTMLAudioElement>();
+
+  /** Подключает дополнительный <audio> (например, превью Wrapped) к общему тракту EQ и эффектов */
+  attachExtraAudio(el: HTMLAudioElement | undefined | null) {
+    if (!el || !this.initialized || !this.ctx || !this.preampGain) return;
+    if (this.extraAttached.has(el)) {
+      if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => {});
+      return;
+    }
+    try {
+      const src = this.ctx.createMediaElementSource(el);
+      src.connect(this.preampGain);
+      this.extraAttached.add(el);
+      if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => {});
+    } catch {
+      // Fallback: элемент играет напрямую, если уже был привязан к другому контексту
+    }
+  }
 
   private setPreservesPitch(el: HTMLAudioElement, enabled: boolean) {
     const anyEl = el as HTMLAudioElement & {

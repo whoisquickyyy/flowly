@@ -14,11 +14,13 @@
   } from 'lucide-svelte';
   import type { ListeningRecap, RecapPeriod, Track } from '../types';
   import * as api from '../api';
+  import { audioEngine } from '../audioEngine';
 
   interface Props {
     open: boolean;
     recap: ListeningRecap;
     period: RecapPeriod;
+    volume?: number;
     onClose: () => void;
     onPlayTrack: (track: Track) => void;
     onOpenShareCard: () => void;
@@ -31,6 +33,7 @@
     open,
     recap,
     period,
+    volume = 55,
     onClose,
     onPlayTrack,
     onOpenShareCard,
@@ -122,10 +125,11 @@
           : rawUrl;
 
     const startAt = t.duration > 40 ? Math.min(48, Math.floor(t.duration * 0.3)) : 0;
+    audioEngine.attachExtraAudio(storyAudioEl);
     storyAudioEl.onloadedmetadata = null;
     storyAudioEl.oncanplay = null;
     storyAudioEl.src = proxied;
-    storyAudioEl.volume = 0.55;
+    storyAudioEl.volume = Math.max(0, Math.min(1, volume / 100));
     let seeked = false;
     storyAudioEl.onloadedmetadata = () => {
       if (seq !== playSeq || !storyAudioEl || seeked) return;
@@ -241,6 +245,11 @@
   });
 
   $effect(() => {
+    if (!storyAudioEl) return;
+    storyAudioEl.volume = Math.max(0, Math.min(1, volume / 100));
+  });
+
+  $effect(() => {
     if (!storyAudioEl || !open) return;
     if (paused || !musicEnabled) {
       storyAudioEl.pause();
@@ -284,7 +293,7 @@
 
 <svelte:window onkeydown={handleKey} />
 
-<audio bind:this={storyAudioEl} preload="auto" aria-hidden="true"></audio>
+<audio bind:this={storyAudioEl} crossorigin="anonymous" preload="auto" aria-hidden="true"></audio>
 
 {#if open}
   <div class="ws-backdrop" role="dialog" aria-modal="true" aria-label="Flowly Wrapped">
