@@ -107,23 +107,29 @@
     if (!proxyPort) {
       proxyPort = await api.getAudioProxyPort().catch(() => 0);
     }
-    let rawUrl = t.playbackUrl || resolvedUrlCache.get(t.id) || '';
+    let rawUrl = resolvedUrlCache.get(t.id) || (t.source === 'local' ? t.playbackUrl || '' : '');
     if (!rawUrl) {
-      rawUrl = (await api.revalidatePlaybackUrl(t).catch(() => null)) || '';
+      rawUrl = (await api.revalidatePlaybackUrl(t).catch(() => null)) || t.playbackUrl || '';
       if (rawUrl) resolvedUrlCache.set(t.id, rawUrl);
     }
     if (seq !== playSeq || !open || !musicEnabled || !rawUrl || !storyAudioEl) return;
 
     const proxied =
-      proxyPort > 0 && rawUrl.startsWith('http')
-        ? `http://127.0.0.1:${proxyPort}/proxy?source=${t.source}&url=${encodeURIComponent(rawUrl)}`
-        : rawUrl;
+      proxyPort > 0 && rawUrl.startsWith('local://')
+        ? `http://127.0.0.1:${proxyPort}/local?path=${encodeURIComponent(rawUrl.slice(8))}`
+        : proxyPort > 0 && rawUrl.startsWith('http')
+          ? `http://127.0.0.1:${proxyPort}/proxy?source=${t.source}&url=${encodeURIComponent(rawUrl)}`
+          : rawUrl;
 
     const startAt = t.duration > 40 ? Math.min(48, Math.floor(t.duration * 0.3)) : 0;
+    storyAudioEl.onloadedmetadata = null;
+    storyAudioEl.oncanplay = null;
     storyAudioEl.src = proxied;
     storyAudioEl.volume = 0.55;
+    let seeked = false;
     storyAudioEl.onloadedmetadata = () => {
-      if (seq !== playSeq || !storyAudioEl) return;
+      if (seq !== playSeq || !storyAudioEl || seeked) return;
+      seeked = true;
       if (startAt > 0 && Number.isFinite(storyAudioEl.duration) && storyAudioEl.duration > startAt + 5) {
         storyAudioEl.currentTime = startAt;
       }
@@ -131,7 +137,16 @@
         void storyAudioEl.play().catch(() => {});
       }
     };
+    storyAudioEl.oncanplay = () => {
+      if (seq !== playSeq || !storyAudioEl || paused) return;
+      if (storyAudioEl.paused) {
+        void storyAudioEl.play().catch(() => {});
+      }
+    };
     storyAudioEl.load();
+    if (!paused) {
+      void storyAudioEl.play().catch(() => {});
+    }
   }
 
   function triggerSlideMusic(s: number) {
@@ -194,11 +209,11 @@
     const candidates = recap.topTracks.slice(0, 5).map((item) => item.track);
     await Promise.allSettled(
       candidates.map(async (t) => {
-        if (t.playbackUrl) {
+        if (resolvedUrlCache.has(t.id)) return;
+        if (t.source === 'local' && t.playbackUrl) {
           resolvedUrlCache.set(t.id, t.playbackUrl);
           return;
         }
-        if (resolvedUrlCache.has(t.id)) return;
         const url = await api.revalidatePlaybackUrl(t).catch(() => null);
         if (url) resolvedUrlCache.set(t.id, url);
       }),
