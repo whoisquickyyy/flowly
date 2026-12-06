@@ -482,7 +482,7 @@ export function createJamStore(deps: JamStoreDeps) {
       room.statusText = reason?.includes('10053')
         ? 'Связь с релеем прервана (релей остановлен или недоступен)'
         : reason?.includes('10060') || reason?.includes('не ответил')
-          ? 'Нет ответа от сервера (таймаут): проверь Radmin VPN / LAN и что у хоста открыт порт в брандмауэре Windows'
+          ? 'Нет ответа от сервера (таймаут): проверь строку приглашения, интернет/туннель или что у хоста открыт порт'
           : reason || 'Связь с релеем прервана';
     });
     void onTogetherClosed(({ reason }) => {
@@ -591,7 +591,7 @@ export function createJamStore(deps: JamStoreDeps) {
         const raw = e instanceof Error ? e.message : String(e);
         room.connected = false;
         room.statusText = /не удалось подключиться|связь оборвалась|не ответил вовремя/i.test(raw)
-          ? 'Не достучались до сервера: проверь строку приглашения, что вы в одной сети (или Radmin) и что хост держит комнату'
+          ? 'Не достучались до сервера: проверь строку приглашения и что хост держит комнату открытой'
           : `Ошибка подключения: ${raw}`;
         return;
       }

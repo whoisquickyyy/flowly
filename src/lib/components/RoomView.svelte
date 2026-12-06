@@ -30,7 +30,7 @@
   import { ROLE_BADGES } from '../supabase';
   import type { Playlist, Track } from '../types';
   import * as api from '../api';
-  import { relayApi } from '../jamTransport';
+  import { relayApi, onRelayTunnelStatus } from '../jamTransport';
 
   interface Props {
     room: JamRoomState;
@@ -154,14 +154,39 @@
     }
   }
 
-  let embeddedRelayStarting = false;
+  let embeddedRelayStarting = $state(false);
+  let tunnelStatus = $state('');
   let relayError = $state('');
 
-  async function resolveBestIp(upnpExternalIp?: string | null): Promise<string> {
+  $effect(() => {
+    let unlisten: (() => void) | null = null;
+    void onRelayTunnelStatus((msg) => {
+      tunnelStatus = msg || '';
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  });
+
+  async function resolveBestIp(
+    upnpExternalIp?: string | null,
+    tunnelUrl?: string | null,
+  ): Promise<string> {
     const list = await relayApi.serverLocalIps().catch(() => []);
-    const merged = upnpExternalIp
-      ? [{ ip: upnpExternalIp, label: 'Внешний IP (UPnP)' }, ...list.filter((c) => c.ip !== upnpExternalIp)]
-      : list;
+    const merged: { ip: string; label: string }[] = [...list];
+    if (upnpExternalIp) {
+      const filtered = merged.filter((c) => c.ip !== upnpExternalIp);
+      merged.splice(0, merged.length, { ip: upnpExternalIp, label: 'Внешний IP (UPnP)' }, ...filtered);
+    }
+    if (tunnelUrl) {
+      const host = tunnelUrl.replace(/^wss?:\/\//i, '').replace(/\/ws$/i, '').trim();
+      if (host) {
+        const filtered = merged.filter((c) => c.ip !== host);
+        merged.splice(0, merged.length, { ip: host, label: 'Интернет-туннель (авто)' }, ...filtered);
+      }
+    }
     if (merged.length > 0) {
       localIpCandidates = merged;
       if (!selectedLocalIp || !merged.some((c) => c.ip === selectedLocalIp)) {
@@ -182,9 +207,9 @@
       if (runningPort) {
         if (!embeddedRelay) {
           const info = await relayApi.serverStart(runningPort).catch(() => null);
-          const ip = await resolveBestIp(info?.upnp_external_ip);
+          const ip = await resolveBestIp(info?.upnp_external_ip, info?.tunnel_url);
           lanPort = runningPort;
-          mashiroAddr = `ws://${ip}:${runningPort}/ws`;
+          mashiroAddr = info?.tunnel_url ? `ws://127.0.0.1:${runningPort}/ws` : `ws://${ip}:${runningPort}/ws`;
           embeddedRelay = true;
         }
       } else if (embeddedRelay) {
@@ -207,9 +232,9 @@
 
     try {
       const info = await relayApi.serverStart(lanPort);
-      const ip = await resolveBestIp(info.upnp_external_ip);
+      const ip = await resolveBestIp(info.upnp_external_ip, info.tunnel_url);
       lanPort = info.port;
-      mashiroAddr = `ws://${ip}:${info.port}/ws`;
+      mashiroAddr = info.tunnel_url ? `ws://127.0.0.1:${info.port}/ws` : `ws://${ip}:${info.port}/ws`;
       embeddedRelay = true;
     } catch (e) {
       console.error('[embedded relay] ошибка запуска:', e);
@@ -235,27 +260,25 @@
       await createRoom('mashiro', externalAddr.trim());
       return;
     }
-    // Свой сервер: поднимаем автоматически, чтобы создание было одним действием
+    // Свой сервер на компе хоста: поднимаем автоматически + UPnP / авто-туннель
+    embeddedRelayStarting = true;
     try {
       const runningPort = await relayApi.serverRunning().catch(() => null);
-      if (!runningPort) {
-        const info = await relayApi.serverStart(lanPort);
-        const ip = await resolveBestIp(info.upnp_external_ip);
-        lanPort = info.port;
-        mashiroAddr = `ws://${ip}:${info.port}/ws`;
-        embeddedRelay = true;
-      } else {
-        const info = await relayApi.serverStart(runningPort);
-        lanPort = info.port;
-        const ip = await resolveBestIp(info.upnp_external_ip);
-        mashiroAddr = `ws://${ip}:${info.port}/ws`;
-        embeddedRelay = true;
-      }
+      const info = await relayApi.serverStart(runningPort ?? lanPort);
+      const ip = await resolveBestIp(info.upnp_external_ip, info.tunnel_url);
+      lanPort = info.port;
+      // Сам хост подключается локально (0 мс), а друзьям уходит внешний IP или туннель из selectedLocalIp
+      mashiroAddr = info.tunnel_url || info.upnp_external_ip
+        ? `ws://127.0.0.1:${info.port}/ws`
+        : `ws://${ip}:${info.port}/ws`;
+      embeddedRelay = true;
     } catch (e) {
       console.error('[embedded relay] автозапуск не удался:', e);
       relayError = `Сервер не поднялся: ${e}`;
+      embeddedRelayStarting = false;
       return;
     }
+    embeddedRelayStarting = false;
     await createRoom('mashiro', mashiroAddr);
   }
 
@@ -338,7 +361,14 @@
   // Чистый формат приглашения без технических ws:// и /ws:
   // «26.12.34.56:7331 · tube parrot glow» (или с выбранным локальным/VPN IP)
   const inviteHostDisplay = $derived.by(() => {
-    const raw = (selectedLocalIp ? `${selectedLocalIp}:${lanPort}` : serverAddr).trim();
+    const chosen = selectedLocalIp.trim();
+    if (chosen) {
+      const clean = chosen.replace(/^wss?:\/\//i, '').replace(/\/ws$/i, '');
+      // Доменное имя (например *.trycloudflare.com) идёт по стандартному порту 443 без :7331
+      const isDomain = /[a-z]/i.test(clean) && !clean.includes(':');
+      return isDomain ? clean : `${clean}:${lanPort}`;
+    }
+    const raw = serverAddr.trim();
     if (!raw) return '';
     return raw.replace(/^wss?:\/\//i, '').replace(/\/ws$/i, '');
   });
@@ -441,7 +471,7 @@
           <button type="button" class="scene-tile" class:active={mode === 'host'} onclick={() => (mode = 'host')}>
             <Radio size={18} />
             <span class="st-title">Поднять комнату</span>
-            <span class="st-desc">локалка, Radmin или свой релей</span>
+            <span class="st-desc">сервер на твоём ПК + авто-туннель</span>
           </button>
           <button
             type="button"
@@ -456,9 +486,14 @@
         </div>
 
         {#if mode === 'host'}
-          <button type="button" class="btn-primary create-btn" disabled={loadingTaste} onclick={handleCreate}>
+          <button
+            type="button"
+            class="btn-primary create-btn"
+            disabled={loadingTaste || embeddedRelayStarting}
+            onclick={handleCreate}
+          >
             <Sparkles size={16} />
-            <span>{loadingTaste ? 'Подготовка...' : 'Поднять комнату'}</span>
+            <span>{tunnelStatus || (embeddedRelayStarting ? 'Запуск сервера...' : loadingTaste ? 'Подготовка...' : 'Поднять комнату')}</span>
           </button>
 
           <button type="button" class="adv-toggle" onclick={() => (showHostOptions = !showHostOptions)}>

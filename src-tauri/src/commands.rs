@@ -2216,6 +2216,74 @@ pub async fn remove_local_folder(state: State<'_, AppState>, path: String) -> Re
     Ok(vault.data.local_folders.clone())
 }
 
+fn remove_existing_custom_bg(dir: &std::path::Path) {
+    for ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+        let p = dir.join(format!("custom_bg.{ext}"));
+        if p.exists() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn get_custom_background(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    for ext in ["png", "jpg", "jpeg", "webp", "gif"] {
+        let p = state.app_data_dir.join(format!("custom_bg.{ext}"));
+        if p.exists() {
+            return Ok(Some(p.to_string_lossy().to_string()));
+        }
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn pick_custom_background(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Выберите картинку или GIF для фона")
+        .add_filter("Изображения", &["png", "jpg", "jpeg", "webp", "gif"])
+        .pick_file()
+        .await;
+    let Some(file) = picked else {
+        return Ok(None);
+    };
+    let src = file.path();
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg" | "webp" | "gif"))
+        .unwrap_or_else(|| "png".to_string());
+    let _ = std::fs::create_dir_all(&state.app_data_dir);
+    remove_existing_custom_bg(&state.app_data_dir);
+    let dest = state.app_data_dir.join(format!("custom_bg.{ext}"));
+    std::fs::copy(src, &dest).map_err(|e| format!("Не удалось скопировать файл фона: {e}"))?;
+    Ok(Some(dest.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+pub async fn save_custom_background_bytes(
+    state: State<'_, AppState>,
+    ext: String,
+    bytes: Vec<u8>,
+) -> Result<String, String> {
+    let clean_ext = ext.trim().trim_start_matches('.').to_ascii_lowercase();
+    let final_ext = match clean_ext.as_str() {
+        "png" | "jpg" | "jpeg" | "webp" | "gif" => clean_ext,
+        _ => "png".to_string(),
+    };
+    let _ = std::fs::create_dir_all(&state.app_data_dir);
+    remove_existing_custom_bg(&state.app_data_dir);
+    let dest = state.app_data_dir.join(format!("custom_bg.{final_ext}"));
+    std::fs::write(&dest, bytes).map_err(|e| format!("Не удалось сохранить файл фона: {e}"))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub async fn clear_custom_background(state: State<'_, AppState>) -> Result<(), String> {
+    remove_existing_custom_bg(&state.app_data_dir);
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn scan_local_tracks(state: State<'_, AppState>) -> Result<Vec<Track>, String> {
     let folders = {

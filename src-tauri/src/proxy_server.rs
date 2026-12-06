@@ -497,6 +497,10 @@ async fn serve_local_file(
         "m4a" => "audio/mp4",
         "aac" => "audio/aac",
         "webm" => "audio/webm",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
         _ => "application/octet-stream",
     };
 

@@ -74,6 +74,7 @@
   import type {
     AudioEffectsConfig,
     BackgroundMode,
+    CustomBgConfig,
     LayoutStyle,
     MixConfig,
     CrossfadeCurve,
@@ -658,6 +659,86 @@
     })()
   );
 
+  const DEFAULT_CUSTOM_BG: CustomBgConfig = {
+    blurPx: 0,
+    dimPct: 45,
+    motion: true,
+    detailsOnly: false,
+    accentFromBg: false,
+  };
+
+  let customBgPath = $state<string | null>(null);
+  let customBgVer = $state(0);
+  let customBgConfig = $state<CustomBgConfig>(
+    (() => {
+      try {
+        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('flowly_custom_bg_cfg') : null;
+        if (raw) return { ...DEFAULT_CUSTOM_BG, ...(JSON.parse(raw) as Partial<CustomBgConfig>) };
+      } catch {
+        // ignore
+      }
+      return { ...DEFAULT_CUSTOM_BG };
+    })()
+  );
+
+  const customBgUrl = $derived(
+    customBgPath && audioProxyPort > 0
+      ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(customBgPath)}&v=${customBgVer}`
+      : null
+  );
+
+  let customBgAccent = $state<string | null>(null);
+  $effect(() => {
+    const url = bgMode === 'custom-image' && customBgConfig.accentFromBg ? customBgUrl : null;
+    if (!url) {
+      customBgAccent = null;
+      return;
+    }
+    let cancelled = false;
+    void extractCoverAccent(url).then((hex) => {
+      if (!cancelled) customBgAccent = hex;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  function updateCustomBgConfig(next: CustomBgConfig) {
+    customBgConfig = next;
+    try {
+      localStorage.setItem('flowly_custom_bg_cfg', JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handlePickCustomBg() {
+    const p = await api.pickCustomBackground();
+    if (p) {
+      customBgPath = p;
+      customBgVer += 1;
+      selectBgMode('custom-image');
+    }
+  }
+
+  async function handleDropCustomBg(file: File) {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const ext = file.name.split('.').pop() || 'png';
+    const p = await api.saveCustomBackgroundBytes(ext, Array.from(buf));
+    if (p) {
+      customBgPath = p;
+      customBgVer += 1;
+      selectBgMode('custom-image');
+    }
+  }
+
+  async function handleClearCustomBg() {
+    await api.clearCustomBackground();
+    customBgPath = null;
+    customBgVer += 1;
+    if (bgMode === 'custom-image') selectBgMode('ambient');
+  }
+
   const bgOptions: { id: BackgroundMode; label: string; desc: string }[] = [
     { id: 'ambient', label: 'Ambient Light', desc: 'Мягкое свечение из цветов обложки' },
     { id: 'blur-cover', label: 'Размытая обложка', desc: 'Атмосферный фон из арта трека' },
@@ -666,6 +747,7 @@
     { id: 'graphite', label: 'Чистый графит', desc: 'Минимализм без лишних эффектов' },
     { id: 'dynamic-lyrics', label: 'Живая типографика', desc: 'Крупный текст песни на фоне' },
     { id: 'vibe', label: 'Вайб Яндекса', desc: 'Пятно официальной волны: шум, искры, отклик на звук' },
+    { id: 'custom-image', label: 'Свой фон', desc: 'Твоя картинка или GIF' },
   ];
 
   function selectBgMode(mode: BackgroundMode) {
@@ -824,9 +906,11 @@
   });
 
   const accentColor = $derived(
-    behavior.adaptiveCoverAccent && coverAccent
-      ? coverAccent
-      : palette.primary || player.current_track?.accentColor || '#ff3b5c'
+    bgMode === 'custom-image' && customBgConfig.accentFromBg && customBgAccent
+      ? customBgAccent
+      : behavior.adaptiveCoverAccent && coverAccent
+        ? coverAccent
+        : palette.primary || player.current_track?.accentColor || '#ff3b5c'
   );
   const authStatuses = $derived(sources.map((s) => s.auth));
   const anyEnabledServiceConnected = $derived(
@@ -1047,6 +1131,9 @@
       }
       audioProxyPort = port;
       likedIds = new Set<string>(savedLikes);
+      void api.getCustomBackground().then((p) => {
+        if (p) customBgPath = p;
+      });
     } catch (e) {
       console.error('Ошибка инициализации:', e);
     } finally {
@@ -2370,7 +2457,18 @@
   class:list-tab={!bgFullView}
   style="--accent: {accentColor}; --ambient-1: {palette.primary}; --ambient-2: {palette.secondary}; --ambient-3: {palette.tertiary}; --ambient-4: {palette.quaternary}; --ambient-5: {palette.quinary}"
 >
-  {#if bgMode === 'vibe' && bgFullView && !ecoMode && !ramSaverEnabled}
+  {#if bgMode === 'custom-image' && customBgUrl && (!customBgConfig.detailsOnly || bgFullView)}
+    <div class="bg-layer bg-custom-wrap">
+      <img
+        class="bg-custom-img"
+        class:motion={customBgConfig.motion && !ecoMode && !ramSaverEnabled}
+        src={customBgUrl}
+        alt=""
+        style={`filter: blur(${ramSaverEnabled ? Math.min(8, customBgConfig.blurPx) : customBgConfig.blurPx}px);`}
+      />
+      <div class="bg-custom-dim" style={`opacity: ${customBgConfig.dimPct / 100};`}></div>
+    </div>
+  {:else if bgMode === 'vibe' && bgFullView && !ecoMode && !ramSaverEnabled}
     <!-- Вайб живёт только на вкладке плеера: на остальных вкладках при нём —
          чистый графит. В режимах экономии тоже не рендерится -->
     <VibeBackground
@@ -3021,6 +3119,13 @@
             mix={mixConfig}
             onMixChange={updateMixConfig}
             onBackupImported={() => { api.getAllPlaylists().then((pls) => (playlists = pls)).catch(() => {}); }}
+            {customBgUrl}
+            {customBgConfig}
+            onPickCustomBg={handlePickCustomBg}
+            onDropCustomBg={handleDropCustomBg}
+            onClearCustomBg={handleClearCustomBg}
+            onCustomBgConfigChange={updateCustomBgConfig}
+            onUseCustomBgMode={() => selectBgMode('custom-image')}
             {sbSession}
             {sbProfile}
             onAuthChange={async (s, p) => {
@@ -3554,12 +3659,45 @@
     transition: opacity 0.8s ease, background 0.9s ease;
   }
 
-  /* На вкладках-списках палитровые слои притушаются, чтобы не спорить с контентом */
-  .shell.list-tab :global(.bg-layer) {
+  /* На вкладках-списках палитровые слои притушаются, чтобы не спорить с контентом;
+     свой фон пользователя (bg-custom-wrap) управляется собственным ползунком затемнения */
+  .shell.list-tab :global(.bg-layer:not(.bg-custom-wrap)) {
     opacity: 0.5;
   }
 
+  .bg-custom-wrap {
+    overflow: hidden;
+  }
 
+  .bg-custom-img {
+    position: absolute;
+    inset: -28px;
+    width: calc(100% + 56px);
+    height: calc(100% + 56px);
+    object-fit: cover;
+    transform: scale(1);
+    transition: filter 0.2s ease;
+    will-change: transform;
+  }
+
+  .bg-custom-img.motion {
+    animation: custom-bg-ken 24s ease-in-out infinite alternate;
+  }
+
+  @keyframes custom-bg-ken {
+    from {
+      transform: scale(1);
+    }
+    to {
+      transform: scale(1.06);
+    }
+  }
+
+  .bg-custom-dim {
+    position: absolute;
+    inset: 0;
+    background: #07080d;
+  }
 
   .bg-ambient {
     inset: -60px;

@@ -8,7 +8,16 @@ export type BackgroundMode =
   | 'aurora'
   | 'spotlight'
   | 'graphite'
-  | 'dynamic-lyrics';
+  | 'dynamic-lyrics'
+  | 'custom-image';
+
+export interface CustomBgConfig {
+  blurPx: number;
+  dimPct: number;
+  motion: boolean;
+  detailsOnly: boolean;
+  accentFromBg: boolean;
+}
 export type LayoutStyle = 'modern-analog' | 'tv-mode';
 export type MixPreset = 'auto' | 'fade' | 'rise' | 'muffle' | 'bass-swap' | 'bass-cut';
 export type CrossfadeCurve = 'equal-power' | 's-curve' | 'linear';

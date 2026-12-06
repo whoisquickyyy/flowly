@@ -36,12 +36,14 @@ fn is_local_host(host: &str) -> bool {
         return true;
     }
 
-    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
-        return v4.is_loopback() || v4.is_private() || v4.is_link_local();
+    // Любой голый IPv4/IPv6 (LAN, Radmin 26.x, внешний UPnP) поднимает встроенный ws:// релей без TLS-сертификата.
+    // Доменные имена (в т.ч. *.trycloudflare.com и публичные релеи) идут по wss://.
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
     }
 
-    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
-        return v6.is_loopback();
+    if host.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
     }
 
     false

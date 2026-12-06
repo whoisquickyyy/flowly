@@ -115,6 +115,8 @@ pub async fn fetch_lyrics(
     let lrc_client = Client::builder()
         .connect_timeout(std::time::Duration::from_secs(4))
         .timeout(std::time::Duration::from_secs(6))
+        .http1_only()
+        .tcp_nodelay(true)
         .dns_resolver(doh.clone())
         .user_agent("FlowlyMusicPlayer/0.1.0 (https://github.com/flowly)")
         .build()
@@ -128,8 +130,8 @@ pub async fn fetch_lyrics(
         .trim()
         .to_string();
 
-    // Порядок источников: auto → lrclib ∥ genius (Яндекс в auto не участвует,
-    // подключается вручную), как в yandex-music-client
+    // Порядок источников: auto → lrclib ∥ genius → Яндекс (фоллбэк, чтобы тексты
+    // работали и при zapret без WARP, если lrclib/genius недоступны)
     match mode {
         "lrclib" => {
             if let Some(res) = lrclib_lyrics(&lrc_client, track, &primary_artist).await {
@@ -147,15 +149,20 @@ pub async fn fetch_lyrics(
             }
         }
         _ => {
-            // auto: lrclib и genius идут параллельно — раньше genius доставался
-            // только остаток 12с-бюджета после двух секвенциальных запросов lrclib,
-            // и он фактически не успевал; приоритет результата — за lrclib (синхронный текст)
             let genius_task =
                 tokio::spawn(crate::genius::genius_lyrics(genius_client(doh), track.clone()));
-            if let Some(res) = lrclib_lyrics(&lrc_client, track, &primary_artist).await {
+            let ym_fut = yandex_lyrics(ym_client, ym_token, track);
+            let (lrc_res, ym_res) = tokio::join!(
+                lrclib_lyrics(&lrc_client, track, &primary_artist),
+                ym_fut
+            );
+            if let Some(res) = lrc_res {
                 return res;
             }
             if let Ok(Some(res)) = genius_task.await {
+                return res;
+            }
+            if let Some(res) = ym_res {
                 return res;
             }
         }
@@ -172,6 +179,8 @@ fn genius_client(doh: std::sync::Arc<crate::network::doh::DohResolver>) -> Clien
     Client::builder()
         .connect_timeout(std::time::Duration::from_secs(4))
         .timeout(std::time::Duration::from_secs(6))
+        .http1_only()
+        .tcp_nodelay(true)
         .dns_resolver(doh)
         .user_agent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",

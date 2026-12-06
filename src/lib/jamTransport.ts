@@ -74,8 +74,14 @@ export const relayApi = {
   leave: () => invoke<void>('together_relay_leave'),
   send: (payload: unknown) => invoke<void>('together_relay_send', { payload }),
   handoff: (to: number) => invoke<void>('together_relay_handoff', { to }),
-  serverStart: (port: number) =>
-    invoke<{ address: string; port: number; upnp_external_ip?: string | null; upnp_mapped?: boolean }>('relay_server_start', { port }),
+  serverStart: (port: number, useTunnel?: boolean) =>
+    invoke<{
+      address: string;
+      port: number;
+      upnp_external_ip?: string | null;
+      upnp_mapped?: boolean;
+      tunnel_url?: string | null;
+    }>('relay_server_start', { port, useTunnel: useTunnel ?? null }),
   serverStop: () => invoke<void>('relay_server_stop'),
   serverRunning: () => invoke<number | null>('relay_server_running'),
   serverLocalIp: () => invoke<string | null>('relay_server_local_ip'),
@@ -112,6 +118,10 @@ export function onTogetherMessage(
 
 export function onRelayMessage(handler: (message: TogetherMessage) => void): Promise<UnlistenFn> {
   return listen<TogetherMessage>('together://relay-message', (event) => handler(event.payload));
+}
+
+export function onRelayTunnelStatus(handler: (status: string) => void): Promise<UnlistenFn> {
+  return listen<string>('together://relay-tunnel-status', (event) => handler(event.payload));
 }
 
 export function onTogetherStatus(handler: (status: TogetherStatus) => void): Promise<UnlistenFn> {

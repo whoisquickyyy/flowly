@@ -341,8 +341,8 @@
     overflow: hidden;
     background: radial-gradient(
       circle at 50% 50%,
-      color-mix(in srgb, var(--ambient-1) 16%, transparent),
-      rgba(8, 8, 11, 0.94) 76%
+      transparent 35%,
+      rgba(8, 8, 11, 0.52) 100%
     );
     transition: opacity 0.6s ease;
   }
@@ -355,8 +355,8 @@
     inset: -8%;
     background-size: cover;
     background-position: center;
-    opacity: 0.14;
-    filter: blur(42px) saturate(1.2);
+    opacity: 0.16;
+    filter: blur(26px) saturate(1.2);
     will-change: transform;
     animation: kl-bg-drift 46s ease-in-out infinite alternate;
     animation-play-state: paused;
@@ -541,7 +541,7 @@
       radial-gradient(circle at 24% 30%, color-mix(in srgb, var(--amb-1, #ef4444) 36%, transparent), transparent 56%),
       radial-gradient(circle at 76% 68%, color-mix(in srgb, var(--amb-2, #8b5cf6) 30%, transparent), transparent 58%),
       radial-gradient(circle at 52% 48%, color-mix(in srgb, var(--amb-1, #ef4444) 16%, transparent), transparent 68%);
-    filter: blur(48px) saturate(1.25);
+    filter: blur(34px) saturate(1.25);
     opacity: 0.72;
     transition: background 0.9s ease, opacity 0.6s ease;
     animation: rb-fog-drift 18s ease-in-out infinite alternate;
@@ -565,22 +565,23 @@
   @keyframes kl-slam {
     0% {
       opacity: 0;
-      transform: translate(-50%, -50%) scale(1.55) rotate(var(--k-rot));
-      filter: blur(6px);
+      transform: translate(-50%, -50%) scale(1.42) rotate(var(--k-rot));
+      filter: blur(2px);
     }
     16% {
-      opacity: 0.88;
+      opacity: 0.92;
       transform: translate(-50%, -50%) scale(1) rotate(var(--k-rot));
       filter: blur(0);
     }
-    76% {
-      opacity: 0.72;
+    78% {
+      opacity: 0.78;
       transform: translate(-50%, -52%) scale(1) rotate(var(--k-rot));
+      filter: blur(0);
     }
     100% {
       opacity: 0;
-      transform: translate(-50%, -58%) scale(0.92) rotate(var(--k-rot));
-      filter: blur(4px);
+      transform: translate(-50%, -58%) scale(0.94) rotate(var(--k-rot));
+      filter: blur(1.5px);
     }
   }
 
@@ -588,19 +589,22 @@
     0% {
       opacity: 0;
       transform: translate(-50%, -88%) scale(1.06) rotate(var(--k-rot));
+      filter: blur(0);
     }
     18% {
-      opacity: 0.86;
+      opacity: 0.9;
       transform: translate(-50%, -50%) scale(1) rotate(var(--k-rot));
+      filter: blur(0);
     }
-    76% {
-      opacity: 0.7;
+    78% {
+      opacity: 0.76;
       transform: translate(-50%, -50%) scale(1) rotate(var(--k-rot));
+      filter: blur(0);
     }
     100% {
       opacity: 0;
       transform: translate(-50%, -36%) scale(0.94) rotate(var(--k-rot));
-      filter: blur(4px);
+      filter: blur(1.5px);
     }
   }
 
@@ -611,12 +615,12 @@
       transform: translate(-50%, -50%) rotate(var(--k-rot));
     }
     20% {
-      opacity: 0.88;
+      opacity: 0.9;
       clip-path: inset(-30% -10% -30% -10%);
       transform: translate(-50%, -50%) rotate(var(--k-rot));
     }
     78% {
-      opacity: 0.72;
+      opacity: 0.76;
       clip-path: inset(-30% -10% -30% -10%);
       transform: translate(-50%, -50%) rotate(var(--k-rot));
     }
@@ -632,20 +636,23 @@
       opacity: 0;
       clip-path: inset(100% 0 0 0);
       transform: translate(-50%, -32%) rotate(var(--k-rot));
+      filter: blur(0);
     }
     20% {
-      opacity: 0.88;
+      opacity: 0.9;
       clip-path: inset(-30% -10% -30% -10%);
       transform: translate(-50%, -50%) rotate(var(--k-rot));
+      filter: blur(0);
     }
-    76% {
-      opacity: 0.7;
+    78% {
+      opacity: 0.76;
       transform: translate(-50%, -53%) rotate(var(--k-rot));
+      filter: blur(0);
     }
     100% {
       opacity: 0;
       transform: translate(-50%, -66%) rotate(var(--k-rot));
-      filter: blur(4px);
+      filter: blur(1.5px);
     }
   }
 
@@ -653,22 +660,26 @@
     0% {
       opacity: 0;
       transform: translate(-50%, -50%) scale(0.45) rotate(var(--k-rot));
+      filter: blur(0);
     }
     16% {
-      opacity: 0.9;
+      opacity: 0.92;
       transform: translate(-50%, -50%) scale(1.08) rotate(var(--k-rot));
+      filter: blur(0);
     }
     26% {
       transform: translate(-50%, -50%) scale(1) rotate(var(--k-rot));
+      filter: blur(0);
     }
-    76% {
-      opacity: 0.72;
+    78% {
+      opacity: 0.76;
       transform: translate(-50%, -54%) scale(1) rotate(var(--k-rot));
+      filter: blur(0);
     }
     100% {
       opacity: 0;
-      transform: translate(-50%, -62%) scale(0.88) rotate(var(--k-rot));
-      filter: blur(5px);
+      transform: translate(-50%, -62%) scale(0.9) rotate(var(--k-rot));
+      filter: blur(1.5px);
     }
   }
 
@@ -676,19 +687,22 @@
     0% {
       opacity: 0;
       transform: translate(-50%, -50%) skewX(-18deg) translateX(22px) rotate(var(--k-rot));
+      filter: blur(0);
     }
     18% {
-      opacity: 0.88;
+      opacity: 0.9;
       transform: translate(-50%, -50%) skewX(0deg) translateX(0) rotate(var(--k-rot));
+      filter: blur(0);
     }
-    76% {
-      opacity: 0.72;
+    78% {
+      opacity: 0.76;
       transform: translate(-50%, -52%) skewX(0deg) rotate(var(--k-rot));
+      filter: blur(0);
     }
     100% {
       opacity: 0;
       transform: translate(-50%, -58%) skewX(10deg) translateX(-16px) rotate(var(--k-rot));
-      filter: blur(4px);
+      filter: blur(1.5px);
     }
   }
 

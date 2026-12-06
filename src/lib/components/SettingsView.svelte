@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Mic, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History } from 'lucide-svelte';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Mic, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
@@ -13,6 +13,7 @@
   import type { FlowlyProfile, SupabaseSession } from '../supabase';
   import type {
     ActivityConfig,
+    CustomBgConfig,
     MixConfig,
     NetworkLyricsSettings,
     Playlist,
@@ -53,6 +54,13 @@
     onAuthChange?: (session: SupabaseSession | null, profile: FlowlyProfile | null) => void;
     onSyncCloudSettings?: () => Promise<void>;
     onBackupImported?: () => void;
+    customBgUrl?: string | null;
+    customBgConfig?: CustomBgConfig;
+    onPickCustomBg?: () => Promise<void>;
+    onDropCustomBg?: (file: File) => Promise<void>;
+    onClearCustomBg?: () => Promise<void>;
+    onCustomBgConfigChange?: (next: CustomBgConfig) => void;
+    onUseCustomBgMode?: () => void;
   }
 
   let {
@@ -93,7 +101,33 @@
     onAuthChange = () => {},
     onSyncCloudSettings,
     onBackupImported = () => {},
+    customBgUrl = null,
+    customBgConfig = { blurPx: 0, dimPct: 45, motion: true, detailsOnly: false, accentFromBg: false },
+    onPickCustomBg = async () => {},
+    onDropCustomBg = async () => {},
+    onClearCustomBg = async () => {},
+    onCustomBgConfigChange = () => {},
+    onUseCustomBgMode = () => {},
   }: Props = $props();
+
+  let customBgDragOver = $state(false);
+  let customBgBusy = $state(false);
+
+  async function handleCustomBgDrop(e: DragEvent) {
+    e.preventDefault();
+    customBgDragOver = false;
+    const file = e.dataTransfer?.files?.[0];
+    if (!file || customBgBusy) return;
+    if (!/^image\/(png|jpeg|webp|gif)$/i.test(file.type) && !/\.(png|jpe?g|webp|gif)$/i.test(file.name)) {
+      return;
+    }
+    customBgBusy = true;
+    try {
+      await onDropCustomBg(file);
+    } finally {
+      customBgBusy = false;
+    }
+  }
 
   let backupBusy = $state(false);
   let backupStatus = $state('');
@@ -759,6 +793,16 @@
         bind:value={settingsQuery}
         placeholder="Поиск по настройкам..."
       />
+      {#if settingsQuery.trim()}
+        <button
+          type="button"
+          class="search-clear-btn"
+          aria-label="Очистить поиск"
+          onclick={() => (settingsQuery = '')}
+        >
+          <X size={12} />
+        </button>
+      {/if}
     </div>
 
     <nav class="settings-nav">
@@ -803,6 +847,25 @@
   <div class="settings-content">
     <div class="settings-content-head">
       <h2>{settingsTabs.find((t) => t.id === settingsTab)?.label ?? 'Настройки'}</h2>
+      <p class="settings-content-sub">
+        {#if settingsTab === 'services'}
+          Подключение площадок, активные источники и синхронизация библиотек.
+        {:else if settingsTab === 'appearance'}
+          Темы оформления, свой фон окна, динамический акцент и поведение навигации.
+        {:else if settingsTab === 'sound'}
+          Эквалайзер, кроссфейд, нормализация громкости и параметры вывода звука.
+        {:else if settingsTab === 'network'}
+          Ускорение соединения, прокси, DNS и диагностика сети.
+        {:else if settingsTab === 'integrations'}
+          Discord Rich Presence, горячие клавиши и внешние интеграции.
+        {:else if settingsTab === 'account'}
+          Профиль Flowly, облачная синхронизация и управление сессией.
+        {:else if settingsTab === 'general'}
+          Запуск, трей, обновления, кэш и системные параметры приложения.
+        {:else}
+          Версия сборки, лицензии и сведения о приложении.
+        {/if}
+      </p>
     </div>
 
   {#if settingsTab === 'services'}
@@ -926,7 +989,7 @@
   </div>
 
   <!-- Горячие клавиши -->
-  <div class="service-card" onkeydown={handleHotkeyRecord}>
+  <div class="service-card" role="group" aria-label="Настройка горячих клавиш" onkeydown={handleHotkeyRecord}>
     <div class="card-top">
       <div class="card-title">
         <Headphones size={16} />
@@ -1566,6 +1629,205 @@
     <div class="service-card">
       <div class="card-top">
         <div class="card-title">
+          <ImageIcon size={16} />
+          <span class="net-title">Свой фон приложения</span>
+        </div>
+        {#if customBgUrl}
+          <button type="button" class="btn-sm btn-accent-soft" onclick={onUseCustomBgMode}>
+            <span>Включить «Свой фон»</span>
+          </button>
+        {/if}
+      </div>
+      <p class="active-src-desc">
+        Загрузите картинку или GIF (PNG, JPG, WEBP, GIF) — предпросмотр справа и слева сразу покажет читаемость интерфейса.
+      </p>
+
+      <div class="custom-bg-studio">
+        <!-- Левая колонка: живое 16:9 превью + Drag & Drop -->
+        <div class="custom-bg-preview-col">
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="custom-bg-live-preview"
+            class:dragover={customBgDragOver}
+            class:has-image={Boolean(customBgUrl)}
+            ondragover={(e) => {
+              e.preventDefault();
+              customBgDragOver = true;
+            }}
+            ondragleave={() => (customBgDragOver = false)}
+            ondrop={handleCustomBgDrop}
+          >
+            {#if customBgUrl}
+              <img
+                class="cb-preview-img"
+                class:motion={customBgConfig.motion}
+                src={customBgUrl}
+                alt="Превью своего фона"
+                style="filter: blur({Math.round(customBgConfig.blurPx * 0.45)}px) saturate(1.1);"
+              />
+            {:else}
+              <div
+                class="cb-preview-fallback"
+                class:motion={customBgConfig.motion}
+                style="filter: blur({Math.round(customBgConfig.blurPx * 0.45)}px);"
+              ></div>
+            {/if}
+
+            <div
+              class="cb-preview-scrim"
+              style="background: rgba(8, 10, 14, {customBgConfig.dimPct / 100});"
+            ></div>
+
+            <div class="cb-mini-ui">
+              <div class="cb-mini-sidebar">
+                <div class="cb-mini-dot"></div>
+                <div class="cb-mini-pill active"></div>
+                <div class="cb-mini-pill"></div>
+                <div class="cb-mini-pill short"></div>
+              </div>
+              <div class="cb-mini-main">
+                <div class="cb-mini-badge">
+                  {#if customBgUrl}
+                    Превью фона
+                  {:else}
+                    Перетащите файл сюда
+                  {/if}
+                </div>
+                <div class="cb-mini-player">
+                  <div class="cb-mini-cover"></div>
+                  <div class="cb-mini-meta">
+                    <div class="cb-mini-line title"></div>
+                    <div class="cb-mini-line sub"></div>
+                    <div class="cb-mini-bar">
+                      <div class="cb-mini-bar-fill"></div>
+                    </div>
+                  </div>
+                  <div class="cb-mini-play">
+                    <Play size={10} fill="currentColor" />
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {#if customBgDragOver}
+              <div class="cb-drop-overlay">
+                <Upload size={20} />
+                <span>Отпустите, чтобы применить фон</span>
+              </div>
+            {/if}
+          </div>
+
+          <div class="custom-bg-actions">
+            <button
+              type="button"
+              class="btn-sm btn-accent-soft"
+              disabled={customBgBusy}
+              onclick={async () => {
+                customBgBusy = true;
+                try {
+                  await onPickCustomBg();
+                } finally {
+                  customBgBusy = false;
+                }
+              }}
+            >
+              <Upload size={13} />
+              <span>{customBgUrl ? 'Заменить файл' : 'Выбрать картинку / GIF'}</span>
+            </button>
+            {#if customBgUrl}
+              <button
+                type="button"
+                class="btn-sm btn-danger-ghost"
+                onclick={() => void onClearCustomBg()}
+              >
+                <Trash2 size={13} />
+                <span>Удалить</span>
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        <!-- Правая колонка: слайдеры Radix + переключатели -->
+        <div class="custom-bg-controls-col">
+          <div class="cb-slider-block">
+            <div class="cb-slider-head">
+              <span class="cb-control-title">Затемнение</span>
+              <span class="cb-value-pill">{customBgConfig.dimPct}%</span>
+            </div>
+            <RadixSlider
+              value={customBgConfig.dimPct}
+              min={15}
+              max={90}
+              step={1}
+              ariaLabel="Затемнение своего фона"
+              onValueChange={(v) =>
+                onCustomBgConfigChange({
+                  ...customBgConfig,
+                  dimPct: v,
+                })}
+            />
+          </div>
+
+          <div class="cb-slider-block">
+            <div class="cb-slider-head">
+              <span class="cb-control-title">Размытие</span>
+              <span class="cb-value-pill">{customBgConfig.blurPx} px</span>
+            </div>
+            <RadixSlider
+              value={customBgConfig.blurPx}
+              min={0}
+              max={24}
+              step={1}
+              ariaLabel="Размытие своего фона"
+              onValueChange={(v) =>
+                onCustomBgConfigChange({
+                  ...customBgConfig,
+                  blurPx: v,
+                })}
+            />
+          </div>
+
+          <div class="cb-toggles-list">
+            <div class="cb-toggle-row">
+              <div class="cb-toggle-text">
+                <span class="cb-control-title">Только на экране плеера</span>
+                <span class="cb-control-sub">Скрывать фон в списках и настройках</span>
+              </div>
+              <RadixSwitch
+                checked={customBgConfig.detailsOnly}
+                onCheckedChange={(v) => onCustomBgConfigChange({ ...customBgConfig, detailsOnly: v })}
+              />
+            </div>
+
+            <div class="cb-toggle-row">
+              <div class="cb-toggle-text">
+                <span class="cb-control-title">Живые обои</span>
+                <span class="cb-control-sub">Плавное дыхание и лёгкий зум</span>
+              </div>
+              <RadixSwitch
+                checked={customBgConfig.motion}
+                onCheckedChange={(v) => onCustomBgConfigChange({ ...customBgConfig, motion: v })}
+              />
+            </div>
+
+            <div class="cb-toggle-row">
+              <div class="cb-toggle-text">
+                <span class="cb-control-title">Акцент интерфейса под фон</span>
+                <span class="cb-control-sub">Подбирать цвет кнопок из картинки</span>
+              </div>
+              <RadixSwitch
+                checked={customBgConfig.accentFromBg}
+                onCheckedChange={(v) => onCustomBgConfigChange({ ...customBgConfig, accentFromBg: v })}
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="service-card">
+      <div class="card-top">
+        <div class="card-title">
           <Palette size={16} />
           <span class="net-title">Темы оформления</span>
         </div>
@@ -1981,6 +2243,332 @@
     color: var(--text-secondary);
   }
 
+  .custom-bg-studio {
+    display: grid;
+    grid-template-columns: minmax(250px, 1.05fr) minmax(260px, 1fr);
+    gap: 20px;
+    align-items: start;
+    margin-top: 6px;
+  }
+
+  @media (max-width: 780px) {
+    .custom-bg-studio {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .custom-bg-preview-col {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .custom-bg-live-preview {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px dashed rgba(255, 255, 255, 0.18);
+    background: #0b0d12;
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 24px rgba(0, 0, 0, 0.28);
+    transition: border-color 0.18s ease, box-shadow 0.18s ease;
+  }
+
+  .custom-bg-live-preview.has-image {
+    border-style: solid;
+    border-color: rgba(255, 255, 255, 0.14);
+  }
+
+  .custom-bg-live-preview.dragover {
+    border-style: dashed;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+
+  .cb-preview-img,
+  .cb-preview-fallback {
+    position: absolute;
+    inset: -10px;
+    width: calc(100% + 20px);
+    height: calc(100% + 20px);
+    object-fit: cover;
+    transition: filter 0.15s ease;
+  }
+
+  .cb-preview-fallback {
+    background:
+      radial-gradient(circle at 22% 28%, color-mix(in srgb, var(--accent) 52%, transparent), transparent 58%),
+      radial-gradient(circle at 78% 72%, rgba(99, 102, 241, 0.4), transparent 56%),
+      linear-gradient(135deg, #12151f 0%, #090b10 100%);
+  }
+
+  .cb-preview-img.motion,
+  .cb-preview-fallback.motion {
+    animation: cb-preview-kenburns 12s ease-in-out infinite alternate;
+  }
+
+  @keyframes cb-preview-kenburns {
+    0% {
+      transform: scale(1) translate3d(0, 0, 0);
+    }
+    100% {
+      transform: scale(1.07) translate3d(-1.5%, -1%, 0);
+    }
+  }
+
+  .cb-preview-scrim {
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    transition: background-color 0.12s ease;
+  }
+
+  .cb-mini-ui {
+    position: relative;
+    z-index: 1;
+    display: grid;
+    grid-template-columns: 54px 1fr;
+    gap: 10px;
+    height: 100%;
+    padding: 10px;
+    pointer-events: none;
+  }
+
+  .cb-mini-sidebar {
+    background: rgba(12, 14, 20, 0.54);
+    backdrop-filter: blur(8px);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 8px;
+    padding: 8px 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .cb-mini-dot {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    background: var(--accent);
+    margin-bottom: 4px;
+    opacity: 0.9;
+  }
+
+  .cb-mini-pill {
+    height: 6px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.18);
+  }
+
+  .cb-mini-pill.active {
+    background: color-mix(in srgb, var(--accent) 80%, #fff);
+  }
+
+  .cb-mini-pill.short {
+    width: 70%;
+  }
+
+  .cb-mini-main {
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-width: 0;
+  }
+
+  .cb-mini-badge {
+    align-self: flex-end;
+    font-size: 10px;
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.86);
+    background: rgba(12, 14, 20, 0.56);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    padding: 3px 8px;
+    border-radius: 999px;
+    backdrop-filter: blur(6px);
+  }
+
+  .cb-mini-player {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 7px 9px;
+    border-radius: 9px;
+    background: rgba(12, 14, 20, 0.62);
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .cb-mini-cover {
+    width: 26px;
+    height: 26px;
+    border-radius: 5px;
+    flex-shrink: 0;
+    background: linear-gradient(135deg, var(--accent), rgba(255, 255, 255, 0.25));
+  }
+
+  .cb-mini-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .cb-mini-line {
+    height: 5px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.84);
+  }
+
+  .cb-mini-line.title {
+    width: 62%;
+  }
+
+  .cb-mini-line.sub {
+    width: 40%;
+    height: 4px;
+    background: rgba(255, 255, 255, 0.42);
+  }
+
+  .cb-mini-bar {
+    height: 3px;
+    border-radius: 99px;
+    background: rgba(255, 255, 255, 0.16);
+    overflow: hidden;
+    margin-top: 1px;
+  }
+
+  .cb-mini-bar-fill {
+    width: 58%;
+    height: 100%;
+    border-radius: 99px;
+    background: var(--accent);
+  }
+
+  .cb-mini-play {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  .cb-drop-overlay {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    background: color-mix(in srgb, var(--accent) 22%, rgba(8, 10, 14, 0.78));
+    backdrop-filter: blur(4px);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .custom-bg-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .btn-accent-soft {
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.04));
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    color: var(--text-primary);
+  }
+
+  .btn-accent-soft:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--accent) 24%, rgba(255, 255, 255, 0.06));
+  }
+
+  .btn-danger-ghost {
+    color: #f87171;
+    border-color: rgba(248, 113, 113, 0.28);
+    background: rgba(248, 113, 113, 0.06);
+  }
+
+  .btn-danger-ghost:hover:not(:disabled) {
+    background: rgba(248, 113, 113, 0.14);
+  }
+
+  .custom-bg-controls-col {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .cb-slider-block {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .cb-slider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .cb-control-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .cb-control-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    line-height: 1.3;
+  }
+
+  .cb-value-pill {
+    font-size: 11.5px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    padding: 2px 8px;
+    border-radius: 999px;
+  }
+
+  .cb-toggles-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .cb-toggle-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.02);
+    border: 1px solid rgba(255, 255, 255, 0.055);
+  }
+
+  .cb-toggle-text {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 0;
+  }
+
   .settings-shell {
     padding: clamp(20px, 2.2vw, 32px) clamp(24px, 3vw, 44px);
     display: grid;
@@ -2002,11 +2590,17 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 7px 11px;
+    padding: 8px 11px;
     border-radius: 10px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
+    transition: border-color 140ms ease, box-shadow 140ms ease;
+  }
+
+  .settings-search-box:focus-within {
+    border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 14%, transparent);
   }
 
   .settings-search-box input {
@@ -2016,6 +2610,27 @@
     color: var(--text-primary);
     font-size: 12px;
     outline: none;
+  }
+
+  .search-clear-btn {
+    border: none;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    padding: 0;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .search-clear-btn:hover {
+    background: rgba(255, 255, 255, 0.16);
+    color: var(--text-primary);
   }
 
   .settings-nav {
@@ -2078,10 +2693,23 @@
     min-width: 0;
   }
 
+  .settings-content-head {
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
   .settings-content-head h2 {
     margin: 0;
-    font-size: 18px;
+    font-size: 20px;
     font-weight: 700;
+    letter-spacing: -0.01em;
+  }
+
+  .settings-content-sub {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.4;
   }
 
   .services-list {
@@ -2093,6 +2721,8 @@
   .service-card {
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
+    border-top-color: rgba(255, 255, 255, 0.11);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
     border-radius: var(--radius-md);
     padding: 16px 18px;
     display: flex;

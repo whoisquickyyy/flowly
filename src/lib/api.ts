@@ -465,3 +465,22 @@ export async function importBackup(backup: FlowlyBackup): Promise<ImportBackupRe
   return invoke<ImportBackupResult>('import_backup', { backup });
 }
 
+export async function getCustomBackground(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string | null>('get_custom_background').catch(() => null);
+}
+
+export async function pickCustomBackground(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string | null>('pick_custom_background');
+}
+
+export async function saveCustomBackgroundBytes(ext: string, bytes: number[]): Promise<string> {
+  return invoke<string>('save_custom_background_bytes', { ext, bytes });
+}
+
+export async function clearCustomBackground(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('clear_custom_background');
+}
+

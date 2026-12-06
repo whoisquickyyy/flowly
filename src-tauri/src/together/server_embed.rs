@@ -1,16 +1,27 @@
 // Встроенный релей mashiro-together: поднимается внутри Flowly одной командой,
 // чтобы хостить комнаты без отдельной программы.
 
+use std::process::Stdio;
 use std::sync::Mutex;
 
-use tauri::{AppHandle, State};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::watch;
 
 use crate::together::log;
 
 pub struct RelayServerState {
-    // (shutdown-канал, порт, upnp_external_ip, upnp_mapped) — порт храним, чтобы старт был идемпотентным
-    shutdown: Mutex<Option<(watch::Sender<bool>, u16, Option<String>, bool)>>,
+    // (shutdown-канал, порт, upnp_external_ip, upnp_mapped, tunnel_url, tunnel_child)
+    shutdown: Mutex<Option<RunningRelay>>,
+}
+
+struct RunningRelay {
+    tx: watch::Sender<bool>,
+    port: u16,
+    upnp_external_ip: Option<String>,
+    upnp_mapped: bool,
+    tunnel_url: Option<String>,
+    tunnel_child: Option<tokio::process::Child>,
 }
 
 impl Default for RelayServerState {
@@ -21,12 +32,26 @@ impl Default for RelayServerState {
     }
 }
 
+impl Drop for RelayServerState {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.shutdown.lock() {
+            if let Some(mut running) = guard.take() {
+                let _ = running.tx.send(true);
+                if let Some(ref mut child) = running.tunnel_child {
+                    let _ = child.start_kill();
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, serde::Serialize)]
 pub struct RelayServerInfo {
     pub address: String,
     pub port: u16,
     pub upnp_external_ip: Option<String>,
     pub upnp_mapped: bool,
+    pub tunnel_url: Option<String>,
 }
 
 fn pick_physical_lan_ipv4() -> Option<std::net::Ipv4Addr> {
@@ -114,24 +139,214 @@ async fn try_upnp_remove(port: u16) {
     }
 }
 
+fn emit_tunnel_status(app: &AppHandle, message: &str) {
+    let _ = app.emit("together://relay-tunnel-status", message.to_string());
+}
+
+fn extract_trycloudflare_url(line: &str) -> Option<String> {
+    let start = line.find("https://")?;
+    let rest = &line[start..];
+    let host_and_scheme: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '-' | '.'))
+        .collect();
+    if host_and_scheme.ends_with(".trycloudflare.com")
+        && host_and_scheme.len() > "https://.trycloudflare.com".len()
+    {
+        let host = host_and_scheme.trim_start_matches("https://");
+        Some(format!("wss://{host}/ws"))
+    } else {
+        None
+    }
+}
+
+async fn ensure_cloudflared(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+    let data_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("app_local_data_dir: {e}"))?;
+    let bin_dir = data_dir.join("bin");
+    let exe_name = if cfg!(target_os = "windows") {
+        "cloudflared.exe"
+    } else {
+        "cloudflared"
+    };
+    let bin_path = bin_dir.join(exe_name);
+    if bin_path.exists() {
+        return Ok(bin_path);
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        return Err("Авто-туннель поддерживается на Windows".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        tokio::fs::create_dir_all(&bin_dir)
+            .await
+            .map_err(|e| format!("Не удалось создать папку для туннеля: {e}"))?;
+
+        emit_tunnel_status(app, "Скачиваем встроенный туннель (один раз, ~35 МБ)...");
+        log::write(app, "relay-server", "Скачиваем cloudflared-windows-amd64.exe...");
+
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(90))
+            .build()
+            .map_err(|e| format!("HTTP client: {e}"))?;
+
+        let url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe";
+        let resp = client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("Не удалось скачать туннель: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("Ошибка загрузки туннеля: HTTP {}", resp.status()));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("Ошибка чтения файла туннеля: {e}"))?;
+        if bytes.len() < 1_000_000 {
+            return Err("Скачанный файл туннеля повреждён".to_string());
+        }
+
+        let part_path = bin_dir.join("cloudflared.exe.part");
+        tokio::fs::write(&part_path, &bytes)
+            .await
+            .map_err(|e| format!("Не удалось сохранить туннель: {e}"))?;
+        tokio::fs::rename(&part_path, &bin_path)
+            .await
+            .map_err(|e| format!("Не удалось переименовать туннель: {e}"))?;
+
+        log::write(app, "relay-server", "cloudflared.exe успешно скачан");
+        Ok(bin_path)
+    }
+}
+
+async fn start_cloudflared_tunnel(
+    app: &AppHandle,
+    port: u16,
+) -> Result<(String, tokio::process::Child), String> {
+    let bin_path = ensure_cloudflared(app).await?;
+    emit_tunnel_status(app, "Поднимаем защищённый туннель до твоего ПК...");
+
+    let mut cmd = tokio::process::Command::new(&bin_path);
+    cmd.args([
+        "tunnel",
+        "--no-autoupdate",
+        "--protocol",
+        "http2",
+        "--url",
+        &format!("http://127.0.0.1:{port}"),
+    ])
+    .stdout(Stdio::null())
+    .stderr(Stdio::piped())
+    .stdin(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Не удалось запустить туннель: {e}"))?;
+
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| "Не удалось прочитать вывод туннеля".to_string())?;
+    let mut reader = BufReader::new(stderr).lines();
+
+    let found_url = tokio::time::timeout(std::time::Duration::from_secs(18), async {
+        while let Ok(Some(line)) = reader.next_line().await {
+            if let Some(ws_url) = extract_trycloudflare_url(&line) {
+                return Ok(ws_url);
+            }
+        }
+        Err("Туннель закрылся до выдачи адреса".to_string())
+    })
+    .await;
+
+    match found_url {
+        Ok(Ok(ws_url)) => {
+            // Продолжаем вычитывать stderr в фоне, чтобы буфер трубы не переполнился
+            tauri::async_runtime::spawn(async move {
+                while let Ok(Some(_)) = reader.next_line().await {}
+            });
+            log::write(app, "relay-server", &format!("Туннель готов: {ws_url}"));
+            emit_tunnel_status(app, "");
+            Ok((ws_url, child))
+        }
+        Ok(Err(e)) => {
+            let _ = child.start_kill();
+            emit_tunnel_status(app, "");
+            Err(e)
+        }
+        Err(_) => {
+            let _ = child.start_kill();
+            emit_tunnel_status(app, "");
+            Err("Туннель не ответил за 18 сек".to_string())
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn relay_server_start(
     app: AppHandle,
     state: State<'_, RelayServerState>,
     port: u16,
+    use_tunnel: Option<bool>,
 ) -> Result<RelayServerInfo, String> {
-    // Уже запущен — идемпотентно возвращаем существующий сервер, чтобы кнопка
-    // «поднять релей» работала и после пересоздания UI (перезагрузки вебвью)
-    {
+    // Уже запущен — идемпотентно возвращаем существующий сервер
+    let existing = {
         let guard = state.shutdown.lock().unwrap();
-        if let Some((_, running_port, ref ext_ip, mapped)) = *guard {
+        guard.as_ref().map(|r| {
+            (
+                r.port,
+                r.upnp_external_ip.clone(),
+                r.upnp_mapped,
+                r.tunnel_url.clone(),
+            )
+        })
+    };
+
+    if let Some((running_port, ext_ip, mapped, existing_tunnel)) = existing {
+        if existing_tunnel.is_some() || use_tunnel == Some(false) {
             return Ok(RelayServerInfo {
                 address: format!("0.0.0.0:{running_port}"),
                 port: running_port,
-                upnp_external_ip: ext_ip.clone(),
+                upnp_external_ip: ext_ip,
                 upnp_mapped: mapped,
+                tunnel_url: existing_tunnel,
             });
         }
+        // Если туннеля ещё не было, но пользователь включил / UPnP не дал внешний IP — поднимаем туннель к уже работающему серверу
+        if use_tunnel == Some(true) || ext_ip.is_none() {
+            if let Ok((t_url, child)) = start_cloudflared_tunnel(&app, running_port).await {
+                let mut guard = state.shutdown.lock().unwrap();
+                if let Some(ref mut r) = *guard {
+                    r.tunnel_url = Some(t_url.clone());
+                    r.tunnel_child = Some(child);
+                }
+                return Ok(RelayServerInfo {
+                    address: format!("0.0.0.0:{running_port}"),
+                    port: running_port,
+                    upnp_external_ip: ext_ip,
+                    upnp_mapped: mapped,
+                    tunnel_url: Some(t_url),
+                });
+            }
+        }
+        return Ok(RelayServerInfo {
+            address: format!("0.0.0.0:{running_port}"),
+            port: running_port,
+            upnp_external_ip: ext_ip,
+            upnp_mapped: mapped,
+            tunnel_url: existing_tunnel,
+        });
     }
 
     let mut config = relay::Config::default();
@@ -149,20 +364,49 @@ pub async fn relay_server_start(
 
     let (upnp_external_ip, upnp_mapped) = try_upnp_forward(&app, port).await;
 
+    // Если UPnP не дал публичный IP (CGNAT / отключён UPnP) или явно запрошен туннель —
+    // поднимаем встроенный cloudflared-туннель к локальному 127.0.0.1:port.
+    let should_tunnel = match use_tunnel {
+        Some(v) => v,
+        None => upnp_external_ip.is_none(),
+    };
+    let (tunnel_url, tunnel_child) = if should_tunnel {
+        match start_cloudflared_tunnel(&app, port).await {
+            Ok((url, child)) => (Some(url), Some(child)),
+            Err(e) => {
+                log::write(&app, "relay-server", &format!("Авто-туннель не поднялся: {e}"));
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     let (tx, rx) = watch::channel(false);
     {
         let mut guard = state.shutdown.lock().unwrap();
         // Стоп мог happen-после-старта (два параллельных запроса): глушим лишний бинд
-        if let Some((_, running_port, ref ext_ip, mapped)) = *guard {
+        if let Some(ref r) = *guard {
             drop(server);
+            if let Some(mut c) = tunnel_child {
+                let _ = c.start_kill();
+            }
             return Ok(RelayServerInfo {
-                address: format!("0.0.0.0:{running_port}"),
-                port: running_port,
-                upnp_external_ip: ext_ip.clone(),
-                upnp_mapped: mapped,
+                address: format!("0.0.0.0:{}", r.port),
+                port: r.port,
+                upnp_external_ip: r.upnp_external_ip.clone(),
+                upnp_mapped: r.upnp_mapped,
+                tunnel_url: r.tunnel_url.clone(),
             });
         }
-        *guard = Some((tx, port, upnp_external_ip.clone(), upnp_mapped));
+        *guard = Some(RunningRelay {
+            tx,
+            port,
+            upnp_external_ip: upnp_external_ip.clone(),
+            upnp_mapped,
+            tunnel_url: tunnel_url.clone(),
+            tunnel_child,
+        });
     }
 
     let shutdown = async move {
@@ -187,6 +431,7 @@ pub async fn relay_server_start(
         port,
         upnp_external_ip,
         upnp_mapped,
+        tunnel_url,
     })
 }
 
@@ -196,9 +441,13 @@ pub async fn relay_server_stop(state: State<'_, RelayServerState>) -> Result<(),
         let mut guard = state.shutdown.lock().unwrap();
         guard.take()
     };
-    if let Some((tx, port, _, mapped)) = entry {
-        let _ = tx.send(true);
-        if mapped {
+    if let Some(mut running) = entry {
+        let _ = running.tx.send(true);
+        if let Some(ref mut child) = running.tunnel_child {
+            let _ = child.start_kill();
+        }
+        if running.upnp_mapped {
+            let port = running.port;
             tauri::async_runtime::spawn(async move {
                 try_upnp_remove(port).await;
             });
@@ -206,7 +455,7 @@ pub async fn relay_server_stop(state: State<'_, RelayServerState>) -> Result<(),
         // Ждём фактического освобождения порта (serve выходит в пределах ~200 мс),
         // чтобы следующий «поднять релей» не упёрся в занятый порт
         for _ in 0..30 {
-            match std::net::TcpListener::bind(("0.0.0.0", port)) {
+            match std::net::TcpListener::bind(("0.0.0.0", running.port)) {
                 Ok(probe) => {
                     drop(probe);
                     return Ok(());
@@ -223,7 +472,7 @@ pub async fn relay_server_stop(state: State<'_, RelayServerState>) -> Result<(),
 #[tauri::command]
 pub fn relay_server_running(state: State<'_, RelayServerState>) -> Option<u16> {
     let guard = state.shutdown.lock().unwrap();
-    guard.as_ref().map(|(_, port, _, _)| *port)
+    guard.as_ref().map(|r| r.port)
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -247,9 +496,13 @@ fn ip_priority_and_label(ip: std::net::Ipv4Addr, adapter_hint: &str) -> Option<(
     if lower_hint.contains("zerotier") || lower_hint.contains("tailscale") || (oct[0] == 100 && (64..=127).contains(&oct[1])) {
         return Some((1, "VPN".to_string()));
     }
-    // Cloudflare WARP (172.16.0.2) / Hyper-V / Docker — низкий приоритет
-    if lower_hint.contains("cloudflare") || lower_hint.contains("warp") || lower_hint.contains("vethernet") || (oct[0] == 172 && oct[1] == 16 && oct[2] == 0 && oct[3] == 2) {
-        return Some((4, "Виртуальная сеть".to_string()));
+    // Cloudflare WARP (172.16.0.2) / Hyper-V / Docker не принимают входящие подключения — исключаем из кандидатов
+    if lower_hint.contains("cloudflare")
+        || lower_hint.contains("warp")
+        || lower_hint.contains("vethernet")
+        || (oct[0] == 172 && oct[1] == 16 && oct[2] == 0 && oct[3] == 2)
+    {
+        return None;
     }
     if oct[0] == 192 && oct[1] == 168 {
         return Some((2, "Локальная сеть".to_string()));
