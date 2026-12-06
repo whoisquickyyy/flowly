@@ -45,6 +45,8 @@
     PictureInPicture2,
     Maximize2,
     Moon,
+    SlidersHorizontal,
+    Eye,
   } from 'lucide-svelte';
 
   import DetailsView from './lib/components/DetailsView.svelte';
@@ -56,6 +58,7 @@
   import FlowlyLogo from './lib/components/FlowlyLogo.svelte';
   import ArtistView from './lib/components/ArtistView.svelte';
   import AccountModal from './lib/components/AccountModal.svelte';
+  import WrappedStoryModal from './lib/components/WrappedStoryModal.svelte';
   import ReactiveBackground from './lib/components/ReactiveBackground.svelte';
   import RadixSlider from './lib/components/ui/RadixSlider.svelte';
   import RadixDialog from './lib/components/ui/RadixDialog.svelte';
@@ -76,6 +79,7 @@
     BackgroundMode,
     CustomBgConfig,
     LayoutStyle,
+    ListeningRecap,
     MixConfig,
     CrossfadeCurve,
     MixPreset,
@@ -176,9 +180,8 @@
   function getActiveAudio(): HTMLAudioElement | undefined {
     return activeDeck === 'A' ? audioA : audioB;
   }
-  let showBgMenu = $state(false);
-  let showLayoutMenu = $state(false);
-  let showSleepMenu = $state(false);
+  let showToolsMenu = $state(false);
+  let focusMode = $state(false);
   let showCommandPalette = $state(false);
   let sleepTimerSec = $state<number | null>(null);
   let sleepOnTrackEnd = $state(false);
@@ -205,7 +208,7 @@
   }
 
   function setSleepTimer(minutes: number | 'track-end' | null) {
-    showSleepMenu = false;
+    showToolsMenu = false;
     clearSleepTimer(true);
     if (minutes === null) return;
     if (minutes === 'track-end') {
@@ -625,7 +628,7 @@
 
   function selectLayoutStyle(style: LayoutStyle) {
     layoutStyle = style;
-    showLayoutMenu = false;
+    showToolsMenu = false;
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('flowly_layout_style', style);
     }
@@ -752,7 +755,7 @@
 
   function selectBgMode(mode: BackgroundMode) {
     bgMode = mode;
-    showBgMenu = false;
+    showToolsMenu = false;
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('ma_bg_mode', mode);
     }
@@ -1162,6 +1165,25 @@
         void handleToggle();
       }
     }, 2000);
+
+    setTimeout(async () => {
+      if (typeof localStorage === 'undefined') return;
+      const startKey = 'flowly_wrapped_event_2026_start';
+      const seenKey = 'flowly_wrapped_seen_2026';
+      let startTs = Number(localStorage.getItem(startKey) || 0);
+      if (!startTs) {
+        startTs = Date.now();
+        localStorage.setItem(startKey, String(startTs));
+      }
+      const withinWeek = Date.now() - startTs <= 7 * 86_400_000;
+      wrappedEventActive = withinWeek;
+      if (!withinWeek || localStorage.getItem(seenKey) === '1') return;
+      const yrRecap = await api.getListeningRecap('year').catch(() => null);
+      if (yrRecap && yrRecap.totalPlays >= 5) {
+        globalWrappedRecap = yrRecap;
+        showWrappedInvite = true;
+      }
+    }, 2600);
 
     if (api.isTauri()) {
       void listen('media:toggle', () => {
@@ -2126,6 +2148,59 @@
     playlists = await api.createLocalPlaylist(title, null);
   }
 
+  let wrappedPausedMain = false;
+  let wrappedEventActive = $state(false);
+  let showWrappedInvite = $state(false);
+  let showGlobalWrapped = $state(false);
+  let globalWrappedRecap = $state<ListeningRecap | null>(null);
+
+  function handleEnterWrapped() {
+    if (player.is_playing) {
+      wrappedPausedMain = true;
+      void handleToggle();
+    }
+  }
+
+  function handleExitWrapped() {
+    if (wrappedPausedMain) {
+      wrappedPausedMain = false;
+      if (!player.is_playing && player.current_track) {
+        void handleToggle();
+      }
+    }
+  }
+
+  async function saveWrappedPlaylist(recap: ListeningRecap) {
+    const yr = new Date().getFullYear();
+    const title = `Мой Топ-${yr}`;
+    const updated = await api.createLocalPlaylist(title, null);
+    playlists = updated;
+    const created = [...updated].reverse().find((pl) => pl.isLocal && pl.title === title) ?? updated[updated.length - 1];
+    if (!created) return;
+    for (const item of recap.topTracks.slice(0, 25)) {
+      playlists = await api.addTrackToPlaylist(created.id, item.track);
+    }
+  }
+
+  function markWrappedSeen() {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_wrapped_seen_2026', '1');
+    }
+  }
+
+  async function openGlobalWrapped() {
+    showWrappedInvite = false;
+    markWrappedSeen();
+    if (!globalWrappedRecap) {
+      globalWrappedRecap = await api.getListeningRecap('year').catch(() => null);
+    }
+    if (globalWrappedRecap) {
+      showGlobalWrapped = true;
+    } else {
+      goTab('recap');
+    }
+  }
+
   async function handleAddToPlaylist(playlistId: string, track: Track) {
     playlists = await api.addTrackToPlaylist(playlistId, track);
   }
@@ -2514,6 +2589,17 @@
     <div class="brand" data-tauri-drag-region>
       <FlowlyLogo size={20} />
       <span class="brand-name">Flowly</span>
+      {#if wrappedEventActive && !jamRoom.connected}
+        <button
+          type="button"
+          class="wrapped-pill"
+          onclick={() => void openGlobalWrapped()}
+          title="Пересмотреть твои Итоги года"
+        >
+          <Sparkles size={11} />
+          <span>Итоги {new Date().getFullYear()}</span>
+        </button>
+      {/if}
       {#if availableUpdateVersion}
         <button
           type="button"
@@ -2552,158 +2638,100 @@
             }
           }}
         />
+        {#if !quickSearch.trim()}
+          <kbd class="search-kbd">Ctrl K</kbd>
+        {/if}
       </form>
     {/if}
 
     <div class="win-controls">
       <button
         type="button"
-        class="win-btn ram-btn"
-        class:active={ramSaverEnabled}
-        onclick={() => updateRamSaver(!ramSaverEnabled)}
-        title={ramSaverEnabled ? 'Экономия ОЗУ: вкл' : 'Экономия ОЗУ: выкл'}
-        aria-label="Режим экономии ОЗУ"
+        class="win-btn"
+        class:active={focusMode && !activeArtist && activeTab === 'details'}
+        onclick={() => {
+          if (activeArtist || activeTab !== 'details') {
+            goTab('details');
+            focusMode = true;
+          } else {
+            focusMode = !focusMode;
+          }
+        }}
+        title={focusMode ? 'Показать боковые панели' : 'Чистый экран (скрыть панели)'}
+        aria-label="Чистый экран плеера"
       >
-        <CircuitBoard size={13} />
+        <Eye size={13} />
       </button>
       <div class="bg-picker-wrap">
         <button
           type="button"
-          class="win-btn bg-btn"
-          class:active={showLayoutMenu}
-          onclick={() => {
-            showLayoutMenu = !showLayoutMenu;
-            showBgMenu = false;
-          }}
-          title="Стиль плеера"
-          aria-label="Стиль плеера"
-        >
-          <LayoutGrid size={13} />
-        </button>
-        {#if showLayoutMenu}
-          <div class="bg-popover">
-            <div class="bg-pop-title">Макет плеера</div>
-            {#each layoutOptions as opt (opt.id)}
-              <button
-                type="button"
-                class="bg-opt"
-                class:active={layoutStyle === opt.id}
-                onclick={() => selectLayoutStyle(opt.id)}
-              >
-                <span class="bg-opt-name">{opt.label}</span>
-                <span class="bg-opt-desc">{opt.desc}</span>
-              </button>
-            {/each}
-</div>
-        {/if}
-</div>
-      <div class="bg-picker-wrap">
-        <button
-          type="button"
-          class="win-btn bg-btn"
-          class:active={showBgMenu}
-          onclick={() => {
-            showBgMenu = !showBgMenu;
-            showLayoutMenu = false;
-            showSleepMenu = false;
-          }}
-          title="Выбор фона"
-          aria-label="Выбор фона"
-        >
-          <Palette size={13} />
-        </button>
-        {#if showBgMenu}
-          <div class="bg-popover">
-            <div class="bg-pop-title">Фон плеера</div>
-            {#each bgOptions as opt (opt.id)}
-              <button
-                type="button"
-                class="bg-opt"
-                class:active={bgMode === opt.id}
-                onclick={() => selectBgMode(opt.id)}
-              >
-                <span class="bg-opt-name">{opt.label}</span>
-                <span class="bg-opt-desc">{opt.desc}</span>
-              </button>
-            {/each}
-</div>
-        {/if}
-</div>
-      <div class="bg-picker-wrap">
-        <button
-          type="button"
           class="win-btn sleep-btn"
-          class:active={showSleepMenu || sleepTimerSec !== null || sleepOnTrackEnd}
-          onclick={() => {
-            showSleepMenu = !showSleepMenu;
-            showBgMenu = false;
-            showLayoutMenu = false;
-          }}
-          title={sleepTimerSec !== null
-            ? `Таймер сна: ${formatSleepRemaining(sleepTimerSec)}`
-            : sleepOnTrackEnd
-              ? 'Таймер сна: до конца трека'
-              : 'Таймер сна'}
-          aria-label="Таймер сна"
+          class:active={showToolsMenu || sleepTimerSec !== null || sleepOnTrackEnd || ramSaverEnabled}
+          onclick={() => (showToolsMenu = !showToolsMenu)}
+          title="Вид, фон и таймер сна"
+          aria-label="Вид и инструменты"
         >
-          <Moon size={13} />
+          <SlidersHorizontal size={13} />
           {#if sleepTimerSec !== null}
             <span class="sleep-badge">{Math.ceil(sleepTimerSec / 60)}м</span>
           {:else if sleepOnTrackEnd}
             <span class="sleep-badge">1т</span>
           {/if}
         </button>
-        {#if showSleepMenu}
-          <div class="bg-popover">
-            <div class="bg-pop-title">
-              Таймер сна
-              {#if sleepTimerSec !== null}
-                ({formatSleepRemaining(sleepTimerSec)})
-              {:else if sleepOnTrackEnd}
-                (до конца трека)
-              {/if}
+        {#if showToolsMenu}
+          <div class="bg-popover tools-popover">
+            <div class="tools-section">
+              <div class="bg-pop-title">Фон плеера</div>
+              <div class="tools-grid-2">
+                {#each bgOptions as opt (opt.id)}
+                  <button
+                    type="button"
+                    class="tool-chip"
+                    class:active={bgMode === opt.id}
+                    onclick={() => selectBgMode(opt.id)}
+                  >
+                    <span>{opt.label}</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="tools-section">
+              <div class="bg-pop-title">Макет</div>
+              <div class="tools-seg-2">
+                {#each layoutOptions as opt (opt.id)}
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    class:active={layoutStyle === opt.id}
+                    onclick={() => selectLayoutStyle(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="tools-section">
+              <div class="bg-pop-title">Таймер сна</div>
+              <div class="tools-seg-5">
+                <button type="button" class="seg-btn" class:active={sleepTimerSec === null && !sleepOnTrackEnd} onclick={() => setSleepTimer(null)}>Выкл</button>
+                <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec <= 15 * 60 && sleepTimerSec > 0} onclick={() => setSleepTimer(15)}>15м</button>
+                <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec > 15 * 60 && sleepTimerSec <= 30 * 60} onclick={() => setSleepTimer(30)}>30м</button>
+                <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec > 30 * 60} onclick={() => setSleepTimer(60)}>60м</button>
+                <button type="button" class="seg-btn" class:active={sleepOnTrackEnd} onclick={() => setSleepTimer('track-end')}>1т</button>
+              </div>
             </div>
             <button
               type="button"
-              class="bg-opt"
-              class:active={sleepTimerSec !== null && sleepTimerSec <= 15 * 60 && sleepTimerSec > 0}
-              onclick={() => setSleepTimer(15)}
+              class="ram-row-btn"
+              class:active={ramSaverEnabled}
+              onclick={() => updateRamSaver(!ramSaverEnabled)}
             >
-              <span class="bg-opt-name">15 минут</span>
-              <span class="bg-opt-desc">Плавное затухание и пауза</span>
+              <span class="ram-row-meta">
+                <span class="bg-opt-name">Экономия ОЗУ</span>
+                <span class="bg-opt-desc">Отключает тяжёлые эффекты фона</span>
+              </span>
+              <span class="ram-pill" class:on={ramSaverEnabled}>{ramSaverEnabled ? 'Вкл' : 'Выкл'}</span>
             </button>
-            <button
-              type="button"
-              class="bg-opt"
-              class:active={sleepTimerSec !== null && sleepTimerSec > 15 * 60 && sleepTimerSec <= 30 * 60}
-              onclick={() => setSleepTimer(30)}
-            >
-              <span class="bg-opt-name">30 минут</span>
-              <span class="bg-opt-desc">Плавное затухание и пауза</span>
-            </button>
-            <button
-              type="button"
-              class="bg-opt"
-              class:active={sleepTimerSec !== null && sleepTimerSec > 30 * 60}
-              onclick={() => setSleepTimer(60)}
-            >
-              <span class="bg-opt-name">60 минут</span>
-              <span class="bg-opt-desc">Плавное затухание и пауза</span>
-            </button>
-            <button
-              type="button"
-              class="bg-opt"
-              class:active={sleepOnTrackEnd}
-              onclick={() => setSleepTimer('track-end')}
-            >
-              <span class="bg-opt-name">До конца трека</span>
-              <span class="bg-opt-desc">Остановить после текущего</span>
-            </button>
-            {#if sleepTimerSec !== null || sleepOnTrackEnd}
-              <button type="button" class="bg-opt" onclick={() => setSleepTimer(null)}>
-                <span class="bg-opt-name">Отключить таймер</span>
-              </button>
-            {/if}
           </div>
         {/if}
       </div>
@@ -2794,16 +2822,7 @@
           <span class="rail-icon"><ListMusic size={18} /></span>
           <span class="rail-label">Плейлисты</span>
         </button>
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'search'}
-          onclick={() => goTab('search')}
-          data-tip="Поиск"
-        >
-          <span class="rail-icon"><Search size={18} /></span>
-          <span class="rail-label">Поиск</span>
-        </button>
+
       {/if}
 
       <div class="rail-divider"></div>
@@ -2835,16 +2854,7 @@
         </span>
         <span class="rail-label">Jam-комната</span>
       </button>
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'equalizer'}
-        onclick={() => goTab('equalizer')}
-        data-tip="Эквалайзер и DSP"
-      >
-        <span class="rail-icon"><Sliders size={18} /></span>
-        <span class="rail-label">Эквалайзер</span>
-      </button>
+
 
       <div class="rail-spacer"></div>
       <div class="rail-divider"></div>
@@ -2990,6 +3000,7 @@
           {localPlaylists}
           {likedIds}
           {layoutStyle}
+          {focusMode}
           isPlaying={player.is_playing}
           positionSec={player.position_sec}
           volume={player.volume}
@@ -3047,6 +3058,9 @@
             onOpenArtist={handleOpenArtist}
             onOpenAlbum={handleOpenAlbum}
             onOpenTrack={handleOpenTrack}
+            onSaveWrappedPlaylist={saveWrappedPlaylist}
+            onEnterWrapped={handleEnterWrapped}
+            onExitWrapped={handleExitWrapped}
           />
         {/await}
       {:else if !activeArtist && activeTab === 'room'}
@@ -3447,6 +3461,54 @@
     }}
   />
 
+  {#if showWrappedInvite && globalWrappedRecap}
+    {@const wArt = globalWrappedRecap.topTracks[0]?.track.artwork || globalWrappedRecap.topArtists[0]?.artwork}
+    <div class="wrapped-invite-backdrop" role="dialog" aria-modal="true" aria-label="Итоги года">
+      <div class="wrapped-invite-card">
+        <div class="wi-aura"></div>
+        {#if wArt}
+          <img class="wi-cover" src={wArt} alt="" />
+        {/if}
+        <div class="wi-badge"><Sparkles size={12} /> ИТОГИ {new Date().getFullYear()} ГОДА</div>
+        <h3>Твой музыкальный год готов!</h3>
+        <p>{Math.max(1, Math.round(globalWrappedRecap.totalSec / 60)).toLocaleString('ru-RU')} минут музыки и твои главные треки уже собраны в историю.</p>
+        <div class="wi-actions">
+          <button type="button" class="wi-btn-primary" onclick={() => void openGlobalWrapped()}>Смотреть Wrapped</button>
+          <button
+            type="button"
+            class="wi-btn-ghost"
+            onclick={() => {
+              showWrappedInvite = false;
+              markWrappedSeen();
+            }}
+          >
+            Позже
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if globalWrappedRecap}
+    <WrappedStoryModal
+      open={showGlobalWrapped}
+      recap={globalWrappedRecap}
+      period="year"
+      onClose={() => {
+        showGlobalWrapped = false;
+        markWrappedSeen();
+      }}
+      onPlayTrack={(t) => void handlePlayTrack(t)}
+      onOpenShareCard={() => {
+        showGlobalWrapped = false;
+        goTab('recap');
+      }}
+      onSavePlaylist={() => saveWrappedPlaylist(globalWrappedRecap!)}
+      onEnterStory={handleEnterWrapped}
+      onExitStory={handleExitWrapped}
+    />
+  {/if}
+
   {#if miniMode}
     {@const mTrack = player.current_track}
     {@const mDur = mTrack?.duration || 1}
@@ -3812,25 +3874,35 @@
     position: relative;
   }
 
-  .bg-btn.active {
-    background: var(--bg-elevated);
-    color: var(--accent);
+  @keyframes popover-in {
+    from {
+      opacity: 0;
+      transform: translateY(-6px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
   }
 
   .bg-popover {
     position: absolute;
-    top: 32px;
+    top: 34px;
     right: 0;
-    width: 230px;
-    padding: 8px;
-    border-radius: var(--radius-md);
-    background: var(--bg-surface);
-    border: 1px solid var(--border-strong);
-    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.65);
+    width: 240px;
+    padding: 10px;
+    border-radius: 14px;
+    background: rgba(17, 18, 24, 0.92);
+    backdrop-filter: blur(22px);
+    -webkit-backdrop-filter: blur(22px);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.68);
     display: flex;
     flex-direction: column;
-    gap: 4px;
+    gap: 8px;
     z-index: 50;
+    transform-origin: top right;
+    animation: popover-in 160ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .bg-pop-title {
@@ -3912,6 +3984,135 @@
     color: transparent;
   }
 
+  .wrapped-pill {
+    margin-left: 4px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(244, 168, 150, 0.42);
+    background: linear-gradient(135deg, rgba(52, 211, 153, 0.16), rgba(244, 168, 150, 0.18));
+    color: #f4a896;
+    font-size: 11px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: transform 140ms ease, filter 140ms ease;
+  }
+
+  .wrapped-pill:hover {
+    transform: translateY(-1px);
+    filter: brightness(1.12);
+  }
+
+  .wrapped-invite-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 92;
+    background: rgba(6, 7, 11, 0.76);
+    backdrop-filter: blur(14px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    animation: popover-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .wrapped-invite-card {
+    position: relative;
+    overflow: hidden;
+    width: min(380px, 92vw);
+    padding: 26px 24px 22px;
+    border-radius: 22px;
+    background: #15161c;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+  }
+
+  .wi-aura {
+    position: absolute;
+    inset: -30%;
+    pointer-events: none;
+    background:
+      radial-gradient(circle at 25% 20%, rgba(52, 211, 153, 0.32), transparent 55%),
+      radial-gradient(circle at 80% 75%, rgba(244, 168, 150, 0.28), transparent 55%);
+    filter: blur(28px);
+  }
+
+  .wi-cover {
+    position: relative;
+    width: 108px;
+    height: 108px;
+    border-radius: 16px;
+    object-fit: cover;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+  }
+
+  .wi-badge {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 10.5px;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    color: #f4a896;
+    margin-top: 4px;
+  }
+
+  .wrapped-invite-card h3 {
+    position: relative;
+    margin: 0;
+    font-size: 21px;
+    font-weight: 800;
+    color: #fff;
+  }
+
+  .wrapped-invite-card p {
+    position: relative;
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .wi-actions {
+    position: relative;
+    display: flex;
+    gap: 8px;
+    margin-top: 6px;
+    width: 100%;
+  }
+
+  .wi-btn-primary {
+    flex: 1;
+    padding: 10px 14px;
+    border-radius: 999px;
+    border: none;
+    background: #f4a896;
+    color: #141418;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+
+  .wi-btn-ghost {
+    padding: 10px 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-secondary);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
   .ota-pill {
     margin-left: 6px;
     padding: 4px 10px;
@@ -3927,15 +4128,162 @@
   .top-search {
     justify-self: center;
     width: 100%;
-    max-width: clamp(380px, 34vw, 560px);
+    max-width: clamp(360px, 32vw, 520px);
     display: flex;
     align-items: center;
     gap: 9px;
-    padding: 7px 14px;
-    border-radius: 11px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    padding: 6px 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
     color: var(--text-secondary);
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .top-search:focus-within {
+    background: rgba(255, 255, 255, 0.065);
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  }
+
+  .search-kbd {
+    flex-shrink: 0;
+    font-family: inherit;
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--text-muted);
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 5px;
+    padding: 1px 6px;
+    pointer-events: none;
+  }
+
+  .tools-popover {
+    width: 292px;
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .tools-section {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .tools-grid-2 {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 5px;
+  }
+
+  .tool-chip {
+    padding: 6px 9px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.03);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    text-align: left;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease;
+  }
+
+  .tool-chip:hover {
+    background: rgba(255, 255, 255, 0.075);
+    color: var(--text-primary);
+  }
+
+  .tool-chip:active,
+  .seg-btn:active {
+    transform: scale(0.96);
+  }
+
+  .tool-chip.active {
+    background: rgba(255, 255, 255, 0.1);
+    border-color: color-mix(in srgb, var(--accent) 55%, rgba(255, 255, 255, 0.2));
+    color: var(--text-primary);
+  }
+
+  .tools-seg-2,
+  .tools-seg-5 {
+    display: grid;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 9px;
+    background: rgba(255, 255, 255, 0.035);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .tools-seg-2 {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .tools-seg-5 {
+    grid-template-columns: repeat(5, 1fr);
+  }
+
+  .seg-btn {
+    padding: 5px 4px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease, transform 100ms ease;
+  }
+
+  .seg-btn:hover {
+    color: var(--text-primary);
+  }
+
+  .seg-btn.active {
+    background: rgba(255, 255, 255, 0.11);
+    color: var(--text-primary);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  }
+
+  .ram-row-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.025);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease;
+  }
+
+  .ram-row-btn:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .ram-row-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .ram-pill {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-muted);
+  }
+
+  .ram-pill.on {
+    background: color-mix(in srgb, var(--accent) 24%, transparent);
+    color: var(--text-primary);
   }
 
   .top-search input {
@@ -3947,10 +4295,9 @@
     outline: none;
   }
 
-  .win-btn.ram-btn.active,
   .win-btn.sleep-btn.active {
-    color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.09);
   }
 
   .win-btn.sleep-btn {

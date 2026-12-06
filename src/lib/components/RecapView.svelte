@@ -16,9 +16,12 @@
     Check,
     Radio,
     ExternalLink,
+    Download,
+    X,
   } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import BadgeEmblem from './BadgeEmblem.svelte';
+  import WrappedStoryModal from './WrappedStoryModal.svelte';
   import {
     computeAchievements,
     computeCollectionStats,
@@ -36,14 +39,33 @@
     onOpenArtist: (artist: string) => void;
     onOpenAlbum?: (artist: string, albumTitle: string) => void;
     onOpenTrack?: (track: Track) => void;
+    onSaveWrappedPlaylist?: (recap: ListeningRecap) => Promise<void>;
+    onEnterWrapped?: () => void;
+    onExitWrapped?: () => void;
   }
 
-  let { currentTrackId, likedIds, onPlayTrack, onToggleLike, onOpenArtist, onOpenAlbum, onOpenTrack }: Props = $props();
+  let {
+    currentTrackId,
+    likedIds,
+    onPlayTrack,
+    onToggleLike,
+    onOpenArtist,
+    onOpenAlbum,
+    onOpenTrack,
+    onSaveWrappedPlaylist,
+    onEnterWrapped,
+    onExitWrapped,
+  }: Props = $props();
 
   let period = $state<RecapPeriod>('day');
   let recap = $state<ListeningRecap | null>(null);
   let loading = $state(true);
   let posterCopied = $state(false);
+  let posterPreviewUrl = $state<string | null>(null);
+  let posterBlob = $state<Blob | null>(null);
+  let posterBusy = $state(false);
+  let posterTheme = $state<'aura' | 'collage' | 'neon'>('aura');
+  let showWrapped = $state(false);
   let yandexRewindPlaylist = $state<Playlist | null>(null);
   let allTimeForRank = $state<ListeningRecap | null>(null);
   let collectionStats = $state<CollectionStats | null>(null);
@@ -129,101 +151,291 @@
     onPlayTrack(list[0], list, 'Из итогов');
   }
 
-  async function sharePoster() {
-    if (!recap) return;
-    const w = 900;
-    const h = 920;
-    const canvas = document.createElement('canvas');
-    canvas.width = w;
-    canvas.height = h;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const accent = recap.summary.accentColor || '#6366f1';
-    const bg = ctx.createLinearGradient(0, 0, w, h);
-    bg.addColorStop(0, '#0f1018');
-    bg.addColorStop(1, '#181424');
-    ctx.fillStyle = bg;
-    ctx.fillRect(0, 0, w, h);
-
-    const glow = ctx.createRadialGradient(w * 0.25, h * 0.2, 20, w * 0.25, h * 0.2, 420);
-    glow.addColorStop(0, accent + '44');
-    glow.addColorStop(1, 'transparent');
-    ctx.fillStyle = glow;
-    ctx.fillRect(0, 0, w, h);
-
-    ctx.fillStyle = accent;
-    ctx.font = '700 22px Inter, Segoe UI, Arial, sans-serif';
-    ctx.fillText(`FLOWLY · ${recap.summary.badge.toUpperCase()}`, 56, 78);
-
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '800 40px Inter, Segoe UI, Arial, sans-serif';
-    ctx.fillText(recap.summary.headline.slice(0, 44), 56, 140);
-
-    // Metrics
-    const metrics = [
-      ['Время', formatTotalTime(recap.totalSec)],
-      ['Треков', `${recap.totalPlays}`],
-      ['Артистов', `${recap.uniqueArtists}`],
-      ['Серия', `${recap.streakDays ?? 0} дн.`],
-    ];
-    metrics.forEach(([lbl, val], idx) => {
-      const x = 56 + idx * 200;
-      ctx.fillStyle = 'rgba(255,255,255,0.06)';
-      ctx.fillRect(x, 185, 184, 102);
-      ctx.fillStyle = 'rgba(255,255,255,0.6)';
-      ctx.font = '600 18px Inter, Segoe UI, Arial, sans-serif';
-      ctx.fillText(lbl, x + 18, 222);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '800 28px Inter, Segoe UI, Arial, sans-serif';
-      ctx.fillText(val, x + 18, 264);
-    });
-
-    ctx.fillStyle = 'rgba(255,255,255,0.65)';
-    ctx.font = '700 20px Inter, Segoe UI, Arial, sans-serif';
-    ctx.fillText('ТОП АРТИСТОВ', 56, 355);
-    recap.topArtists.slice(0, 4).forEach((art, idx) => {
-      const y = 398 + idx * 52;
-      ctx.fillStyle = accent;
-      ctx.font = '700 22px Inter, Segoe UI, Arial, sans-serif';
-      ctx.fillText(`#${idx + 1}`, 56, y);
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '700 24px Inter, Segoe UI, Arial, sans-serif';
-      ctx.fillText(art.name.slice(0, 32), 110, y);
-      ctx.fillStyle = 'rgba(255,255,255,0.55)';
-      ctx.font = '500 20px Inter, Segoe UI, Arial, sans-serif';
-      ctx.fillText(`${art.plays} просл.`, 660, y);
-    });
-
-    ctx.fillStyle = 'rgba(255,255,255,0.65)';
-    ctx.font = '700 20px Inter, Segoe UI, Arial, sans-serif';
-    ctx.fillText('ТОП ТРЕКОВ', 56, 635);
-    recap.topTracks.slice(0, 4).forEach((item, idx) => {
-      const y = 678 + idx * 52;
-      ctx.fillStyle = '#ffffff';
-      ctx.font = '700 22px Inter, Segoe UI, Arial, sans-serif';
-      ctx.fillText(`${idx + 1}. ${item.track.title.slice(0, 28)} — ${item.track.artist.slice(0, 20)}`, 56, y);
-    });
-
-    ctx.fillStyle = 'rgba(255,255,255,0.4)';
-    ctx.font = '500 18px Inter, Segoe UI, Arial, sans-serif';
-    ctx.fillText('Flowly Music Player', 56, 882);
-
-    canvas.toBlob(async (blob) => {
-      if (!blob) return;
-      try {
-        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
-        posterCopied = true;
-        setTimeout(() => (posterCopied = false), 2000);
-      } catch {
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `flowly-recap-${period}.png`;
-        a.click();
-        URL.revokeObjectURL(url);
+  function loadCanvasImg(src: string): Promise<HTMLImageElement | null> {
+    return new Promise((resolve) => {
+      if (!src) {
+        resolve(null);
+        return;
       }
-    }, 'image/png');
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => resolve(img);
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  function fitCanvasText(ctx: CanvasRenderingContext2D, text: string, maxW: number): string {
+    if (ctx.measureText(text).width <= maxW) return text;
+    let out = text;
+    while (out.length > 1 && ctx.measureText(`${out}…`).width > maxW) {
+      out = out.slice(0, -1);
+    }
+    return `${out}…`;
+  }
+
+  async function sharePoster() {
+    if (!recap || posterBusy) return;
+    posterBusy = true;
+    try {
+      const w = 1080;
+      const h = 1920;
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const peach = posterTheme === 'collage' ? '#c4b5fd' : posterTheme === 'neon' ? '#34d399' : '#f4a896';
+      const baseBg = posterTheme === 'neon' ? '#0d0e13' : '#161618';
+      ctx.fillStyle = baseBg;
+      ctx.fillRect(0, 0, w, h);
+
+      // Верхняя голографическая аура
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, w, 920);
+      ctx.clip();
+
+      const drawAuraBlob = (cx: number, cy: number, r: number, color: string) => {
+        const g = ctx.createRadialGradient(cx, cy, r * 0.08, cx, cy, r);
+        g.addColorStop(0, color);
+        g.addColorStop(0.55, color.replace(/[\d.]+\)$/, '0.38)'));
+        g.addColorStop(1, 'rgba(22, 22, 24, 0)');
+        ctx.fillStyle = g;
+        ctx.fillRect(0, 0, w, 920);
+      };
+
+      if (posterTheme === 'collage') {
+        drawAuraBlob(180, 220, 560, 'rgba(99, 102, 241, 0.85)');
+        drawAuraBlob(900, 230, 560, 'rgba(52, 211, 153, 0.72)');
+        drawAuraBlob(540, 540, 520, 'rgba(139, 92, 246, 0.82)');
+      } else if (posterTheme === 'neon') {
+        drawAuraBlob(240, 220, 560, 'rgba(16, 185, 129, 0.82)');
+        drawAuraBlob(860, 260, 540, 'rgba(6, 182, 212, 0.78)');
+        drawAuraBlob(540, 560, 480, 'rgba(59, 130, 246, 0.55)');
+      } else {
+        drawAuraBlob(140, 200, 560, 'rgba(34, 211, 102, 0.85)');
+        drawAuraBlob(940, 210, 560, 'rgba(52, 211, 153, 0.8)');
+        drawAuraBlob(540, 120, 540, 'rgba(251, 113, 133, 0.72)');
+        drawAuraBlob(240, 620, 480, 'rgba(56, 189, 248, 0.78)');
+        drawAuraBlob(860, 610, 500, 'rgba(168, 85, 247, 0.78)');
+        drawAuraBlob(540, 440, 420, 'rgba(250, 204, 21, 0.35)');
+      }
+
+      // Плавный переход в тёмный низ
+      const fade = ctx.createLinearGradient(0, 660, 0, 920);
+      fade.addColorStop(0, 'rgba(22, 22, 24, 0)');
+      fade.addColorStop(1, baseBg);
+      ctx.fillStyle = fade;
+      ctx.fillRect(0, 660, w, 260);
+      ctx.restore();
+
+      if (posterTheme === 'collage') {
+        // Коллаж из до 5 обложек (как в Spotify Wrapped)
+        const artUrls: string[] = [];
+        for (const t of recap.topTracks) {
+          if (t.track.artwork && !artUrls.includes(t.track.artwork)) artUrls.push(t.track.artwork);
+          if (artUrls.length >= 5) break;
+        }
+        const imgs = await Promise.all(artUrls.map((u) => loadCanvasImg(u)));
+        const slots: [number, number, number][] = [
+          [110, 175, 340],
+          [500, 205, 355],
+          [220, 430, 275],
+          [460, 495, 225],
+          [690, 435, 265],
+        ];
+        slots.forEach(([sx, sy, sSize], idx) => {
+          const im = imgs[idx % Math.max(1, imgs.length)];
+          ctx.save();
+          ctx.shadowColor = 'rgba(0,0,0,0.55)';
+          ctx.shadowBlur = 30;
+          ctx.shadowOffsetY = 12;
+          ctx.fillStyle = '#232329';
+          ctx.fillRect(sx, sy, sSize, sSize);
+          ctx.restore();
+          if (im) {
+            const iw = im.naturalWidth || sSize;
+            const ih = im.naturalHeight || sSize;
+            const side = Math.min(iw, ih);
+            ctx.drawImage(im, (iw - side) / 2, (ih - side) / 2, side, side, sx, sy, sSize, sSize);
+          }
+        });
+      } else {
+        // Главная обложка в центре верхнего блока
+        const coverUrl =
+          recap.topTracks[0]?.track.artwork ||
+          recap.topArtists[0]?.artwork ||
+          recap.topTracks[1]?.track.artwork ||
+          '';
+        const coverImg = await loadCanvasImg(coverUrl);
+        const artSize = 510;
+        const artX = (w - artSize) / 2;
+        const artY = 195;
+
+        ctx.save();
+        ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
+        ctx.shadowBlur = 44;
+        ctx.shadowOffsetY = 18;
+        ctx.fillStyle = '#232329';
+        ctx.fillRect(artX, artY, artSize, artSize);
+        ctx.restore();
+
+        if (coverImg) {
+          const iw = coverImg.naturalWidth || artSize;
+          const ih = coverImg.naturalHeight || artSize;
+          const side = Math.min(iw, ih);
+          const sx = (iw - side) / 2;
+          const sy = (ih - side) / 2;
+          ctx.drawImage(coverImg, sx, sy, side, side, artX, artY, artSize, artSize);
+        }
+      }
+
+      // 2 колонки: Топ исполнителей и Топ треков
+      const leftX = 96;
+      const rightX = 564;
+      const colMaxW = 420;
+      const listStartY = 980;
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+      ctx.font = '600 28px Inter, Segoe UI, Arial, sans-serif';
+      ctx.fillText('Топ исполнителей', leftX, listStartY);
+      ctx.fillText('Топ треков', rightX, listStartY);
+
+      const artists = recap.topArtists.slice(0, 5);
+      const tracks = recap.topTracks.slice(0, 5);
+
+      ctx.font = '800 38px Inter, Segoe UI, Arial, sans-serif';
+      for (let i = 0; i < 5; i++) {
+        const y = listStartY + 68 + i * 64;
+        const art = artists[i];
+        if (art) {
+          ctx.fillStyle = peach;
+          ctx.fillText(`${i + 1}`, leftX, y);
+          ctx.fillText(fitCanvasText(ctx, art.name, colMaxW - 44), leftX + 44, y);
+        }
+        const tr = tracks[i];
+        if (tr) {
+          ctx.fillStyle = peach;
+          ctx.fillText(`${i + 1}`, rightX, y);
+          ctx.fillText(fitCanvasText(ctx, tr.track.title, colMaxW - 44), rightX + 44, y);
+        }
+      }
+
+      // Нижние крупные метрики
+      const statsY = 1445;
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.72)';
+      ctx.font = '600 28px Inter, Segoe UI, Arial, sans-serif';
+      ctx.fillText('Прослушано минут', leftX, statsY);
+      ctx.fillText('Любимый жанр', rightX, statsY);
+
+      const minutesStr = Math.max(1, Math.round(recap.totalSec / 60)).toLocaleString('ru-RU');
+      const topGenre = recap.topGenre || recap.summary.badge || 'Музыка';
+
+      ctx.fillStyle = peach;
+      ctx.font = '800 78px Inter, Segoe UI, Arial, sans-serif';
+      ctx.fillText(minutesStr, leftX, statsY + 92);
+
+      // Подгоняем шрифт жанра, если название длинное
+      let genreSize = 74;
+      ctx.font = `800 ${genreSize}px Inter, Segoe UI, Arial, sans-serif`;
+      while (genreSize > 42 && ctx.measureText(topGenre).width > colMaxW) {
+        genreSize -= 4;
+        ctx.font = `800 ${genreSize}px Inter, Segoe UI, Arial, sans-serif`;
+      }
+      ctx.fillText(fitCanvasText(ctx, topGenre, colMaxW), rightX, statsY + 92);
+
+      // Футер с фирменным логотипом Flowly (скруглённый квадрат + S-волна + точка)
+      const footY = 1785;
+      const logoSize = 86;
+      const lx = leftX;
+      const ly = footY - 58;
+      ctx.save();
+      ctx.beginPath();
+      ctx.roundRect(lx, ly, logoSize, logoSize, 24);
+      ctx.fillStyle = 'rgba(244, 168, 150, 0.16)';
+      ctx.fill();
+      ctx.lineWidth = 4;
+      ctx.strokeStyle = peach;
+      ctx.stroke();
+
+      // Фирменная волна Flowly: M6.5 14.5 C8.2 9.5 10.2 9.5 12 12 C13.8 14.5 15.8 14.5 17.5 9.5 (масштаб 24 -> 86)
+      const sc = logoSize / 24;
+      ctx.beginPath();
+      ctx.moveTo(lx + 6.5 * sc, ly + 14.5 * sc);
+      ctx.bezierCurveTo(
+        lx + 8.2 * sc,
+        ly + 9.5 * sc,
+        lx + 10.2 * sc,
+        ly + 9.5 * sc,
+        lx + 12 * sc,
+        ly + 12 * sc,
+      );
+      ctx.bezierCurveTo(
+        lx + 13.8 * sc,
+        ly + 14.5 * sc,
+        lx + 15.8 * sc,
+        ly + 14.5 * sc,
+        lx + 17.5 * sc,
+        ly + 9.5 * sc,
+      );
+      ctx.strokeStyle = peach;
+      ctx.lineWidth = 7.5;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(lx + 17.5 * sc, ly + 9.5 * sc, 5.2, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.restore();
+
+      const periodLabel = period === 'year' ? `${new Date().getFullYear()}` : periods.find((p) => p.id === period)?.label.toUpperCase() || 'ИТОГИ';
+      ctx.fillStyle = peach;
+      ctx.textAlign = 'right';
+      ctx.font = '800 34px Inter, Segoe UI, Arial, sans-serif';
+      ctx.fillText(`FLOWLY · ${periodLabel}`, w - 96, footY);
+      ctx.textAlign = 'left';
+
+      const blob = await new Promise<Blob | null>((resolve) =>
+        canvas.toBlob((b) => resolve(b), 'image/png'),
+      );
+      if (!blob) return;
+      if (posterPreviewUrl) URL.revokeObjectURL(posterPreviewUrl);
+      posterBlob = blob;
+      posterPreviewUrl = URL.createObjectURL(blob);
+    } finally {
+      posterBusy = false;
+    }
+  }
+
+  async function copyPosterBlob() {
+    if (!posterBlob) return;
+    try {
+      await navigator.clipboard.write([new ClipboardItem({ 'image/png': posterBlob })]);
+      posterCopied = true;
+      setTimeout(() => (posterCopied = false), 2000);
+    } catch {
+      downloadPosterBlob();
+    }
+  }
+
+  function downloadPosterBlob() {
+    if (!posterBlob) return;
+    const url = URL.createObjectURL(posterBlob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `flowly-wrapped-${period}.png`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }
+
+  function closePosterModal() {
+    if (posterPreviewUrl) URL.revokeObjectURL(posterPreviewUrl);
+    posterPreviewUrl = null;
+    posterBlob = null;
   }
 </script>
 
@@ -366,14 +578,13 @@
           <span>{recap.summary.badge}</span>
         </span>
         <div class="vibe-actions">
-          <button type="button" class="share-btn" onclick={sharePoster} title="Скопировать постер итогов">
-            {#if posterCopied}
-              <Check size={13} />
-              <span>Скопировано!</span>
-            {:else}
-              <Share2 size={13} />
-              <span>Постер PNG</span>
-            {/if}
+          <button type="button" class="play-top-btn" onclick={() => (showWrapped = true)} title="Интерактивная история итогов">
+            <Sparkles size={13} />
+            <span>Wrapped</span>
+          </button>
+          <button type="button" class="share-btn" disabled={posterBusy} onclick={sharePoster} title="Открыть карточку итогов для публикации">
+            <Share2 size={13} />
+            <span>{posterBusy ? 'Создаём...' : 'Поделиться карточкой'}</span>
           </button>
           {#if recap.topTracks.length > 0}
             <button type="button" class="share-btn" onclick={startRecapWave} title="Перемешать и запустить волну по итогам">
@@ -615,6 +826,72 @@
     {/if}
   {/if}
 </section>
+
+{#if recap}
+  <WrappedStoryModal
+    open={showWrapped}
+    {recap}
+    {period}
+    onClose={() => (showWrapped = false)}
+    onPlayTrack={(t) => onPlayTrack(t)}
+    onOpenShareCard={() => void sharePoster()}
+    onSavePlaylist={onSaveWrappedPlaylist ? () => onSaveWrappedPlaylist(recap!) : undefined}
+    onEnterStory={onEnterWrapped}
+    onExitStory={onExitWrapped}
+  />
+{/if}
+
+{#if posterPreviewUrl}
+  <!-- svelte-ignore a11y_click_events_have_key_events -->
+  <div
+    class="wrapped-overlay"
+    role="dialog"
+    aria-modal="true"
+    aria-label="Карточка итогов"
+    tabindex="-1"
+    onclick={(e) => {
+      if (e.target === e.currentTarget) closePosterModal();
+    }}
+  >
+    <div class="wrapped-modal">
+      <button type="button" class="wrapped-close" onclick={closePosterModal} aria-label="Закрыть">
+        <X size={16} />
+      </button>
+      <div class="wrapped-themes">
+        {#each [['aura', 'Голографик'], ['collage', 'Коллаж 5 обложек'], ['neon', 'Тёмный Неон']] as [tid, tlabel] (tid)}
+          <button
+            type="button"
+            class="wt-pill"
+            class:active={posterTheme === tid}
+            onclick={() => {
+              posterTheme = tid as 'aura' | 'collage' | 'neon';
+              void sharePoster();
+            }}
+          >
+            {tlabel}
+          </button>
+        {/each}
+      </div>
+      <img class="wrapped-img" src={posterPreviewUrl} alt="Карточка итогов Flowly" />
+      <div class="wrapped-actions">
+        <button type="button" class="play-top-btn" onclick={copyPosterBlob}>
+          {#if posterCopied}
+            <Check size={14} />
+            <span>Скопировано в буфер</span>
+          {:else}
+            <Share2 size={14} />
+            <span>Скопировать PNG</span>
+          {/if}
+        </button>
+        <button type="button" class="share-btn" onclick={downloadPosterBlob}>
+          <Download size={14} />
+          <span>Скачать PNG</span>
+        </button>
+      </div>
+    </div>
+  </div>
+{/if}
+
 
 <style>
   .recap-view {
@@ -1347,5 +1624,95 @@
     font-size: 11.5px;
     font-weight: 600;
     color: var(--text-primary);
+  }
+
+  .wrapped-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 90;
+    background: rgba(6, 7, 10, 0.78);
+    backdrop-filter: blur(14px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+    animation: wrapped-fade 180ms ease;
+  }
+
+  @keyframes wrapped-fade {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
+  .wrapped-modal {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 14px;
+    max-height: 92vh;
+    animation: wrapped-pop 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  @keyframes wrapped-pop {
+    from { opacity: 0; transform: scale(0.95) translateY(8px); }
+    to { opacity: 1; transform: scale(1) translateY(0); }
+  }
+
+  .wrapped-close {
+    position: absolute;
+    top: -10px;
+    right: -10px;
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(22, 23, 30, 0.94);
+    color: var(--text-primary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    z-index: 2;
+  }
+
+  .wrapped-img {
+    height: min(74vh, 660px);
+    width: auto;
+    border-radius: 18px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .wrapped-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .wrapped-themes {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+  }
+
+  .wt-pill {
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .wt-pill.active {
+    background: rgba(255, 255, 255, 0.14);
+    color: #fff;
   }
 </style>

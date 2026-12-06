@@ -81,6 +81,7 @@
     localPlaylists?: Playlist[];
     likedIds?: Set<string>;
     layoutStyle?: LayoutStyle;
+    focusMode?: boolean;
     isPlaying: boolean;
     positionSec: number;
     volume: number;
@@ -134,6 +135,7 @@
     localPlaylists = [],
     likedIds = new Set(),
     layoutStyle = 'modern-analog',
+    focusMode = false,
     isPlaying,
     positionSec,
     volume,
@@ -829,19 +831,16 @@
       </div>
     {/each}
   {/snippet}
-  <section class="sc-stage tab-enter" class:jam-stage={jamActive}>
+  <section class="sc-stage tab-enter" class:jam-stage={jamActive} class:focus-stage={focusMode}>
     {#if !jamActive}
-      <!-- Левая колонка: Моя волна и Медиатека (скрывается в Jam-комнате) -->
-      <aside class="side-panel">
+      <!-- Левая колонка: Моя волна и Медиатека (скрывается в Jam-комнате и плавно уезжает в Фокус-режиме) -->
+      <aside class="side-panel side-left" aria-hidden={focusMode}>
         {#if !waveActive}
           <div class="wave-stub">
             <div class="wave-stub-icon">
-              <Radio size={22} />
+              <Radio size={20} />
             </div>
             <div class="wave-stub-title">Моя волна</div>
-            <p class="wave-stub-desc">
-              Бесконечный поток под ваш вкус. Выберите источники и характер волны:
-            </p>
 
             {#if enabledSources.length > 1}
               <div class="wave-sources">
@@ -1401,7 +1400,7 @@
     </div>
 
     <!-- Правая колонка: Далее + Настройки звука -->
-    <aside class="side-panel" class:analog-right={layoutStyle === 'modern-analog'}>
+    <aside class="side-panel side-right" class:analog-right={layoutStyle === 'modern-analog'} aria-hidden={focusMode}>
       <div class="panel-head">{waveActive ? 'Далее в волне' : 'Далее'}</div>
       <div class="track-stack">
         {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext) as item (item.id)}
@@ -1634,6 +1633,9 @@
     gap: 18px;
     padding: 14px 20px 10px;
     align-items: stretch;
+    transition:
+      grid-template-columns 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      gap 380ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   /* В Jam-комнате левая панель скрыта — зеркальная пустая колонка держит сцену по центру окна */
@@ -1641,8 +1643,52 @@
     grid-template-columns: 258px 1fr 258px;
   }
 
+  .sc-stage.focus-stage {
+    grid-template-columns: 0px 1fr 0px;
+    gap: 0;
+  }
+
+  .sc-stage.jam-stage.focus-stage {
+    grid-template-columns: 0px 1fr 0px;
+  }
+
   .sc-stage.jam-stage .now-center {
     grid-column: 2;
+  }
+
+  .side-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+    transition:
+      opacity 280ms cubic-bezier(0.22, 1, 0.36, 1),
+      transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      filter 280ms ease;
+  }
+
+  .sc-stage.focus-stage .side-panel {
+    opacity: 0;
+    pointer-events: none;
+    filter: blur(4px);
+  }
+
+  .sc-stage.focus-stage .side-left {
+    transform: translateX(-28px) scale(0.96);
+  }
+
+  .sc-stage.focus-stage .side-right {
+    transform: translateX(28px) scale(0.96);
+  }
+
+  .sc-stage .now-center {
+    transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .sc-stage.focus-stage .now-center {
+    transform: scale(1.04);
   }
 
   .inline-lyrics-slot {
@@ -1651,13 +1697,6 @@
     height: 196px;
     margin-top: 14px;
     animation: pop-in 0.24s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .side-panel {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-    min-height: 0;
   }
 
   .panel-head {
@@ -1861,10 +1900,8 @@
     margin-top: auto;
     padding: 12px;
     border-radius: 14px;
-    background: rgba(19, 19, 25, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.13);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
+    background: rgba(255, 255, 255, 0.022);
+    border: 1px solid rgba(255, 255, 255, 0.045);
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -2136,7 +2173,7 @@
     gap: 8px;
     padding: 8px 9px;
     border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    border: 1px solid transparent;
     background: rgba(255, 255, 255, 0.03);
     color: var(--text-secondary);
     text-align: left;
@@ -2628,13 +2665,11 @@
     align-items: center;
     justify-content: center;
     text-align: center;
-    gap: 10px;
-    padding: 16px 12px;
+    gap: 9px;
+    padding: 14px 12px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.14);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
+    background: rgba(255, 255, 255, 0.022);
+    border: 1px solid rgba(255, 255, 255, 0.045);
   }
 
   .wave-card-top {
@@ -3412,9 +3447,8 @@
     gap: 8px;
     padding: 12px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.022);
+    border: 1px solid rgba(255, 255, 255, 0.045);
     box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
   }
 
