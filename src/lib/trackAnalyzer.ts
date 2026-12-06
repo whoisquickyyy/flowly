@@ -201,38 +201,6 @@ export async function analyzeTrackAudio(
         const headVocal = estimateVocalBandRatio(mono, sr, headCueSec, 12);
         const tailVocal = estimateVocalBandRatio(mono, sr, Math.max(0, durSec - 14), 12);
 
-        // Заодно сохраняем предрасчитанный ReplayGain в кэш нормализации (если ещё не сохранён),
-        // чтобы при следующем/предзагруженном запуске громкость сразу стояла ровно с 0:00
-        try {
-          if (typeof localStorage !== 'undefined') {
-            const normKey = 'flowly_track_norm_db_v1';
-            const rawNorm = localStorage.getItem(normKey);
-            const normMap = rawNorm ? (JSON.parse(rawNorm) as Record<string, number>) : {};
-            if (typeof normMap[trackId] !== 'number') {
-              const step = Math.max(1, Math.floor(sr * 0.2));
-              const frameDbs: number[] = [];
-              for (let off = 0; off + step <= mono.length; off += step * 5) {
-                let sq = 0;
-                for (let j = 0; j < step; j++) {
-                  const v = mono[off + j];
-                  sq += v * v;
-                }
-                const r = Math.sqrt(sq / step);
-                if (r >= 0.015) frameDbs.push(20 * Math.log10(r));
-              }
-              if (frameDbs.length >= 4) {
-                frameDbs.sort((a, b) => a - b);
-                const refDb = frameDbs[Math.floor(frameDbs.length * 0.7)];
-                const gainDb = Math.max(-9, Math.min(7, -14.5 - refDb));
-                normMap[trackId] = Math.round(gainDb * 10) / 10;
-                localStorage.setItem(normKey, JSON.stringify(normMap));
-              }
-            }
-          }
-        } catch {
-          // ignore
-        }
-
         const result: TrackAudioAnalysis = {
           trackId,
           bpm,

@@ -6,6 +6,7 @@ pub mod together;
 mod commands;
 mod discord_rpc;
 mod local_library;
+mod loudness;
 mod lyrics;
 mod media_controls;
 mod models;
@@ -182,6 +183,9 @@ pub fn run() {
             commands::import_backup,
             commands::get_track_samples,
             commands::preload_next_track,
+            commands::get_loudness_cache_map,
+            commands::get_cached_track_loudness,
+            commands::analyze_track_loudness,
             commands::revalidate_playback_url,
             commands::warm_up_next_tracks,
             commands::top_up_wave,

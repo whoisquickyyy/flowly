@@ -24,6 +24,7 @@ pub struct AppState {
     pub wave_weights: RwLock<std::collections::HashMap<String, f32>>,
     pub discord_rpc: DiscordRpcHandle,
     pub track_cache: crate::track_cache::TrackCache,
+    pub loudness_cache: Arc<crate::loudness::LoudnessCache>,
     pub sc_oauth: Arc<RwLock<SoundCloudOAuthState>>,
     /// Сериализует авто-refresh SoundCloud-токена (чтобы не гонять параллельно)
     pub sc_refresh_lock: tokio::sync::Mutex<()>,
@@ -34,6 +35,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(app_data_dir: PathBuf, audio_proxy_port: u16) -> Self {
         let track_cache = crate::track_cache::TrackCache::new(&app_data_dir);
+        let loudness_cache = Arc::new(crate::loudness::LoudnessCache::load(&app_data_dir));
         let store = SecretStore::load(app_data_dir.clone());
         let recap_store = RecapStore::load(app_data_dir.clone());
         crate::network::doh::set_doh_config(
@@ -108,6 +110,7 @@ impl AppState {
             session_save_at: std::sync::Mutex::new(None),
             discord_rpc,
             track_cache,
+            loudness_cache,
             sc_oauth: Arc::new(RwLock::new(sc_oauth)),
             sc_refresh_lock: tokio::sync::Mutex::new(()),
         }

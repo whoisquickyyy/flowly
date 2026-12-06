@@ -9,6 +9,8 @@ class AudioEngine {
   private sourceB: MediaElementAudioSourceNode | null = null;
   private deckGainA: GainNode | null = null;
   private deckGainB: GainNode | null = null;
+  private normGainA: GainNode | null = null;
+  private normGainB: GainNode | null = null;
   private deckFilterA: BiquadFilterNode | null = null;
   private deckFilterB: BiquadFilterNode | null = null;
   private preampGain: GainNode | null = null;
@@ -16,23 +18,15 @@ class AudioEngine {
   private bassFilter: BiquadFilterNode | null = null;
   private compressor: DynamicsCompressorNode | null = null;
   private limiter: DynamicsCompressorNode | null = null;
-  private makeupGain: GainNode | null = null;
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
   private delayL: DelayNode | null = null;
   private delayR: DelayNode | null = null;
   private analyser: AnalyserNode | null = null;
   private freqBuf: Uint8Array<ArrayBuffer> | null = null;
-  private preNormAnalyser: AnalyserNode | null = null;
-  private normTimeBuf: Float32Array<ArrayBuffer> | null = null;
-  private normTimer: ReturnType<typeof setInterval> | null = null;
   private normEnabled = false;
-  private normTrackId: string | null = null;
-  private normLocked = false;
-  private normSamples: number[] = [];
-  private normCache: Record<string, number> | null = null;
-  private readonly NORM_TARGET_DB = -14.5;
-  private readonly NORM_CACHE_KEY = 'flowly_track_norm_db_v1';
+  private deckNormTrackKey: Record<'A' | 'B', string | null> = { A: null, B: null };
+  private deckNormGainLinear: Record<'A' | 'B', number> = { A: 1.0, B: 1.0 };
   private initialized = false;
   private pendingSinkId = 'default';
   private beatmatchRaf = new WeakMap<HTMLAudioElement, number>();
@@ -155,8 +149,15 @@ class AudioEngine {
         const ctxWithSink = this.ctx as AudioContext & { setSinkId?: (id: string) => Promise<void> };
         void ctxWithSink.setSinkId?.(this.pendingSinkId).catch(() => {});
       }
+      if (!elA.crossOrigin) elA.crossOrigin = 'anonymous';
+      if (!elB.crossOrigin) elB.crossOrigin = 'anonymous';
       this.sourceA = this.ctx.createMediaElementSource(elA);
       this.sourceB = this.ctx.createMediaElementSource(elB);
+      this.normGainA = this.ctx.createGain();
+      this.normGainB = this.ctx.createGain();
+      this.normGainA.gain.value = this.normEnabled ? this.deckNormGainLinear.A : 1.0;
+      this.normGainB.gain.value = this.normEnabled ? this.deckNormGainLinear.B : 1.0;
+
       this.deckGainA = this.ctx.createGain();
       this.deckGainB = this.ctx.createGain();
       this.deckGainA.gain.value = 1;
@@ -169,9 +170,11 @@ class AudioEngine {
 
       const mixBus = this.ctx.createGain();
       mixBus.gain.value = 1;
-      this.sourceA.connect(this.deckFilterA);
+      this.sourceA.connect(this.normGainA);
+      this.normGainA.connect(this.deckFilterA);
       this.deckFilterA.connect(this.deckGainA);
-      this.sourceB.connect(this.deckFilterB);
+      this.sourceB.connect(this.normGainB);
+      this.normGainB.connect(this.deckFilterB);
       this.deckFilterB.connect(this.deckGainB);
       this.deckGainA.connect(mixBus);
       this.deckGainB.connect(mixBus);
@@ -204,20 +207,13 @@ class AudioEngine {
       this.bassFilter.frequency.value = 75;
       this.bassFilter.gain.value = 0;
 
-      // Volume Normalization (Pre-Norm RMS Analyser + Gentle Compressor + Adaptive Makeup AGC)
-      this.preNormAnalyser = this.ctx.createAnalyser();
-      this.preNormAnalyser.fftSize = 2048;
-      this.normTimeBuf = new Float32Array(new ArrayBuffer(this.preNormAnalyser.fftSize * 4));
-
+      // Bypass compressor (zero intra-track compression)
       this.compressor = this.ctx.createDynamicsCompressor();
-      this.compressor.threshold.value = -16;
-      this.compressor.knee.value = 18;
+      this.compressor.threshold.value = 0;
+      this.compressor.knee.value = 0;
       this.compressor.ratio.value = 1;
       this.compressor.attack.value = 0.004;
       this.compressor.release.value = 0.22;
-
-      this.makeupGain = this.ctx.createGain();
-      this.makeupGain.gain.value = 1.0;
 
       // Spatial 3D stage (True Mid-Side stereo widening + Binaural early-reflection room)
       this.dryGain = this.ctx.createGain();
@@ -272,13 +268,13 @@ class AudioEngine {
       const roomGain = this.ctx.createGain();
       roomGain.gain.value = 0.28;
 
-      // Output Soft Limiter (anti-clipping protection)
+      // Output Protective Limiter (anti-clipping for +6..+12 dB loudness boost)
       this.limiter = this.ctx.createDynamicsCompressor();
-      this.limiter.threshold.value = -0.8;
-      this.limiter.knee.value = 3.0;
+      this.limiter.threshold.value = -1.0;
+      this.limiter.knee.value = 0.0;
       this.limiter.ratio.value = 20.0;
-      this.limiter.attack.value = 0.002;
-      this.limiter.release.value = 0.08;
+      this.limiter.attack.value = 0.001;
+      this.limiter.release.value = 0.05;
 
       // Analyser for live FFT
       this.analyser = this.ctx.createAnalyser();
@@ -286,7 +282,7 @@ class AudioEngine {
       this.analyser.smoothingTimeConstant = 0.78;
       this.freqBuf = new Uint8Array(new ArrayBuffer(this.analyser.frequencyBinCount));
 
-      // Chain: mixBus -> preampGain -> filters[0..9] -> bassFilter -> compressor -> makeupGain
+      // Chain: mixBus -> preampGain -> filters[0..9] -> bassFilter -> compressor
       let node: AudioNode = this.preampGain;
       mixBus.connect(this.preampGain);
       for (const f of this.filters) {
@@ -294,20 +290,14 @@ class AudioEngine {
         node = f;
       }
       node.connect(this.bassFilter);
-      if (this.preNormAnalyser) {
-        this.bassFilter.connect(this.preNormAnalyser);
-        this.preNormAnalyser.connect(this.compressor);
-      } else {
-        this.bassFilter.connect(this.compressor);
-      }
-      this.compressor.connect(this.makeupGain);
+      this.bassFilter.connect(this.compressor);
 
       // Dry path (transparent bypass when Spatial is OFF)
-      this.makeupGain.connect(this.dryGain);
+      this.compressor.connect(this.dryGain);
       this.dryGain.connect(this.limiter);
 
       // Wet spatial path (M/S widener + binaural early reflections)
-      this.makeupGain.connect(splitter);
+      this.compressor.connect(splitter);
       splitter.connect(midL, 0);
       splitter.connect(midR, 1);
       midL.connect(midOut);
@@ -327,7 +317,7 @@ class AudioEngine {
       sideInvert.connect(merger, 0, 1);
 
       merger.connect(this.wetGain);
-      this.makeupGain.connect(roomConv);
+      this.compressor.connect(roomConv);
       roomConv.connect(roomFilter);
       roomFilter.connect(roomGain);
       roomGain.connect(this.wetGain);
@@ -341,108 +331,67 @@ class AudioEngine {
     }
   }
 
-  private loadNormCache(): Record<string, number> {
-    if (this.normCache) return this.normCache;
-    try {
-      if (typeof localStorage !== 'undefined') {
-        const raw = localStorage.getItem(this.NORM_CACHE_KEY);
-        if (raw) {
-          const parsed = JSON.parse(raw) as Record<string, number>;
-          if (parsed && typeof parsed === 'object') {
-            this.normCache = parsed;
-            return this.normCache;
-          }
-        }
-      }
-    } catch {
-      // ignore
-    }
-    this.normCache = {};
-    return this.normCache;
+  private clampNormLinear(gainLinear: number): number {
+    if (!Number.isFinite(gainLinear) || gainLinear <= 0) return 1.0;
+    return Math.max(0.125, Math.min(4.0, gainLinear));
   }
 
-  private saveNormGain(trackId: string, gainDb: number) {
-    const cache = this.loadNormCache();
-    cache[trackId] = Math.round(gainDb * 10) / 10;
-    const keys = Object.keys(cache);
-    if (keys.length > 400) {
-      delete cache[keys[0]];
-    }
-    try {
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem(this.NORM_CACHE_KEY, JSON.stringify(cache));
-      }
-    } catch {
-      // ignore
-    }
-  }
+  /**
+   * Устанавливает трек и начальный EBU R128 гейн для конкретной деки ('A' или 'B'),
+   * не затрагивая другую деку во время кроссфейда.
+   */
+  setDeckNormalization(deck: 'A' | 'B', trackKey: string | null, initialGainLinear?: number | null) {
+    const clamped =
+      typeof initialGainLinear === 'number' && Number.isFinite(initialGainLinear)
+        ? this.clampNormLinear(initialGainLinear)
+        : 1.0;
+    if (this.deckNormTrackKey[deck] === trackKey && initialGainLinear === undefined) return;
+    this.deckNormTrackKey[deck] = trackKey;
+    this.deckNormGainLinear[deck] = clamped;
 
-  setNormalizationTrack(trackId: string | null) {
-    if (trackId === this.normTrackId) return;
-    this.normTrackId = trackId;
-    this.normSamples = [];
-    this.normLocked = false;
-
-    if (!this.ctx || !this.makeupGain || !this.normEnabled) return;
+    const gainNode = deck === 'A' ? this.normGainA : this.normGainB;
+    if (!this.ctx || !gainNode) return;
     const now = this.ctx.currentTime;
-    if (trackId) {
-      this.normCache = null;
-      const cached = this.loadNormCache()[trackId];
-      if (typeof cached === 'number' && Number.isFinite(cached)) {
-        this.normLocked = true;
-        this.makeupGain.gain.setTargetAtTime(Math.pow(10, cached / 20), now, 0.18);
-        return;
-      }
+    const target = this.normEnabled ? clamped : 1.0;
+    gainNode.gain.cancelScheduledValues(now);
+    gainNode.gain.setValueAtTime(target, now);
+  }
+
+  /**
+   * Применяет вычисленный EBU R128 гейн для указанной деки.
+   * При асинхронном приходе после старта делает плавный 150 мс linearRampToValueAtTime.
+   */
+  applyDeckNormalizationGain(
+    deck: 'A' | 'B',
+    trackKey: string,
+    gainLinear: number,
+    immediate = false
+  ) {
+    if (this.deckNormTrackKey[deck] !== trackKey) return;
+    const clamped = this.clampNormLinear(gainLinear);
+    this.deckNormGainLinear[deck] = clamped;
+
+    const gainNode = deck === 'A' ? this.normGainA : this.normGainB;
+    if (!this.ctx || !gainNode || !this.normEnabled) return;
+    const now = this.ctx.currentTime;
+    gainNode.gain.cancelScheduledValues(now);
+    if (immediate) {
+      gainNode.gain.setValueAtTime(clamped, now);
+    } else {
+      gainNode.gain.setValueAtTime(gainNode.gain.value, now);
+      gainNode.gain.linearRampToValueAtTime(clamped, now + 0.15);
     }
-    this.makeupGain.gain.setTargetAtTime(1.0, now, 0.18);
   }
 
-  private startNormLoop() {
-    if (this.normTimer !== null) return;
-    this.normTimer = setInterval(() => {
-      if (
-        !this.normEnabled ||
-        this.normLocked ||
-        !this.ctx ||
-        this.ctx.state !== 'running' ||
-        !this.preNormAnalyser ||
-        !this.normTimeBuf ||
-        !this.makeupGain
-      ) {
-        return;
-      }
-      this.preNormAnalyser.getFloatTimeDomainData(this.normTimeBuf);
-      let sumSq = 0;
-      const buf = this.normTimeBuf;
-      for (let i = 0; i < buf.length; i++) {
-        const s = buf[i];
-        sumSq += s * s;
-      }
-      const rms = Math.sqrt(sumSq / buf.length);
-      if (rms < 0.015) return; // тишина / вступление: ждём основную часть трека
-
-      const instDb = 20 * Math.log10(rms);
-      this.normSamples.push(instDb);
-
-      // Набираем ~20 активных замеров (~2.4 сек музыки) и сохраняем в кэш для следующих запусков,
-      // но НЕ меняем громкость резко посреди уже играющего трека!
-      if (this.normSamples.length < 20) return;
-
-      const sorted = [...this.normSamples].sort((a, b) => a - b);
-      const refDb = sorted[Math.floor(sorted.length * 0.7)];
-      const gainDb = Math.max(-9, Math.min(7, this.NORM_TARGET_DB - refDb));
-
-      this.normLocked = true;
-      if (this.normTrackId) {
-        this.saveNormGain(this.normTrackId, gainDb);
-      }
-    }, 120);
-  }
-
-  private stopNormLoop() {
-    if (this.normTimer !== null) {
-      clearInterval(this.normTimer);
-      this.normTimer = null;
+  /**
+   * Применяет вычисленный EBU R128 гейн ко всем декам, на которых сейчас загружен trackKey.
+   */
+  applyNormalizationGain(trackKey: string, gainLinear: number, immediate = false) {
+    if (this.deckNormTrackKey.A === trackKey) {
+      this.applyDeckNormalizationGain('A', trackKey, gainLinear, immediate);
+    }
+    if (this.deckNormTrackKey.B === trackKey) {
+      this.applyDeckNormalizationGain('B', trackKey, gainLinear, immediate);
     }
   }
 
@@ -493,14 +442,17 @@ class AudioEngine {
         outCurve[i] = 1 - t;
       } else if (curve === 's-curve') {
         const s = t * t * (3 - 2 * t);
-        inCurve[i] = Math.sin(s * Math.PI * 0.5);
-        outCurve[i] = Math.cos(s * Math.PI * 0.5);
+        inCurve[i] = Math.pow(Math.sin(s * Math.PI * 0.5), 1.15);
+        outCurve[i] = Math.pow(Math.cos(s * Math.PI * 0.5), 1.15);
       } else {
-        inCurve[i] = Math.sin(t * Math.PI * 0.5);
-        outCurve[i] = Math.cos(t * Math.PI * 0.5);
+        inCurve[i] = Math.pow(Math.sin(t * Math.PI * 0.5), 1.15);
+        outCurve[i] = Math.pow(Math.cos(t * Math.PI * 0.5), 1.15);
       }
     }
     try {
+      if (delaySec > 0) {
+        inGain.setValueAtTime(0, now);
+      }
       inGain.setValueCurveAtTime(inCurve, start, durationSec);
       outGain.setValueCurveAtTime(outCurve, start, durationSec);
     } catch {
@@ -829,25 +781,19 @@ class AudioEngine {
       this.bassFilter.gain.setTargetAtTime(bassDb, now, 0.03);
     }
 
-    if (this.compressor && this.makeupGain) {
+    if (this.compressor) {
       // Компрессор оставляем в bypass, чтобы не ломать динамику внутри одного трека
       this.compressor.threshold.setTargetAtTime(0, now, 0.04);
       this.compressor.ratio.setTargetAtTime(1, now, 0.04);
-      if (effects.normalize_volume) {
-        this.normEnabled = true;
-        if (this.normTrackId) {
-          const cached = this.loadNormCache()[this.normTrackId];
-          if (typeof cached === 'number' && Number.isFinite(cached)) {
-            this.normLocked = true;
-            this.makeupGain.gain.setTargetAtTime(Math.pow(10, cached / 20), now, 0.18);
-          }
-        }
-        this.startNormLoop();
-      } else {
-        this.normEnabled = false;
-        this.stopNormLoop();
-        this.makeupGain.gain.setTargetAtTime(1.0, now, 0.04);
-      }
+    }
+    this.normEnabled = Boolean(effects.normalize_volume);
+    if (this.normGainA) {
+      const targetA = this.normEnabled ? this.deckNormGainLinear.A : 1.0;
+      this.normGainA.gain.setTargetAtTime(targetA, now, 0.03);
+    }
+    if (this.normGainB) {
+      const targetB = this.normEnabled ? this.deckNormGainLinear.B : 1.0;
+      this.normGainB.gain.setTargetAtTime(targetB, now, 0.03);
     }
 
     if (this.wetGain && this.dryGain) {

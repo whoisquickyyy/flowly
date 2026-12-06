@@ -150,6 +150,10 @@ pub enum RepeatMode {
     One,
 }
 
+fn default_target_lufs() -> f64 {
+    -14.0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AudioEffectsConfig {
     pub eq_enabled: bool,
@@ -159,6 +163,8 @@ pub struct AudioEffectsConfig {
     pub preamp_db: f32,
     pub crossfade_sec: u8,
     pub normalize_volume: bool,
+    #[serde(default = "default_target_lufs")]
+    pub loudness_target_lufs: f64,
     pub bass_boost: u8,
     pub spatial_audio: bool,
 }
@@ -172,6 +178,7 @@ impl Default for AudioEffectsConfig {
             preamp_db: 0.0,
             crossfade_sec: 4,
             normalize_volume: true,
+            loudness_target_lufs: -14.0,
             bass_boost: 0,
             spatial_audio: false,
         }

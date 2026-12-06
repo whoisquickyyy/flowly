@@ -13,6 +13,7 @@
   import type { FlowlyProfile, SupabaseSession } from '../supabase';
   import type {
     ActivityConfig,
+    AudioEffectsConfig,
     CustomBgConfig,
     MixConfig,
     NetworkLyricsSettings,
@@ -42,6 +43,8 @@
     ramSaverEnabled?: boolean;
     onRamSaverChange?: (next: boolean) => void;
     initialTab?: SettingsTabId;
+    effects?: AudioEffectsConfig;
+    onEffectsChange?: (next: AudioEffectsConfig) => Promise<void> | void;
     mix?: MixConfig;
     onMixChange?: (next: MixConfig) => void;
     sbSession?: SupabaseSession | null;
@@ -85,6 +88,17 @@
     ramSaverEnabled = false,
     onRamSaverChange = () => {},
     initialTab = 'services',
+    effects = {
+      eq_enabled: true,
+      preset: 'Flat',
+      bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+      crossfade_sec: 4,
+      normalize_volume: true,
+      loudness_target_lufs: -14,
+      bass_boost: 0,
+      spatial_audio: false,
+    },
+    onEffectsChange = () => {},
     mix = { enabled: true, preset: 'auto', curve: 'equal-power', durationSec: 6 },
     onMixChange = () => {},
     sbSession = null,
@@ -1991,6 +2005,56 @@
           Если отображается только «По умолчанию» — нажмите «Обновить список» и разрешите доступ, чтобы WebView показал все ваши наушники и колонки.
         </div>
       {/if}
+    </div>
+  </div>
+
+  <!-- Выравнивание громкости (EBU R128) -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="card-title">
+        <Headphones size={16} />
+        <span class="net-title">Выравнивание громкости (EBU R128)</span>
+      </div>
+      <RadixSwitch
+        checked={effects.normalize_volume}
+        ariaLabel="Выравнивание громкости (EBU R128)"
+        onCheckedChange={(v) => onEffectsChange({ ...effects, normalize_volume: v })}
+      />
+    </div>
+    <p class="active-src-desc">
+      Сквозная нормализация громкости между Яндекс Музыкой, SoundCloud и локальными файлами без компрессии внутри трека.
+    </p>
+
+    <div class="radio-grid">
+      <div class="radio-group">
+        <span class="rg-lbl">Целевой уровень громкости</span>
+        <div class="mode-pills">
+          <button
+            type="button"
+            class:active={(effects.loudness_target_lufs ?? -14) === -18}
+            disabled={!effects.normalize_volume}
+            onclick={() => onEffectsChange({ ...effects, loudness_target_lufs: -18 })}
+          >
+            Тихо (-18 LUFS)
+          </button>
+          <button
+            type="button"
+            class:active={(effects.loudness_target_lufs ?? -14) === -14}
+            disabled={!effects.normalize_volume}
+            onclick={() => onEffectsChange({ ...effects, loudness_target_lufs: -14 })}
+          >
+            Стандарт (-14 LUFS)
+          </button>
+          <button
+            type="button"
+            class:active={(effects.loudness_target_lufs ?? -14) === -11}
+            disabled={!effects.normalize_volume}
+            onclick={() => onEffectsChange({ ...effects, loudness_target_lufs: -11 })}
+          >
+            Громко (-11 LUFS)
+          </button>
+        </div>
+      </div>
     </div>
   </div>
 

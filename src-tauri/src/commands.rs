@@ -1940,7 +1940,68 @@ pub async fn preload_next_track(state: State<'_, AppState>) -> Result<Option<Tra
             track.playback_url = Some(url);
         }
     }
+    // В фоне считаем EBU R128 громкость для предзагруженного трека, чтобы на старте гейн уже был готов
+    let bg_track = track.clone();
+    let bg_loudness = std::sync::Arc::clone(&state.loudness_cache);
+    let bg_track_cache = state.track_cache.clone();
+    let bg_registry = std::sync::Arc::clone(&state.registry);
+    let bg_target_lufs = state.effects.read().await.loudness_target_lufs;
+    tokio::spawn(async move {
+        let _ = crate::loudness::analyze_and_cache_track(
+            &bg_track,
+            bg_target_lufs,
+            &bg_loudness,
+            &bg_track_cache,
+            &bg_registry,
+        )
+        .await;
+    });
     Ok(Some(track))
+}
+
+#[tauri::command]
+pub async fn get_loudness_cache_map(
+    state: State<'_, AppState>,
+) -> Result<std::collections::HashMap<String, f64>, String> {
+    Ok(state.loudness_cache.all_lufs_map().await)
+}
+
+#[tauri::command]
+pub async fn get_cached_track_loudness(
+    state: State<'_, AppState>,
+    track: Track,
+    target_lufs: Option<f64>,
+) -> Result<Option<crate::loudness::LoudnessResult>, String> {
+    let target = target_lufs.unwrap_or(state.effects.read().await.loudness_target_lufs);
+    if let Some(info) = state.loudness_cache.get(track.source, &track.id).await {
+        let (gain_db, gain_linear) = crate::loudness::compute_gain(info.integrated_lufs, target);
+        return Ok(Some(crate::loudness::LoudnessResult {
+            track_id: track.id,
+            source: track.source,
+            integrated_lufs: info.integrated_lufs,
+            true_peak: info.true_peak,
+            gain_db,
+            gain_linear,
+        }));
+    }
+    Ok(None)
+}
+
+#[tauri::command]
+pub async fn analyze_track_loudness(
+    state: State<'_, AppState>,
+    track: Track,
+    target_lufs: Option<f64>,
+) -> Result<crate::loudness::LoudnessResult, String> {
+    let target = target_lufs.unwrap_or(state.effects.read().await.loudness_target_lufs);
+    crate::loudness::analyze_and_cache_track(
+        &track,
+        target,
+        &state.loudness_cache,
+        &state.track_cache,
+        &state.registry,
+    )
+    .await
 }
 
 /// Пере-резолв ссылки воспроизведения: используется сторожем дек при зависании
@@ -1993,7 +2054,25 @@ pub async fn warm_up_next_tracks(
         }
     };
 
+    let target_lufs = state.effects.read().await.loudness_target_lufs;
     for track in candidates {
+        // Фоновый EBU R128 анализ для следующих 2-3 треков очереди
+        if state.loudness_cache.get(track.source, &track.id).await.is_none() {
+            let bg_track = track.clone();
+            let bg_loudness = std::sync::Arc::clone(&state.loudness_cache);
+            let bg_track_cache = state.track_cache.clone();
+            let bg_registry = std::sync::Arc::clone(&state.registry);
+            tokio::spawn(async move {
+                let _ = crate::loudness::analyze_and_cache_track(
+                    &bg_track,
+                    target_lufs,
+                    &bg_loudness,
+                    &bg_track_cache,
+                    &bg_registry,
+                )
+                .await;
+            });
+        }
         // Греем только SoundCloud-HLS: цельные MP3/FLAC стримятся мгновенно
         if track.source != SourceKind::SoundCloud {
             continue;

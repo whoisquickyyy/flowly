@@ -1,6 +1,6 @@
 [package]
 name = "aura-music"
-version = "0.1.13"
+version = "0.1.14"
 description = "Modern Analog — Multi-Streaming Music Player"
 authors = ["Aura Team"]
 edition = "2021"
@@ -35,6 +35,8 @@ futures-util = "0.3"
 active-win-pos-rs = "0.8"
 rfd = "0.15"
 lofty = "0.21"
+ebur128 = "0.1"
+symphonia = { version = "0.5", features = ["aac", "alac", "flac", "isomp4", "mp3", "ogg", "pcm", "vorbis", "wav"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-opener = "2"

@@ -222,9 +222,10 @@ export const wsRelay = {
         } catch {
           // ignore
         }
-        // Если сервер не шлёт welcome (старый worker.js), всё равно резолвим через 350мс
+        // Если сервер не шлёт welcome (старый worker.js), всё равно резолвим через 350мс,
+        // только если сокет действительно остался открытым
         setTimeout(() => {
-          if (!settled) {
+          if (!settled && ws.readyState === WebSocket.OPEN) {
             settled = true;
             clearTimeout(timer);
             resolve({ peerId: myPeerId || `p-${Date.now()}` });
@@ -235,6 +236,18 @@ export const wsRelay = {
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(String(event.data));
+          if (msg?.type === 'error') {
+            const errText = typeof msg.message === 'string' ? msg.message : 'Ошибка протокола релей-сервера';
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              try { ws.close(); } catch {}
+              reject(new Error(errText));
+            } else {
+              callbacks.onClosed?.(errText);
+            }
+            return;
+          }
           if (msg?.type === 'welcome' && typeof msg.peerId === 'string') {
             myPeerId = msg.peerId;
             if (!settled) {

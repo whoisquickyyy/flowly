@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   ActivityInfo,
   AudioEffectsConfig,
+  LoudnessResult,
   ArtistYandexInfo,
   GroupedSearchResult,
   LandingBlock,
@@ -246,6 +247,30 @@ export async function updateAudioEffects(
   config: AudioEffectsConfig
 ): Promise<AudioEffectsConfig> {
   return invoke<AudioEffectsConfig>('update_audio_effects', { config });
+}
+
+export async function getLoudnessCacheMap(): Promise<Record<string, number>> {
+  return invoke<Record<string, number>>('get_loudness_cache_map');
+}
+
+export async function getCachedTrackLoudness(
+  track: Track,
+  targetLufs?: number
+): Promise<LoudnessResult | null> {
+  return invoke<LoudnessResult | null>('get_cached_track_loudness', {
+    track,
+    targetLufs: targetLufs ?? null,
+  });
+}
+
+export async function analyzeTrackLoudness(
+  track: Track,
+  targetLufs?: number
+): Promise<LoudnessResult> {
+  return invoke<LoudnessResult>('analyze_track_loudness', {
+    track,
+    targetLufs: targetLufs ?? null,
+  });
 }
 
 export async function getNetworkLyricsSettings(): Promise<NetworkLyricsSettings> {

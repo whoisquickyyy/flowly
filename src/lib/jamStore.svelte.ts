@@ -56,6 +56,52 @@ export interface JamStoreDeps {
   isAdvanceInFlight: () => boolean;
 }
 
+const JAM_SESSION_KEY = 'flowly_jam_session_v1';
+
+interface SavedJamSession {
+  isHost: boolean;
+  transport: 'ws' | 'mashiro' | 'lan';
+  addr: string;
+  invite: string;
+  name: string;
+  lanPort: number;
+  updatedAt: number;
+}
+
+function saveJamSession(s: SavedJamSession) {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(JAM_SESSION_KEY, JSON.stringify(s));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function loadJamSession(): SavedJamSession | null {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(JAM_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedJamSession;
+    if (!parsed || typeof parsed.invite !== 'string' || !parsed.name) return null;
+    if (Date.now() - (parsed.updatedAt || 0) > 12 * 3600 * 1000) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function clearJamSession() {
+  try {
+    if (typeof localStorage !== 'undefined') {
+      localStorage.removeItem(JAM_SESSION_KEY);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function createJamStore(deps: JamStoreDeps) {
   let room = $state<JamRoomState>({
     roomCode: '',
@@ -695,6 +741,15 @@ export function createJamStore(deps: JamStoreDeps) {
     }
 
     if (isHost) {
+      saveJamSession({
+        isHost: true,
+        transport: transportKind,
+        addr: serverAddr || lanTarget,
+        invite: invite || room.roomCode,
+        name,
+        lanPort,
+        updatedAt: Date.now(),
+      });
       const queueTracks = room.queue.map((q) => q.track);
       const first = queueTracks[0] ?? null;
       if (first) {
@@ -705,6 +760,15 @@ export function createJamStore(deps: JamStoreDeps) {
         pushState(false);
       }
     } else {
+      saveJamSession({
+        isHost: false,
+        transport: transportKind,
+        addr: serverAddr || lanTarget,
+        invite: invite || room.roomCode,
+        name,
+        lanPort,
+        updatedAt: Date.now(),
+      });
       if (deps.getPlayer().is_playing) {
         void api.togglePlayback().then(deps.applyStatePreservingPosition).catch(() => {});
       }
@@ -803,6 +867,7 @@ export function createJamStore(deps: JamStoreDeps) {
   function leaveRoom() {
     expectedClose = true;
     setTimeout(() => (expectedClose = false), 3000);
+    clearJamSession();
     if (transportKind === 'ws') {
       wsRelay.disconnect();
       clockSampler.reset();
@@ -954,6 +1019,74 @@ export function createJamStore(deps: JamStoreDeps) {
     }
   }
 
+  async function restoreSession(
+    tracks: Track[],
+    ensureLocalHostAddr?: () => Promise<string | null>,
+  ): Promise<boolean> {
+    if (room.connected) return true;
+    const saved = loadJamSession();
+    if (!saved) return false;
+
+    if (saved.transport === 'mashiro') {
+      try {
+        const st = await relayApi.status();
+        if (st.connected && st.invite === saved.invite) {
+          bindListeners();
+          transportKind = 'mashiro';
+          serverAddr = saved.addr;
+          invite = saved.invite;
+          const isHostNow = st.selfId !== 0 && st.selfId === st.host;
+          memberMap.set(String(st.selfId), {
+            id: String(st.selfId),
+            name: saved.name,
+            isHost: isHostNow,
+            tasteLabel: isHostNow ? 'хост' : 'участник',
+            trackCount: tracks.length,
+            tracks,
+          });
+          if (isHostNow) {
+            room.queue = tracks.map((t) => ({ track: t, reason: 'Очередь хоста', matchCount: 1, score: 0 }));
+          }
+          applyTransportStatus({
+            connected: true,
+            isHost: isHostNow,
+            selfId: st.selfId,
+            room: st.room,
+            host: st.host,
+            peers: st.peers,
+          });
+          room.statusText = isHostNow ? 'Комната восстановлена' : 'Подключено к релею';
+          if (isHostNow) {
+            pushState(true);
+          } else if (tracks.length > 0) {
+            sendMsg({
+              kind: 'taste',
+              tasteLabel: 'участник',
+              trackCount: tracks.length,
+              tracks: tracks.slice(0, 80),
+            });
+          }
+          return true;
+        }
+      } catch {
+        // fall through to full reconnect
+      }
+    }
+
+    let addr = saved.addr;
+    if (saved.isHost && ensureLocalHostAddr) {
+      const localAddr = await ensureLocalHostAddr().catch(() => null);
+      if (localAddr) addr = localAddr;
+    }
+
+    if (saved.isHost) {
+      await createRoom(saved.name, saved.transport, addr, saved.invite, saved.lanPort, tracks);
+    } else {
+      joinRoom(addr, saved.name, saved.transport, saved.invite, saved.lanPort, tracks);
+    }
+    return true;
+  }
+
   return {
     get room() {
       return room;
@@ -972,6 +1105,7 @@ export function createJamStore(deps: JamStoreDeps) {
     pushState,
     createRoom,
     joinRoom,
+    restoreSession,
     leaveRoom,
     deleteRoom,
     updateTaste,

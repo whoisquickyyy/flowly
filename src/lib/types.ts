@@ -191,8 +191,18 @@ export interface AudioEffectsConfig {
   preamp_db?: number;
   crossfade_sec: number;
   normalize_volume: boolean;
+  loudness_target_lufs?: number;
   bass_boost: number;
   spatial_audio: boolean;
+}
+
+export interface LoudnessResult {
+  track_id: string;
+  source: SourceKind;
+  integrated_lufs: number;
+  true_peak: number;
+  gain_db: number;
+  gain_linear: number;
 }
 
 export interface LyricsWord {

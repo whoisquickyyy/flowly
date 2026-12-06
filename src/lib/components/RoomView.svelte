@@ -188,6 +188,12 @@
     let addr = relayUrl.trim();
 
     if (hostMode === 'local') {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('flowly_jam_host_mode', 'local');
+          localStorage.setItem('flowly_jam_local_port', String(Math.max(1024, Math.min(65535, Number(localRelayPort) || 8787))));
+        }
+      } catch {}
       if (!api.isTauri()) {
         relayError = 'Локальный сервер доступен только в десктопном приложении Flowly.';
         return;
@@ -225,11 +231,25 @@
         'Укажи адрес Relay-сервера (например wss://flowly-jam-relay.yourname.workers.dev или ws://127.0.0.1:8787)';
       showHostOptions = true;
       return;
+    } else {
+      try {
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('flowly_jam_host_mode', 'external');
+        }
+      } catch {}
     }
 
     const cleanName = displayName.trim() || 'Хост';
     const taste = await resolveTasteBundle();
-    onCreateRoom(cleanName, 'ws', addr, customRoomCode.trim().toUpperCase(), 0, taste.tracks);
+    const transport: 'ws' | 'mashiro' = hostMode === 'local' ? 'mashiro' : 'ws';
+    const cleanCode = customRoomCode.trim();
+    const nextInvite =
+      transport === 'mashiro'
+        ? cleanCode.split(/\s+/).length >= 4
+          ? cleanCode.toLowerCase()
+          : ''
+        : cleanCode.toUpperCase();
+    onCreateRoom(cleanName, transport, addr, nextInvite, 0, taste.tracks);
   }
 
   async function handleStopLocalRelay() {
@@ -244,11 +264,24 @@
   }
 
   type ParsedInvite =
-    | { kind: 'ws'; address: string; code: string }
-    | { kind: 'code-only'; code: string }
+    | { kind: 'ws'; address: string; code: string; transport: 'ws' | 'mashiro' }
+    | { kind: 'code-only'; code: string; transport: 'ws' | 'mashiro' }
     | { kind: 'junk' };
 
-  // Приглашение — «wss://relay.url · CODE», «wss://relay.url?room=CODE» или просто «CODE»
+  function detectInviteTransport(code: string, address = ''): 'ws' | 'mashiro' {
+    const trimmed = code.trim();
+    if (trimmed.split(/\s+/).length >= 2) return 'mashiro';
+    if (trimmed.length >= 10) return 'mashiro';
+    if (
+      /trycloudflare\.com/i.test(address) ||
+      /^(wss?:\/\/)?(127\.0\.0\.1|localhost|192\.168\.|10\.|26\.)/i.test(address)
+    ) {
+      return 'mashiro';
+    }
+    return 'ws';
+  }
+
+  // Приглашение — «wss://relay.url · chloifpnfq», «wss://relay.url · слова», «wss://relay.url?room=CODE» или просто код
   function parseInvite(raw: string): ParsedInvite {
     const text = raw.trim().replace(/[·•|]+/g, ' ').replace(/\s+/g, ' ');
     if (!text) return { kind: 'junk' };
@@ -261,24 +294,55 @@
         const qRoom = u.searchParams.get('room');
         if (qRoom) {
           u.searchParams.delete('room');
-          return { kind: 'ws', address: u.toString().replace(/\?$/, ''), code: qRoom.trim().toUpperCase() };
+          const cleanAddr = u.toString().replace(/\?$/, '');
+          const cleanCode = qRoom.trim();
+          const tr = detectInviteTransport(cleanCode, cleanAddr);
+          return {
+            kind: 'ws',
+            address: cleanAddr,
+            code: tr === 'mashiro' ? cleanCode.toLowerCase() : cleanCode.toUpperCase(),
+            transport: tr,
+          };
         }
       } catch {
         // ignore URL parse error
       }
       const rest = text.replace(rawWs, '').replace(/[@,;]+/g, ' ').trim();
-      if (rest) return { kind: 'ws', address: rawWs, code: rest.toUpperCase() };
-      return { kind: 'code-only', code: '' };
+      if (rest) {
+        const tr = detectInviteTransport(rest, rawWs);
+        return {
+          kind: 'ws',
+          address: rawWs,
+          code: tr === 'mashiro' ? rest.toLowerCase() : rest.toUpperCase(),
+          transport: tr,
+        };
+      }
+      return { kind: 'code-only', code: '', transport: 'ws' };
     }
 
-    const domainMatch = text.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?)\s+([a-z0-9-]+)$/i);
+    const domainMatch = text.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?)\s+(.+)$/i);
     if (domainMatch) {
       const [, host, code] = domainMatch;
-      return { kind: 'ws', address: host, code: code.toUpperCase() };
+      const tr = detectInviteTransport(code, host);
+      return {
+        kind: 'ws',
+        address: host,
+        code: tr === 'mashiro' ? code.trim().toLowerCase() : code.trim().toUpperCase(),
+        transport: tr,
+      };
+    }
+
+    if (text.split(/\s+/).length >= 3) {
+      return { kind: 'code-only', code: text.toLowerCase(), transport: 'mashiro' };
     }
 
     if (/^[a-z0-9-]{3,16}$/i.test(text)) {
-      return { kind: 'code-only', code: text.toUpperCase() };
+      const tr = detectInviteTransport(text, relayUrl.trim());
+      return {
+        kind: 'code-only',
+        code: tr === 'mashiro' ? text.toLowerCase() : text.toUpperCase(),
+        transport: tr,
+      };
     }
 
     return { kind: 'junk' };
@@ -293,7 +357,7 @@
       return;
     }
     let address = '';
-    let code = parsed.code;
+    const code = parsed.code;
     if (parsed.kind === 'code-only') {
       if (!parsed.code) {
         relayError = 'В ссылке не указан код комнаты.';
@@ -310,7 +374,7 @@
     }
     const cleanName = displayName.trim() || 'Гость';
     const taste = await resolveTasteBundle();
-    onJoinRoom(address, cleanName, 'ws', code, 0, taste.tracks);
+    onJoinRoom(address, cleanName, parsed.transport, code, 0, taste.tracks);
   }
 
   async function handleChangeTaste(nextSource: string) {
@@ -611,7 +675,9 @@
                 ? 'Догоняем...'
                 : room.syncStatus === 'host-away'
                   ? 'Хост отошёл'
-                  : 'Синхронизировано'}
+                  : room.syncStatus === 'synced'
+                    ? 'Синхронизировано'
+                    : 'Ожидание хоста...'}
             </span>
           </span>
         {/if}

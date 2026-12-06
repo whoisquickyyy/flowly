@@ -750,11 +750,11 @@
       <div class="feat-top">
         <div class="feat-title">
           <Volume2 size={16} />
-          <span>Нормализация громкости</span>
+          <span>Выравнивание громкости (EBU R128)</span>
         </div>
         <span class="switch-dot">{effects.normalize_volume ? 'ВКЛ' : 'ВЫКЛ'}</span>
       </div>
-      <p>Выравнивает громкость между Яндекс Музыкой и SoundCloud.</p>
+      <p>Единая громкость для Яндекс Музыки, SoundCloud и локальных файлов ({effects.loudness_target_lufs ?? -14} LUFS).</p>
     </button>
 
     <button

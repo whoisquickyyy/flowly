@@ -139,9 +139,11 @@
     bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
     crossfade_sec: 4,
     normalize_volume: true,
+    loudness_target_lufs: -14,
     bass_boost: 0,
     spatial_audio: false,
   });
+  const loudnessMemoryCache = new Map<string, number>();
   let player = $state<PlayerState>({
     current_track: null,
     is_playing: false,
@@ -1271,12 +1273,80 @@
         for (const t of liked) merged.add(t.id);
         likedIds = merged;
       }
+      api
+        .getLoudnessCacheMap()
+        .then((map) => {
+          for (const [k, lufs] of Object.entries(map)) {
+            if (typeof lufs === 'number' && Number.isFinite(lufs)) {
+              loudnessMemoryCache.set(k, lufs);
+            }
+          }
+          syncDeckLoudness(activeDeck, player.current_track);
+        })
+        .catch(() => {});
+      void jam.restoreSession(liked, async () => {
+        if (!api.isTauri()) return null;
+        const isLocal = typeof localStorage !== 'undefined' && localStorage.getItem('flowly_jam_host_mode') === 'local';
+        if (!isLocal) return null;
+        const running = await api.getLocalRelayRunning().catch(() => null);
+        if (running) return `ws://127.0.0.1:${running}/ws`;
+        const savedPort = typeof localStorage !== 'undefined' ? Number(localStorage.getItem('flowly_jam_local_port')) || 8787 : 8787;
+        const info = await api.startLocalRelayServer(savedPort, true);
+        return `ws://127.0.0.1:${info.port}/ws`;
+      });
     });
   });
 
+  function calcGainLinearFromLufs(integratedLufs: number, targetLufs: number): number {
+    const gainDb = Math.max(-18, Math.min(12, targetLufs - integratedLufs));
+    return Math.pow(10, gainDb / 20);
+  }
+
+  let loudnessSeq = 0;
+  function syncDeckLoudness(deck: 'A' | 'B', tr: Track | null | undefined) {
+    const normOn = effects.normalize_volume;
+    const targetLufs = effects.loudness_target_lufs ?? -14;
+    if (!tr || !normOn) {
+      audioEngine.setDeckNormalization(deck, null);
+      return;
+    }
+    const trackKey = `${tr.source}:${tr.id}`;
+    const memLufs = loudnessMemoryCache.get(trackKey);
+    if (typeof memLufs === 'number' && Number.isFinite(memLufs)) {
+      audioEngine.setDeckNormalization(deck, trackKey, calcGainLinearFromLufs(memLufs, targetLufs));
+      return;
+    }
+    // Пока трек ещё анализируется, ставим нейтральное -5 дБ (0.562), чтобы не было громкого удара на первой секунде
+    audioEngine.setDeckNormalization(deck, trackKey, 0.562);
+    const seq = ++loudnessSeq;
+    api
+      .getCachedTrackLoudness(tr, targetLufs)
+      .then((cached) => {
+        if (seq !== loudnessSeq) return null;
+        if (cached) {
+          loudnessMemoryCache.set(trackKey, cached.integrated_lufs);
+          const deckEl = deck === 'A' ? audioA : audioB;
+          const atStart = !deckEl || deckEl.paused || deckEl.currentTime < 0.08;
+          audioEngine.applyDeckNormalizationGain(deck, trackKey, cached.gain_linear, atStart);
+          return null;
+        }
+        return api.analyzeTrackLoudness(tr, targetLufs);
+      })
+      .then((analyzed) => {
+        if (seq !== loudnessSeq || !analyzed) return;
+        loudnessMemoryCache.set(trackKey, analyzed.integrated_lufs);
+        audioEngine.applyDeckNormalizationGain(deck, trackKey, analyzed.gain_linear, false);
+      })
+      .catch(() => {});
+  }
+
+  $effect(() => {
+    void effects.normalize_volume;
+    void effects.loudness_target_lufs;
+    syncDeckLoudness(activeDeck, player.current_track);
+  });
   $effect(() => {
     const tr = player.current_track;
-    audioEngine.setNormalizationTrack(tr?.id ?? null);
     const fallback = tr?.accentColor ?? '#ff3b5c';
     if (!tr?.artwork) {
       palette = {
@@ -1423,6 +1493,7 @@
         const outgoingDeck: 'A' | 'B' = targetDeck === 'A' ? 'B' : 'A';
         clearDeckTimers(targetDeck);
         activeDeck = targetDeck;
+        syncDeckLoudness(targetDeck, player.current_track);
         const incoming = targetDeck === 'A' ? audioA : audioB;
         const outgoing = targetDeck === 'A' ? audioB : audioA;
 
@@ -2017,6 +2088,26 @@
                 : nextRaw;
           inactive.preload = 'auto';
           inactive.src = nextProxy;
+          const inactiveDeck: 'A' | 'B' = activeDeck === 'A' ? 'B' : 'A';
+          const nextKey = `${nextTr.source}:${nextTr.id}`;
+          const targetLufs = effects.loudness_target_lufs ?? -14;
+          const cachedNextLufs = loudnessMemoryCache.get(nextKey);
+          if (typeof cachedNextLufs === 'number' && Number.isFinite(cachedNextLufs)) {
+            audioEngine.setDeckNormalization(
+              inactiveDeck,
+              nextKey,
+              calcGainLinearFromLufs(cachedNextLufs, targetLufs)
+            );
+          } else {
+            audioEngine.setDeckNormalization(inactiveDeck, nextKey, 1.0);
+            api
+              .analyzeTrackLoudness(nextTr, targetLufs)
+              .then((res) => {
+                loudnessMemoryCache.set(nextKey, res.integrated_lufs);
+                audioEngine.applyDeckNormalizationGain(inactiveDeck, nextKey, res.gain_linear, true);
+              })
+              .catch(() => {});
+          }
         })
         .catch(() => {});
       // Мульти-прогрев: собираем HLS следующих 2-3 треков цепочки в кэш,
@@ -3080,6 +3171,8 @@
             {ramSaverEnabled}
             onRamSaverChange={updateRamSaver}
             initialTab={settingsInitialTab}
+            {effects}
+            onEffectsChange={saveEffects}
             mix={mixConfig}
             onMixChange={updateMixConfig}
             onBackupImported={() => { api.getAllPlaylists().then((pls) => (playlists = pls)).catch(() => {}); }}
