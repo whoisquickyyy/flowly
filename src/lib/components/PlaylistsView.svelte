@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { Clock, Heart, ListMusic, Play, Plus, Search, Shuffle, Trash2, X } from 'lucide-svelte';
+  import { Clock, Heart, Link2, ListMusic, Play, Plus, Search, Shuffle, Trash2, X } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
+  import * as api from '../api';
   import type { Playlist, SourceKind, Track } from '../types';
 
   interface Props {
@@ -35,9 +36,48 @@
 
   let newTitle = $state('');
   let showCreate = $state(false);
+  let showImport = $state(false);
+  let importUrl = $state('');
+  let importBusy = $state(false);
+  let importError = $state('');
   let playlistQuery = $state('');
   let playlistFilter = $state<PlaylistFilter>('all');
   let trackQuery = $state('');
+
+  async function handleImportByUrl(e: Event) {
+    e.preventDefault();
+    const raw = importUrl.trim();
+    if (!raw || importBusy) return;
+    importBusy = true;
+    importError = '';
+    try {
+      const plMatch = raw.match(/users\/([^/]+)\/playlists\/(\d+)/i);
+      const albMatch = raw.match(/album\/(\d+)/i);
+      let loaded: Track[] = [];
+      let label = 'По ссылке';
+      if (plMatch) {
+        loaded = await api.trendsPlaylistTracks(plMatch[1], plMatch[2]);
+        label = 'Из плейлиста';
+      } else if (albMatch) {
+        loaded = await api.getYandexAlbumTracks(albMatch[1]);
+        label = 'Из альбома';
+      } else {
+        importError = 'Вставьте ссылку вида music.yandex.ru/album/... или .../playlists/...';
+        return;
+      }
+      if (loaded.length === 0) {
+        importError = 'Не удалось загрузить треки по этой ссылке';
+        return;
+      }
+      importUrl = '';
+      showImport = false;
+      onPlayTrack(loaded[0], loaded, label);
+    } catch (err) {
+      importError = `Ошибка: ${String(err)}`;
+    } finally {
+      importBusy = false;
+    }
+  }
   let selectedId = $state<string | null>(null);
 
   $effect(() => {
@@ -151,17 +191,45 @@
     <div class="pl-side-head">
       <div class="pl-side-title-row">
         <h3>Плейлисты</h3>
-        <button
-          type="button"
-          class="pl-add-toggle"
-          class:active={showCreate}
-          onclick={() => (showCreate = !showCreate)}
-          title="Создать локальный плейлист"
-          aria-label="Создать локальный плейлист"
-        >
-          <Plus size={15} />
-        </button>
+        <div class="pl-head-btns">
+          <button
+            type="button"
+            class="pl-add-toggle"
+            class:active={showImport}
+            onclick={() => {
+              showImport = !showImport;
+              if (showImport) showCreate = false;
+            }}
+            title="Открыть альбом или плейлист по ссылке"
+            aria-label="Открыть по ссылке"
+          >
+            <Link2 size={14} />
+          </button>
+          <button
+            type="button"
+            class="pl-add-toggle"
+            class:active={showCreate}
+            onclick={() => {
+              showCreate = !showCreate;
+              if (showCreate) showImport = false;
+            }}
+            title="Создать локальный плейлист"
+            aria-label="Создать локальный плейлист"
+          >
+            <Plus size={15} />
+          </button>
+        </div>
       </div>
+
+      {#if showImport}
+        <form class="create-form" onsubmit={handleImportByUrl}>
+          <input type="text" bind:value={importUrl} placeholder="Ссылка Яндекс Музыки..." />
+          <button type="submit" disabled={importBusy}>{importBusy ? '...' : 'Открыть'}</button>
+        </form>
+        {#if importError}
+          <div class="pl-import-err">{importError}</div>
+        {/if}
+      {/if}
 
       {#if showCreate}
         <form class="create-form" onsubmit={handleCreate}>
@@ -422,6 +490,18 @@
 </section>
 
 <style>
+  .pl-head-btns {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .pl-import-err {
+    font-size: 11px;
+    color: #fb7185;
+    line-height: 1.3;
+  }
+
   .playlists-view {
     height: 100%;
     display: grid;

@@ -191,7 +191,6 @@ pub fn run() {
             commands::rotor_track_started,
             commands::generate_radio_host_line,
             commands::install_piper_tts,
-            commands::get_dynamic_atmosphere,
             commands::get_active_window_info,
             commands::get_audio_proxy_port,
             commands::get_local_folders,

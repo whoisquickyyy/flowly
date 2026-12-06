@@ -5,6 +5,7 @@
   import { listen } from '@tauri-apps/api/event';
   import MarqueeText from './lib/components/MarqueeText.svelte';
   import { extractCoverAccent } from './lib/shareCard';
+  import CommandPalette from './lib/components/CommandPalette.svelte';
   import VibeBackground from './lib/components/VibeBackground.svelte';
   import {
     Play,
@@ -56,7 +57,6 @@
   import ArtistView from './lib/components/ArtistView.svelte';
   import AccountModal from './lib/components/AccountModal.svelte';
   import ReactiveBackground from './lib/components/ReactiveBackground.svelte';
-  import WeatherAtmosphereLayer from './lib/components/WeatherAtmosphereLayer.svelte';
   import RadixSlider from './lib/components/ui/RadixSlider.svelte';
   import RadixDialog from './lib/components/ui/RadixDialog.svelte';
   import './lib/styles/radix-ui.css';
@@ -84,7 +84,6 @@
     SourceStatus,
     Track,
     WaveConfig,
-    WeatherAtmosphere,
     ActivityCategory,
     ActivityConfig,
   } from './lib/types';
@@ -179,6 +178,7 @@
   let showBgMenu = $state(false);
   let showLayoutMenu = $state(false);
   let showSleepMenu = $state(false);
+  let showCommandPalette = $state(false);
   let sleepTimerSec = $state<number | null>(null);
   let sleepOnTrackEnd = $state(false);
   let sleepIntervalId: ReturnType<typeof setInterval> | null = null;
@@ -243,7 +243,7 @@
   let availableUpdateDate = $state<string | null>(null);
   let showUpdateModal = $state(false);
   let showWhatsNewModal = $state(false);
-  let whatsNewVersion = $state('0.1.9');
+  let whatsNewVersion = $state('0.1.10');
   let whatsNewNotes = $state('');
   let whatsNewDate = $state<string | null>(null);
   let installingOta = $state(false);
@@ -471,7 +471,49 @@
 
   let effectsSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
+  const DEVICE_EQ_KEY = 'flowly_device_eq_profiles';
+
+  function getCurrentOutputDeviceKey(): string {
+    if (typeof localStorage === 'undefined') return 'default';
+    return localStorage.getItem('flowly_audio_output_id') || 'default';
+  }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onDevChanged = (ev: Event) => {
+      const nextDev = (ev as CustomEvent<string>).detail || 'default';
+      try {
+        const raw = localStorage.getItem(DEVICE_EQ_KEY);
+        const map = raw ? (JSON.parse(raw) as Record<string, { preset: string; bands: number[]; eq_enabled: boolean }>) : {};
+        const saved = map[nextDev];
+        if (saved) {
+          void saveEffects({
+            ...effects,
+            preset: saved.preset,
+            bands: saved.bands,
+            eq_enabled: saved.eq_enabled,
+          });
+        }
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('flowly:output-device-changed', onDevChanged);
+    return () => window.removeEventListener('flowly:output-device-changed', onDevChanged);
+  });
+
   async function saveEffects(next: AudioEffectsConfig) {
+    if (typeof localStorage !== 'undefined') {
+      try {
+        const dev = getCurrentOutputDeviceKey();
+        const raw = localStorage.getItem(DEVICE_EQ_KEY);
+        const map = raw ? (JSON.parse(raw) as Record<string, { preset: string; bands: number[]; eq_enabled: boolean }>) : {};
+        map[dev] = { preset: next.preset, bands: next.bands, eq_enabled: next.eq_enabled };
+        localStorage.setItem(DEVICE_EQ_KEY, JSON.stringify(map));
+      } catch {
+        // ignore storage errors
+      }
+    }
     effects = next;
     audioEngine.applyEffects(next);
     if (effectsSaveTimer) clearTimeout(effectsSaveTimer);
@@ -759,52 +801,7 @@
     }
   }
 
-  let dynamicThemeEnabled = $state(false);
-  let weatherCity = $state('');
-  let atmosphere = $state<WeatherAtmosphere | null>(null);
-  let clockHour = $state(new Date().getHours());
 
-  async function refreshAtmosphere(enabled: boolean, city: string) {
-    dynamicThemeEnabled = enabled;
-    weatherCity = city;
-    clockHour = new Date().getHours();
-    if (enabled && city.trim()) {
-      try {
-        atmosphere = await api.getDynamicAtmosphere(city);
-      } catch {
-        atmosphere = null;
-      }
-    } else {
-      atmosphere = null;
-    }
-  }
-
-  const dynamicPalette = $derived.by(() => {
-    const h = clockHour;
-    const wk = atmosphere?.weatherKind ?? 'cloudy';
-    // Утро (6..11)
-    if (h >= 6 && h < 12) {
-      if (wk === 'clear') return { accent: '#f59e0b', tint: 'rgba(245, 158, 11, 0.14)', sub: 'rgba(251, 113, 133, 0.10)' };
-      if (wk === 'rain' || wk === 'storm') return { accent: '#60a5fa', tint: 'rgba(96, 165, 250, 0.15)', sub: 'rgba(148, 163, 184, 0.10)' };
-      return { accent: '#38bdf8', tint: 'rgba(56, 189, 248, 0.12)', sub: 'rgba(245, 158, 11, 0.08)' };
-    }
-    // День (12..17)
-    if (h >= 12 && h < 18) {
-      if (wk === 'clear') return { accent: '#0ea5e9', tint: 'rgba(14, 165, 233, 0.14)', sub: 'rgba(250, 204, 21, 0.08)' };
-      if (wk === 'snow') return { accent: '#7dd3fc', tint: 'rgba(125, 211, 252, 0.15)', sub: 'rgba(224, 242, 254, 0.08)' };
-      if (wk === 'rain' || wk === 'storm') return { accent: '#6366f1', tint: 'rgba(99, 102, 241, 0.16)', sub: 'rgba(56, 189, 248, 0.10)' };
-      return { accent: '#3b82f6', tint: 'rgba(59, 130, 246, 0.12)', sub: 'rgba(148, 163, 184, 0.08)' };
-    }
-    // Вечер (18..22)
-    if (h >= 18 && h < 23) {
-      if (wk === 'clear') return { accent: '#fb7185', tint: 'rgba(251, 113, 133, 0.15)', sub: 'rgba(245, 158, 11, 0.11)' };
-      return { accent: '#a855f7', tint: 'rgba(168, 85, 247, 0.15)', sub: 'rgba(59, 130, 246, 0.10)' };
-    }
-    // Ночь (23..5)
-    if (wk === 'rain' || wk === 'storm') return { accent: '#38bdf8', tint: 'rgba(30, 58, 138, 0.22)', sub: 'rgba(56, 189, 248, 0.12)' };
-    if (wk === 'snow') return { accent: '#bae6fd', tint: 'rgba(59, 130, 246, 0.16)', sub: 'rgba(186, 230, 253, 0.09)' };
-    return { accent: '#818cf8', tint: 'rgba(49, 46, 129, 0.20)', sub: 'rgba(6, 182, 212, 0.10)' };
-  });
 
   let coverAccent = $state<string | null>(null);
   let coverAccentFor = '';
@@ -829,9 +826,7 @@
   const accentColor = $derived(
     behavior.adaptiveCoverAccent && coverAccent
       ? coverAccent
-      : dynamicThemeEnabled
-        ? dynamicPalette.accent
-        : palette.primary || player.current_track?.accentColor || '#ff3b5c'
+      : palette.primary || player.current_track?.accentColor || '#ff3b5c'
   );
   const authStatuses = $derived(sources.map((s) => s.auth));
   const anyEnabledServiceConnected = $derived(
@@ -855,8 +850,6 @@
       activityConfig,
       waveConfig,
       enabledSources,
-      dynamicThemeEnabled,
-      weatherCity,
     };
   }
 
@@ -890,12 +883,6 @@
       if (Array.isArray(data.enabledSources) && data.enabledSources.length > 0) {
         updateEnabledSources(data.enabledSources as import('./lib/types').SourceKind[]);
       }
-      if (typeof data.dynamicThemeEnabled === 'boolean' || typeof data.weatherCity === 'string') {
-        refreshAtmosphere(
-          typeof data.dynamicThemeEnabled === 'boolean' ? data.dynamicThemeEnabled : dynamicThemeEnabled,
-          typeof data.weatherCity === 'string' ? data.weatherCity : weatherCity
-        );
-      }
     } finally {
       setTimeout(() => {
         cloudHydrating = false;
@@ -916,8 +903,6 @@
     void activityConfig;
     void waveConfig;
     void enabledSources;
-    void dynamicThemeEnabled;
-    void weatherCity;
 
     if (!sess || cloudHydrating) return;
     if (cloudSyncTimer) clearTimeout(cloudSyncTimer);
@@ -1130,20 +1115,7 @@
       })
       .catch(() => {});
 
-    api
-      .getNetworkLyricsSettings()
-      .then((nl) => {
-        refreshAtmosphere(nl.dynamic_theme_enabled, nl.weather_city);
-      })
-      .catch(() => {});
 
-    const atmosTimer = setInterval(() => {
-      clockHour = new Date().getHours();
-      if (dynamicThemeEnabled && weatherCity.trim()) {
-        refreshAtmosphere(true, weatherCity);
-      }
-    }, 20 * 60 * 1000);
-    void atmosTimer;
 
     api.scanLocalTracks().then((t) => {
       localTracks = t;
@@ -2316,9 +2288,7 @@
   function handleKeydown(e: KeyboardEvent) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
-      const input = document.querySelector<HTMLInputElement>('.top-search input');
-      input?.focus();
-      input?.select();
+      showCommandPalette = !showCommandPalette;
       return;
     }
     const el = e.target as HTMLElement | null;
@@ -2439,15 +2409,7 @@
       syncOffsetMs={lyricsOffsetMs}
     />
   {/if}
-  {#if dynamicThemeEnabled}
-    <div
-      class="bg-layer bg-dynamic-tint"
-      style={`--dyn-tint: ${dynamicPalette.tint}; --dyn-sub: ${dynamicPalette.sub}`}
-    ></div>
-    {#if !ecoMode && !ramSaverEnabled}
-      <WeatherAtmosphereLayer {atmosphere} hour={clockHour} />
-    {/if}
-  {/if}
+
 
   <!-- Верхняя панель -->
   <header class="topbar" class:jam-lock={jamRoom.connected} class:mini-hidden={miniMode} data-tauri-drag-region>
@@ -2480,7 +2442,16 @@
           bind:value={quickSearch}
           placeholder="Что хочешь послушать?"
           onfocus={() => {
-            if (quickSearch.trim()) activeTab = 'search';
+            if (quickSearch.trim()) {
+              activeArtist = null;
+              activeTab = 'search';
+            }
+          }}
+          oninput={() => {
+            if (quickSearch.trim()) {
+              activeArtist = null;
+              if (activeTab !== 'search') activeTab = 'search';
+            }
           }}
         />
       </form>
@@ -2883,6 +2854,7 @@
         <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'search'}>
           <SearchView
             initialQuery={quickSearch}
+            active={!activeArtist && activeTab === 'search'}
             {enabledSources}
             {authStatuses}
             {likedIds}
@@ -2920,7 +2892,6 @@
           {localPlaylists}
           {likedIds}
           {layoutStyle}
-          tvWeatherLabel={atmosphere ? `${atmosphere.city} · ${atmosphere.summary}` : ''}
           isPlaying={player.is_playing}
           positionSec={player.position_sec}
           volume={player.volume}
@@ -3029,8 +3000,7 @@
             }}
             onOpenGuide={() => (showOnboarding = true)}
             onOpenWhatsNew={() => (showWhatsNewModal = true)}
-            atmosphereSummary={atmosphere ? `${atmosphere.city}: ${atmosphere.summary}` : ''}
-            onDynamicThemeChange={(en, city) => refreshAtmosphere(en, city)}
+
             {activityConfig}
             onActivityConfigChange={updateActivityConfig}
             {playlists}
@@ -3353,6 +3323,25 @@
   {/if}
       </div>
 
+  <CommandPalette
+    open={showCommandPalette}
+    {likedTracks}
+    {playlists}
+    sleepActive={sleepTimerSec !== null || sleepOnTrackEnd}
+    {ramSaverEnabled}
+    onClose={() => (showCommandPalette = false)}
+    onGoTab={(t) => goTab(t)}
+    onPlayTrack={handlePlayTrack}
+    onStartWave={() => void handleStartWave(null)}
+    onToggleMiniMode={() => void toggleMiniMode()}
+    onSetSleepTimer={(m) => setSleepTimer(m)}
+    onToggleRamSaver={() => updateRamSaver(!ramSaverEnabled)}
+    onSearchQuery={(q) => {
+      quickSearch = q;
+      goTab('search');
+    }}
+  />
+
   {#if miniMode}
     {@const mTrack = player.current_track}
     {@const mDur = mTrack?.duration || 1}
@@ -3570,12 +3559,7 @@
     opacity: 0.5;
   }
 
-  .bg-dynamic-tint {
-    background:
-      radial-gradient(ellipse 75% 55% at 20% 15%, var(--dyn-tint), transparent 70%),
-      radial-gradient(ellipse 70% 55% at 85% 85%, var(--dyn-sub), transparent 70%);
-    transition: background 1.2s ease;
-  }
+
 
   .bg-ambient {
     inset: -60px;
@@ -4124,8 +4108,10 @@
     width: min(clamp(820px, 64vw, 1080px), calc(100vw - 104px));
     padding: 11px 18px 9px;
     border-radius: 18px;
-    border: 1px solid rgba(255, 255, 255, 0.11);
-    background: color-mix(in srgb, var(--bg-surface, #131318) 92%, #1a1b24);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: color-mix(in srgb, var(--bg-surface, #131318) 80%, transparent);
+    -webkit-backdrop-filter: blur(20px);
+    backdrop-filter: blur(20px);
     box-shadow:
       0 18px 48px rgba(0, 0, 0, 0.58),
       0 0 0 1px rgba(255, 255, 255, 0.04) inset;

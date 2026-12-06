@@ -157,12 +157,15 @@
   let embeddedRelayStarting = false;
   let relayError = $state('');
 
-  async function resolveBestIp(): Promise<string> {
+  async function resolveBestIp(upnpExternalIp?: string | null): Promise<string> {
     const list = await relayApi.serverLocalIps().catch(() => []);
-    if (list.length > 0) {
-      localIpCandidates = list;
-      if (!selectedLocalIp || !list.some((c) => c.ip === selectedLocalIp)) {
-        selectedLocalIp = list[0].ip;
+    const merged = upnpExternalIp
+      ? [{ ip: upnpExternalIp, label: 'Внешний IP (UPnP)' }, ...list.filter((c) => c.ip !== upnpExternalIp)]
+      : list;
+    if (merged.length > 0) {
+      localIpCandidates = merged;
+      if (!selectedLocalIp || !merged.some((c) => c.ip === selectedLocalIp)) {
+        selectedLocalIp = merged[0].ip;
       }
       return selectedLocalIp;
     }
@@ -178,7 +181,8 @@
       const runningPort = await relayApi.serverRunning().catch(() => null);
       if (runningPort) {
         if (!embeddedRelay) {
-          const ip = await resolveBestIp();
+          const info = await relayApi.serverStart(runningPort).catch(() => null);
+          const ip = await resolveBestIp(info?.upnp_external_ip);
           lanPort = runningPort;
           mashiroAddr = `ws://${ip}:${runningPort}/ws`;
           embeddedRelay = true;
@@ -203,7 +207,7 @@
 
     try {
       const info = await relayApi.serverStart(lanPort);
-      const ip = await resolveBestIp();
+      const ip = await resolveBestIp(info.upnp_external_ip);
       lanPort = info.port;
       mashiroAddr = `ws://${ip}:${info.port}/ws`;
       embeddedRelay = true;
@@ -236,14 +240,15 @@
       const runningPort = await relayApi.serverRunning().catch(() => null);
       if (!runningPort) {
         const info = await relayApi.serverStart(lanPort);
-        const ip = await resolveBestIp();
+        const ip = await resolveBestIp(info.upnp_external_ip);
         lanPort = info.port;
         mashiroAddr = `ws://${ip}:${info.port}/ws`;
         embeddedRelay = true;
       } else {
-        lanPort = runningPort;
-        const ip = await resolveBestIp();
-        mashiroAddr = `ws://${ip}:${runningPort}/ws`;
+        const info = await relayApi.serverStart(runningPort);
+        lanPort = info.port;
+        const ip = await resolveBestIp(info.upnp_external_ip);
+        mashiroAddr = `ws://${ip}:${info.port}/ws`;
         embeddedRelay = true;
       }
     } catch (e) {

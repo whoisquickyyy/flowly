@@ -481,7 +481,9 @@ export function createJamStore(deps: JamStoreDeps) {
       }
       room.statusText = reason?.includes('10053')
         ? 'Связь с релеем прервана (релей остановлен или недоступен)'
-        : reason || 'Связь с релеем прервана';
+        : reason?.includes('10060') || reason?.includes('не ответил')
+          ? 'Нет ответа от сервера (таймаут): проверь Radmin VPN / LAN и что у хоста открыт порт в брандмауэре Windows'
+          : reason || 'Связь с релеем прервана';
     });
     void onTogetherClosed(({ reason }) => {
       room.connected = false;

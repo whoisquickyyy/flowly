@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Play, Plus, ExternalLink, Heart, Search, FolderPlus, RefreshCw, X, LayoutGrid, List } from 'lucide-svelte';
+  import { Play, Plus, ExternalLink, Heart, Search, FolderPlus, RefreshCw, X, LayoutGrid, List, Shuffle } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
   import { behavior } from '../behavior.svelte';
@@ -43,6 +43,7 @@
   let tracks = $state<Track[]>([]);
   let loading = $state(false);
   let selectedPlaylistId = $state<string>('');
+  let sortMode = $state<'default' | 'title' | 'artist'>('default');
   let selectedAlbum = $state<string | null>(null);
   let libQuery = $state('');
   let localFolders = $state<string[]>([]);
@@ -105,10 +106,14 @@
       section === 'albums' && selectedAlbum
         ? tracks.filter((t) => (t.album || 'Single') === selectedAlbum)
         : tracks;
-    if (libQuery.trim()) {
-      return fuzzySearchTracks(libQuery, base, 120);
+    const searched = libQuery.trim() ? fuzzySearchTracks(libQuery, base, 120) : base;
+    if (sortMode === 'title') {
+      return [...searched].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
     }
-    return base;
+    if (sortMode === 'artist') {
+      return [...searched].sort((a, b) => a.artist.localeCompare(b.artist, 'ru'));
+    }
+    return searched;
   });
 
   const renderedTracks = $derived(displayedTracks.slice(0, visibleLimit));
@@ -320,6 +325,30 @@
           placeholder="Умный поиск (напр. дефт панк)..."
         />
       </div>
+      <button
+        type="button"
+        class="filter-chip"
+        disabled={displayedTracks.length === 0}
+        onclick={() => {
+          const shuffled = [...displayedTracks].sort(() => Math.random() - 0.5);
+          if (shuffled[0]) onPlayTrack(shuffled[0], shuffled, 'Из коллекции');
+        }}
+        title="Перемешать и слушать"
+      >
+        <Shuffle size={12} />
+        <span>Микс</span>
+      </button>
+      <button
+        type="button"
+        class="filter-chip"
+        class:active={sortMode !== 'default'}
+        onclick={() => {
+          sortMode = sortMode === 'default' ? 'title' : sortMode === 'title' ? 'artist' : 'default';
+        }}
+        title="Сортировка треков"
+      >
+        <span>{sortMode === 'default' ? 'Порядок' : sortMode === 'title' ? 'А–Я' : 'Артист'}</span>
+      </button>
       <div class="view-toggle">
         <button
           type="button"
@@ -1281,10 +1310,15 @@
   }
 
   .bento-tile:hover .bento-like,
-  .bento-tile:focus-visible .bento-like,
-  .bento-like.liked {
+  .bento-tile:focus-visible .bento-like {
     opacity: 1;
     visibility: visible;
+  }
+
+  .bento-tile.active .bento-cover {
+    box-shadow:
+      0 0 0 2px var(--accent),
+      0 10px 26px color-mix(in srgb, var(--accent) 30%, transparent);
   }
 
   .bento-like:hover {

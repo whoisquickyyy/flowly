@@ -81,7 +81,6 @@
     localPlaylists?: Playlist[];
     likedIds?: Set<string>;
     layoutStyle?: LayoutStyle;
-    tvWeatherLabel?: string;
     isPlaying: boolean;
     positionSec: number;
     volume: number;
@@ -135,7 +134,6 @@
     localPlaylists = [],
     likedIds = new Set(),
     layoutStyle = 'modern-analog',
-    tvWeatherLabel = '',
     isPlaying,
     positionSec,
     volume,
@@ -171,6 +169,7 @@
   }: Props = $props();
 
   let dragQueueId = $state<string | null>(null);
+  let dragOverQueueId = $state<string | null>(null);
   let shareCardStatus = $state('');
 
   async function handleShareCard() {
@@ -191,16 +190,50 @@
   function handleQueueDrop(targetId: string) {
     if (!dragQueueId || dragQueueId === targetId || !onReorderQueue) {
       dragQueueId = null;
+      dragOverQueueId = null;
       return;
     }
     const list = [...upNext];
     const fromIdx = list.findIndex((t) => t.id === dragQueueId);
     const toIdx = list.findIndex((t) => t.id === targetId);
     dragQueueId = null;
+    dragOverQueueId = null;
     if (fromIdx < 0 || toIdx < 0) return;
     const [moved] = list.splice(fromIdx, 1);
     list.splice(toIdx, 0, moved);
     onReorderQueue(list);
+  }
+
+  function startQueuePointerDrag(e: PointerEvent, itemId: string) {
+    if (e.button !== 0 || !onReorderQueue || waveActive) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dragQueueId = itemId;
+    dragOverQueueId = itemId;
+
+    const onMove = (ev: PointerEvent) => {
+      const el = document.elementFromPoint(ev.clientX, ev.clientY)?.closest<HTMLElement>('[data-qid]');
+      const hitId = el?.dataset.qid;
+      if (hitId) {
+        dragOverQueueId = hitId;
+      }
+    };
+
+    const onUp = () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+      const target = dragOverQueueId;
+      if (target) handleQueueDrop(target);
+      else {
+        dragQueueId = null;
+        dragOverQueueId = null;
+      }
+    };
+
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
   }
 
   let prevVolume = $state(80);
@@ -635,26 +668,43 @@
     onpointermove={bumpTvActivity}
     onclick={bumpTvActivity}
   >
-    <!-- Затемнение фона: в кинорежиме фон всегда тусклее, в idle уходит почти в чёрный -->
+    <!-- Кинозал: размытый фон обложки + виньетка -->
+    {#if track?.artwork}
+      <div class="tv-bg-art" style="background-image: url({track.artwork})" aria-hidden="true"></div>
+    {/if}
     <div class="tv-dim" aria-hidden="true"></div>
 
-    <button
-      type="button"
-      class="tv-fs-btn"
-      onclick={toggleTvFullscreen}
-      title={tvFullscreen ? 'Выйти из полного экрана' : 'Полный экран (TV)'}
-      aria-label="Полный экран"
-    >
-      {#if tvFullscreen}
-        <Minimize2 size={16} />
-      {:else}
-        <Maximize2 size={16} />
+    <div class="tv-top-actions">
+      {#if track}
+        <button
+          type="button"
+          class="tv-mode-pill"
+          class:on={showLyrics}
+          onclick={() => (showLyrics = !showLyrics)}
+          title="Переключить: Часы / Текст песни"
+        >
+          <Quote size={13} />
+          <span>{showLyrics ? 'Часы и очередь' : 'Текст песни'}</span>
+        </button>
       {/if}
-    </button>
+      <button
+        type="button"
+        class="tv-fs-btn"
+        onclick={toggleTvFullscreen}
+        title={tvFullscreen ? 'Выйти из полного экрана' : 'Полный экран (TV)'}
+        aria-label="Полный экран"
+      >
+        {#if tvFullscreen}
+          <Minimize2 size={16} />
+        {:else}
+          <Maximize2 size={16} />
+        {/if}
+      </button>
+    </div>
 
     <div class="tv-left">
       {#if track}
-        <div class="tv-cover-wrap">
+        <div class="tv-cover-wrap" class:playing={isPlaying}>
           <img class="tv-cover" src={track.artwork} alt={track.title} />
         </div>
         <div class="tv-meta">
@@ -736,18 +786,19 @@
           <div class="tv-date">
             {tvNow.toLocaleDateString('ru-RU', { weekday: 'long', day: 'numeric', month: 'long' })}
           </div>
-          {#if tvWeatherLabel}
-            <div class="tv-weather">{tvWeatherLabel}</div>
-          {/if}
-          {#if upNext[0]}
-            <button type="button" class="tv-upnext" onclick={() => onPlayTrack(upNext[0], undefined, 'Из очереди')}>
-              <img src={upNext[0].artwork} alt={upNext[0].title} />
-              <div>
-                <span class="tv-un-lbl">Далее в очереди</span>
-                <div class="tv-un-title">{upNext[0].title}</div>
-                <div class="tv-un-art">{upNext[0].artist}</div>
-              </div>
-            </button>
+          {#if upNext.length > 0}
+            <div class="tv-upnext-list">
+              <span class="tv-un-lbl">Далее в очереди</span>
+              {#each upNext.slice(0, 3) as item (item.id)}
+                <button type="button" class="tv-upnext" onclick={() => onPlayTrack(item, undefined, 'Из очереди')}>
+                  <img src={item.artwork} alt={item.title} />
+                  <div class="tv-un-meta">
+                    <div class="tv-un-title">{item.title}</div>
+                    <div class="tv-un-art">{item.artist}</div>
+                  </div>
+                </button>
+              {/each}
+            </div>
           {/if}
         </div>
       {/if}
@@ -938,6 +989,21 @@
             <Shuffle size={14} />
             <span>Случайный трек</span>
           </button>
+        </div>
+
+        <div class="lib-quick-card">
+          <div class="lib-quick-head">
+            <div class="lib-quick-title">
+              <Sparkles size={14} />
+              <span>Быстрый вайб</span>
+            </div>
+            <span class="lib-quick-count">{queue.length} в очереди</span>
+          </div>
+          <div class="quick-vibe-row">
+            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['mood:energetic'])}>Бодрое</button>
+            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['mood:calm'])}>Чилл</button>
+            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['activity:work'])}>Фокус</button>
+          </div>
         </div>
       </aside>
     {/if}
@@ -1338,26 +1404,24 @@
     <aside class="side-panel" class:analog-right={layoutStyle === 'modern-analog'}>
       <div class="panel-head">{waveActive ? 'Далее в волне' : 'Далее'}</div>
       <div class="track-stack">
-        {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 1) : upNext) as item (item.id)}
+        {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext) as item (item.id)}
           <div
             class="stack-item"
             class:dragging={dragQueueId === item.id}
+            class:drag-over={dragOverQueueId === item.id && dragQueueId !== null && dragQueueId !== item.id}
+            data-qid={item.id}
             role="listitem"
-            draggable={Boolean(onReorderQueue && !waveActive)}
-            ondragstart={() => (dragQueueId = item.id)}
-            ondragover={(e) => {
-              if (onReorderQueue && !waveActive) e.preventDefault();
-            }}
-            ondrop={(e) => {
-              e.preventDefault();
-              handleQueueDrop(item.id);
-            }}
-            ondragend={() => (dragQueueId = null)}
           >
             {#if onReorderQueue && !waveActive}
-              <span class="stack-grip" title="Перетащить для изменения порядка" aria-hidden="true">
+              <button
+                type="button"
+                class="stack-grip"
+                title="Потяните, чтобы изменить порядок"
+                aria-label="Перетащить трек"
+                onpointerdown={(e) => startQueuePointerDrag(e, item.id)}
+              >
                 <GripVertical size={12} />
-              </span>
+              </button>
             {/if}
             <button
               type="button"
@@ -1365,7 +1429,7 @@
               onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
               aria-label={`Воспроизвести ${item.title}`}
             >
-              <img src={item.artwork} alt={item.title} />
+              <img src={item.artwork} alt={item.title} draggable="false" />
             </button>
             <div class="s-meta">
               <button
@@ -1504,20 +1568,40 @@
       <div class="dsp-box">
         <div class="dsp-head">
           <span>Настройки звука</span>
+          <button type="button" class="dsp-open-btn" onclick={onOpenEqTab}>
+            Эквалайзер →
+          </button>
         </div>
-        <div class="dsp-pills">
-          <button type="button" class="dsp-pill" class:on={effects.eq_enabled} onclick={onToggleEq}>
-            <Sliders size={12} />
-            <span>EQ: {effects.eq_enabled ? effects.preset : 'Выкл'}</span>
+        <div class="dsp-grid">
+          <button type="button" class="dsp-tile" class:on={effects.eq_enabled} onclick={onToggleEq}>
+            <span class="dsp-tile-ico"><Sliders size={13} /></span>
+            <span class="dsp-tile-meta">
+              <span class="dsp-tile-name">EQ</span>
+              <span class="dsp-tile-val">{effects.eq_enabled ? effects.preset : 'Выкл'}</span>
+            </span>
           </button>
-          <button type="button" class="dsp-pill" class:on={effects.normalize_volume} onclick={onOpenEqTab}>
-            <span>Нормализация</span>
+          <button type="button" class="dsp-tile" class:on={effects.normalize_volume} onclick={onOpenEqTab}>
+            <span class="dsp-tile-ico"><Volume2 size={13} /></span>
+            <span class="dsp-tile-meta">
+              <span class="dsp-tile-name">Баланс</span>
+              <span class="dsp-tile-val">{effects.normalize_volume ? 'Вкл' : 'Выкл'}</span>
+            </span>
           </button>
-          <button type="button" class="dsp-pill" class:on={effects.spatial_audio} onclick={onOpenEqTab}>
-            <span>3D-сцена</span>
+          <button type="button" class="dsp-tile" class:on={effects.spatial_audio} onclick={onOpenEqTab}>
+            <span class="dsp-tile-ico"><Sparkles size={13} /></span>
+            <span class="dsp-tile-meta">
+              <span class="dsp-tile-name">3D-сцена</span>
+              <span class="dsp-tile-val">{effects.spatial_audio ? 'Вкл' : 'Выкл'}</span>
+            </span>
           </button>
-          <button type="button" class="dsp-pill" class:on={mix.enabled} onclick={onOpenEqTab}>
-            <span>{mix.enabled ? `Mix: ${djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]}` : 'Mix Выкл'}</span>
+          <button type="button" class="dsp-tile" class:on={mix.enabled} onclick={onOpenEqTab}>
+            <span class="dsp-tile-ico"><Shuffle size={13} /></span>
+            <span class="dsp-tile-meta">
+              <span class="dsp-tile-name">Mix</span>
+              <span class="dsp-tile-val">
+                {mix.enabled ? (djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]) : 'Выкл'}
+              </span>
+            </span>
           </button>
         </div>
       </div>
@@ -1634,15 +1718,29 @@
     opacity: 0.45;
   }
 
+  .stack-item.drag-over {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.05));
+  }
+
   .stack-grip {
+    border: none;
+    background: transparent;
+    padding: 4px 2px;
     color: var(--text-muted);
-    opacity: 0.35;
+    opacity: 0.5;
     display: grid;
     place-items: center;
     cursor: grab;
     flex-shrink: 0;
     margin-left: -3px;
-    transition: opacity 0.12s ease;
+    touch-action: none;
+    transition: opacity 0.12s ease, color 0.12s ease;
+  }
+
+  .stack-grip:active {
+    cursor: grabbing;
+    color: var(--accent);
   }
 
   .stack-item:hover .stack-grip {
@@ -1762,9 +1860,11 @@
   .dsp-box {
     margin-top: auto;
     padding: 12px;
-    border-radius: 12px;
-    background: rgba(19, 19, 24, 0.72);
-    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    background: rgba(19, 19, 25, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.13);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -1772,9 +1872,11 @@
 
   .artist-info-box {
     padding: 12px;
-    border-radius: 12px;
-    background: rgba(19, 19, 24, 0.72);
-    border: 1px solid var(--border-subtle);
+    border-radius: 14px;
+    background: rgba(19, 19, 25, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.13);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -1972,8 +2074,10 @@
   }
 
   .side-panel.analog-right .track-stack {
-    flex: 0 0 auto;
-    overflow: visible;
+    flex: 0 1 auto;
+    max-height: 186px;
+    overflow-y: auto;
+    padding-right: 2px;
   }
 
   .side-panel.analog-right .dsp-box {
@@ -1987,13 +2091,12 @@
     font-size: 12px;
   }
 
-  .side-panel.analog-right .dsp-pills {
+  .side-panel.analog-right .dsp-grid {
     gap: 8px;
   }
 
-  .side-panel.analog-right .dsp-pill {
-    padding: 7px 11px;
-    font-size: 11.5px;
+  .side-panel.analog-right .dsp-tile {
+    padding: 9px 10px;
   }
 
   .dsp-head {
@@ -2005,30 +2108,97 @@
     color: var(--text-secondary);
   }
 
-  .dsp-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
+  .dsp-open-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    opacity: 0.9;
   }
 
-  .dsp-pill {
-    display: inline-flex;
+  .dsp-open-btn:hover {
+    opacity: 1;
+    text-decoration: underline;
+  }
+
+  .dsp-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 7px;
+  }
+
+  .dsp-tile {
+    display: flex;
     align-items: center;
-    gap: 5px;
-    padding: 5px 9px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
+    gap: 8px;
+    padding: 8px 9px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.06);
     background: rgba(255, 255, 255, 0.03);
     color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 500;
+    text-align: left;
     cursor: pointer;
+    min-width: 0;
+    transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
   }
 
-  .dsp-pill.on {
+  .dsp-tile:hover {
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text-primary);
+  }
+
+  .dsp-tile.on {
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 255, 255, 0.03));
+    color: var(--text-primary);
+  }
+
+  .dsp-tile-ico {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    background: rgba(255, 255, 255, 0.06);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .dsp-tile.on .dsp-tile-ico {
     background: var(--accent);
-    border-color: var(--accent);
     color: #fff;
+  }
+
+  .dsp-tile-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .dsp-tile-name {
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dsp-tile-val {
+    font-size: 10px;
+    color: var(--text-muted);
+    line-height: 1.15;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dsp-tile.on .dsp-tile-val {
+    color: color-mix(in srgb, var(--accent) 75%, #fff);
   }
 
   .now-center {
@@ -2159,8 +2329,19 @@
     border-radius: 16px;
     object-fit: cover;
     border: 1px solid var(--border-strong);
-    box-shadow: 0 22px 48px rgba(0, 0, 0, 0.65);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.58);
+    transform: scale(0.94);
+    opacity: 0.86;
+    transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s ease, box-shadow 0.4s ease;
     animation: cover-enter 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .artwork-wrap.playing .artwork-img {
+    transform: scale(1);
+    opacity: 1;
+    box-shadow:
+      0 24px 54px rgba(0, 0, 0, 0.7),
+      0 8px 28px color-mix(in srgb, var(--accent) 24%, transparent);
   }
 
   @keyframes cover-enter {
@@ -2450,8 +2631,10 @@
     gap: 10px;
     padding: 16px 12px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.025);
+    background: rgba(255, 255, 255, 0.03);
     border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
   }
 
   .wave-card-top {
@@ -2597,8 +2780,8 @@
     padding: 9px 12px;
     border-radius: 999px;
     border: none;
-    background: var(--accent);
-    color: #0b0b0e;
+    background: linear-gradient(135deg, var(--accent), color-mix(in srgb, var(--accent) 70%, #7c3aed));
+    color: #fff;
     font-size: 12px;
     font-weight: 700;
     display: inline-flex;
@@ -2606,7 +2789,8 @@
     justify-content: center;
     gap: 6px;
     cursor: pointer;
-    transition: transform 0.14s ease, filter 0.14s ease;
+    box-shadow: 0 8px 20px color-mix(in srgb, var(--accent) 30%, transparent);
+    transition: transform 0.14s ease, filter 0.14s ease, box-shadow 0.14s ease;
   }
 
   .wave-start-btn:hover {
@@ -2744,34 +2928,35 @@
   }
 
   .t-play {
-    width: 46px;
-    height: 46px;
+    width: 48px;
+    height: 48px;
     border-radius: 50%;
-    border: 1px solid var(--border-strong);
-    background: rgba(255, 255, 255, 0.12);
-    color: var(--text-primary);
+    border: none;
+    background: #fff;
+    color: #0e0f15;
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: transform 0.14s ease, background 0.14s ease;
+    box-shadow: 0 8px 24px rgba(255, 255, 255, 0.2);
+    transition: transform 0.14s ease, background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
   }
 
   .t-play:hover {
     transform: scale(1.06);
     background: var(--accent);
-    color: #0b0b0e;
-    border-color: transparent;
+    color: #fff;
+    box-shadow: 0 10px 28px color-mix(in srgb, var(--accent) 36%, transparent);
   }
 
   .stage-volume {
     display: flex;
     align-items: center;
-    gap: 10px;
-    width: 232px;
-    padding: 6px 14px;
+    gap: 9px;
+    width: 214px;
+    padding: 5px 12px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.07);
   }
 
   .vol-mute {
@@ -2865,11 +3050,58 @@
     overflow: hidden;
   }
 
-  .tv-fs-btn {
+  .tv-bg-art {
+    position: absolute;
+    inset: -6%;
+    background-size: cover;
+    background-position: center;
+    filter: blur(88px) saturate(1.55);
+    opacity: 0.42;
+    transform: scale(1.12);
+    pointer-events: none;
+    transition: opacity 0.6s ease, background-image 0.6s ease;
+    z-index: 0;
+  }
+
+  .tv-stage.tv-idle .tv-bg-art {
+    opacity: 0.18;
+  }
+
+  .tv-top-actions {
     position: absolute;
     top: 18px;
     right: 22px;
     z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .tv-mode-pill {
+    height: 38px;
+    padding: 0 14px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(15, 20, 32, 0.52);
+    -webkit-backdrop-filter: blur(12px);
+    backdrop-filter: blur(12px);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+    transition: opacity 0.35s ease, background 0.2s ease, border-color 0.2s ease;
+  }
+
+  .tv-mode-pill:hover,
+  .tv-mode-pill.on {
+    background: color-mix(in srgb, var(--accent) 26%, rgba(15, 20, 32, 0.72));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  }
+
+  .tv-fs-btn {
     width: 38px;
     height: 38px;
     border-radius: 50%;
@@ -2901,13 +3133,20 @@
 
   .tv-cover-wrap {
     position: relative;
-    width: clamp(220px, 32vh, 360px);
-    height: clamp(220px, 32vh, 360px);
+    width: clamp(240px, 35vh, 385px);
+    height: clamp(240px, 35vh, 385px);
     border-radius: 26px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
     box-shadow:
-      0 28px 70px rgba(0, 0, 0, 0.55),
-      0 0 80px color-mix(in srgb, var(--accent, #6366f1) 35%, transparent);
+      0 28px 70px rgba(0, 0, 0, 0.58),
+      0 0 90px color-mix(in srgb, var(--accent, #6366f1) 36%, transparent);
     overflow: hidden;
+    transform: scale(0.95);
+    transition: transform 0.45s cubic-bezier(0.22, 1, 0.36, 1), box-shadow 0.45s ease;
+  }
+
+  .tv-cover-wrap.playing {
+    transform: scale(1);
   }
 
   .tv-cover {
@@ -3074,12 +3313,13 @@
   }
 
   .tv-clock {
-    font-size: clamp(56px, 8vw, 96px);
-    font-weight: 800;
+    font-size: clamp(60px, 8.5vw, 102px);
+    font-weight: 300;
     line-height: 0.95;
-    letter-spacing: -0.04em;
+    letter-spacing: -0.05em;
     font-variant-numeric: tabular-nums;
     color: var(--text-primary);
+    text-shadow: 0 8px 32px rgba(0, 0, 0, 0.45);
   }
 
   .tv-date {
@@ -3089,44 +3329,48 @@
     text-transform: capitalize;
   }
 
-  .tv-weather {
-    font-size: 14px;
-    font-weight: 600;
-    padding: 6px 12px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    color: var(--text-primary);
-  }
-
-  .tv-upnext {
+  .tv-upnext-list {
     margin-top: 14px;
     width: 100%;
     display: flex;
+    flex-direction: column;
+    gap: 8px;
+    text-align: left;
+  }
+
+  .tv-upnext {
+    width: 100%;
+    display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 12px 14px;
-    border-radius: 18px;
+    gap: 12px;
+    padding: 10px 12px;
+    border-radius: 16px;
     border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.05);
-    -webkit-backdrop-filter: blur(16px);
-    backdrop-filter: blur(16px);
+    background: rgba(255, 255, 255, 0.055);
+    -webkit-backdrop-filter: blur(18px);
+    backdrop-filter: blur(18px);
     text-align: left;
     cursor: pointer;
-    transition: transform 0.18s ease, background 0.18s ease;
+    transition: transform 0.18s ease, background 0.18s ease, border-color 0.18s ease;
   }
 
   .tv-upnext:hover {
     transform: translateY(-2px);
-    background: rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.11);
+    border-color: rgba(255, 255, 255, 0.2);
   }
 
   .tv-upnext img {
-    width: 56px;
-    height: 56px;
-    border-radius: 12px;
+    width: 44px;
+    height: 44px;
+    border-radius: 10px;
     object-fit: cover;
     flex-shrink: 0;
+  }
+
+  .tv-un-meta {
+    min-width: 0;
+    flex: 1;
   }
 
   .tv-un-lbl {
@@ -3168,8 +3412,34 @@
     gap: 8px;
     padding: 12px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.025);
+    background: rgba(255, 255, 255, 0.03);
     border: 1px solid rgba(255, 255, 255, 0.08);
+    border-top-color: rgba(255, 255, 255, 0.14);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
+  }
+
+  .quick-vibe-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .qv-pill {
+    padding: 6px 8px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .qv-pill:hover {
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.06));
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    color: var(--text-primary);
   }
 
   .lib-quick-head {

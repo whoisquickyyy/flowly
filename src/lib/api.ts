@@ -10,7 +10,6 @@ import type {
   RadioHostResult,
   RecapPeriod,
   TrackSamplesResponse,
-  WeatherAtmosphere,
   LibrarySection,
   LyricsResponse,
   NetworkLyricsSettings,
@@ -336,11 +335,6 @@ export async function generateRadioHostLine(
 
 export async function installPiperTts(): Promise<string> {
   return invoke<string>('install_piper_tts');
-}
-
-export async function getDynamicAtmosphere(city: string): Promise<WeatherAtmosphere | null> {
-  if (!isTauri() || !city.trim()) return null;
-  return invoke<WeatherAtmosphere | null>('get_dynamic_atmosphere', { city });
 }
 
 export async function getActiveWindowInfo(customGames: string[]): Promise<ActivityInfo> {

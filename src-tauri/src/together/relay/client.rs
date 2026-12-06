@@ -88,9 +88,13 @@ async fn serve(
     let secrets = crypto::secrets(&options.invite)?;
 
     note(app, format!("подключаемся к {}", options.address));
-    let (mut socket, _) = connect_async(options.address.clone())
-        .await
-        .map_err(|error| format!("не удалось подключиться к серверу: {error}"))?;
+    let (mut socket, _) = timeout(
+        std::time::Duration::from_secs(7),
+        connect_async(options.address.clone()),
+    )
+    .await
+    .map_err(|_| "сервер не ответил за 7 сек (проверь Radmin VPN / брандмауэр у хоста)".to_string())?
+    .map_err(|error| format!("не удалось подключиться к серверу: {error}"))?;
 
     handshake(app, &mut socket, &options.phrase).await?;
     let entered = enter(&mut socket, options, &secrets).await?;

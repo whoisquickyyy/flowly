@@ -75,7 +75,7 @@ export const relayApi = {
   send: (payload: unknown) => invoke<void>('together_relay_send', { payload }),
   handoff: (to: number) => invoke<void>('together_relay_handoff', { to }),
   serverStart: (port: number) =>
-    invoke<{ address: string; port: number }>('relay_server_start', { port }),
+    invoke<{ address: string; port: number; upnp_external_ip?: string | null; upnp_mapped?: boolean }>('relay_server_start', { port }),
   serverStop: () => invoke<void>('relay_server_stop'),
   serverRunning: () => invoke<number | null>('relay_server_running'),
   serverLocalIp: () => invoke<string | null>('relay_server_local_ip'),

@@ -2099,13 +2099,6 @@ pub async fn install_piper_tts(state: State<'_, AppState>) -> Result<String, Str
 }
 
 #[tauri::command]
-pub async fn get_dynamic_atmosphere(
-    city: String,
-) -> Result<Option<crate::radio_host::WeatherAtmosphere>, String> {
-    Ok(crate::radio_host::fetch_weather_atmosphere(&city).await)
-}
-
-#[tauri::command]
 pub async fn get_active_window_info(
     custom_games: Vec<String>,
 ) -> Result<crate::activity::ActivityInfo, String> {

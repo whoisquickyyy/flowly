@@ -32,8 +32,6 @@
     onSourcesChanged: (next: SourceStatus[]) => void;
     onOpenGuide?: () => void;
     onOpenWhatsNew?: () => void;
-    atmosphereSummary?: string;
-    onDynamicThemeChange?: (enabled: boolean, city: string) => void;
     activityConfig?: ActivityConfig;
     onActivityConfigChange?: (next: ActivityConfig) => void;
     playlists?: Playlist[];
@@ -64,8 +62,6 @@
     onSourcesChanged,
     onOpenGuide = () => {},
     onOpenWhatsNew = () => {},
-    atmosphereSummary = '',
-    onDynamicThemeChange = () => {},
     activityConfig = {
       enabled: false,
       codingPlaylistId: '',
@@ -255,6 +251,9 @@
         localStorage.setItem('flowly_audio_output_id', id);
       }
       const ok = await audioEngine.setOutputDevice(id);
+      if (ok && typeof window !== 'undefined') {
+        window.dispatchEvent(new CustomEvent('flowly:output-device-changed', { detail: id }));
+      }
       if (!ok) {
         outputFeedback = 'Выбор устройства вывода не поддерживается текущей версией WebView.';
       }
@@ -590,7 +589,6 @@
     netLyricsFeedback = '';
     try {
       netLyrics = await api.updateNetworkLyricsSettings(netLyrics);
-      onDynamicThemeChange(netLyrics.dynamic_theme_enabled, netLyrics.weather_city);
       netLyricsFeedback = 'Настройки сохранены';
     } catch (e) {
       netLyricsFeedback = String(e);
@@ -1664,40 +1662,6 @@
     </div>
 
     <!-- Динамическая тема по времени и погоде -->
-    <div class="service-card">
-      <div class="card-top">
-        <div class="card-title">
-          <Sparkles size={16} />
-          <span class="net-title">Динамическая тема (Время и погода)</span>
-        </div>
-        <RadixSwitch
-          checked={netLyrics.dynamic_theme_enabled}
-          ariaLabel="Динамическая тема"
-          onCheckedChange={(v) => saveNetLyrics({ dynamic_theme_enabled: v })}
-        />
-      </div>
-      <p class="active-src-desc">
-        Акцент и атмосфера плеера автоматически подстраиваются под время суток (утро, день, вечер,
-        ночь) и текущую погоду в указанном городе.
-      </p>
-      <div class="auth-box">
-        <div class="auth-row">
-          <input
-            type="text"
-            bind:value={netLyrics.weather_city}
-            placeholder="Город (например: Москва или Казань)"
-          />
-          <button class="btn-accent" disabled={busy.netLyrics} onclick={() => saveNetLyrics()}>
-            <RefreshCw size={13} />
-            <span>Применить</span>
-          </button>
-        </div>
-        {#if netLyrics.dynamic_theme_enabled && atmosphereSummary}
-          <div class="feedback">Сейчас в эфире: {atmosphereSummary}</div>
-        {/if}
-      </div>
-    </div>
-
     <div class="service-card">
       <div class="card-top">
         <div class="card-title">

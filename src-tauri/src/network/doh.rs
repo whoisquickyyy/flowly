@@ -185,7 +185,10 @@ pub struct DohResolver {
 impl DohResolver {
     pub fn new() -> Self {
         let doh_client = Client::builder()
-            .timeout(Duration::from_secs(4))
+            .connect_timeout(Duration::from_secs(2))
+            .timeout(Duration::from_secs(2))
+            .http1_only()
+            .tcp_nodelay(true)
             .no_proxy()
             .build()
             .unwrap_or_else(|_| Client::new());
@@ -198,7 +201,7 @@ impl DohResolver {
     async fn query_doh_endpoint(&self, endpoint: &str, host: &str) -> Option<(Vec<IpAddr>, u64)> {
         // 1. Сначала пробуем RFC 8484 wire-format (поддерживается всеми DoH серверами)
         let wire_query = build_dns_a_query(host);
-        if let Ok(resp) = self
+        match self
             .doh_client
             .post(endpoint)
             .header("Content-Type", "application/dns-message")
@@ -207,13 +210,17 @@ impl DohResolver {
             .send()
             .await
         {
-            if resp.status().is_success() {
+            Ok(resp) if resp.status().is_success() => {
                 if let Ok(bytes) = resp.bytes().await {
                     if let Some(parsed) = parse_dns_wire_response(&bytes) {
                         return Some(parsed);
                     }
                 }
             }
+            // Если сам TCP/TLS коннект упал или затаймаутился (напр. при zapret/WARP) —
+            // не тратим ещё 2с на GET к тому же хосту, сразу пробуем fallback
+            Err(_) => return None,
+            _ => {}
         }
 
         // 2. Fallback на JSON DoH API (если сервер предпочитает application/dns-json)

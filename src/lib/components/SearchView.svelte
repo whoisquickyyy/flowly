@@ -10,6 +10,7 @@
 
   interface Props {
     initialQuery?: string;
+    active?: boolean;
     enabledSources?: SourceKind[];
     authStatuses?: AuthStatus[];
     likedIds?: Set<string>;
@@ -24,6 +25,7 @@
 
   let {
     initialQuery = '',
+    active = false,
     enabledSources = ['yandex', 'soundcloud'],
     authStatuses = [],
     likedIds = new Set(),
@@ -41,6 +43,38 @@
   let typeFilter = $state<'all' | 'tracks' | 'albums' | 'artists'>('all');
   let groups = $state<GroupedSearchResult[]>([]);
   let loading = $state(false);
+  let searchInputEl: HTMLInputElement | undefined = $state();
+
+  $effect(() => {
+    if (active) {
+      setTimeout(() => {
+        if (document.activeElement?.closest('.top-search')) return;
+        searchInputEl?.focus();
+      }, 25);
+    }
+  });
+
+  const liveSuggestions = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const out: { label: string; kind: 'query' | 'artist'; value: string }[] = [];
+    const seen = new Set<string>();
+    for (const rq of recentQueries) {
+      if (rq.toLowerCase().includes(q) && rq.toLowerCase() !== q && !seen.has(rq.toLowerCase())) {
+        seen.add(rq.toLowerCase());
+        out.push({ label: rq, kind: 'query', value: rq });
+        if (out.length >= 4) break;
+      }
+    }
+    for (const art of foundArtists) {
+      if (!seen.has(art.name.toLowerCase())) {
+        seen.add(art.name.toLowerCase());
+        out.push({ label: art.name, kind: 'artist', value: art.name });
+        if (out.length >= 7) break;
+      }
+    }
+    return out;
+  });
 
   const RECENT_KEY = 'flowly_recent_searches';
   let recentQueries = $state<string[]>(
@@ -247,6 +281,7 @@
   >
     <Search size={16} />
     <input
+      bind:this={searchInputEl}
       type="text"
       bind:value={query}
       placeholder="Поиск по Яндекс Музыке и SoundCloud..."
@@ -266,6 +301,33 @@
     {/if}
     <button type="submit" class="search-btn">Найти</button>
   </form>
+
+  {#if liveSuggestions.length > 0}
+    <div class="live-suggest-row">
+      {#each liveSuggestions as sug (`${sug.kind}-${sug.value}`)}
+        <button
+          type="button"
+          class="live-suggest-pill"
+          onclick={() => {
+            if (sug.kind === 'artist' && onOpenArtist) {
+              onOpenArtist(sug.value);
+            } else {
+              query = sug.value;
+              saveRecentQuery(sug.value);
+              runSearch();
+            }
+          }}
+        >
+          {#if sug.kind === 'query'}
+            <Clock size={11} />
+          {:else}
+            <Sparkles size={11} />
+          {/if}
+          <span>{sug.label}</span>
+        </button>
+      {/each}
+    </div>
+  {/if}
 
   {#if enabledSources.length > 1 || query.trim()}
     <div class="search-toolbar">
@@ -544,6 +606,33 @@
 </section>
 
 <style>
+  .live-suggest-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: -8px;
+  }
+
+  .live-suggest-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .live-suggest-pill:hover {
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.06));
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    color: var(--text-primary);
+  }
+
   .search-albums-grid {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));

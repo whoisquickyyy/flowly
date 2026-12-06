@@ -28,6 +28,8 @@ pub fn build_client(config: &ProxyConfig) -> Result<Client, NetworkError> {
         .timeout(Duration::from_secs(20))
         .connect_timeout(Duration::from_secs(10))
         .http1_only()
+        .tcp_nodelay(true)
+        .pool_idle_timeout(Duration::from_secs(15))
         .user_agent("FlowlyMusicPlayer/0.1.0");
 
     match config.mode {
