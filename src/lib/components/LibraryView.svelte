@@ -18,6 +18,8 @@
     onAddToPlaylist: (playlistId: string, track: Track) => void;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
+    onOpenAlbum?: (artist: string, albumTitle: string) => void;
+    onOpenTrack?: (track: Track) => void;
     onOpenAuth?: () => void;
   }
 
@@ -31,6 +33,8 @@
     onAddToPlaylist,
     onToggleLike,
     onOpenArtist,
+    onOpenAlbum,
+    onOpenTrack,
     onOpenAuth,
   }: Props = $props();
 
@@ -108,6 +112,29 @@
   });
 
   const renderedTracks = $derived(displayedTracks.slice(0, visibleLimit));
+
+  function observeLoadMore(node: HTMLElement) {
+    let rafId = 0;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && displayedTracks.length > visibleLimit) {
+          visibleLimit += 120;
+          rafId = requestAnimationFrame(() => {
+            observer.unobserve(node);
+            observer.observe(node);
+          });
+        }
+      },
+      { rootMargin: '500px 0px' },
+    );
+    observer.observe(node);
+    return {
+      destroy() {
+        cancelAnimationFrame(rafId);
+        observer.disconnect();
+      },
+    };
+  }
 
   // AI-проверка видимых треков (для меток AI)
   $effect(() => {
@@ -585,7 +612,18 @@
 
           <div class="main-col">
             <div class="title-line">
-              <span class="title-btn">{track.title}</span>
+              <button
+                type="button"
+                class="title-btn link-btn"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  if (onOpenTrack) onOpenTrack(track);
+                  else onPlayTrack(track, displayedTracks, 'Из коллекции');
+                }}
+                title="Открыть трек"
+              >
+                {track.title}
+              </button>
               <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
             </div>
             <button
@@ -601,7 +639,17 @@
             </button>
           </div>
 
-          <div class="album-col">{track.album}</div>
+          <button
+            type="button"
+            class="album-col link-btn"
+            onclick={(e) => {
+              e.stopPropagation();
+              onOpenAlbum?.(track.artist, track.album);
+            }}
+            title="Открыть альбом"
+          >
+            {track.album}
+          </button>
 
           <div class="source-col">
             <SourceBadge source={track.source} />
@@ -658,7 +706,7 @@
     {/if}
 
     {#if displayedTracks.length > visibleLimit}
-      <div class="load-more-wrap">
+      <div class="load-more-wrap" use:observeLoadMore>
         <button type="button" class="load-more-btn" onclick={() => (visibleLimit += 120)}>
           Показать ещё ({displayedTracks.length - visibleLimit} осталось)
         </button>
@@ -1450,5 +1498,19 @@
   @keyframes skelShimmer {
     0% { background-position: 200% 0; }
     100% { background-position: -200% 0; }
+  }
+  .link-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .link-btn:hover {
+    color: var(--accent);
+    text-decoration: underline;
   }
 </style>

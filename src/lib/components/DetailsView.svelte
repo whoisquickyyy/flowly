@@ -30,9 +30,14 @@
     Minimize2,
     User,
     Library,
+    X,
+    Image as ImageIcon,
+    ListPlus,
+    GripVertical,
   } from 'lucide-svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import SourceBadge from './SourceBadge.svelte';
+  import { shareTrackCardPng } from '../shareCard';
   import AiBadge from './AiBadge.svelte';
   import { behavior } from '../behavior.svelte';
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
@@ -99,12 +104,16 @@
     onToggleLike: (track: Track) => void;
     onDislikeTrack?: (track: Track) => void;
     onOpenArtist: (artist: string) => void;
+    onOpenAlbum?: (artist: string, albumTitle: string) => void;
     onAddToPlaylist: (playlistId: string, track: Track) => void;
     onToggleEq: () => void;
     onOpenEqTab: () => void;
     onGoSettings: () => void;
     audioProxyPort?: number;
     onDuckMainAudio?: (duck: boolean) => void;
+    onPlayNext?: (track: Track) => void;
+    onReorderQueue?: (nextUpNext: Track[]) => void;
+    onRemoveFromQueue?: (trackId: string) => void;
   }
 
   let {
@@ -149,13 +158,50 @@
     onToggleLike,
     onDislikeTrack = () => {},
     onOpenArtist,
+    onOpenAlbum = () => {},
     onAddToPlaylist,
     onToggleEq,
     onOpenEqTab,
     onGoSettings,
     audioProxyPort = 0,
     onDuckMainAudio = () => {},
+    onPlayNext,
+    onReorderQueue,
+    onRemoveFromQueue,
   }: Props = $props();
+
+  let dragQueueId = $state<string | null>(null);
+  let shareCardStatus = $state('');
+
+  async function handleShareCard() {
+    if (!track) return;
+    shareCardStatus = '...';
+    try {
+      const res = await shareTrackCardPng(track);
+      shareCardStatus = res === 'copied' ? 'PNG скопирован!' : 'PNG сохранён!';
+    } catch {
+      shareCardStatus = 'Ошибка';
+    } finally {
+      setTimeout(() => {
+        shareCardStatus = '';
+      }, 2200);
+    }
+  }
+
+  function handleQueueDrop(targetId: string) {
+    if (!dragQueueId || dragQueueId === targetId || !onReorderQueue) {
+      dragQueueId = null;
+      return;
+    }
+    const list = [...upNext];
+    const fromIdx = list.findIndex((t) => t.id === dragQueueId);
+    const toIdx = list.findIndex((t) => t.id === targetId);
+    dragQueueId = null;
+    if (fromIdx < 0 || toIdx < 0) return;
+    const [moved] = list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, moved);
+    onReorderQueue(list);
+  }
 
   let prevVolume = $state(80);
   let waveBusy = $state(false);
@@ -619,9 +665,13 @@
             </button>
             <SourceBadge source={track.source} showLabel={true} />
           </div>
-          {#if track.releaseYear || track.genre}
+          {#if track.album || track.releaseYear || track.genre}
             <div class="tv-sub">
-              {track.album}
+              {#if track.album}
+                <button type="button" class="inline-meta-link" onclick={() => onOpenAlbum(track.artist, track.album)}>
+                  {track.album}
+                </button>
+              {/if}
               {#if track.releaseYear} · {track.releaseYear}{/if}
               {#if track.genre} · {track.genre}{/if}
             </div>
@@ -941,7 +991,16 @@
         {/key}
 
         <div class="meta-line">
-          <span>{track.album}</span>
+          {#if track.album}
+            <button
+              type="button"
+              class="inline-meta-link"
+              onclick={() => onOpenAlbum(track.artist, track.album)}
+              title="Открыть альбом"
+            >
+              {track.album}
+            </button>
+          {/if}
           {#if track.releaseYear}
             <span>·</span>
             <span>{track.releaseYear}</span>
@@ -1060,6 +1119,29 @@
 
             {#if showMoreMenu}
               <div class="more-popover">
+                {#if onPlayNext}
+                  <button
+                    type="button"
+                    class="pl-pop-item"
+                    onclick={() => {
+                      onPlayNext(track);
+                      showMoreMenu = false;
+                    }}
+                  >
+                    <ListPlus size={13} />
+                    <span>Играть следующим</span>
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="pl-pop-item"
+                  onclick={() => {
+                    void handleShareCard();
+                  }}
+                >
+                  <ImageIcon size={13} />
+                  <span>{shareCardStatus || 'Карточка трека (PNG)'}</span>
+                </button>
                 <button
                   type="button"
                   class="pl-pop-item"
@@ -1257,17 +1339,77 @@
       <div class="panel-head">{waveActive ? 'Далее в волне' : 'Далее'}</div>
       <div class="track-stack">
         {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 1) : upNext) as item (item.id)}
-          <button type="button" class="stack-item" onclick={() => onPlayTrack(item, undefined, 'Из очереди')}>
-            <img src={item.artwork} alt={item.title} />
+          <div
+            class="stack-item"
+            class:dragging={dragQueueId === item.id}
+            role="listitem"
+            draggable={Boolean(onReorderQueue && !waveActive)}
+            ondragstart={() => (dragQueueId = item.id)}
+            ondragover={(e) => {
+              if (onReorderQueue && !waveActive) e.preventDefault();
+            }}
+            ondrop={(e) => {
+              e.preventDefault();
+              handleQueueDrop(item.id);
+            }}
+            ondragend={() => (dragQueueId = null)}
+          >
+            {#if onReorderQueue && !waveActive}
+              <span class="stack-grip" title="Перетащить для изменения порядка" aria-hidden="true">
+                <GripVertical size={12} />
+              </span>
+            {/if}
+            <button
+              type="button"
+              class="stack-cover-btn"
+              onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
+              aria-label={`Воспроизвести ${item.title}`}
+            >
+              <img src={item.artwork} alt={item.title} />
+            </button>
             <div class="s-meta">
-              <div class="s-title">{item.title}</div>
+              <button
+                type="button"
+                class="s-title-btn"
+                onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
+              >
+                {item.title}
+              </button>
               <div class="s-artist">
-                {item.artist}
+                <button
+                  type="button"
+                  class="s-link"
+                  onclick={() => onOpenArtist(item.artist)}
+                >
+                  {item.artist}
+                </button>
+                {#if item.album && onOpenAlbum}
+                  <span class="s-sep">·</span>
+                  <button
+                    type="button"
+                    class="s-link"
+                    onclick={() => onOpenAlbum(item.artist, item.album!)}
+                    title={`Открыть альбом «${item.album}»`}
+                  >
+                    {item.album}
+                  </button>
+                {/if}
                 <AiBadge show={behavior.aiLabels && isAiTrack(item.id)} />
               </div>
             </div>
             <span class="s-dur">{formatDuration(item.duration)}</span>
-          </button>
+            {#if onRemoveFromQueue && !waveActive}
+              <button
+                type="button"
+                class="stack-del-btn"
+                onclick={() => onRemoveFromQueue(item.id)}
+                title="Убрать из очереди"
+                aria-label="Убрать из очереди"
+              >
+                <X size={12} />
+              </button>
+            {/if}
+          </div>
         {/each}
       </div>
 
@@ -1481,12 +1623,64 @@
     background: rgba(255, 255, 255, 0.025);
     color: inherit;
     text-align: left;
-    cursor: pointer;
     transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
   }
 
   .stack-item:hover {
     background: rgba(255, 255, 255, 0.06);
+  }
+
+  .stack-item.dragging {
+    opacity: 0.45;
+  }
+
+  .stack-grip {
+    color: var(--text-muted);
+    opacity: 0.35;
+    display: grid;
+    place-items: center;
+    cursor: grab;
+    flex-shrink: 0;
+    margin-left: -3px;
+    transition: opacity 0.12s ease;
+  }
+
+  .stack-item:hover .stack-grip {
+    opacity: 0.85;
+  }
+
+  .stack-del-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0;
+    flex-shrink: 0;
+    transition: opacity 0.12s ease, background-color 0.12s ease, color 0.12s ease;
+  }
+
+  .stack-item:hover .stack-del-btn {
+    opacity: 1;
+  }
+
+  .stack-del-btn:hover {
+    background: rgba(255, 255, 255, 0.12);
+    color: var(--text-primary);
+  }
+
+  .stack-cover-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
   }
 
   .stack-item img {
@@ -1500,15 +1694,28 @@
   .s-meta {
     flex: 1;
     min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
   }
 
-  .s-title {
+  .s-title-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    max-width: 100%;
     font-size: 12px;
     font-weight: 600;
     color: var(--text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    cursor: pointer;
+  }
+
+  .s-title-btn:hover {
+    text-decoration: underline;
   }
 
   .s-artist {
@@ -1517,6 +1724,33 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    max-width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .s-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 115px;
+  }
+
+  .s-link:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
+  }
+
+  .s-sep {
+    opacity: 0.6;
+    flex-shrink: 0;
   }
 
   .s-dur {
@@ -2997,5 +3231,19 @@
   .lib-rand-btn:disabled {
     opacity: 0.45;
     cursor: not-allowed;
+  }
+  .inline-meta-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    transition: color 0.14s;
+  }
+
+  .inline-meta-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
   }
 </style>

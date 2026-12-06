@@ -652,6 +652,16 @@ class AudioEngine {
     }
   }
 
+  async suspend() {
+    if (this.ctx && this.ctx.state === 'running') {
+      try {
+        await this.ctx.suspend();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   applyEffects(effects: AudioEffectsConfig) {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;

@@ -409,7 +409,10 @@ fn vibe_card(it: &Value) -> Option<LandingCard> {
     Some(LandingCard {
         title,
         extra: str_of(it, "header"),
-        covers: uri_of(it, "/backgroundImageUrl").into_iter().collect(),
+        covers: uri_of(it, "/backgroundImageUrl")
+            .and_then(|u| cover_url(&u, "400x400"))
+            .into_iter()
+            .collect(),
         bg: hex_color(it.pointer("/colors/average")),
         fg: hex_color(it.pointer("/colors/waveText")),
         target: format!("station:{}", str_of(it, "stationId")),

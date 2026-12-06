@@ -261,40 +261,45 @@ impl SoundCloudProvider {
 
     pub async fn fetch_liked_tracks(&self) -> Result<Vec<Track>, ProviderError> {
         if let Some(ref tok) = self.oauth_token {
-            // 1. Официальный OAuth 2.1 эндпоинт /me/likes/tracks и /me/favorites (Bearer)
-            for url in [
-                "https://api.soundcloud.com/me/likes/tracks?limit=50",
-                "https://api.soundcloud.com/me/favorites?limit=50",
+            // 1. Официальный OAuth 2.1 эндпоинт /me/likes/tracks и /me/favorites (Bearer, с пагинацией до 3 страниц)
+            for base_url in [
+                "https://api.soundcloud.com/me/likes/tracks?limit=100&linked_partitioning=1",
+                "https://api.soundcloud.com/me/favorites?limit=100&linked_partitioning=1",
             ] {
-                if let Ok(resp) = self
-                    .client
-                    .get(self.sc_endpoint(url))
-                    .header("Authorization", format!("Bearer {}", tok))
-                    .header("Accept", "application/json")
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
-                    .send()
-                    .await
-                {
-                    if let Ok(ok_r) = resp.error_for_status() {
-                        if let Ok(json) = ok_r.json::<Value>().await {
-                            let arr_opt = json.as_array().or_else(|| json["collection"].as_array());
-                            if let Some(arr) = arr_opt {
-                                let tracks: Vec<Track> = arr
-                                    .iter()
-                                    .filter_map(|item| {
-                                        if item["track"].is_object() {
-                                            Self::parse_track(&item["track"])
-                                        } else {
-                                            Self::parse_track(item)
-                                        }
-                                    })
-                                    .collect();
-                                if !tracks.is_empty() {
-                                    return Ok(tracks);
-                                }
+                let mut collected: Vec<Track> = Vec::new();
+                let mut next_url: Option<String> = Some(base_url.to_string());
+                for _ in 0..3 {
+                    let Some(cur_url) = next_url.take() else { break };
+                    let Ok(resp) = self
+                        .client
+                        .get(self.sc_endpoint(&cur_url))
+                        .header("Authorization", format!("Bearer {}", tok))
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
+                        .send()
+                        .await
+                    else {
+                        break;
+                    };
+                    let Ok(ok_r) = resp.error_for_status() else { break };
+                    let Ok(json) = ok_r.json::<Value>().await else { break };
+                    let arr_opt = json.as_array().or_else(|| json["collection"].as_array());
+                    if let Some(arr) = arr_opt {
+                        for item in arr {
+                            let tr = if item["track"].is_object() {
+                                Self::parse_track(&item["track"])
+                            } else {
+                                Self::parse_track(item)
+                            };
+                            if let Some(t) = tr {
+                                collected.push(t);
                             }
                         }
                     }
+                    next_url = json["next_href"].as_str().map(String::from);
+                }
+                if !collected.is_empty() {
+                    return Ok(collected);
                 }
             }
 
@@ -426,9 +431,14 @@ impl SoundCloudProvider {
 
         let seed_ids: Vec<String> = base
             .iter()
-            .take(3)
+            .take(5)
             .map(|t| t.id.trim_start_matches("sc:").to_string())
             .collect();
+
+        let base_ids: std::collections::HashSet<String> =
+            base.iter().map(|t| t.id.clone()).collect();
+        let mut related_pool: Vec<Track> = Vec::new();
+        let mut seen_related: std::collections::HashSet<String> = std::collections::HashSet::new();
 
         for seed_id in seed_ids {
             let mut req = self
@@ -450,8 +460,8 @@ impl SoundCloudProvider {
                         if let Some(arr) = json["collection"].as_array() {
                             let related: Vec<Track> = arr.iter().filter_map(Self::parse_track).collect();
                             for t in related {
-                                if !base.iter().any(|x| x.id == t.id) {
-                                    base.push(t);
+                                if !base_ids.contains(&t.id) && seen_related.insert(t.id.clone()) {
+                                    related_pool.push(t);
                                 }
                             }
                         }
@@ -459,11 +469,16 @@ impl SoundCloudProvider {
                 }
             }
         }
-        {
+        if related_pool.is_empty() {
             let mut rng = rand::thread_rng();
             base.shuffle(&mut rng);
+            return Ok(base);
         }
-        Ok(base)
+        {
+            let mut rng = rand::thread_rng();
+            related_pool.shuffle(&mut rng);
+        }
+        Ok(related_pool)
     }
 
     pub async fn set_track_like(&self, track_id: &str, liked: bool) -> Result<(), ProviderError> {

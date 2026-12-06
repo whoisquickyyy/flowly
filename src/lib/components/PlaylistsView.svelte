@@ -13,6 +13,8 @@
     onRemoveTrack: (playlistId: string, trackId: string) => Promise<void>;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
+    onOpenAlbum?: (artist: string, albumTitle: string) => void;
+    onOpenTrack?: (track: Track) => void;
   }
 
   let {
@@ -25,6 +27,8 @@
     onRemoveTrack,
     onToggleLike,
     onOpenArtist,
+    onOpenAlbum,
+    onOpenTrack,
   }: Props = $props();
 
   type PlaylistFilter = 'all' | 'local' | 'yandex' | 'soundcloud';
@@ -346,17 +350,33 @@
                   <button
                     type="button"
                     class="pl-t"
-                    onclick={() => onPlayTrack(track, visibleTracks, 'Из плейлиста')}
+                    onclick={() => {
+                      if (onOpenTrack) onOpenTrack(track);
+                      else onPlayTrack(track, visibleTracks, 'Из плейлиста');
+                    }}
                   >
                     {track.title}
                   </button>
-                  <button
-                    type="button"
-                    class="pl-a"
-                    onclick={() => onOpenArtist?.(track.artist)}
-                  >
-                    {track.artist}
-                  </button>
+                  <div class="pl-sub-row">
+                    <button
+                      type="button"
+                      class="pl-a"
+                      onclick={() => onOpenArtist?.(track.artist)}
+                    >
+                      {track.artist}
+                    </button>
+                    {#if track.album && onOpenAlbum}
+                      <span class="pl-sep">·</span>
+                      <button
+                        type="button"
+                        class="pl-a"
+                        onclick={() => onOpenAlbum(track.artist, track.album!)}
+                        title={`Открыть альбом «${track.album}»`}
+                      >
+                        {track.album}
+                      </button>
+                    {/if}
+                  </div>
                 </div>
               </div>
 
@@ -996,7 +1016,23 @@
     color: var(--text-muted);
   }
 
-  .pl-a:hover {
+  .pl-sub-row {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    min-width: 0;
+  }
+
+  .pl-sep {
+    font-size: 11px;
+    color: var(--text-muted);
+    opacity: 0.6;
+    flex-shrink: 0;
+  }
+
+  .pl-a:hover,
+  .pl-t:hover {
     color: var(--text-primary);
     text-decoration: underline;
   }

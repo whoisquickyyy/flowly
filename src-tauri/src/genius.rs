@@ -318,7 +318,7 @@ pub async fn genius_lyrics(client: reqwest::Client, track: crate::models::Track)
         })
         .max_by_key(|(_, points)| *points)
         .filter(|(_, points)| *points >= 3) // хотя бы совпадение по названию
-        .map(|(h, points)| (h.clone(), points));
+        .map(|(h, points)| (h, points));
 
     let Some((best, best_points)) = best else {
         let top = hits

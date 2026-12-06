@@ -265,10 +265,11 @@ export interface ArtistYandexInfo {
   albums?: ArtistRelease[];
   singles?: ArtistRelease[];
   popularTracks?: Track[];
+  allTracks?: Track[];
   genres?: string[];
 }
 
-export type RecapPeriod = 'day' | 'week' | 'month' | 'all';
+export type RecapPeriod = 'day' | 'week' | 'month' | 'year' | 'all';
 
 export interface RecapArtistStat {
   name: string;

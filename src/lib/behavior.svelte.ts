@@ -22,7 +22,27 @@ export interface BehaviorSettings {
   resumeAutoplay: boolean;
   // Источник текстов: auto = lrclib → genius; яндекс подключается вручную
   lyricsSource: LyricsSourceMode;
+  // Автоматический акцентный цвет интерфейса по обложке текущего трека
+  adaptiveCoverAccent: boolean;
+  // Настраиваемые горячие клавиши (KeyboardEvent.code)
+  hotkeys: {
+    togglePlay: string;
+    nextTrack: string;
+    prevTrack: string;
+    toggleLike: string;
+    toggleMute: string;
+    miniPlayer: string;
+  };
 }
+
+const DEFAULT_HOTKEYS = {
+  togglePlay: 'Space',
+  nextTrack: 'KeyN',
+  prevTrack: 'KeyP',
+  toggleLike: 'KeyL',
+  toggleMute: 'KeyM',
+  miniPlayer: 'KeyI',
+};
 
 const DEFAULTS: BehaviorSettings = {
   censorBypass: false,
@@ -32,6 +52,8 @@ const DEFAULTS: BehaviorSettings = {
   resumeSession: true,
   resumeAutoplay: true,
   lyricsSource: 'auto',
+  adaptiveCoverAccent: false,
+  hotkeys: { ...DEFAULT_HOTKEYS },
 };
 
 const STORAGE_KEY = 'flowly_behavior';
@@ -39,11 +61,15 @@ const STORAGE_KEY = 'flowly_behavior';
 function load(): BehaviorSettings {
   try {
     const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
-    if (!raw) return { ...DEFAULTS };
+    if (!raw) return { ...DEFAULTS, hotkeys: { ...DEFAULT_HOTKEYS } };
     const parsed = JSON.parse(raw) as Partial<BehaviorSettings>;
-    return { ...DEFAULTS, ...parsed };
+    return {
+      ...DEFAULTS,
+      ...parsed,
+      hotkeys: { ...DEFAULT_HOTKEYS, ...(parsed.hotkeys ?? {}) },
+    };
   } catch {
-    return { ...DEFAULTS };
+    return { ...DEFAULTS, hotkeys: { ...DEFAULT_HOTKEYS } };
   }
 }
 

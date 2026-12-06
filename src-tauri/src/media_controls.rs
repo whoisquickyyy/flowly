@@ -126,6 +126,9 @@ impl SmtcHandle {
     }
 
     pub fn send(&self, cmd: SmtcCommand) {
+        if let SmtcCommand::Playback { playing, .. } = &cmd {
+            crate::taskbar_controls::set_playing(*playing);
+        }
         if let Ok(guard) = self.tx.lock() {
             if let Some(tx) = guard.as_ref() {
                 let _ = tx.send(cmd);

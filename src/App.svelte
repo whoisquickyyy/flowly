@@ -1,8 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { LogicalSize } from '@tauri-apps/api/dpi';
   import { listen } from '@tauri-apps/api/event';
   import MarqueeText from './lib/components/MarqueeText.svelte';
+  import { extractCoverAccent } from './lib/shareCard';
   import VibeBackground from './lib/components/VibeBackground.svelte';
   import {
     Play,
@@ -39,6 +41,9 @@
     Sparkles,
     PanelLeftClose,
     PanelLeftOpen,
+    PictureInPicture2,
+    Maximize2,
+    Moon,
   } from 'lucide-svelte';
 
   import DetailsView from './lib/components/DetailsView.svelte';
@@ -57,18 +62,7 @@
   import './lib/styles/radix-ui.css';
   import * as sb from './lib/supabase';
   import type { FlowlyProfile, SupabaseSession } from './lib/supabase';
-  import {
-    buildBlendedQueue,
-    trackMatchKey,
-    type BlendedTrack,
-    type JamChatMessage,
-    type JamMember,
-    type JamRoomState,
-  } from './lib/jamRoom';
-  import { DRIFT_LIMIT, HEARTBEAT_MS, PUSH_DEBOUNCE, RESEND_MS, buildState, expectedPosition, findStartIndex } from './lib/jamSync';
-  import { relayApi, lanApi, onRelayMessage, onTogetherMessage, onRelayStatus, onTogetherStatus, onRelayJoined, onRelayClosed, onTogetherClosed } from './lib/jamTransport';
-  import type { JamStatePayload } from './lib/jamSync';
-  import type { JamSyncPayload } from './lib/jamSync';
+  import { createJamStore } from './lib/jamStore.svelte';
   import { audioEngine } from './lib/audioEngine';
   import { getTrackAudioFeatures, getHarmonicCrossfadeSec, camelotCompatibility, LiveAudioAnalyzer } from './lib/camelot';
   import { behavior } from './lib/behavior.svelte';
@@ -176,12 +170,70 @@
   // Живой анализ BPM/тональности: после ~11с прослушивания трека кэш получает
   // измеренные features, и beatmatch/гармоника работают на реальных значениях
   const liveAnalyzer = new LiveAudioAnalyzer();
+  let audioBeatEnergy = $state(0);
+  let lyricsOffsetMs = $state(0);
 
   function getActiveAudio(): HTMLAudioElement | undefined {
     return activeDeck === 'A' ? audioA : audioB;
   }
   let showBgMenu = $state(false);
   let showLayoutMenu = $state(false);
+  let showSleepMenu = $state(false);
+  let sleepTimerSec = $state<number | null>(null);
+  let sleepOnTrackEnd = $state(false);
+  let sleepIntervalId: ReturnType<typeof setInterval> | null = null;
+  let sleepBaseVolume: number | null = null;
+
+  function clearSleepTimer(restoreVolume = true) {
+    if (sleepIntervalId !== null) {
+      clearInterval(sleepIntervalId);
+      sleepIntervalId = null;
+    }
+    if (restoreVolume && sleepBaseVolume !== null) {
+      void handleVolumeVal(sleepBaseVolume);
+    }
+    sleepBaseVolume = null;
+    sleepTimerSec = null;
+    sleepOnTrackEnd = false;
+  }
+
+  function formatSleepRemaining(sec: number): string {
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, '0')}`;
+  }
+
+  function setSleepTimer(minutes: number | 'track-end' | null) {
+    showSleepMenu = false;
+    clearSleepTimer(true);
+    if (minutes === null) return;
+    if (minutes === 'track-end') {
+      sleepOnTrackEnd = true;
+      return;
+    }
+    sleepTimerSec = minutes * 60;
+    sleepBaseVolume = player.volume;
+    sleepIntervalId = setInterval(() => {
+      if (sleepTimerSec === null) return;
+      if (sleepTimerSec <= 1) {
+        const restoreVol = sleepBaseVolume ?? player.volume;
+        clearSleepTimer(false);
+        if (player.is_playing) {
+          void handleToggle().finally(() => {
+            void handleVolumeVal(restoreVol);
+          });
+        } else {
+          void handleVolumeVal(restoreVol);
+        }
+        return;
+      }
+      sleepTimerSec -= 1;
+      if (sleepTimerSec <= 5 && sleepBaseVolume !== null) {
+        const scaled = Math.max(0, Math.round((sleepBaseVolume * sleepTimerSec) / 5));
+        void handleVolumeVal(scaled);
+      }
+    }, 1000);
+  }
   let likedTracks = $state<Track[]>([]);
   let recentTracks = $state<Track[]>([]);
   let localTracks = $state<Track[]>([]);
@@ -191,7 +243,7 @@
   let availableUpdateDate = $state<string | null>(null);
   let showUpdateModal = $state(false);
   let showWhatsNewModal = $state(false);
-  let whatsNewVersion = $state('0.1.5');
+  let whatsNewVersion = $state('0.1.8');
   let whatsNewNotes = $state('');
   let whatsNewDate = $state<string | null>(null);
   let installingOta = $state(false);
@@ -248,6 +300,7 @@
   }
   let likedIds = $state<Set<string>>(new Set());
   let activeArtist = $state<string | null>(null);
+  let activeAlbumTarget = $state<{ artist: string; albumTitle: string } | null>(null);
   let sbSession = $state<SupabaseSession | null>(null);
   let sbProfile = $state<FlowlyProfile | null>(sb.getCachedProfile());
   let showAccountModal = $state(false);
@@ -441,11 +494,9 @@
     // позиция уезжает heartbeat-пульсом раз в RESEND_MS
     const trackId = player.current_track?.id;
     const isPlaying = player.is_playing;
-    if (!jamRoom.connected || !jamRoom.isHost || jamApplying || advanceInFlight) return;
     void trackId;
     void isPlaying;
-    if (jamPushTimer) clearTimeout(jamPushTimer);
-    jamPushTimer = setTimeout(() => jamPushState(false), PUSH_DEBOUNCE);
+    jam.schedulePush();
   });
 
   function pickAutoTransition(
@@ -755,10 +806,32 @@
     return { accent: '#818cf8', tint: 'rgba(49, 46, 129, 0.20)', sub: 'rgba(6, 182, 212, 0.10)' };
   });
 
+  let coverAccent = $state<string | null>(null);
+  let coverAccentFor = '';
+  $effect(() => {
+    const art = behavior.adaptiveCoverAccent ? player.current_track?.artwork : undefined;
+    if (!art) {
+      coverAccent = null;
+      coverAccentFor = '';
+      return;
+    }
+    if (coverAccentFor === art) return;
+    coverAccentFor = art;
+    let cancelled = false;
+    void extractCoverAccent(art).then((hex) => {
+      if (!cancelled) coverAccent = hex;
+    });
+    return () => {
+      cancelled = true;
+    };
+  });
+
   const accentColor = $derived(
-    dynamicThemeEnabled
-      ? dynamicPalette.accent
-      : palette.primary || player.current_track?.accentColor || '#ff3b5c'
+    behavior.adaptiveCoverAccent && coverAccent
+      ? coverAccent
+      : dynamicThemeEnabled
+        ? dynamicPalette.accent
+        : palette.primary || player.current_track?.accentColor || '#ff3b5c'
   );
   const authStatuses = $derived(sources.map((s) => s.auth));
   const anyEnabledServiceConnected = $derived(
@@ -882,7 +955,7 @@
   });
 
   onMount(async () => {
-    bindJamTransportListeners();
+    jam.bindListeners();
     if (api.isTauri()) {
       getCurrentWindow().show().catch(() => {});
     }
@@ -929,20 +1002,46 @@
       stallWatchLastTime = t;
     }, 1500);
 
-    // Живой анализ BPM/тональности из FFT тракта
+    // Живой анализ BPM/тональности из FFT тракта + автосон AudioContext на паузе
+    let pausedTicks = 0;
     const analyzeTimer = setInterval(() => {
       const tr = player.current_track;
-      if (!tr || !player.is_playing || advanceInFlight) return;
+      if (!tr || !player.is_playing || advanceInFlight) {
+        if (audioBeatEnergy > 0.01) audioBeatEnergy = audioBeatEnergy * 0.65;
+        else if (audioBeatEnergy !== 0) audioBeatEnergy = 0;
+        if (!player.is_playing && !advanceInFlight) {
+          pausedTicks += 1;
+          if (pausedTicks === 10) void audioEngine.suspend();
+        }
+        return;
+      }
+      pausedTicks = 0;
+      const needVisualBeat = !document.hidden && !ecoMode && !ramSaverEnabled && bgMode !== 'graphite';
+      if (!needVisualBeat && ramSaverEnabled) return;
+
       const freq = audioEngine.getFrequencyData();
       const rate = audioEngine.sampleRateHz;
       if (freq && rate) {
-        try {
-          liveAnalyzer.feed(tr, freq, rate);
-        } catch {
-          // анализ не критичен для воспроизведения
+        if (needVisualBeat) {
+          const bins = Math.min(8, freq.length);
+          if (bins > 0) {
+            let sum = 0;
+            for (let i = 0; i < bins; i++) sum += freq[i];
+            const raw = sum / (bins * 255);
+            audioBeatEnergy = audioBeatEnergy * 0.45 + raw * 0.55;
+          }
+        } else if (audioBeatEnergy !== 0) {
+          audioBeatEnergy = 0;
+        }
+        if (!ramSaverEnabled) {
+          try {
+            liveAnalyzer.feed(tr, freq, rate);
+          } catch {
+            // анализ не критичен для воспроизведения
+          }
         }
       }
-    }, 100);
+    }, 200);
 
     try {
       const [st, src, eq, port, savedLikes] = await Promise.all([
@@ -1440,10 +1539,10 @@
   async function handlePlayTrack(track: Track, queue?: Track[], source?: string) {
     if (jamRoom.connected) {
       if (!jamRoom.isHost) {
-        jamRoom.statusText = 'В Jam-комнате треками управляет хост';
+        jam.room.statusText = 'В Jam-комнате треками управляет хост';
         return;
       }
-      jamPlayTrack(track);
+      jam.playTrack(track);
       return;
     }
     if (source !== undefined) playSource = source;
@@ -1471,8 +1570,7 @@
     lanPort: number,
     tracks: Track[]
   ) {
-    jamTransport = transport;
-    createJamRoom(name, tracks, serverAddr, invite, lanPort);
+    void jam.createRoom(name, transport, serverAddr, invite, lanPort, tracks);
   }
 
   function handleJoinRoomJam(
@@ -1483,8 +1581,7 @@
     lanPort: number,
     tracks: Track[]
   ) {
-    jamTransport = transport;
-    joinJamRoom(target, name, transport, invite, lanPort, tracks);
+    jam.joinRoom(target, name, transport, invite, lanPort, tracks);
   }
 
   async function handleStartWave(sourceFilter: import('./lib/types').SourceKind | null, seeds?: string[]) {
@@ -1545,10 +1642,10 @@
   async function handleToggle() {
     if (jamRoom.connected) {
       if (!jamRoom.isHost) {
-        jamRoom.statusText = 'Паузой в Jam-комнате управляет хост';
+        jam.room.statusText = 'Паузой в Jam-комнате управляет хост';
         return;
       }
-      jamTogglePlay();
+      void jam.togglePlay();
       return;
     }
     await audioEngine.resume();
@@ -1558,9 +1655,9 @@
   async function handleNext(manual = false) {
     if (jamRoom.connected) {
       if (jamRoom.isHost && jamRoom.queue.length > 0) {
-        jamAdvanceNext();
+        jam.advanceNext();
       } else if (!jamRoom.isHost) {
-        jamSkip();
+        jam.skip();
       }
       return;
     }
@@ -1626,49 +1723,18 @@
   }
 
   // --- Режим совместного прослушивания (Jam Room / WebSocket Relay) ---
-  let jamRoom = $state<JamRoomState>({
-    roomCode: '',
-    myId: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : `u-${Date.now()}`,
-    isHost: false,
-    connected: false,
-    isPrivate: false,
-    roomTitle: '',
-    members: [],
-    queue: [],
-    currentTrack: null,
-    isPlaying: false,
-    positionSec: 0,
-    skipVotes: [],
-    statusText: '',
+  const jam = createJamStore({
+    getPlayer: () => player,
+    setPlayer: (next) => (player = next),
+    applyStatePreservingPosition,
+    getActiveAudio: () => getActiveAudio() ?? null,
+    getSources: () => sources,
+    getUsername: () => sbProfile?.username,
+    setPlaySource: (src) => (playSource = src),
+    setWaveActive: (v) => (waveActive = v),
+    isAdvanceInFlight: () => advanceInFlight,
   });
-  let jamTransportKind = $state<'mashiro' | 'lan'>('mashiro');
-  let jamServerAddr = $state('');
-  // Слова-приглашение: персистим в localStorage, чтобы код комнаты выживал
-  // перезагрузку вебвью (релей в Rust при этом продолжает жить)
-  let jamInvite = $state(
-    (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_jam_invite')) || '',
-  );
-  let jamLanPort = $state(7331);
-  let jamLanTarget = $state('');
-  let jamPhxRef = 1;
-  let jamMemberMap = new Map<string, JamMember>();
-  let jamPlayedKeys = new Set<string>();
-  // Синхронизация (порт Together из yandex-music-client)
-  let jamApplying = false;
-  // true, пока соединение рвётся штатно (выход/удаление комнаты) — глушит IO-ошибку 10053
-  let jamExpectedClose = false;
-  let jamHolding = false;
-  let jamResumeAfterHold = false;
-  let jamWaiting = new Map<string, string>();
-  let jamLastPushMs = 0;
-  let jamLastReady: boolean | null = null;
-  let jamLastState: JamStatePayload | null = null;
-  let jamTransport = $state<'mashiro' | 'lan'>('mashiro');
-  let jamSyncTimer: ReturnType<typeof setInterval> | null = null;
-  let jamPushTimer: ReturnType<typeof setTimeout> | null = null;
-  let jamRefillBusy = false;
-  let jamLastAlignMs = 0;
-  let jamLastHostHeartbeatMs = 0;
+  const jamRoom = $derived(jam.room);
 
   // Подпись «откуда играет» на главной: комната > явный источник (тренды/поиск/плейлист…) > волна > коллекция
   const npSourceLabel = $derived(
@@ -1676,443 +1742,6 @@
       ? 'Из комнаты'
       : (playSource ?? (waveActive ? 'Из волны' : 'Из коллекции')),
   );
-
-  async function refillJamQueueIfNeeded() {
-    if (!jamRoom.connected || !jamRoom.isHost || jamRefillBusy) return;
-    const curIdx = jamRoom.currentTrack
-      ? jamRoom.queue.findIndex((q) => q.track.id === jamRoom.currentTrack?.id)
-      : -1;
-    const remaining = curIdx >= 0 ? jamRoom.queue.length - 1 - curIdx : jamRoom.queue.length;
-    if (remaining > 8) return;
-
-    jamRefillBusy = true;
-    try {
-      const seeds = new Set<string>();
-      if (jamRoom.currentTrack?.artist) {
-        seeds.add(jamRoom.currentTrack.artist.split(/[,&]/)[0].trim());
-      }
-      for (const m of jamRoom.members) {
-        const sample = m.tracks[Math.floor(Math.random() * Math.max(1, m.tracks.length))];
-        if (sample?.artist) seeds.add(sample.artist.split(/[,&]/)[0].trim());
-      }
-      const existingKeys = new Set(jamRoom.queue.map((q) => trackMatchKey(q.track)));
-      const fresh: BlendedTrack[] = [];
-      for (const seed of [...seeds].slice(0, 3)) {
-        if (!seed) continue;
-        const grouped = await api.searchGrouped(seed, null).catch(() => []);
-        for (const g of grouped) {
-          for (const tr of g.tracks) {
-            const k = trackMatchKey(tr);
-            if (existingKeys.has(k) || jamPlayedKeys.has(k)) continue;
-            existingKeys.add(k);
-            fresh.push({
-              track: tr,
-              reason: `Бесконечный Jam · ${seed}`,
-              matchCount: 1,
-              score: 50 + Math.random() * 20,
-            });
-          }
-        }
-      }
-      if (fresh.length > 0) {
-        const picked = fresh.sort(() => Math.random() - 0.5).slice(0, 32);
-        // Оставляем небольшой хвост истории, но не даём очереди расти бесконечно
-        const baseQueue = curIdx > 15 ? jamRoom.queue.slice(curIdx - 5) : jamRoom.queue;
-        jamRoom.queue = [...baseQueue, ...picked];
-      }
-    } finally {
-      jamRefillBusy = false;
-    }
-  }
-
-  function jamSendChat(text: string) {
-    const clean = text.trim();
-    if (!clean || !jamRoom.connected) return;
-    const myName =
-      jamMemberMap.get(jamRoom.myId)?.name ||
-      sbProfile?.username ||
-      'Участник';
-    const msg: JamChatMessage = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      senderId: jamRoom.myId,
-      senderName: myName,
-      text: clean,
-      ts: Date.now(),
-    };
-    jamRoom.chat = [...(jamRoom.chat ?? []).slice(-49), msg];
-    sendJamMsg({ kind: 'note', text: clean });
-  }
-
-  function sendJamMsg(payload: JamSyncPayload | Record<string, unknown>) {
-    if (jamTransportKind === 'mashiro') {
-      void relayApi.send(payload).catch(() => {});
-    } else {
-      void lanApi.send(payload).catch(() => {});
-    }
-  }
-
-  async function playRoomTrackLocally(track: Track, shouldPlay: boolean, posSec = 0) {
-    await audioEngine.resume();
-    const queueTracks = player.queue.length > 0 ? player.queue : jamRoom.queue.map((q) => q.track);
-    let targetTrack = track;
-    const isSrcConnected = sources.some((s) => s.source === track.source && s.auth.connected);
-    if (!isSrcConnected) {
-      try {
-        const res = await api.searchGrouped(`${track.artist} ${track.title}`, null);
-        const alt = res.flatMap((g) => g.tracks)[0];
-        if (alt) targetTrack = alt;
-      } catch {
-        // fallback to original track
-      }
-    }
-    waveActive = false;
-    player = await api.playTrack(targetTrack, queueTracks.length > 0 ? queueTracks : [targetTrack]);
-    if (!shouldPlay && player.is_playing) {
-      applyStatePreservingPosition(await api.togglePlayback());
-    }
-    if (posSec > 2) {
-      const cur = getActiveAudio();
-      if (cur) cur.currentTime = posSec;
-      player.position_sec = Math.floor(posSec);
-    }
-  }
-
-  // Хост рассылает состояние воспроизведения (порт StatePayload из Together)
-  function jamPushState(withQueue = true) {
-    if (!jamRoom.isHost || !jamRoom.connected) return;
-    jamLastPushMs = Date.now();
-    sendJamMsg({
-      type: 'jam_state',
-      payload: buildState(
-        {
-          currentTrack: jamRoom.currentTrack,
-          queue: jamRoom.queue.map((q) => q.track),
-          positionSec: getActiveAudio()?.currentTime ?? player.position_sec,
-          isPlaying: player.is_playing,
-        },
-        withQueue,
-      ),
-    });
-  }
-
-  function jamSetWaiting(memberId: string, nick: string, waiting: boolean) {
-    if (waiting) jamWaiting.set(memberId, nick);
-    else jamWaiting.delete(memberId);
-
-    // Ready-gating: хост ставит всех на паузу, пока гости грузят трек
-    if (jamWaiting.size > 0 && !jamHolding) {
-      jamHolding = true;
-      jamResumeAfterHold = player.is_playing;
-      void (async () => {
-        if (player.is_playing) applyStatePreservingPosition(await api.togglePlayback());
-        jamPushState(false);
-      })();
-      jamRoom.statusText = `Ждём загрузку у ${nick}`;
-    } else if (jamWaiting.size === 0 && jamHolding) {
-      jamHolding = false;
-      void (async () => {
-        if (jamResumeAfterHold && !player.is_playing) applyStatePreservingPosition(await api.togglePlayback());
-        jamPushState(false);
-      })();
-      jamRoom.statusText = 'Все загрузились, продолжаем';
-    }
-  }
-
-  // Гость: применяет состояние хоста с коррекцией дрифта
-  async function jamReceiveState(payload: JamStatePayload) {
-    if (jamApplying || !payload.trackId) return;
-    jamLastState = payload;
-    jamApplying = true;
-    try {
-      const target = expectedPosition(payload);
-      if (player.current_track?.id !== payload.trackId) {
-        // Новый трек: репортим загрузку и зеркалим очередь хоста целиком
-        jamLastReady = null;
-        if (payload.queue.length) {
-          jamRoom.queue = payload.queue.map(
-            (t) => ({ track: t, reason: 'Из очереди хоста', matchCount: 1, score: 0 }) as BlendedTrack,
-          );
-        }
-        const queueTracks = jamRoom.queue.map((q) => q.track);
-        const startIdx = findStartIndex(queueTracks, payload.index, payload.trackId);
-        const startTrack = queueTracks[startIdx] ?? payload.track!;
-        await playRoomTrackLocally(startTrack, !payload.paused, target);
-      } else {
-        // Дрифт-коррекция: расхождение больше лимита — seek
-        if (Math.abs(player.position_sec - target) > DRIFT_LIMIT) {
-          const cur = getActiveAudio();
-          if (cur) cur.currentTime = target;
-          player.position_sec = Math.floor(target);
-        }
-        if (payload.paused === player.is_playing) {
-          applyStatePreservingPosition(await api.togglePlayback());
-        }
-      }
-    } catch (e) {
-      console.error('[jam] не удалось синхронизироваться:', e);
-    } finally {
-      jamApplying = false;
-    }
-    jamReportReady();
-  }
-
-  function jamReportReady() {
-    if (jamRoom.isHost || !jamRoom.connected) return;
-    const targetId = jamLastState?.trackId ?? null;
-    const ready =
-      player.current_track?.id === targetId &&
-      (jamLastState?.paused || player.is_playing);
-    if (jamLastReady === ready) return;
-    jamLastReady = ready;
-    sendJamMsg({
-      type: 'jam_ready',
-      memberId: jamRoom.myId,
-      nick: jamMemberMap.get(jamRoom.myId)?.name || sbProfile?.username || 'Участник',
-      payload: { kind: 'ready', trackId: targetId, ready },
-    });
-  }
-
-  // Пересборка микса: свежая порция из источника хоста, исключая всё прослушанное
-  function jamRebuildBlend(freshTracks?: Track[]) {
-    if (!jamRoom.isHost || !jamRoom.connected) return;
-    const played = new Set(jamPlayedKeys);
-    const current = jamRoom.currentTrack ? trackMatchKey(jamRoom.currentTrack) : '';
-    if (current) played.add(current);
-
-    const pool = (freshTracks ?? []).filter((t) => !played.has(trackMatchKey(t)));
-    if (pool.length === 0) {
-      jamRoom.statusText = 'Новых треков в источнике нет — добавьте лайков или смените источник';
-      return;
-    }
-
-    jamRoom.queue = pool
-      .slice(0, 120)
-      .map((t) => ({ track: t, reason: 'Микс хоста', matchCount: 1, score: 0 }) as BlendedTrack);
-    jamRoom.statusText = `Микс пересобран: ${jamRoom.queue.length} новых треков`;
-    jamPushState(true);
-  }
-
-  function jamAdvanceNext() {
-    if (jamRoom.queue.length === 0) return;
-    const curIdx = jamRoom.currentTrack
-      ? jamRoom.queue.findIndex((q) => q.track.id === jamRoom.currentTrack?.id)
-      : -1;
-    const nextItem = jamRoom.queue[(curIdx + 1) % jamRoom.queue.length];
-    if (!nextItem) return;
-    if (jamRoom.currentTrack) {
-      jamPlayedKeys.add(trackMatchKey(jamRoom.currentTrack));
-    }
-    jamPlayedKeys.add(trackMatchKey(nextItem.track));
-    if (jamPlayedKeys.size > 400) jamPlayedKeys.clear();
-    jamRoom.currentTrack = nextItem.track;
-    jamRoom.isPlaying = true;
-    jamRoom.positionSec = 0;
-    jamRoom.skipVotes = [];
-    void playRoomTrackLocally(nextItem.track, true, 0).then(() => jamPushState(true));
-    void refillJamQueueIfNeeded();
-  }
-
-  let jamListenersBound = false;
-
-  // Слушатели транспорта Together — регистрируются один раз
-  function bindJamTransportListeners() {
-    if (jamListenersBound) return;
-    jamListenersBound = true;
-    void onRelayMessage((m) => jamHandleTransportMessage(m));
-    void onTogetherMessage((m) => jamHandleTransportMessage(m));
-    void onRelayStatus((st) =>
-      jamApplyTransportStatus({
-        connected: st.connected,
-        isHost: st.selfId !== 0 && st.selfId === st.host,
-        selfId: st.selfId,
-        room: st.room,
-        peers: st.peers,
-      }),
-    );
-    void onTogetherStatus((st) =>
-      jamApplyTransportStatus({
-        connected: st.mode !== 'off',
-        isHost: st.mode === 'host',
-        selfId: st.selfId,
-        room: jamLanTarget || `:${st.port}`,
-        peers: st.peers,
-      }),
-    );
-    void onRelayJoined(() => {
-      if (jamRoom.isHost) jamPushState(true);
-    });
-    void onRelayClosed(({ reason }) => {
-      jamRoom.connected = false;
-      if (jamExpectedClose) {
-        // Штатный выход/удаление комнаты: статус уже установлен, не пугаем IO-ошибкой
-        jamExpectedClose = false;
-        return;
-      }
-      jamRoom.statusText = reason?.includes('10053')
-        ? 'Связь с релеем прервана (релей остановлен или недоступен)'
-        : reason || 'Связь с релеем прервана';
-    });
-    void onTogetherClosed(({ reason }) => {
-      jamRoom.connected = false;
-      if (jamExpectedClose) {
-        jamExpectedClose = false;
-        return;
-      }
-      jamRoom.statusText = reason?.includes('10053')
-        ? 'Связь прервана (хост недоступен)'
-        : reason || 'Связь прервана';
-    });
-  }
-
-  function jamHandleTransportMessage(m: { from: number; nick: string; payload: JamSyncPayload | null }) {
-    const payload = m.payload;
-    if (!payload) return;
-
-    if (payload.kind === 'state') {
-      if (!jamRoom.isHost) void jamReceiveState(payload);
-      return;
-    }
-    if (payload.kind === 'ready') {
-      if (jamRoom.isHost) jamSetWaiting(String(m.from), m.nick, !payload.ready);
-      return;
-    }
-    if (payload.kind === 'note') {
-      if (payload.text.includes('Хост закрыл комнату')) {
-        leaveJamRoom();
-        return;
-      }
-      const msg: JamChatMessage = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        senderId: String(m.from),
-        senderName: m.nick,
-        text: payload.text,
-        ts: Date.now(),
-      };
-      jamRoom.chat = [...(jamRoom.chat ?? []).slice(-49), msg];
-    }
-  }
-
-  function jamApplyTransportStatus(st: {
-    connected: boolean;
-    isHost: boolean;
-    selfId: number;
-    room: string;
-    host?: number;
-    peers: { id: number; nick: string }[];
-  }) {
-    if (!st.connected) return;
-    console.info('[jam transport] connected:', JSON.stringify(st));
-    jamRoom.connected = true;
-    // Страховка: код комнаты = слова-приглашение (если что-то сбросило roomCode)
-    if (!jamRoom.roomCode && jamTransportKind === 'mashiro' && jamInvite) {
-      jamRoom.roomCode = jamInvite;
-    }
-    jamRoom.isHost = st.isHost;
-    jamRoom.myId = String(st.selfId);
-    jamRoom.members = st.peers.map((p) => ({
-      id: String(p.id),
-      name: p.nick,
-      isHost: p.id === (st.host ?? st.selfId),
-      tasteLabel: 'участник',
-      trackCount: 0,
-      tracks: [],
-    }));
-  }
-
-  async function jamConnect(
-    code: string,
-    isHost: boolean,
-    name: string,
-    tracks: Track[]
-  ) {
-    jamExpectedClose = false;
-    playSource = null;
-    jamRoom = {
-      ...jamRoom,
-      roomCode: code,
-      isHost,
-      connected: false,
-      members: [
-        { id: '0', name, isHost, tasteLabel: 'хост', trackCount: tracks.length, tracks },
-      ],
-      queue: isHost ? tracks.map((t) => ({ track: t, reason: 'Очередь хоста', matchCount: 1, score: 0 })) : [],
-      currentTrack: null,
-      isPlaying: false,
-      positionSec: 0,
-      skipVotes: [],
-      chat: [],
-      statusText: 'Подключение...',
-    };
-
-    if (jamTransportKind === 'mashiro') {
-      // Идентичность: генерируем сид-фразу если её нет в keyring
-      const hasSeed = await relayApi.seedExists();
-      if (!hasSeed) {
-        const phrase = await relayApi.seedNew(12);
-        console.info('[jam] сид-фраза сгенерирована');
-      }
-      console.info('[jam] mashiro: подключаемся к', jamServerAddr, 'invite:', jamInvite || '(генерируется сервером)');
-      let status: import('./lib/jamTransport').RelayStatus;
-      try {
-        status = isHost
-          ? await relayApi.create(jamServerAddr, name, jamInvite || undefined)
-          : await relayApi.join(jamServerAddr, name, jamInvite);
-        console.info('[jam] relay_create/join вернул:', JSON.stringify(status));
-      } catch (e) {
-        console.error('[jam] relay_create/join ошибка:', e);
-        const raw = String(e);
-        jamRoom.statusText = /не удалось подключиться|связь оборвалась/i.test(raw)
-          ? 'Не достучались до сервера: проверь строку приглашения, что вы в одной сети (или Radmin) и что хост держит комнату'
-          : `Ошибка подключения: ${raw}`;
-        return;
-      }
-      jamApplyTransportStatus({
-        connected: true,
-        isHost: status.selfId !== 0 && status.selfId === status.host,
-        selfId: status.selfId,
-        room: status.room,
-        peers: status.peers,
-      });
-      jamRoom.statusText = isHost ? 'Комната создана' : 'Подключено к релею';
-    } else {
-      const status = isHost
-        ? await lanApi.host(name, jamLanPort)
-        : await lanApi.join(jamLanTarget || code, name);
-      jamApplyTransportStatus({
-        connected: true,
-        isHost: status.mode === 'host',
-        selfId: status.selfId,
-        room: jamLanTarget || `:${status.port}`,
-        peers: status.peers,
-      });
-      jamRoom.statusText = isHost ? 'Комната поднята в локальной сети' : 'Подключено к хосту';
-    }
-
-    if (isHost) {
-      const queueTracks = jamRoom.queue.map((q) => q.track);
-      const first = queueTracks[0] ?? null;
-      if (first) {
-        jamRoom.currentTrack = first;
-        jamRoom.isPlaying = true;
-        void playRoomTrackLocally(first, true, 0).then(() => jamPushState(true));
-      } else {
-        jamPushState(false);
-      }
-    } else if (player.is_playing) {
-      void api.togglePlayback().then(applyStatePreservingPosition).catch(() => {});
-    }
-
-    if (jamSyncTimer === null) {
-      jamSyncTimer = setInterval(() => {
-        if (!jamRoom.connected) return;
-        if (jamRoom.isHost) {
-          if (Date.now() - jamLastPushMs > RESEND_MS) jamPushState(false);
-          return;
-        }
-        jamReportReady();
-      }, HEARTBEAT_MS);
-    }
-  }
 
   $effect(() => {
     // Локдаун: в комнате разрешены только главная, Jam-комната, эквалайзер, профиль и настройки
@@ -2125,137 +1754,6 @@
       }
     }
   });
-
-  async function createJamRoom(
-    name: string,
-    tracks: Track[],
-    serverAddr: string,
-    invite: string,
-    lanPort: number
-  ) {
-    jamTransportKind = 'mashiro';
-    jamServerAddr = serverAddr;
-    // Код обязателен: из него выводится ключ комнаты для E2E-шифрования.
-    // Если пусто — генерируем 6 слов bip39 через крипто-модуль.
-    if (!invite.trim()) {
-      try {
-        invite = await api.relayInviteNew();
-      } catch {
-        invite = Array.from({ length: 6 }, () =>
-          ['crisp', 'voyage', 'sample', 'fever', 'mimic', 'rally', 'gentle', 'orbit'][
-            Math.floor(Math.random() * 8)
-          ],
-        ).join(' ');
-      }
-    }
-    jamInvite = invite;
-    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_jam_invite', invite);
-    jamLanPort = lanPort;
-    // Код комнаты = слова-приглашение: именно они копируются в UI и вводятся гостем.
-    void jamConnect(invite, true, name, tracks);
-  }
-
-  function joinJamRoom(
-    target: string,
-    name: string,
-    transport: 'mashiro' | 'lan',
-    invite: string,
-    lanPort: number,
-    tracks: Track[]
-  ) {
-    jamTransportKind = transport;
-    jamInvite = invite;
-    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_jam_invite', invite);
-    jamLanPort = lanPort;
-    jamLanTarget = transport === 'lan' ? target : '';
-    // mashiro-вход идёт на релей ХОСТА: адрес передаём из поля «Адрес сервера»
-    if (transport === 'mashiro') jamServerAddr = target;
-    void jamConnect(transport === 'mashiro' ? jamInvite : target, false, name, tracks);
-  }
-
-  function handleDeleteRoom() {
-    if (!jamRoom.isHost || !jamRoom.connected) return;
-    sendJamMsg({ kind: 'note', text: 'Хост закрыл комнату — до встречи!' });
-    void (async () => {
-      await new Promise((r) => setTimeout(r, 150));
-      leaveJamRoom();
-      jamRoom.roomCode = '';
-      jamRoom.statusText = 'Комната закрыта';
-    })();
-  }
-
-  function leaveJamRoom() {
-    // Штатный разрыв соединения: закрытие сокета не должно выглядеть как авария
-    jamExpectedClose = true;
-    setTimeout(() => (jamExpectedClose = false), 3000);
-    if (jamTransportKind === 'mashiro') {
-      void relayApi.leave().catch(() => {});
-    } else {
-      void lanApi.leave().catch(() => {});
-    }
-    jamInvite = '';
-    if (typeof localStorage !== 'undefined') localStorage.removeItem('flowly_jam_invite');
-    if (jamSyncTimer) {
-      clearInterval(jamSyncTimer);
-      jamSyncTimer = null;
-    }
-    jamWaiting.clear();
-    jamHolding = false;
-    jamMemberMap.clear();
-    jamPlayedKeys.clear();
-    jamRoom = {
-      ...jamRoom,
-      roomCode: '',
-      isHost: false,
-      connected: false,
-      isPrivate: false,
-      roomTitle: '',
-      members: [],
-      queue: [],
-      currentTrack: null,
-      isPlaying: false,
-      positionSec: 0,
-      skipVotes: [],
-      chat: [],
-      syncStatus: undefined,
-      statusText: '',
-    };
-  }
-
-  function updateJamTaste(tasteLabel: string, tracks: Track[]) {
-    const me = jamMemberMap.get(jamRoom.myId);
-    if (!me) return;
-    const updated: JamMember = { ...me, tasteLabel, trackCount: tracks.length, tracks };
-    jamMemberMap.set(jamRoom.myId, updated);
-    sendJamMsg({ type: 'update_taste', member: updated });
-    if (jamRoom.isHost) {
-      jamRebuildBlend();
-    }
-  }
-
-  function jamPlayTrack(track: Track) {
-    if (!jamRoom.isHost) return;
-    jamRoom.currentTrack = track;
-    jamRoom.isPlaying = true;
-    jamRoom.skipVotes = [];
-    void playRoomTrackLocally(track, true, 0).then(() => jamPushState(true));
-  }
-
-  async function jamTogglePlay() {
-    if (!jamRoom.isHost) return;
-    // Прямой тогл: handleToggle при активной комнате сам зовёт jamTogglePlay —
-    // взаимная рекурсия здесь устраивала микротаск-петлю, спамившую jam_state
-    // (релей отшивал за флуд: «слишком частые сообщения», 40 страйков)
-    await audioEngine.resume();
-    applyStatePreservingPosition(await api.togglePlayback());
-    jamRoom.isPlaying = player.is_playing;
-    jamPushState(false);
-  }
-
-  function jamSkip() {
-    if (!jamRoom.isHost) return;
-    jamAdvanceNext();
-  }
 
   async function cyclePlaybackMode() {
     if (waveActive) {
@@ -2393,6 +1891,13 @@
 
   async function handleTrackEnded(deck: 'A' | 'B') {
     if (deck !== activeDeck) return;
+    if (sleepOnTrackEnd) {
+      clearSleepTimer(true);
+      if (player.is_playing) {
+        await handleToggle();
+      }
+      return;
+    }
     const cur = getActiveAudio();
     if (player.repeat === 'one' && cur) {
       recapSession = {
@@ -2525,6 +2030,9 @@
       try {
         const next = await api.seekTo(val);
         player.position_sec = next.position_sec;
+        if (jamRoom.connected && jamRoom.isHost) {
+          jam.pushState(false);
+        }
       } catch {
         // ignore transient ipc errors during rapid drag
       }
@@ -2654,11 +2162,156 @@
   }
 
   function handleOpenArtist(artist: string) {
+    activeAlbumTarget = null;
     setTabDirection(1);
     saveCurrentScroll();
     activeArtist = artist;
     restoreScroll(`artist:${artist}`);
   }
+
+  function handleOpenAlbum(artist: string, albumTitle: string) {
+    const cleanArtist = artist.trim();
+    const cleanAlbum = albumTitle.trim();
+    if (!cleanArtist || !cleanAlbum) return;
+    activeAlbumTarget = { artist: cleanArtist, albumTitle: cleanAlbum };
+    setTabDirection(1);
+    saveCurrentScroll();
+    activeArtist = cleanArtist;
+    restoreScroll(`artist:${cleanArtist}`);
+  }
+
+  function handleOpenTrack(track?: Track) {
+    if (track && player.current_track?.id !== track.id) {
+      void handlePlayTrack(track);
+    }
+    activeAlbumTarget = null;
+    goTab('details');
+  }
+
+  async function handlePlayNext(track: Track) {
+    const curr = player.current_track;
+    const filtered = player.queue.filter((t) => t.id !== track.id);
+    if (!curr) {
+      await handlePlayTrack(track, [track, ...filtered], 'Из очереди');
+      return;
+    }
+    const idx = filtered.findIndex((t) => t.id === curr.id);
+    const nextQueue = [...filtered];
+    nextQueue.splice(idx >= 0 ? idx + 1 : 0, 0, track);
+    try {
+      applyStatePreservingPosition(await api.updateQueue(nextQueue));
+    } catch {
+      player = { ...player, queue: nextQueue };
+    }
+  }
+
+  async function handleReorderQueue(nextUpNext: Track[]) {
+    const curr = player.current_track;
+    if (!curr) return;
+    const upIds = new Set(nextUpNext.map((t) => t.id));
+    const head: Track[] = [];
+    for (const t of player.queue) {
+      if (t.id === curr.id) {
+        head.push(t);
+        break;
+      }
+      if (!upIds.has(t.id)) head.push(t);
+    }
+    const nextQueue = [...head, ...nextUpNext];
+    try {
+      applyStatePreservingPosition(await api.updateQueue(nextQueue));
+    } catch {
+      player = { ...player, queue: nextQueue };
+    }
+  }
+
+  async function handleRemoveFromQueue(trackId: string) {
+    const nextQueue = player.queue.filter((t) => t.id !== trackId);
+    try {
+      applyStatePreservingPosition(await api.updateQueue(nextQueue));
+    } catch {
+      player = { ...player, queue: nextQueue };
+    }
+  }
+
+  let miniLyricsLines = $state<{ timeMs: number | null; text: string }[]>([]);
+  let miniLyricsForId = '';
+  $effect(() => {
+    const tr = miniMode ? player.current_track : null;
+    if (!tr) {
+      miniLyricsLines = [];
+      miniLyricsForId = '';
+      return;
+    }
+    if (miniLyricsForId === tr.id) return;
+    miniLyricsForId = tr.id;
+    miniLyricsLines = [];
+    let cancelled = false;
+    void api.getTrackLyrics(tr).then((res) => {
+      if (cancelled || !res?.synced) return;
+      miniLyricsLines = res.lines ?? [];
+    }).catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  });
+
+  const miniLyricLine = $derived.by(() => {
+    if (!miniMode || miniLyricsLines.length === 0) return '';
+    const ms = player.position_sec * 1000;
+    let current = '';
+    for (let i = 0; i < miniLyricsLines.length; i++) {
+      const tm = miniLyricsLines[i].timeMs; if (tm !== null && tm <= ms) current = miniLyricsLines[i].text;
+      else break;
+    }
+    return current;
+  });
+
+  let miniMode = $state(false);
+  let prevWinWasMax = false;
+  let prevWinWidth = 1280;
+  let prevWinHeight = 840;
+
+  async function toggleMiniMode() {
+    if (!api.isTauri()) {
+      miniMode = !miniMode;
+      return;
+    }
+    const win = getCurrentWindow();
+    if (!miniMode) {
+      try {
+        prevWinWasMax = await win.isMaximized();
+        if (prevWinWasMax) {
+          await win.unmaximize();
+        } else {
+          const sz = await win.innerSize();
+          const sf = await win.scaleFactor();
+          prevWinWidth = Math.max(1060, Math.round(sz.width / sf));
+          prevWinHeight = Math.max(740, Math.round(sz.height / sf));
+        }
+        await win.setMinSize(new LogicalSize(340, 114));
+        await win.setSize(new LogicalSize(400, 124));
+        await win.setAlwaysOnTop(true);
+      } catch (e) {
+        console.warn('[mini-player] enter failed:', e);
+      }
+      miniMode = true;
+    } else {
+      miniMode = false;
+      try {
+        await win.setAlwaysOnTop(false);
+        await win.setMinSize(new LogicalSize(1060, 740));
+        await win.setSize(new LogicalSize(prevWinWidth, prevWinHeight));
+        if (prevWinWasMax) {
+          await win.maximize();
+        }
+      } catch (e) {
+        console.warn('[mini-player] exit failed:', e);
+      }
+    }
+  }
+
+  let lastNonZeroVolume = 75;
 
   function handleKeydown(e: KeyboardEvent) {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
@@ -2668,11 +2321,52 @@
       input?.select();
       return;
     }
-    const tag = (e.target as HTMLElement | null)?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if (e.code === 'Space') {
+    const el = e.target as HTMLElement | null;
+    const tag = el?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+    const hk = behavior.hotkeys;
+    if (e.code === hk.togglePlay) {
       e.preventDefault();
       handleToggle();
+    } else if (e.code === 'ArrowRight' && e.shiftKey) {
+      e.preventDefault();
+      void handleNext(true);
+    } else if (e.code === 'ArrowLeft' && e.shiftKey) {
+      e.preventDefault();
+      void handlePrev();
+    } else if (e.code === 'ArrowRight' && player.current_track) {
+      e.preventDefault();
+      const cur = getActiveAudio()?.currentTime ?? player.position_sec;
+      const dur = player.current_track.duration || 0;
+      void handleSeekVal(dur > 0 ? Math.min(dur, cur + 5) : cur + 5);
+    } else if (e.code === 'ArrowLeft' && player.current_track) {
+      e.preventDefault();
+      const cur = getActiveAudio()?.currentTime ?? player.position_sec;
+      void handleSeekVal(Math.max(0, cur - 5));
+    } else if (e.code === hk.nextTrack && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      void handleNext(true);
+    } else if (e.code === hk.prevTrack && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      void handlePrev();
+    } else if (e.code === hk.toggleLike && !e.ctrlKey && !e.metaKey && player.current_track) {
+      e.preventDefault();
+      void handleToggleLike(player.current_track);
+    } else if (e.code === hk.toggleMute && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      if (player.volume > 0) {
+        lastNonZeroVolume = player.volume;
+        handleVolumeVal(0);
+      } else {
+        handleVolumeVal(lastNonZeroVolume || 75);
+      }
+    } else if (e.code === hk.miniPlayer && !e.ctrlKey && !e.metaKey) {
+      e.preventDefault();
+      void toggleMiniMode();
+    } else if (e.code === 'BracketLeft' && bgMode === 'dynamic-lyrics') {
+      lyricsOffsetMs = Math.max(-5000, lyricsOffsetMs - 200);
+    } else if (e.code === 'BracketRight' && bgMode === 'dynamic-lyrics') {
+      lyricsOffsetMs = Math.min(5000, lyricsOffsetMs + 200);
     }
   }
 
@@ -2741,6 +2435,8 @@
       isPlaying={player.is_playing}
       positionSec={player.position_sec}
       proxyPort={audioProxyPort}
+      beatEnergy={audioBeatEnergy}
+      syncOffsetMs={lyricsOffsetMs}
     />
   {/if}
   {#if dynamicThemeEnabled}
@@ -2754,7 +2450,7 @@
   {/if}
 
   <!-- Верхняя панель -->
-  <header class="topbar" class:jam-lock={jamRoom.connected} data-tauri-drag-region>
+  <header class="topbar" class:jam-lock={jamRoom.connected} class:mini-hidden={miniMode} data-tauri-drag-region>
     <div class="brand" data-tauri-drag-region>
       <FlowlyLogo size={20} />
       <span class="brand-name">Flowly</span>
@@ -2768,7 +2464,7 @@
           {installingOta ? 'Обновление...' : `Обновить до v${availableUpdateVersion}`}
         </button>
       {/if}
-    </div>
+</div>
 
     {#if !jamRoom.connected}
       <form
@@ -2829,9 +2525,9 @@
                 <span class="bg-opt-desc">{opt.desc}</span>
               </button>
             {/each}
-          </div>
+</div>
         {/if}
-      </div>
+</div>
       <div class="bg-picker-wrap">
         <button
           type="button"
@@ -2840,6 +2536,7 @@
           onclick={() => {
             showBgMenu = !showBgMenu;
             showLayoutMenu = false;
+            showSleepMenu = false;
           }}
           title="Выбор фона"
           aria-label="Выбор фона"
@@ -2860,9 +2557,97 @@
                 <span class="bg-opt-desc">{opt.desc}</span>
               </button>
             {/each}
+</div>
+        {/if}
+</div>
+      <div class="bg-picker-wrap">
+        <button
+          type="button"
+          class="win-btn sleep-btn"
+          class:active={showSleepMenu || sleepTimerSec !== null || sleepOnTrackEnd}
+          onclick={() => {
+            showSleepMenu = !showSleepMenu;
+            showBgMenu = false;
+            showLayoutMenu = false;
+          }}
+          title={sleepTimerSec !== null
+            ? `Таймер сна: ${formatSleepRemaining(sleepTimerSec)}`
+            : sleepOnTrackEnd
+              ? 'Таймер сна: до конца трека'
+              : 'Таймер сна'}
+          aria-label="Таймер сна"
+        >
+          <Moon size={13} />
+          {#if sleepTimerSec !== null}
+            <span class="sleep-badge">{Math.ceil(sleepTimerSec / 60)}м</span>
+          {:else if sleepOnTrackEnd}
+            <span class="sleep-badge">1т</span>
+          {/if}
+        </button>
+        {#if showSleepMenu}
+          <div class="bg-popover">
+            <div class="bg-pop-title">
+              Таймер сна
+              {#if sleepTimerSec !== null}
+                ({formatSleepRemaining(sleepTimerSec)})
+              {:else if sleepOnTrackEnd}
+                (до конца трека)
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="bg-opt"
+              class:active={sleepTimerSec !== null && sleepTimerSec <= 15 * 60 && sleepTimerSec > 0}
+              onclick={() => setSleepTimer(15)}
+            >
+              <span class="bg-opt-name">15 минут</span>
+              <span class="bg-opt-desc">Плавное затухание и пауза</span>
+            </button>
+            <button
+              type="button"
+              class="bg-opt"
+              class:active={sleepTimerSec !== null && sleepTimerSec > 15 * 60 && sleepTimerSec <= 30 * 60}
+              onclick={() => setSleepTimer(30)}
+            >
+              <span class="bg-opt-name">30 минут</span>
+              <span class="bg-opt-desc">Плавное затухание и пауза</span>
+            </button>
+            <button
+              type="button"
+              class="bg-opt"
+              class:active={sleepTimerSec !== null && sleepTimerSec > 30 * 60}
+              onclick={() => setSleepTimer(60)}
+            >
+              <span class="bg-opt-name">60 минут</span>
+              <span class="bg-opt-desc">Плавное затухание и пауза</span>
+            </button>
+            <button
+              type="button"
+              class="bg-opt"
+              class:active={sleepOnTrackEnd}
+              onclick={() => setSleepTimer('track-end')}
+            >
+              <span class="bg-opt-name">До конца трека</span>
+              <span class="bg-opt-desc">Остановить после текущего</span>
+            </button>
+            {#if sleepTimerSec !== null || sleepOnTrackEnd}
+              <button type="button" class="bg-opt" onclick={() => setSleepTimer(null)}>
+                <span class="bg-opt-name">Отключить таймер</span>
+              </button>
+            {/if}
           </div>
         {/if}
       </div>
+      <button
+        type="button"
+        class="win-btn"
+        class:active={miniMode}
+        onclick={toggleMiniMode}
+        title="Мини-плеер поверх всех окон"
+        aria-label="Мини-плеер"
+      >
+        <PictureInPicture2 size={13} />
+      </button>
       <button class="win-btn" onclick={() => api.isTauri() && getCurrentWindow().minimize()} aria-label="Свернуть">
         <Minus size={14} />
       </button>
@@ -2872,11 +2657,11 @@
       <button class="win-btn close" onclick={() => api.isTauri() && getCurrentWindow().close()} aria-label="Закрыть">
         <X size={14} />
       </button>
-    </div>
+</div>
   </header>
 
   <!-- Тело: узкий icon-rail слева + основная область -->
-  <div class="body-frame">
+  <div class="body-frame" class:mini-hidden={miniMode}>
     <nav class="icon-rail" class:expanded={railExpanded} aria-label="Основная навигация">
       <button
         type="button"
@@ -3038,7 +2823,7 @@
           <div class="global-unauth-copy">
             <strong>Вы не авторизованы</strong>
             <span>Подключите Яндекс Музыку или SoundCloud, чтобы слушать треки, искать музыку и запускать «Мою волну».</span>
-          </div>
+</div>
           <button
             type="button"
             class="global-unauth-btn"
@@ -3049,12 +2834,13 @@
           >
             Войти в сервис
           </button>
-        </div>
+</div>
       {/if}
 
       {#if activeArtist}
         <ArtistView
           artistName={activeArtist}
+          initialAlbum={activeAlbumTarget?.artist === activeArtist ? activeAlbumTarget.albumTitle : null}
           currentTrackId={player.current_track?.id ?? null}
           {likedIds}
           {enabledSources}
@@ -3067,6 +2853,7 @@
           onPlayTrack={handlePlayTrack}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
+          onStartWave={(seed) => void handleStartWave(null, [seed])}
         />
       {/if}
 
@@ -3082,12 +2869,14 @@
             onAddToPlaylist={handleAddToPlaylist}
             onToggleLike={handleToggleLike}
             onOpenArtist={handleOpenArtist}
+            onOpenAlbum={handleOpenAlbum}
+            onOpenTrack={handleOpenTrack}
             onOpenAuth={() => {
               settingsInitialTab = 'services';
               goTab('settings');
             }}
           />
-        </div>
+</div>
       {/if}
 
       {#if !jamRoom.connected && (!ramSaverEnabled || (!activeArtist && activeTab === 'search'))}
@@ -3101,12 +2890,14 @@
             onPlayTrack={handlePlayTrack}
             onToggleLike={handleToggleLike}
             onOpenArtist={handleOpenArtist}
+            onOpenAlbum={handleOpenAlbum}
+            onOpenTrack={handleOpenTrack}
             onOpenAuth={() => {
               settingsInitialTab = 'services';
               goTab('settings');
             }}
           />
-        </div>
+</div>
       {/if}
 
       {#if !activeArtist && activeTab === 'details'}
@@ -3152,7 +2943,11 @@
           onToggleLike={handleToggleLike}
           onDislikeTrack={handleDislikeTrack}
           onOpenArtist={handleOpenArtist}
+          onOpenAlbum={handleOpenAlbum}
           onAddToPlaylist={handleAddToPlaylist}
+          onPlayNext={handlePlayNext}
+          onReorderQueue={handleReorderQueue}
+          onRemoveFromQueue={handleRemoveFromQueue}
           onToggleEq={() => saveEffects({ ...effects, eq_enabled: !effects.eq_enabled })}
           onOpenEqTab={() => goTab('equalizer')}
           onGoSettings={() => goTab('settings')}
@@ -3170,6 +2965,8 @@
           onRemoveTrack={handleRemoveFromPlaylist}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
+          onOpenAlbum={handleOpenAlbum}
+          onOpenTrack={handleOpenTrack}
         />
       {:else if !activeArtist && activeTab === 'recap'}
         {#await import('./lib/components/RecapView.svelte') then { default: RecapView }}
@@ -3179,27 +2976,32 @@
             onPlayTrack={handlePlayTrack}
             onToggleLike={handleToggleLike}
             onOpenArtist={handleOpenArtist}
+            onOpenAlbum={handleOpenAlbum}
+            onOpenTrack={handleOpenTrack}
           />
         {/await}
       {:else if !activeArtist && activeTab === 'room'}
         {#await import('./lib/components/RoomView.svelte') then { default: RoomView }}
           <RoomView
             room={jamRoom}
-            inviteHint={jamInvite}
-            serverAddr={jamServerAddr}
+            inviteHint={jam.invite}
+            serverAddr={jam.serverAddr}
             {likedTracks}
             playlists={playlists}
             defaultName={sbProfile?.username || sources.find((s) => s.auth.connected)?.auth.account_name || ''}
             onCreateRoom={handleCreateRoomJam}
             onJoinRoom={handleJoinRoomJam}
-            onLeaveRoom={leaveJamRoom}
-            onDeleteRoom={handleDeleteRoom}
-            onUpdateTaste={updateJamTaste}
-            onPlayTrack={jamPlayTrack}
-            onTogglePlay={jamTogglePlay}
-            onSkip={jamSkip}
-            onRebuildBlend={jamRebuildBlend}
-            onSendChat={jamSendChat}
+            onLeaveRoom={jam.leaveRoom}
+            onDeleteRoom={jam.deleteRoom}
+            onUpdateTaste={jam.updateTaste}
+            onPlayTrack={jam.playTrack}
+            onTogglePlay={jam.togglePlay}
+            onSkip={jam.skip}
+            onRebuildBlend={jam.rebuildBlend}
+            onSendChat={jam.sendChat}
+            onHandoff={jam.handoff}
+            onSendReaction={jam.sendReaction}
+            reactions={jam.reactions}
           />
         {/await}
       {:else if !activeArtist && activeTab === 'equalizer'}
@@ -3215,7 +3017,7 @@
               onMixChange={updateMixConfig}
             />
           {/await}
-        </div>
+</div>
       {:else if !activeArtist && activeTab === 'settings'}
         {#await import('./lib/components/SettingsView.svelte') then { default: SettingsView }}
           <SettingsView
@@ -3248,6 +3050,7 @@
             initialTab={settingsInitialTab}
             mix={mixConfig}
             onMixChange={updateMixConfig}
+            onBackupImported={() => { api.getAllPlaylists().then((pls) => (playlists = pls)).catch(() => {}); }}
             {sbSession}
             {sbProfile}
             onAuthChange={async (s, p) => {
@@ -3273,14 +3076,19 @@
         {#await import('./lib/components/TrendsView.svelte') then { default: TrendsView }}
           <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'trends'}>
             <TrendsView
+              currentTrackId={player.current_track?.id ?? null}
+              {likedIds}
               onPlayTrack={handlePlayTrack}
               onOpenArtist={handleOpenArtist}
+              onOpenAlbum={handleOpenAlbum}
+              onToggleLike={handleToggleLike}
+              onStartStation={(seed) => void handleStartWave(null, [seed])}
             />
-          </div>
+</div>
         {/await}
       {/if}
     </main>
-  </div>
+</div>
 
   <AccountModal
     open={showAccountModal}
@@ -3336,7 +3144,7 @@
       <div class="update-head-left">
         <div class="update-icon-badge">
           <Sparkles size={18} />
-        </div>
+</div>
         <div>
           <div class="update-kicker">Доступно обновление Flowly</div>
           <h3>Версия v{availableUpdateVersion}</h3>
@@ -3349,8 +3157,8 @@
               })}
             </span>
           {/if}
-        </div>
-      </div>
+</div>
+</div>
       <button
         type="button"
         class="about-close"
@@ -3360,7 +3168,7 @@
       >
         <X size={16} />
       </button>
-    </div>
+</div>
 
     <div class="update-changelog-box">
       <div class="update-changelog-title">Список изменений</div>
@@ -3371,31 +3179,31 @@
             <div class="update-changelog-item">
               <span class="update-dot"></span>
               <span>{clean}</span>
-            </div>
+</div>
           {/each}
         {:else}
           <div class="update-changelog-item">
             <span class="update-dot"></span>
             <span>Улучшения стабильности, производительности и исправления ошибок.</span>
-          </div>
+</div>
         {/if}
-      </div>
-    </div>
+</div>
+</div>
 
     {#if installingOta}
       <div class="update-progress-wrap">
         <div class="update-progress-row">
           <span>Загрузка и установка обновления...</span>
           <span>{updateDownloadPct !== null ? `${updateDownloadPct}%` : '...'}</span>
-        </div>
+</div>
         <div class="update-progress-track">
           <div
             class="update-progress-fill"
             class:indeterminate={updateDownloadPct === null}
             style={updateDownloadPct !== null ? `width: ${updateDownloadPct}%` : ''}
           ></div>
-        </div>
-      </div>
+</div>
+</div>
     {/if}
 
     {#if updateInstallError}
@@ -3425,8 +3233,8 @@
           <span>Обновить и перезапустить</span>
         {/if}
       </button>
-    </div>
-    </div>
+</div>
+</div>
   </RadixDialog>
 
   <!-- Парящий мини-плеер (скрыт на главном экране Details, чтобы не дублировать контролы) -->
@@ -3447,8 +3255,8 @@
                   <span class="censor-tag muted" title="Играет версия с цензурой. Без цензуры доступна в базе FckCensorData — включи обход в настройках">с цензурой</span>
                 {/if}
                 <AiBadge show={behavior.aiLabels && isAiTrack(player.current_track.id)} />
-              </div>
-            </div>
+</div>
+</div>
           {:else}
             <div class="np-empty">Не выбрано</div>
           {/if}
@@ -3497,7 +3305,7 @@
           <button type="button" class="c-btn" onclick={() => handleNext(true)} aria-label="Next">
             <SkipForward size={16} />
           </button>
-        </div>
+</div>
 
         <div class="np-right">
           <button
@@ -3524,9 +3332,9 @@
               onValueChange={handleVolumeVal}
             />
             <span class="vol-pct">{player.volume}%</span>
-          </div>
-        </div>
-      </div>
+</div>
+</div>
+</div>
 
       <div class="seek-row">
         <span>{formatTime(player.position_sec)}</span>
@@ -3540,12 +3348,205 @@
           onValueChange={handleSeekVal}
         />
         <span>{formatTime(player.current_track?.duration ?? 0)}</span>
-      </div>
+</div>
     </footer>
   {/if}
-</div>
+      </div>
+
+  {#if miniMode}
+    {@const mTrack = player.current_track}
+    {@const mDur = mTrack?.duration || 1}
+    {@const mPct = Math.max(0, Math.min(100, (player.position_sec / mDur) * 100))}
+    {@const mLiked = mTrack ? likedIds.has(mTrack.id) : false}
+    <div
+      class="mini-player-shell"
+      data-tauri-drag-region
+      role="region"
+      aria-label="Мини-плеер"
+      onmousedown={(e) => {
+        if (e.button === 0 && api.isTauri() && !(e.target as HTMLElement)?.closest('button, a, input')) {
+          void getCurrentWindow().startDragging();
+        }
+      }}
+    >
+      <div class="mini-art-wrap" data-tauri-drag-region>
+        {#if mTrack?.artwork}
+          <img class="mini-art" src={mTrack.artwork} alt={mTrack.title} />
+        {:else}
+          <div class="mini-art mini-art-empty"><Disc3 size={22} /></div>
+        {/if}
+      </div>
+      <div class="mini-info" data-tauri-drag-region>
+        <div class="mini-title">{mTrack?.title || 'Ничего не играет'}</div>
+        <div class="mini-artist">{mTrack?.artist || 'Flowly'}</div>
+        {#if miniLyricLine}
+          <div class="mini-lyric">{miniLyricLine}</div>
+        {/if}
+      </div>
+      <div class="mini-actions">
+        {#if mTrack}
+          <button
+            type="button"
+            class="mini-btn"
+            class:liked={mLiked}
+            onclick={() => handleToggleLike(mTrack)}
+            aria-label="Лайк"
+          >
+            <Heart size={13} fill={mLiked ? 'currentColor' : 'none'} />
+          </button>
+        {/if}
+        <button type="button" class="mini-btn" onclick={() => handlePrev()} aria-label="Назад">
+          <SkipBack size={14} fill="currentColor" />
+        </button>
+        <button type="button" class="mini-play-btn" onclick={() => handleToggle()} aria-label="Пауза / Плей">
+          {#if player.is_playing}
+            <Pause size={15} fill="currentColor" />
+          {:else}
+            <Play size={15} fill="currentColor" />
+          {/if}
+        </button>
+        <button type="button" class="mini-btn" onclick={() => handleNext(true)} aria-label="Вперёд">
+          <SkipForward size={14} fill="currentColor" />
+        </button>
+        <button type="button" class="mini-btn" onclick={toggleMiniMode} title="Развернуть" aria-label="Развернуть">
+          <Maximize2 size={13} />
+        </button>
+      </div>
+      <div class="mini-progress"><i style={`width: ${mPct}%`}></i></div>
+    </div>
+  {/if}
 
 <style>
+  .mini-hidden {
+    display: none !important;
+  }
+
+  .mini-player-shell {
+    position: fixed;
+    inset: 0;
+    z-index: 9999;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 14px 16px;
+    background: rgba(14, 14, 20, 0.94);
+    backdrop-filter: blur(22px);
+    -webkit-app-region: drag;
+    user-select: none;
+  }
+
+  .mini-art-wrap {
+    flex-shrink: 0;
+  }
+
+  .mini-art {
+    width: 56px;
+    height: 56px;
+    border-radius: 10px;
+    object-fit: cover;
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  }
+
+  .mini-art-empty {
+    display: grid;
+    place-items: center;
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-muted);
+  }
+
+  .mini-info {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .mini-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mini-artist {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mini-lyric {
+    font-size: 10.5px;
+    color: var(--accent);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    opacity: 0.92;
+  }
+
+  .mini-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    -webkit-app-region: no-drag;
+  }
+
+  .mini-btn,
+  .mini-play-btn {
+    border: none;
+    border-radius: 999px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: transform 0.12s, background 0.15s, color 0.15s;
+  }
+
+  .mini-btn {
+    width: 28px;
+    height: 28px;
+    background: transparent;
+    color: var(--text-secondary);
+  }
+
+  .mini-btn:hover {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-primary);
+  }
+
+  .mini-btn.liked {
+    color: var(--accent);
+  }
+
+  .mini-play-btn {
+    width: 32px;
+    height: 32px;
+    background: var(--accent);
+    color: #fff;
+  }
+
+  .mini-play-btn:hover {
+    transform: scale(1.06);
+  }
+
+  .mini-progress {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 3px;
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .mini-progress i {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    transition: width 0.25s linear;
+  }
   .shell {
     position: relative;
     width: 100%;
@@ -3824,9 +3825,27 @@
     outline: none;
   }
 
-  .win-btn.ram-btn.active {
+  .win-btn.ram-btn.active,
+  .win-btn.sleep-btn.active {
     color: var(--accent);
     background: color-mix(in srgb, var(--accent) 16%, transparent);
+  }
+
+  .win-btn.sleep-btn {
+    position: relative;
+    width: auto;
+    min-width: clamp(28px, 2.1vw, 32px);
+    padding: 0 6px;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .sleep-badge {
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
   }
 
   .win-controls {

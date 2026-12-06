@@ -1151,6 +1151,39 @@ impl YandexMusicProvider {
             }
         }
 
+        let mut all_tracks: Vec<Track> = Vec::new();
+        let mut seen_track_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for page in 0..2 {
+            let page_str = page.to_string();
+            let mut req = self
+                .client
+                .get(format!(
+                    "https://api.music.yandex.net/artists/{}/tracks",
+                    artist_id
+                ))
+                .query(&[("page", page_str.as_str()), ("page-size", "100")])
+                .header("User-Agent", "Yandex-Music-API")
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621");
+            if let Some(ref token) = self.token {
+                req = req.header("Authorization", format!("OAuth {}", token));
+            }
+            let Ok(resp) = req.send().await else { break };
+            let Ok(ok_r) = resp.error_for_status() else { break };
+            let Ok(json) = ok_r.json::<Value>().await else { break };
+            let Some(arr) = json["result"]["tracks"].as_array() else { break };
+            let count = arr.len();
+            for item in arr {
+                if let Some(tr) = Self::parse_track(item) {
+                    if seen_track_ids.insert(tr.id.clone()) {
+                        all_tracks.push(tr);
+                    }
+                }
+            }
+            if count < 100 {
+                break;
+            }
+        }
+
         Ok(Some(ArtistYandexInfo {
             external_url: format!("https://music.yandex.ru/artist/{}", artist_id),
             id: artist_id,
@@ -1162,6 +1195,7 @@ impl YandexMusicProvider {
             albums,
             singles,
             popular_tracks,
+            all_tracks,
             genres,
         }))
     }

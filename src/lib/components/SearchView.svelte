@@ -17,6 +17,8 @@
     onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
+    onOpenAlbum?: (artist: string, albumTitle: string) => void;
+    onOpenTrack?: (track: Track) => void;
     onOpenAuth?: () => void;
   }
 
@@ -29,11 +31,14 @@
     onPlayTrack,
     onToggleLike,
     onOpenArtist,
+    onOpenAlbum,
+    onOpenTrack,
     onOpenAuth,
   }: Props = $props();
 
   let query = $state('');
   let sourceFilter = $state<SourceKind | null>(null);
+  let typeFilter = $state<'all' | 'tracks' | 'albums' | 'artists'>('all');
   let groups = $state<GroupedSearchResult[]>([]);
   let loading = $state(false);
 
@@ -137,7 +142,21 @@
       const name = t.artist.split(/[,&]/)[0]?.trim() || t.artist;
       if (name && !map.has(name)) {
         map.set(name, { name, artwork: t.artwork });
-        if (map.size >= 12) break;
+        if (map.size >= 16) break;
+      }
+    }
+    return Array.from(map.values());
+  });
+
+  const foundAlbums = $derived.by(() => {
+    const map = new Map<string, { title: string; artist: string; artwork: string; year: number | null }>();
+    for (const t of [...mergedTracks, ...localFuzzyMatches]) {
+      if (!t.album) continue;
+      const artist = t.artist.split(/[,&]/)[0]?.trim() || t.artist;
+      const key = `${artist.toLowerCase()}|${t.album.toLowerCase()}`;
+      if (!map.has(key)) {
+        map.set(key, { title: t.album, artist, artwork: t.artwork, year: t.releaseYear ?? null });
+        if (map.size >= 16) break;
       }
     }
     return Array.from(map.values());
@@ -248,17 +267,27 @@
     <button type="submit" class="search-btn">Найти</button>
   </form>
 
-  {#if enabledSources.length > 1}
+  {#if enabledSources.length > 1 || query.trim()}
     <div class="search-toolbar">
-      <div class="filters">
-        <button class:active={sourceFilter === null} onclick={() => { sourceFilter = null; runSearch(); }}>Все</button>
-        {#if enabledSources.includes('yandex')}
-          <button class:active={sourceFilter === 'yandex'} onclick={() => { sourceFilter = 'yandex'; runSearch(); }}>Яндекс Музыка</button>
-        {/if}
-        {#if enabledSources.includes('soundcloud')}
-          <button class:active={sourceFilter === 'soundcloud'} onclick={() => { sourceFilter = 'soundcloud'; runSearch(); }}>SoundCloud</button>
-        {/if}
-      </div>
+      {#if enabledSources.length > 1}
+        <div class="filters">
+          <button class:active={sourceFilter === null} onclick={() => { sourceFilter = null; runSearch(); }}>Все</button>
+          {#if enabledSources.includes('yandex')}
+            <button class:active={sourceFilter === 'yandex'} onclick={() => { sourceFilter = 'yandex'; runSearch(); }}>Яндекс Музыка</button>
+          {/if}
+          {#if enabledSources.includes('soundcloud')}
+            <button class:active={sourceFilter === 'soundcloud'} onclick={() => { sourceFilter = 'soundcloud'; runSearch(); }}>SoundCloud</button>
+          {/if}
+        </div>
+      {/if}
+      {#if query.trim()}
+        <div class="filters">
+          <button class:active={typeFilter === 'all'} onclick={() => (typeFilter = 'all')}>Всё</button>
+          <button class:active={typeFilter === 'tracks'} onclick={() => (typeFilter = 'tracks')}>Треки</button>
+          <button class:active={typeFilter === 'albums'} onclick={() => (typeFilter = 'albums')}>Альбомы</button>
+          <button class:active={typeFilter === 'artists'} onclick={() => (typeFilter = 'artists')}>Артисты</button>
+        </div>
+      {/if}
     </div>
   {/if}
 
@@ -389,13 +418,17 @@
               <img src={track.artwork} alt={track.title} />
               <span class="s-play"><Play size={13} fill="currentColor" /></span>
             </button>
-            <button class="s-meta" onclick={() => onPlayTrack(track, localFuzzyMatches, 'Из поиска')}>
-              <div class="s-title">{track.title}</div>
+            <div class="s-meta" role="button" tabindex="0" onclick={() => onPlayTrack(track, localFuzzyMatches, 'Из поиска')} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPlayTrack(track, localFuzzyMatches, 'Из поиска'); } }}>
+              <button type="button" class="s-title s-link" onclick={(e) => { e.stopPropagation(); if (onOpenTrack) onOpenTrack(track); else onPlayTrack(track, localFuzzyMatches, 'Из поиска'); }}>{track.title}</button>
               <div class="s-sub">
-                {track.artist} · {track.album}
+                <button type="button" class="s-link" onclick={(e) => { e.stopPropagation(); onOpenArtist?.(track.artist); }}>{track.artist}</button>
+                {#if track.album}
+                  <span>·</span>
+                  <button type="button" class="s-link" onclick={(e) => { e.stopPropagation(); onOpenAlbum?.(track.artist, track.album); }}>{track.album}</button>
+                {/if}
                 <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
               </div>
-            </button>
+            </div>
             <SourceBadge source={track.source} showLabel={false} />
             <span class="s-dur">{formatDuration(track.duration)}</span>
           </div>
@@ -426,7 +459,38 @@
       {/if}
     {/each}
 
-    {#if mergedTracks.length > 0}
+    {#if typeFilter === 'artists'}
+      {#if foundArtists.length > 0}
+        <div class="fav-artists-grid">
+          {#each foundArtists as art (art.name)}
+            <button type="button" class="fav-artist-card" onclick={() => onOpenArtist?.(art.name)}>
+              <img src={art.artwork} alt={art.name} loading="lazy" />
+              <span>{art.name}</span>
+            </button>
+          {/each}
+        </div>
+      {:else if query.trim()}
+        <div class="hint">Артисты по запросу «{query}» не найдены.</div>
+      {/if}
+    {:else if typeFilter === 'albums'}
+      {#if foundAlbums.length > 0}
+        <div class="search-albums-grid">
+          {#each foundAlbums as alb (`${alb.artist}|${alb.title}`)}
+            <button
+              type="button"
+              class="search-album-card"
+              onclick={() => onOpenAlbum?.(alb.artist, alb.title)}
+            >
+              <img src={alb.artwork} alt={alb.title} loading="lazy" />
+              <div class="sa-title">{alb.title}</div>
+              <div class="sa-sub">{alb.artist}{alb.year ? ` · ${alb.year}` : ''}</div>
+            </button>
+          {/each}
+        </div>
+      {:else if query.trim()}
+        <div class="hint">Альбомы по запросу «{query}» не найдены.</div>
+      {/if}
+    {:else if mergedTracks.length > 0}
       <div class="search-bento-grid">
         {#each mergedTracks as track, idx (track.id)}
           {@const isLiked = likedIds.has(track.id)}
@@ -480,6 +544,55 @@
 </section>
 
 <style>
+  .search-albums-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+    gap: 14px;
+  }
+
+  .search-album-card {
+    border: 1px solid var(--border-subtle);
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.03);
+    padding: 10px;
+    text-align: left;
+    color: inherit;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    transition: background-color 0.14s ease, transform 0.14s ease;
+  }
+
+  .search-album-card:hover {
+    background: rgba(255, 255, 255, 0.07);
+    transform: translateY(-2px);
+  }
+
+  .search-album-card img {
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 8px;
+    object-fit: cover;
+  }
+
+  .sa-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sa-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .search-view {
     padding: clamp(20px, 2.2vw, 32px) clamp(24px, 3vw, 44px);
     max-width: 1260px;
@@ -1137,5 +1250,19 @@
   @keyframes sSkel {
     0% { background-position: 200% 0; }
     100% { background-position: -200% 0; }
+  }
+  .s-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .s-link:hover {
+    color: var(--accent);
+    text-decoration: underline;
   }
 </style>

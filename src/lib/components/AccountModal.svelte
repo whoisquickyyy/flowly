@@ -2,7 +2,18 @@
   import { CloudUpload, Crop, LogIn, LogOut, Save, Upload, User, UserPlus, X } from 'lucide-svelte';
   import RadixDialog from './ui/RadixDialog.svelte';
   import RadixSlider from './ui/RadixSlider.svelte';
+  import BadgeEmblem from './BadgeEmblem.svelte';
+  import * as api from '../api';
   import * as sb from '../supabase';
+  import {
+    computeAchievements,
+    computeCollectionStats,
+    getEquippedBadgeId,
+    getRankProgress,
+    setEquippedBadgeId,
+    type CollectionStats,
+  } from '../badges';
+  import type { ListeningRecap } from '../types';
   import type { FlowlyProfile, SupabaseSession } from '../supabase';
 
   interface Props {
@@ -167,6 +178,39 @@
   }
 
   const roleBadge = $derived(sb.ROLE_BADGES[profile?.role ?? 'listener'] ?? null);
+
+  let allTimeRecap = $state<ListeningRecap | null>(null);
+  let collectionStats = $state<CollectionStats | null>(null);
+  let equippedBadgeId = $state<string | null>(getEquippedBadgeId());
+
+  const rankProgress = $derived(getRankProgress(allTimeRecap, collectionStats));
+  const achievements = $derived(computeAchievements(allTimeRecap, collectionStats));
+  const equippedBadge = $derived(
+    achievements.find((a) => a.id === equippedBadgeId && a.unlocked) ?? null,
+  );
+
+  $effect(() => {
+    if (!open && !embedded) return;
+    api
+      .getListeningRecap('all')
+      .then((res) => {
+        allTimeRecap = res;
+      })
+      .catch(() => {});
+    api
+      .getLibrarySection('likedSongs', null)
+      .then((tracks) => {
+        collectionStats = computeCollectionStats(tracks);
+      })
+      .catch(() => {});
+  });
+
+  function toggleEquipBadge(id: string, unlocked: boolean) {
+    if (!unlocked) return;
+    const next = equippedBadgeId === id ? null : id;
+    equippedBadgeId = next;
+    setEquippedBadgeId(next);
+  }
 </script>
 
 {#snippet accountBody()}
@@ -234,6 +278,12 @@
           <div class="p-meta">
             <div class="p-name-row">
               <div class="p-name">{profile.username}<span>#{profile.tag}</span></div>
+              {#if equippedBadge}
+                <span class="equipped-pill" title={`Закреплённый значок: ${equippedBadge.title}`}>
+                  <BadgeEmblem gradient={equippedBadge.gradient} shape={equippedBadge.icon} size={18} />
+                  <span>{equippedBadge.title}</span>
+                </span>
+              {/if}
               {#if roleBadge}
                 <span
                   class="role-tag"
@@ -357,6 +407,61 @@
           <span>Быстрый вход без email (для Jam-комнат)</span>
         </button>
       {/if}
+
+      <!-- Звание и значки пользователя -->
+      <div class="ranks-panel">
+        <div class="rank-header">
+          <BadgeEmblem
+            gradient={rankProgress.current.gradient}
+            shape={rankProgress.current.shape}
+            size={38}
+            title={rankProgress.current.title}
+          />
+          <div class="rank-meta">
+            <div class="rank-title-row">
+              <span class="rank-kicker">Звание</span>
+              <strong style={`color: ${rankProgress.current.color}`}>{rankProgress.current.title}</strong>
+            </div>
+            {#if rankProgress.next}
+              <div class="rank-bar">
+                <i
+                  style={`width: ${rankProgress.progressPct}%; background: linear-gradient(90deg, ${rankProgress.current.gradient[0]}, ${rankProgress.current.gradient[1]})`}
+                ></i>
+              </div>
+              <div class="rank-sub">
+                {rankProgress.totalMinutes} мин · до «{rankProgress.next.title}» ещё {rankProgress.minutesToNext} мин
+                {#if collectionStats && collectionStats.yandexCount > 0}
+                  · учтено {collectionStats.yandexCount} тр. Яндекса
+                {/if}
+              </div>
+            {:else}
+              <div class="rank-sub">{rankProgress.totalMinutes} мин · максимальное звание!</div>
+            {/if}
+          </div>
+        </div>
+
+        <div class="badges-grid">
+          {#each achievements as ach (ach.id)}
+            <button
+              type="button"
+              class="badge-tile"
+              class:unlocked={ach.unlocked}
+              class:equipped={equippedBadgeId === ach.id}
+              onclick={() => toggleEquipBadge(ach.id, ach.unlocked)}
+              title={`${ach.title}: ${ach.description}${ach.unlocked ? ' (клик — закрепить в профиле)' : ' (не открыто)'}`}
+            >
+              <BadgeEmblem
+                gradient={ach.gradient}
+                shape={ach.icon}
+                size={28}
+                locked={!ach.unlocked}
+                title={ach.title}
+              />
+              <span class="bt-name">{ach.title}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
 {/snippet}
 
 {#if embedded}
@@ -378,6 +483,123 @@
     border-radius: 14px;
     background: var(--bg-surface);
     border: 1px solid var(--border-subtle);
+  }
+
+  .equipped-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px 2px 4px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    background: rgba(255, 255, 255, 0.08);
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    color: var(--text-primary);
+  }
+
+  .ranks-panel {
+    margin-top: 6px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .rank-header {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .rank-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+
+  .rank-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .rank-kicker {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+    font-weight: 700;
+  }
+
+  .rank-title-row strong {
+    font-size: 14px;
+    font-weight: 800;
+  }
+
+  .rank-bar {
+    height: 5px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+
+  .rank-bar i {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.3s ease;
+  }
+
+  .rank-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .badges-grid {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 8px;
+  }
+
+  .badge-tile {
+    padding: 8px 6px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.03);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    cursor: default;
+    color: var(--text-muted);
+    transition: transform 0.14s, border-color 0.15s, background 0.15s;
+  }
+
+  .badge-tile.unlocked {
+    cursor: pointer;
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  .badge-tile.unlocked:hover {
+    transform: translateY(-2px);
+    border-color: rgba(255, 255, 255, 0.24);
+  }
+
+  .badge-tile.equipped {
+    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.06));
+  }
+
+  .bt-name {
+    font-size: 10px;
+    font-weight: 600;
+    text-align: center;
+    line-height: 1.15;
   }
 
   .modal-head {

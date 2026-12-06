@@ -79,6 +79,7 @@ export const relayApi = {
   serverStop: () => invoke<void>('relay_server_stop'),
   serverRunning: () => invoke<number | null>('relay_server_running'),
   serverLocalIp: () => invoke<string | null>('relay_server_local_ip'),
+  serverLocalIps: () => invoke<{ ip: string; label: string }[]>('relay_server_local_ips'),
   status: () => invoke<RelayStatus>('together_relay_status'),
   seedExists: () => invoke<boolean>('together_relay_seed_exists'),
   seedShow: () => invoke<string | null>('together_relay_seed_show'),
@@ -123,6 +124,10 @@ export function onRelayStatus(handler: (status: RelayStatus) => void): Promise<U
 
 export function onRelayJoined(handler: (peer: { id: number; nick: string }) => void): Promise<UnlistenFn> {
   return listen<{ id: number; nick: string }>('together://relay-joined', (event) => handler(event.payload));
+}
+
+export function onTogetherJoined(handler: (peer: { id: number; nick: string }) => void): Promise<UnlistenFn> {
+  return listen<{ id: number; nick: string }>('together://joined', (event) => handler(event.payload));
 }
 
 export function onRelayClosed(handler: (closed: { reason: string }) => void): Promise<UnlistenFn> {

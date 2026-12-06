@@ -243,5 +243,7 @@ pub struct ArtistYandexInfo {
     #[serde(default)]
     pub popular_tracks: Vec<Track>,
     #[serde(default)]
+    pub all_tracks: Vec<Track>,
+    #[serde(default)]
     pub genres: Vec<String>,
 }

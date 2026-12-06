@@ -1,7 +1,7 @@
 <script lang="ts">
   // Вкладка «Тренды» («Для вас и Тренды» Яндекса): серверные блоки лендинга.
   // Скелет задаёт порядок и вкладки, каждый блок грузится отдельно по source.uri.
-  import { Flame, Play, ArrowUp, ArrowDown, Sparkles, ExternalLink } from 'lucide-svelte';
+  import { Flame, Play, ArrowUp, ArrowDown, Sparkles, ExternalLink, Heart, RefreshCw } from 'lucide-svelte';
   import * as api from '../api';
   import type { LandingBlock, LandingBlockDef, LandingCard, LandingSkeleton } from '../types';
   import { behavior } from '../behavior.svelte';
@@ -9,11 +9,24 @@
   import AiBadge from './AiBadge.svelte';
 
   interface Props {
+    currentTrackId?: string | null;
+    likedIds?: Set<string>;
     onPlayTrack: (track: import('../types').Track, queue?: import('../types').Track[], source?: string) => void;
     onOpenArtist: (artist: string) => void;
+    onOpenAlbum?: (artist: string, albumTitle: string) => void;
+    onToggleLike?: (track: import('../types').Track) => void;
+    onStartStation?: (seed: string) => void;
   }
 
-  let { onPlayTrack, onOpenArtist }: Props = $props();
+  let {
+    currentTrackId = null,
+    likedIds = new Set(),
+    onPlayTrack,
+    onOpenArtist,
+    onOpenAlbum,
+    onToggleLike,
+    onStartStation,
+  }: Props = $props();
 
   // Подпись источника по типу блока (для «откуда играет» на главной)
   function blockLabel(kind: string): string {
@@ -28,6 +41,7 @@
   let loading = $state(true);
   let error = $state('');
   let selectedTab = $state(0);
+  let loadingTarget = $state<string | null>(null);
   // Выбранная внутренняя вкладка блока («В стиле»): id блока → индекс
   let blockTab = $state<Record<string, number>>({});
   // Кэш промисов блоков: ключ kind|uri, чтобы {#await} не перезапрашивал на каждом рендере
@@ -37,33 +51,34 @@
     const key = `${def.kind}|${def.uri}`;
     let p = blockCache.get(key);
     if (!p) {
-      p = api.trendsBlock(def.kind, def.uri ?? '');
+      p = api.trendsBlock(def.kind, def.uri ?? '').then((res) => {
+        ensureTracksAi(res);
+        return res;
+      });
       blockCache.set(key, p);
     }
     return p;
   }
 
-  $effect(() => {
-    let cancelled = false;
+  function loadTrends(force = false) {
+    if (force) blockCache.clear();
     loading = true;
     error = '';
     api
       .trendsSkeleton()
       .then((sk) => {
-        if (cancelled) return;
         skeleton = sk;
         selectedTab = sk?.selected ?? 0;
         loading = false;
       })
       .catch(() => {
-        if (!cancelled) {
-          error = 'Не удалось загрузить Тренды';
-          loading = false;
-        }
+        error = 'Не удалось загрузить Тренды';
+        loading = false;
       });
-    return () => {
-      cancelled = true;
-    };
+  }
+
+  $effect(() => {
+    loadTrends(false);
   });
 
   // Блоки активной вкладки скелета
@@ -86,31 +101,82 @@
     onPlayTrack(tracks[0], tracks, label);
   }
 
-  async function openCard(card: LandingCard, label: string) {
+  async function playCardDirect(card: LandingCard, label: string) {
+    if (loadingTarget === card.target) return;
     const [kind, arg] = card.target.split(/:(.+)/);
-    switch (kind) {
-      case 'album': {
+    loadingTarget = card.target;
+    try {
+      if (kind === 'album') {
         const tracks = await api.getYandexAlbumTracks(arg);
         await playTargetTracks(tracks, label);
-        break;
-      }
-      case 'playlist': {
+      } else if (kind === 'playlist') {
         const [uid, k] = arg.split(':');
         const tracks = await api.trendsPlaylistTracks(uid, k);
         await playTargetTracks(tracks, label);
-        break;
       }
-      case 'artist': {
-        if (card.title) onOpenArtist(card.title);
-        break;
+    } finally {
+      loadingTarget = null;
+    }
+  }
+
+  async function openCard(card: LandingCard, label: string) {
+    if (loadingTarget === card.target) return;
+    const [kind, arg] = card.target.split(/:(.+)/);
+    loadingTarget = card.target;
+    try {
+      switch (kind) {
+        case 'album': {
+          if (onOpenAlbum) {
+            let artist = card.subtitle?.split('•')[0]?.split(',')[0]?.trim() || '';
+            let albumTitle = card.title;
+            if (!artist) {
+              const tracks = await api.getYandexAlbumTracks(arg);
+              artist = tracks[0]?.artist ?? '';
+              if (!albumTitle) albumTitle = tracks[0]?.album ?? '';
+            }
+            if (artist && albumTitle) {
+              onOpenAlbum(artist, albumTitle);
+              break;
+            }
+          }
+          const tracks = await api.getYandexAlbumTracks(arg);
+          await playTargetTracks(tracks, label);
+          break;
+        }
+        case 'playlist': {
+          const [uid, k] = arg.split(':');
+          const tracks = await api.trendsPlaylistTracks(uid, k);
+          await playTargetTracks(tracks, label);
+          break;
+        }
+        case 'artist': {
+          if (card.title) onOpenArtist(card.title);
+          break;
+        }
+        case 'station': {
+          if (arg && onStartStation) onStartStation(arg);
+          break;
+        }
+        case 'tag': {
+          if (arg) {
+            if (onStartStation) onStartStation(`genre:${arg}`);
+            else void api.openExternalUrl(`https://music.yandex.ru/tag/${encodeURIComponent(arg)}`);
+          }
+          break;
+        }
+        case 'landing': {
+          if (arg) void api.openExternalUrl(`https://music.yandex.ru/landing/${arg}`);
+          break;
+        }
+        case 'url': {
+          if (arg) void api.openExternalUrl(arg);
+          break;
+        }
+        default:
+          break;
       }
-      case 'url': {
-        if (arg) void api.openExternalUrl(arg);
-        break;
-      }
-      default:
-        // station:/tag:/landing: — пока открываем страницу Яндекса, если есть ссылка
-        break;
+    } finally {
+      loadingTarget = null;
     }
   }
 
@@ -164,22 +230,37 @@
       <Flame size={28} />
       <h2>Тренды недоступны</h2>
       <p>{error}. Подключи Яндекс Музыку в настройках и попробуй снова.</p>
+      <button type="button" class="t-pill active" onclick={() => loadTrends(true)}>
+        <RefreshCw size={12} />
+        <span>Повторить</span>
+      </button>
     </div>
   {:else if skeleton}
-    {#if skeleton.tabs.length > 1}
-      <div class="trends-tabs">
-        {#each skeleton.tabs as tab, i (tab.id)}
-          <button
-            type="button"
-            class="t-pill"
-            class:active={selectedTab === i}
-            onclick={() => (selectedTab = i)}
-          >
-            {tab.title}
-          </button>
-        {/each}
-      </div>
-    {/if}
+    <div class="trends-top-bar">
+      {#if skeleton.tabs.length > 1}
+        <div class="trends-tabs">
+          {#each skeleton.tabs as tab, i (tab.id)}
+            <button
+              type="button"
+              class="t-pill"
+              class:active={selectedTab === i}
+              onclick={() => (selectedTab = i)}
+            >
+              {tab.title}
+            </button>
+          {/each}
+        </div>
+      {/if}
+      <button
+        type="button"
+        class="t-pill t-refresh"
+        onclick={() => loadTrends(true)}
+        title="Обновить Тренды"
+      >
+        <RefreshCw size={12} class={loading ? 'spin' : ''} />
+        <span>Обновить</span>
+      </button>
+    </div>
 
     {#each currentDefs as def (def.id + def.kind)}
       <!-- Описание жанра — текст из самого скелета -->
@@ -192,7 +273,7 @@
         <!-- Полоса вкладок уже отрисована выше -->
       {:else if def.uri}
         {#await getBlock(def) then block}
-          {#if block && (block.cards.length > 0 || block.tracks.length > 0)}
+          {#if block && (block.cards.length > 0 || block.tracks.length > 0 || block.tabs.length > 0)}
             {@const inner = blockTab[def.id] ?? 0}
             <div class="landing-block">
               <div class="block-head">
@@ -251,10 +332,20 @@
       {#each block.tracks as tr, i (tr.id + i)}
         {@const trendT = trackTrend(block, i)}
         {@const TrendIcon = trendIcon(trendT)}
-        <button
-          type="button"
+        {@const isActive = currentTrackId === tr.id}
+        {@const isLiked = likedIds.has(tr.id)}
+        <div
           class="tl-row"
+          class:active={isActive}
+          role="button"
+          tabindex="0"
           onclick={() => onPlayTrack(tr, block.tracks, blockLabel(def.kind))}
+          onkeydown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              onPlayTrack(tr, block.tracks, blockLabel(def.kind));
+            }
+          }}
         >
           {#if def.kind === 'CHART_TRACKS'}
             <span class="tl-pos">{block.chart[i]?.[0] ?? i + 1}</span>
@@ -271,37 +362,88 @@
               {tr.title}
               <AiBadge show={behavior.aiLabels && isAiTrack(tr.id)} />
             </span>
-            <span class="tl-artist">
+            <button
+              type="button"
+              class="tl-artist tl-artist-btn"
+              onclick={(e) => {
+                e.stopPropagation();
+                onOpenArtist(tr.artist);
+              }}
+              title="Открыть артиста"
+            >
               {tr.artist}
-              {ensureTracksAi(block)}
-            </span>
+            </button>
           </span>
+          {#if onToggleLike}
+            <button
+              type="button"
+              class="tl-like"
+              class:liked={isLiked}
+              onclick={(e) => {
+                e.stopPropagation();
+                onToggleLike(tr);
+              }}
+              aria-label="Нравится"
+            >
+              <Heart size={13} fill={isLiked ? 'currentColor' : 'none'} />
+            </button>
+          {/if}
           <span class="tl-dur">
             {Math.floor(tr.duration / 60)}:{String(tr.duration % 60).padStart(2, '0')}
           </span>
           <span class="tl-play"><Play size={13} fill="currentColor" /></span>
-        </button>
+        </div>
       {/each}
     </div>
-  {:else if block.cards.length > 0}
+  {:else if block.cards.length > 0 || block.tabs.length > 0}
     {@const cards = block.tabs.length > 0 ? (block.tabs[inner]?.cards ?? []) : block.cards}
     <div class="card-row" use:hscroll>
       {#each cards as card (card.title + card.target)}
-        <button
-          type="button"
+        {@const canQuickPlay = card.target.startsWith('album:') || card.target.startsWith('playlist:')}
+        <div
+          role="button"
+          tabindex="0"
           class="l-card"
           class:round={card.round}
           class:vibe={card.target.startsWith('station:')}
+          class:loading={loadingTarget === card.target}
           style={card.bg ? `background: linear-gradient(135deg, ${card.bg}, ${card.fg ?? card.bg})` : ''}
           onclick={() => openCard(card, blockLabel(def.kind))}
+          onkeydown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              openCard(card, blockLabel(def.kind));
+            }
+          }}
         >
           {#if card.pos > 0}
             <span class="card-pos">{card.pos}</span>
           {/if}
           {#if card.covers[0]}
-            <img src={card.covers[0]} alt={card.title} loading="lazy" />
-          {:else if card.bg}
+            <img
+              src={card.covers[0]}
+              alt={card.title}
+              loading="lazy"
+              onerror={(e) => {
+                (e.currentTarget as HTMLImageElement).style.display = 'none';
+              }}
+            />
+          {:else if card.bg && !card.target.startsWith('station:')}
             <span class="card-placeholder">{card.title.slice(0, 1)}</span>
+          {/if}
+          {#if canQuickPlay}
+            <button
+              type="button"
+              class="card-play-fab"
+              title="Слушать"
+              aria-label={`Слушать ${card.title}`}
+              onclick={(e) => {
+                e.stopPropagation();
+                void playCardDirect(card, blockLabel(def.kind));
+              }}
+            >
+              <Play size={14} fill="currentColor" />
+            </button>
           {/if}
           <span class="card-title">
             {#if card.extra}<em class="card-extra">{card.extra}</em>{/if}
@@ -311,7 +453,7 @@
           {#if card.subtitle}<span class="card-sub">{card.subtitle}</span>{/if}
           {#if card.sub2}<span class="card-sub2">{card.sub2}</span>{/if}
           {#if card.likes}<span class="card-likes">♥ {formatLikes(card.likes)}</span>{/if}
-        </button>
+        </div>
       {/each}
     </div>
   {/if}
@@ -501,10 +643,70 @@
     border-radius: 50%;
   }
 
-  .l-card.vibe img {
+  .l-card.vibe {
     border-radius: 14px;
-    aspect-ratio: 16 / 10;
+    padding: 10px 12px 12px;
+    min-height: 124px;
+    justify-content: flex-end;
+    overflow: hidden;
+    isolation: isolate;
+    box-shadow: inset 0 -58px 44px -18px rgba(0, 0, 0, 0.55);
+    transition: transform 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .l-card.vibe:hover {
+    transform: translateY(-2px);
+    box-shadow: inset 0 -58px 44px -18px rgba(0, 0, 0, 0.65), 0 10px 24px rgba(0, 0, 0, 0.35);
+  }
+
+  .card-play-fab {
+    position: absolute;
+    top: 106px;
+    right: 8px;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: none;
+    background: var(--accent);
+    color: #fff;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0;
+    transform: translateY(4px);
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+    transition: opacity 0.16s ease, transform 0.16s ease, filter 0.14s ease;
+    z-index: 3;
+  }
+
+  .l-card:hover .card-play-fab,
+  .card-play-fab:focus-visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .card-play-fab:hover {
+    filter: brightness(1.1);
+    transform: scale(1.06);
+  }
+
+  .l-card.vibe img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    border-radius: 14px;
     object-fit: cover;
+    margin-bottom: 0;
+    z-index: -1;
+    opacity: 0.85;
+  }
+
+  .l-card.vibe .card-title,
+  .l-card.vibe .card-extra {
+    position: relative;
+    color: #fff;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
   }
 
   .card-placeholder {
@@ -713,5 +915,76 @@
 
   .tl-row:hover .tl-play {
     opacity: 1;
+  }
+
+  .trends-top-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .t-refresh {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+  }
+
+  .tl-row.active {
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.04));
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+
+  .tl-row.active .tl-title {
+    color: var(--accent);
+  }
+
+  .tl-like {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    padding: 4px;
+    border-radius: 999px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.14s, color 0.14s, background 0.14s;
+  }
+
+  .tl-row:hover .tl-like,
+  .tl-like.liked {
+    opacity: 1;
+  }
+
+  .tl-like.liked {
+    color: var(--accent);
+  }
+
+  .tl-like:hover {
+    background: rgba(255, 255, 255, 0.1);
+  }
+
+  .l-card.loading {
+    opacity: 0.65;
+    animation: pulse 0.9s ease-in-out infinite;
+  }
+
+  .tl-artist-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+    width: fit-content;
+  }
+
+  .tl-artist-btn:hover {
+    color: var(--accent);
+    text-decoration: underline;
   }
 </style>

@@ -63,6 +63,9 @@
     onSkip: () => void;
     onRebuildBlend: (freshTracks?: Track[]) => void;
     onSendChat?: (text: string) => void;
+    onHandoff?: (memberId: string) => void;
+    onSendReaction?: (emoji: string) => void;
+    reactions?: { id: string; emoji: string; senderName: string }[];
   }
 
   let {
@@ -82,21 +85,25 @@
     onSkip,
     onRebuildBlend,
     onSendChat = () => {},
+    onHandoff = () => {},
+    onSendReaction = () => {},
+    reactions = [],
   }: Props = $props();
 
   let chatInput = $state('');
 
   let displayName = $state('');
-  // Сценарий подключения: хост / по приглашению / прямая сеть
-  let mode = $state<'host' | 'invite' | 'lan'>('host');
+  // Сценарий подключения: хост / по приглашению
+  let mode = $state<'host' | 'invite'>('host');
   let hostRelay = $state<'self' | 'external'>('self');
   let showHostOptions = $state(false);
   let inviteInput = $state('');
-  let lanAddress = $state('');
   let externalAddr = $state('');
   let mashiroAddr = $state('');
   let lanPort = $state(7331);
   let embeddedRelay = $state(false);
+  let localIpCandidates = $state<{ ip: string; label: string }[]>([]);
+  let selectedLocalIp = $state('');
   let tasteSource = $state<'liked' | 'recap' | string>('liked');
   let copied = $state(false);
   let loadingTaste = $state(false);
@@ -150,6 +157,20 @@
   let embeddedRelayStarting = false;
   let relayError = $state('');
 
+  async function resolveBestIp(): Promise<string> {
+    const list = await relayApi.serverLocalIps().catch(() => []);
+    if (list.length > 0) {
+      localIpCandidates = list;
+      if (!selectedLocalIp || !list.some((c) => c.ip === selectedLocalIp)) {
+        selectedLocalIp = list[0].ip;
+      }
+      return selectedLocalIp;
+    }
+    const fallback = (await relayApi.serverLocalIp().catch(() => null)) ?? '127.0.0.1';
+    selectedLocalIp = fallback;
+    return fallback;
+  }
+
   // Синхронизация с фактическим состоянием релея: компонент пересоздаётся при
   // каждом заходе на вкладку, а релей в Rust продолжает жить между ними
   $effect(() => {
@@ -157,7 +178,7 @@
       const runningPort = await relayApi.serverRunning().catch(() => null);
       if (runningPort) {
         if (!embeddedRelay) {
-          const ip = (await relayApi.serverLocalIp().catch(() => null)) ?? '127.0.0.1';
+          const ip = await resolveBestIp();
           lanPort = runningPort;
           mashiroAddr = `ws://${ip}:${runningPort}/ws`;
           embeddedRelay = true;
@@ -182,7 +203,7 @@
 
     try {
       const info = await relayApi.serverStart(lanPort);
-      const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
+      const ip = await resolveBestIp();
       lanPort = info.port;
       mashiroAddr = `ws://${ip}:${info.port}/ws`;
       embeddedRelay = true;
@@ -215,13 +236,13 @@
       const runningPort = await relayApi.serverRunning().catch(() => null);
       if (!runningPort) {
         const info = await relayApi.serverStart(lanPort);
-        const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
+        const ip = await resolveBestIp();
         lanPort = info.port;
         mashiroAddr = `ws://${ip}:${info.port}/ws`;
         embeddedRelay = true;
       } else {
         lanPort = runningPort;
-        const ip = (await relayApi.serverLocalIp()) ?? '127.0.0.1';
+        const ip = await resolveBestIp();
         mashiroAddr = `ws://${ip}:${runningPort}/ws`;
         embeddedRelay = true;
       }
@@ -233,35 +254,43 @@
     await createRoom('mashiro', mashiroAddr);
   }
 
-  // LAN-хостинг: прямая комната в локальной сети (или Radmin)
-  async function handleCreateLan() {
-    await createRoom('lan', '');
-  }
-
   type ParsedInvite =
     | { kind: 'mashiro'; address: string; code: string }
     | { kind: 'lan'; address: string }
     | { kind: 'code-only'; code: string }
     | { kind: 'junk' };
 
-  // Приглашение — одна строка «адрес код». Голый код без адреса комнату не находит.
+  // Приглашение — «ip:port · код» или «wss://адрес/ws код». Голый код без адреса комнату не находит.
   function parseInvite(raw: string): ParsedInvite {
-    const text = raw.trim().replace(/\s+/g, ' ');
+    const text = raw.trim().replace(/[·•|]+/g, ' ').replace(/\s+/g, ' ');
     if (!text) return { kind: 'junk' };
 
-    const addrMatch = text.match(/wss?:\/\/\S+/i);
-    if (addrMatch) {
-      const address = addrMatch[0];
-      const rest = text.replace(address, '').replace(/[@,;|]+/g, ' ').trim();
+    const wsMatch = text.match(/wss?:\/\/\S+/i);
+    if (wsMatch) {
+      const address = wsMatch[0];
+      const rest = text.replace(address, '').replace(/[@,;]+/g, ' ').trim();
       if (rest) return { kind: 'mashiro', address, code: rest };
       return address.toLowerCase().endsWith('/ws')
         ? { kind: 'code-only', code: '' }
         : { kind: 'lan', address };
     }
 
+    // Короткий формат: «26.12.34.56:7331 word1 word2 ...» или «relay.host word1 word2 ...»
+    const hostPortMatch = text.match(/^([\w.-]+:\d{1,5})\s+(.+)$/);
+    if (hostPortMatch) {
+      const [, hostPort, code] = hostPortMatch;
+      return { kind: 'mashiro', address: hostPort, code: code.trim() };
+    }
+
+    const domainMatch = text.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?)\s+(.+)$/i);
+    if (domainMatch) {
+      const [, host, code] = domainMatch;
+      return { kind: 'mashiro', address: host, code: code.trim() };
+    }
+
     if (/^[\w.-]+:\d{1,5}$/.test(text)) return { kind: 'lan', address: text };
 
-    if (/^[a-zа-яё\s]+$/i.test(text) && text.split(' ').length >= 3) {
+    if (/^[a-zа-яё\s-]+$/i.test(text) && text.split(' ').length >= 2) {
       return { kind: 'code-only', code: text };
     }
 
@@ -273,12 +302,12 @@
     const parsed = parseInvite(inviteInput);
     if (parsed.kind === 'junk') {
       relayError =
-        'Не похоже на приглашение. Вставь строку целиком — её друг копирует кнопкой «Копировать приглашение».';
+        'Не похоже на приглашение. Вставь строку целиком — её друг копирует кнопкой «Копировать».';
       return;
     }
     if (parsed.kind === 'code-only') {
       relayError =
-        'В приглашении нет адреса сервера — без него комнату не найти. Попроси друга ещё раз нажать «Копировать приглашение» и прислать строку целиком.';
+        'В приглашении нет адреса сервера — без него комнату не найти. Попроси друга ещё раз нажать «Копировать» и прислать строку целиком.';
       return;
     }
     const cleanName = displayName.trim() || 'Гость';
@@ -288,18 +317,6 @@
       return;
     }
     onJoinRoom(parsed.address, cleanName, 'mashiro', parsed.code, lanPort, taste.tracks);
-  }
-
-  async function handleJoinLan() {
-    relayError = '';
-    const address = lanAddress.trim();
-    if (!address) {
-      relayError = 'Введи адрес хоста — например 192.168.1.170:7331';
-      return;
-    }
-    const cleanName = displayName.trim() || 'Гость';
-    const taste = await resolveTasteBundle();
-    onJoinRoom(address, cleanName, 'lan', address, lanPort, taste.tracks);
   }
 
   async function handleChangeTaste(nextSource: string) {
@@ -313,12 +330,18 @@
   // Отображаемый и копируемый код: roomCode, а если он пуст — актуальные слова-приглашение
   const displayCode = $derived(room.roomCode || inviteHint);
 
-  // Самодостаточное приглашение: адрес релея + код одной строкой.
-  // Гость вставляет её целиком в «Войти по приглашению» — без адреса комнату не найти.
+  // Чистый формат приглашения без технических ws:// и /ws:
+  // «26.12.34.56:7331 · tube parrot glow» (или с выбранным локальным/VPN IP)
+  const inviteHostDisplay = $derived.by(() => {
+    const raw = (selectedLocalIp ? `${selectedLocalIp}:${lanPort}` : serverAddr).trim();
+    if (!raw) return '';
+    return raw.replace(/^wss?:\/\//i, '').replace(/\/ws$/i, '');
+  });
+
   const inviteLine = $derived.by(() => {
     const code = displayCode.trim();
-    const addr = serverAddr.trim();
-    return addr ? `${addr} ${code}` : code;
+    const host = inviteHostDisplay;
+    return host ? `${host} · ${code}` : code;
   });
 
   async function copyCode() {
@@ -413,7 +436,7 @@
           <button type="button" class="scene-tile" class:active={mode === 'host'} onclick={() => (mode = 'host')}>
             <Radio size={18} />
             <span class="st-title">Поднять комнату</span>
-            <span class="st-desc">сервер поднимется в этом окне</span>
+            <span class="st-desc">локалка, Radmin или свой релей</span>
           </button>
           <button
             type="button"
@@ -424,11 +447,6 @@
             <Ticket size={18} />
             <span class="st-title">Войти по приглашению</span>
             <span class="st-desc">вставь строку от друга</span>
-          </button>
-          <button type="button" class="scene-tile" class:active={mode === 'lan'} onclick={() => (mode = 'lan')}>
-            <Wifi size={18} />
-            <span class="st-title">Напрямую по сети</span>
-            <span class="st-desc">одна сеть или Radmin</span>
           </button>
         </div>
 
@@ -484,7 +502,7 @@
               {/if}
             </div>
           {/if}
-        {:else if mode === 'invite'}
+        {:else}
           <form
             class="join-row"
             onsubmit={(e) => {
@@ -495,35 +513,15 @@
             <input
               type="text"
               bind:value={inviteInput}
-              placeholder="Вставь приглашение: ws://192.168.x.x:7331/ws turtle beyond brief..."
+              placeholder="Вставь приглашение: 26.x.x.x:7331 · turtle beyond..."
             />
             <button type="submit" class="btn-secondary" disabled={loadingTaste || !inviteInput.trim()}>
               Войти
             </button>
           </form>
           <p class="hint">
-            Друг нажимает «Копировать приглашение» рядом с кодом комнаты и присылает строку целиком — в ней адрес сервера и код.
+            Друг нажимает «Копировать» рядом с кодом комнаты и присылает строку целиком — поддерживаются и короткий формат, и ws:// ссылки.
           </p>
-        {:else}
-          <form
-            class="join-row"
-            onsubmit={(e) => {
-              e.preventDefault();
-              handleJoinLan();
-            }}
-          >
-            <input type="text" bind:value={lanAddress} placeholder="Адрес хоста: 192.168.x.x:7331" />
-            <button type="submit" class="btn-secondary" disabled={loadingTaste || !lanAddress.trim()}>
-              Подключиться
-            </button>
-          </form>
-          <button type="button" class="adv-toggle" onclick={handleCreateLan}>
-            <span>Или поднять комнату в локальной сети</span>
-          </button>
-          <label class="field lan-port">
-            <span>Порт (по умолчанию 7331)</span>
-            <input type="number" bind:value={lanPort} min={1} max={65535} />
-          </label>
         {/if}
 
         {#if relayError}
@@ -567,7 +565,22 @@
           </button>
         </div>
         {#if room.isHost}
-          <span class="invite-hint">отправь другу целиком — в строке адрес сервера и код</span>
+          {#if localIpCandidates.length > 1}
+            <div class="ip-switch-row">
+              {#each localIpCandidates as cand (cand.ip)}
+                <button
+                  type="button"
+                  class="preset-pill"
+                  class:active={selectedLocalIp === cand.ip}
+                  onclick={() => (selectedLocalIp = cand.ip)}
+                >
+                  {cand.label} ({cand.ip})
+                </button>
+              {/each}
+            </div>
+          {:else}
+            <span class="invite-hint">отправь другу целиком — адрес и код уже внутри</span>
+          {/if}
         {/if}
         <span class="role-badge" class:host={room.isHost}>
           {#if room.isHost}
@@ -652,6 +665,16 @@
             </div>
             <div class="m-sub">{m.tasteLabel} · {m.trackCount} тр.</div>
           </div>
+          {#if room.isHost && !m.isHost && m.id !== room.myId && m.id !== '0'}
+            <button
+              type="button"
+              class="handoff-btn"
+              onclick={() => onHandoff(m.id)}
+              title="Передать управление комнатой (хост)"
+            >
+              <Crown size={11} />
+            </button>
+          {/if}
         </div>
       {/each}
     </div>
@@ -680,10 +703,16 @@
               <span>Скип</span>
             </button>
           {:else}
-            <span class="host-only-pill">
-              <Crown size={12} />
-              <span>Управляет хост</span>
-            </span>
+            <button
+              type="button"
+              class="btn-skip"
+              disabled={alreadyVoted}
+              onclick={onSkip}
+              title="Проголосовать за пропуск трека"
+            >
+              <SkipForward size={14} />
+              <span>{alreadyVoted ? 'Голос учтён' : `Скип (${room.skipVotes.length}/${votesNeeded})`}</span>
+            </button>
           {/if}
         </div>
       </div>
@@ -774,16 +803,39 @@
               <span>Скип</span>
             </button>
           {:else}
-            <span class="host-only-pill">
-              <Crown size={12} />
-              <span>Управляет хост</span>
-            </span>
+            <button
+              type="button"
+              class="btn-skip"
+              disabled={alreadyVoted}
+              onclick={onSkip}
+              title="Проголосовать за пропуск трека"
+            >
+              <SkipForward size={14} />
+              <span>{alreadyVoted ? 'Голос учтён' : `Скип (${room.skipVotes.length}/${votesNeeded})`}</span>
+            </button>
           {/if}
         </div>
       </div>
     {/if}
 
-        <!-- Чат комнаты -->
+        <!-- Быстрые реакции + Чат комнаты -->
+    <div class="react-bar">
+      <div class="react-pills">
+        {#each ['🔥', '❤️', '⚡', '🎧'] as emoji (emoji)}
+          <button type="button" class="react-btn" onclick={() => onSendReaction(emoji)}>
+            {emoji}
+          </button>
+        {/each}
+      </div>
+      {#if reactions.length > 0}
+        <div class="react-feed">
+          {#each reactions as r (r.id)}
+            <span class="react-toast">{r.emoji} {r.senderName}</span>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
     <div class="chat-card">
       <div class="q-head">
         <span style="display:inline-flex;align-items:center;gap:6px;"><MessageCircle size={14} /> Чат комнаты</span>
@@ -829,6 +881,67 @@
     display: flex;
     flex-direction: column;
     gap: 18px;
+  }
+
+  .handoff-btn {
+    margin-left: 4px;
+    width: 24px;
+    height: 24px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 0.15s, color 0.15s, border-color 0.15s;
+  }
+
+  .handoff-btn:hover {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+
+  .react-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  .react-pills,
+  .react-feed {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .react-btn {
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    background: rgba(255, 255, 255, 0.05);
+    font-size: 14px;
+    cursor: pointer;
+    transition: transform 0.12s, background 0.15s;
+  }
+
+  .react-btn:hover {
+    transform: translateY(-1px) scale(1.06);
+    background: rgba(255, 255, 255, 0.12);
+  }
+
+  .react-toast {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 20%, rgba(255, 255, 255, 0.06));
+    border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+    color: var(--text-primary);
   }
 
   .room-head {
@@ -893,7 +1006,7 @@
 
   .scene-tiles {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(2, 1fr);
     gap: 10px;
     margin-top: 4px;
   }
@@ -945,8 +1058,12 @@
     color: var(--text-muted);
   }
 
-  .lan-port {
-    max-width: 220px;
+  .ip-switch-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    margin-top: 4px;
   }
 
   .create-btn {
@@ -1598,19 +1715,6 @@
 
   .contrib-select {
     min-width: 190px;
-  }
-
-  .host-only-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 6px 12px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    font-weight: 600;
   }
 
   .q-row.readonly {

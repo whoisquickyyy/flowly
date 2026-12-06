@@ -17,6 +17,7 @@ mod proxy_server;
 mod radio_host;
 mod recap;
 mod samples;
+mod taskbar_controls;
 mod track_cache;
 
 use std::sync::Arc;
@@ -45,6 +46,7 @@ pub fn run() {
             let track_cache = state.track_cache.clone();
             tauri::async_runtime::spawn(proxy_server::run_proxy_server(listener, Arc::clone(&registry), track_cache));
             app.manage(media_controls::SmtcHandle::spawn(app.handle()));
+            taskbar_controls::init(app.handle());
             app.manage(together::state::TogetherState::default());
             app.manage(together::relay::RelayState::default());
             app.manage(together::server_embed::RelayServerState::default());
@@ -152,6 +154,7 @@ pub fn run() {
             commands::seek_to,
             commands::set_volume,
             commands::toggle_shuffle,
+            commands::update_queue,
             commands::cycle_repeat,
             commands::get_sources_status,
             commands::update_source_proxy,
@@ -177,6 +180,8 @@ pub fn run() {
             commands::get_yandex_album_tracks,
             commands::record_listen,
             commands::get_listening_recap,
+            commands::export_backup,
+            commands::import_backup,
             commands::get_track_samples,
             commands::preload_next_track,
             commands::revalidate_playback_url,
@@ -208,6 +213,7 @@ pub fn run() {
             together::server_embed::relay_server_stop,
             together::server_embed::relay_server_running,
             together::server_embed::relay_server_local_ip,
+            together::server_embed::relay_server_local_ips,
             together::relay::commands::together_relay_create,
             together::relay::commands::together_relay_join,
             together::relay::commands::together_relay_leave,

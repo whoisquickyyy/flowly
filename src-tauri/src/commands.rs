@@ -275,7 +275,6 @@ fn sync_queue_to_shuffle_chain(
 }
 
 pub(crate) fn build_shuffle_bag(queue: &[Track], curr: Option<&Track>, history: &[Track]) -> Vec<String> {
-    use rand::seq::SliceRandom;
     use rand::Rng;
     let curr_id = curr.map(|c| c.id.as_str());
     let recent_ids: std::collections::HashSet<&str> = history
@@ -952,6 +951,36 @@ pub async fn toggle_shuffle(state: State<'_, AppState>) -> Result<PlayerState, S
 }
 
 #[tauri::command]
+pub async fn update_queue(
+    state: State<'_, AppState>,
+    queue: Vec<Track>,
+) -> Result<PlayerState, String> {
+    let snapshot = {
+        let mut player = state.player.write().await;
+        player.queue = queue;
+        if player.shuffle && player.queue.len() > 1 {
+            let curr_id = player.current_track.as_ref().map(|t| t.id.as_str());
+            let mut order: Vec<String> = player
+                .queue
+                .iter()
+                .filter(|t| Some(t.id.as_str()) != curr_id)
+                .map(|t| t.id.clone())
+                .collect();
+            player.shuffle_order = order.clone();
+            order.reverse();
+            *state.shuffle_bag.write().await = order;
+        }
+        player.clone()
+    };
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.last_queue = snapshot.queue.iter().take(2500).cloned().collect();
+        let _ = vault.save();
+    }
+    Ok(snapshot)
+}
+
+#[tauri::command]
 pub async fn cycle_repeat(state: State<'_, AppState>) -> Result<PlayerState, String> {
     let snapshot = {
         let mut player = state.player.write().await;
@@ -1591,6 +1620,8 @@ pub async fn start_my_wave(
         // Явно выбранные настройки волны применяются к сессии ротора до генерации очереди
         if let Some(seeds) = seeds {
             registry.yandex.set_wave_tuned_seeds(seeds);
+        } else {
+            registry.yandex.reset_rotor();
         }
         registry
             .generate_wave_queue_excluding(source_filter, &exclude_ids, None)
@@ -1773,6 +1804,88 @@ pub async fn get_listening_recap(
 ) -> Result<crate::recap::ListeningRecap, String> {
     let recap = state.recap.read().await;
     Ok(recap.build_recap(period, tz_offset_min))
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct FlowlyBackup {
+    pub version: u32,
+    pub exported_at: u64,
+    #[serde(default)]
+    pub local_playlists: Vec<Playlist>,
+    #[serde(default)]
+    pub listening_history: Vec<crate::recap::ListenEvent>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ImportBackupResult {
+    pub playlists_added: usize,
+    pub history_added: usize,
+}
+
+#[tauri::command]
+pub async fn export_backup(state: State<'_, AppState>) -> Result<FlowlyBackup, String> {
+    let local_playlists = {
+        let vault = state.vault.read().await;
+        vault.data.local_playlists.clone()
+    };
+    let listening_history = {
+        let recap = state.recap.read().await;
+        recap.export_events()
+    };
+    let exported_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Ok(FlowlyBackup {
+        version: 1,
+        exported_at,
+        local_playlists,
+        listening_history,
+    })
+}
+
+#[tauri::command]
+pub async fn import_backup(
+    state: State<'_, AppState>,
+    backup: FlowlyBackup,
+) -> Result<ImportBackupResult, String> {
+    let mut playlists_added = 0usize;
+    {
+        let mut vault = state.vault.write().await;
+        for pl in backup.local_playlists {
+            if let Some(existing) = vault
+                .data
+                .local_playlists
+                .iter_mut()
+                .find(|p| p.id == pl.id)
+            {
+                let mut existing_ids: std::collections::HashSet<String> =
+                    existing.tracks.iter().map(|t| t.id.clone()).collect();
+                for tr in pl.tracks {
+                    if existing_ids.insert(tr.id.clone()) {
+                        existing.tracks.push(tr);
+                    }
+                }
+            } else {
+                let mut new_pl = pl;
+                new_pl.is_local = true;
+                new_pl.source = None;
+                vault.data.local_playlists.push(new_pl);
+                playlists_added += 1;
+            }
+        }
+        vault.save()?;
+    }
+
+    let history_added = {
+        let mut recap = state.recap.write().await;
+        recap.import_events(backup.listening_history)?
+    };
+
+    Ok(ImportBackupResult {
+        playlists_added,
+        history_added,
+    })
 }
 
 #[tauri::command]

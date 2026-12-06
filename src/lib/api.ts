@@ -442,3 +442,32 @@ export async function reportWaveFeedback(
   await invoke('report_wave_feedback', { track, positive, playedSec: playedSec ?? null }).catch(() => {});
 }
 
+export interface FlowlyBackup {
+  version: number;
+  exported_at: number;
+  local_playlists: Playlist[];
+  listening_history: unknown[];
+}
+
+export interface ImportBackupResult {
+  playlists_added: number;
+  history_added: number;
+}
+
+export async function exportBackup(): Promise<FlowlyBackup | null> {
+  if (!isTauri()) return null;
+  return invoke<FlowlyBackup>('export_backup');
+}
+
+export async function updateQueue(queue: Track[]): Promise<PlayerState> {
+  if (!isTauri()) {
+    throw new Error('Not in Tauri');
+  }
+  return invoke<PlayerState>('update_queue', { queue });
+}
+
+export async function importBackup(backup: FlowlyBackup): Promise<ImportBackupResult> {
+  if (!isTauri()) return { playlists_added: 0, history_added: 0 };
+  return invoke<ImportBackupResult>('import_backup', { backup });
+}
+

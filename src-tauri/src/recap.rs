@@ -21,6 +21,7 @@ pub enum RecapPeriod {
     Day,
     Week,
     Month,
+    Year,
     All,
 }
 
@@ -139,6 +140,35 @@ impl RecapStore {
         let _ = self.save();
     }
 
+    pub fn export_events(&self) -> Vec<ListenEvent> {
+        self.events.clone()
+    }
+
+    pub fn import_events(&mut self, incoming: Vec<ListenEvent>) -> Result<usize, String> {
+        let mut seen: std::collections::HashSet<(u64, String)> = self
+            .events
+            .iter()
+            .map(|e| (e.timestamp, e.track.id.clone()))
+            .collect();
+        let mut added = 0usize;
+        for ev in incoming {
+            let key = (ev.timestamp, ev.track.id.clone());
+            if seen.insert(key) {
+                self.events.push(ev);
+                added += 1;
+            }
+        }
+        if added > 0 {
+            self.events.sort_by_key(|e| e.timestamp);
+            if self.events.len() > 10_000 {
+                let excess = self.events.len() - 10_000;
+                self.events.drain(0..excess);
+            }
+            self.save()?;
+        }
+        Ok(added)
+    }
+
     pub fn build_recap(&self, period: RecapPeriod, tz_offset_min: i32) -> ListeningRecap {
         let now = now_unix_sec();
         // tz_offset_min от JS getTimezoneOffset(): UTC - local (например -240 для UTC+4)
@@ -153,6 +183,7 @@ impl RecapStore {
             }
             RecapPeriod::Week => now.saturating_sub(7 * 86_400),
             RecapPeriod::Month => now.saturating_sub(30 * 86_400),
+            RecapPeriod::Year => now.saturating_sub(365 * 86_400),
             RecapPeriod::All => 0,
         };
 
@@ -399,6 +430,7 @@ fn build_vibe_summary(
         RecapPeriod::Day => "Сегодня",
         RecapPeriod::Week => "На этой неделе",
         RecapPeriod::Month => "В этом месяце",
+        RecapPeriod::Year => "За этот год",
         RecapPeriod::All => "За всё время",
     };
 

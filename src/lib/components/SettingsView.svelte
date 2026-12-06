@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Mic, Download, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History } from 'lucide-svelte';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Mic, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
@@ -54,6 +54,7 @@
     sbProfile?: FlowlyProfile | null;
     onAuthChange?: (session: SupabaseSession | null, profile: FlowlyProfile | null) => void;
     onSyncCloudSettings?: () => Promise<void>;
+    onBackupImported?: () => void;
   }
 
   let {
@@ -95,7 +96,101 @@
     sbProfile = null,
     onAuthChange = () => {},
     onSyncCloudSettings,
+    onBackupImported = () => {},
   }: Props = $props();
+
+  let backupBusy = $state(false);
+  let backupStatus = $state('');
+  let backupInputEl: HTMLInputElement | undefined = $state();
+  let recordingHotkey = $state<keyof typeof behavior.hotkeys | null>(null);
+
+  const HOTKEY_ITEMS: { key: keyof typeof behavior.hotkeys; label: string }[] = [
+    { key: 'togglePlay', label: 'Пауза / Плей' },
+    { key: 'nextTrack', label: 'Следующий трек' },
+    { key: 'prevTrack', label: 'Предыдущий трек' },
+    { key: 'toggleLike', label: 'Лайк текущего трека' },
+    { key: 'toggleMute', label: 'Выключить звук' },
+    { key: 'miniPlayer', label: 'Мини-плеер' },
+  ];
+
+  function formatHotkeyCode(code: string): string {
+    return code.replace(/^Key/, '').replace(/^Digit/, '');
+  }
+
+  function handleHotkeyRecord(e: KeyboardEvent) {
+    if (!recordingHotkey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.code === 'Escape') {
+      recordingHotkey = null;
+      return;
+    }
+    updateBehavior({
+      hotkeys: {
+        ...behavior.hotkeys,
+        [recordingHotkey]: e.code,
+      },
+    });
+    recordingHotkey = null;
+  }
+
+  async function handleExportBackup() {
+    if (backupBusy) return;
+    backupBusy = true;
+    backupStatus = '';
+    try {
+      const data = await api.exportBackup();
+      if (!data) {
+        backupStatus = 'Доступно только в десктоп-версии Flowly';
+        return;
+      }
+      const json = JSON.stringify(data, null, 2);
+      const blob = new Blob([json], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const dateStr = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `flowly-backup-${dateStr}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      backupStatus = `Экспортировано: ${data.local_playlists.length} плейлистов, ${data.listening_history.length} прослушиваний`;
+    } catch (e) {
+      backupStatus = `Ошибка экспорта: ${String(e)}`;
+    } finally {
+      backupBusy = false;
+    }
+  }
+
+  async function handleImportBackupFile(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = '';
+    if (!file || backupBusy) return;
+    backupBusy = true;
+    backupStatus = '';
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as api.FlowlyBackup;
+      if (!parsed || typeof parsed !== 'object' || (!Array.isArray(parsed.local_playlists) && !Array.isArray(parsed.listening_history))) {
+        backupStatus = 'Неверный формат файла резервной копии';
+        return;
+      }
+      const res = await api.importBackup({
+        version: parsed.version ?? 1,
+        exported_at: parsed.exported_at ?? 0,
+        local_playlists: parsed.local_playlists ?? [],
+        listening_history: parsed.listening_history ?? [],
+      });
+      onBackupImported();
+      backupStatus = `Импортировано: +${res.playlists_added} плейлистов, +${res.history_added} прослушиваний`;
+    } catch (err) {
+      backupStatus = `Ошибка импорта: ${String(err)}`;
+    } finally {
+      backupBusy = false;
+    }
+  }
 
   let installingPiper = $state(false);
   let piperInstallMsg = $state('');
@@ -794,6 +889,91 @@
     </div>
   </div>
 
+  <!-- Резервная копия -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="card-title">
+        <History size={16} />
+        <span class="net-title">Резервная копия данных</span>
+      </div>
+    </div>
+    <p class="active-src-desc">
+      Экспортируйте или восстановите локальные плейлисты и историю прослушиваний в один JSON-файл. При импорте существующие данные сохраняются и дополняются без дубликатов.
+    </p>
+    <div class="active-src-row">
+      <button type="button" class="btn-sm" disabled={backupBusy} onclick={handleExportBackup}>
+        <Download size={12} />
+        <span>Экспортировать JSON</span>
+      </button>
+      <button
+        type="button"
+        class="btn-sm"
+        disabled={backupBusy}
+        onclick={() => backupInputEl?.click()}
+      >
+        <Upload size={12} />
+        <span>Импортировать JSON</span>
+      </button>
+      <input
+        bind:this={backupInputEl}
+        type="file"
+        accept=".json,application/json"
+        style="display:none"
+        onchange={handleImportBackupFile}
+      />
+    </div>
+    {#if backupStatus}
+      <p class="active-src-desc" style="margin-top:8px;color:var(--accent)">{backupStatus}</p>
+    {/if}
+  </div>
+
+  <!-- Горячие клавиши -->
+  <div class="service-card" onkeydown={handleHotkeyRecord}>
+    <div class="card-top">
+      <div class="card-title">
+        <Headphones size={16} />
+        <span class="net-title">Горячие клавиши</span>
+      </div>
+      <button
+        type="button"
+        class="btn-sm"
+        onclick={() => {
+          recordingHotkey = null;
+          updateBehavior({
+            hotkeys: {
+              togglePlay: 'Space',
+              nextTrack: 'KeyN',
+              prevTrack: 'KeyP',
+              toggleLike: 'KeyL',
+              toggleMute: 'KeyM',
+              miniPlayer: 'KeyI',
+            },
+          });
+        }}
+      >
+        <span>Сбросить</span>
+      </button>
+    </div>
+    <p class="active-src-desc">
+      Нажмите на кнопку клавиши и выберите новое сочетание (Esc — отмена).
+    </p>
+    <div class="hotkey-grid">
+      {#each HOTKEY_ITEMS as item (item.key)}
+        <div class="hotkey-row">
+          <span class="hotkey-lbl">{item.label}</span>
+          <button
+            type="button"
+            class="src-toggle-pill"
+            class:on={recordingHotkey === item.key}
+            onclick={() => (recordingHotkey = recordingHotkey === item.key ? null : item.key)}
+          >
+            <span>{recordingHotkey === item.key ? 'Нажмите клавишу…' : formatHotkeyCode(behavior.hotkeys[item.key])}</span>
+          </button>
+        </div>
+      {/each}
+    </div>
+  </div>
+
   <!-- Обход цензуры (FckCensorData) -->
   <div class="service-card">
     <div class="card-top">
@@ -1372,6 +1552,22 @@
     <div class="service-card">
       <div class="card-top">
         <div class="card-title">
+          <Sparkles size={16} />
+          <span class="net-title">Акцентный цвет по обложке трека</span>
+        </div>
+        <RadixSwitch
+          checked={behavior.adaptiveCoverAccent}
+          onCheckedChange={(v) => updateBehavior({ adaptiveCoverAccent: v })}
+        />
+      </div>
+      <p class="active-src-desc">
+        Автоматически подстраивает акцентный цвет кнопок, прогресс-бара и индикаторов под обложку играющего трека.
+      </p>
+    </div>
+
+    <div class="service-card">
+      <div class="card-top">
+        <div class="card-title">
           <Palette size={16} />
           <span class="net-title">Темы оформления</span>
         </div>
@@ -1802,6 +1998,25 @@
 </section>
 
 <style>
+  .hotkey-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+    gap: 8px 16px;
+  }
+
+  .hotkey-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 4px 0;
+  }
+
+  .hotkey-lbl {
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
   .settings-shell {
     padding: clamp(20px, 2.2vw, 32px) clamp(24px, 3vw, 44px);
     display: grid;

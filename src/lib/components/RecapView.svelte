@@ -15,10 +15,18 @@
     Share2,
     Check,
     Radio,
+    ExternalLink,
   } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
+  import BadgeEmblem from './BadgeEmblem.svelte';
+  import {
+    computeAchievements,
+    computeCollectionStats,
+    getRankProgress,
+    type CollectionStats,
+  } from '../badges';
   import * as api from '../api';
-  import type { ListeningRecap, RecapPeriod, Track } from '../types';
+  import type { ListeningRecap, Playlist, RecapPeriod, Track } from '../types';
 
   interface Props {
     currentTrackId: string | null;
@@ -26,19 +34,34 @@
     onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onToggleLike: (track: Track) => void;
     onOpenArtist: (artist: string) => void;
+    onOpenAlbum?: (artist: string, albumTitle: string) => void;
+    onOpenTrack?: (track: Track) => void;
   }
 
-  let { currentTrackId, likedIds, onPlayTrack, onToggleLike, onOpenArtist }: Props = $props();
+  let { currentTrackId, likedIds, onPlayTrack, onToggleLike, onOpenArtist, onOpenAlbum, onOpenTrack }: Props = $props();
 
   let period = $state<RecapPeriod>('day');
   let recap = $state<ListeningRecap | null>(null);
   let loading = $state(true);
   let posterCopied = $state(false);
+  let yandexRewindPlaylist = $state<Playlist | null>(null);
+  let allTimeForRank = $state<ListeningRecap | null>(null);
+  let collectionStats = $state<CollectionStats | null>(null);
+
+  const rankProgress = $derived(
+    getRankProgress(period === 'all' ? recap : (allTimeForRank ?? recap), collectionStats),
+  );
+  const unlockedBadges = $derived(
+    computeAchievements(period === 'all' ? recap : (allTimeForRank ?? recap), collectionStats).filter(
+      (a) => a.unlocked,
+    ),
+  );
 
   const periods: { id: RecapPeriod; label: string }[] = [
     { id: 'day', label: 'Сегодня' },
     { id: 'week', label: 'Неделя' },
     { id: 'month', label: 'Месяц' },
+    { id: 'year', label: 'Год' },
     { id: 'all', label: 'Всё время' },
   ];
 
@@ -57,6 +80,23 @@
 
   onMount(() => {
     loadRecap(period);
+    api
+      .getListeningRecap('all')
+      .then((res) => (allTimeForRank = res))
+      .catch(() => {});
+    api
+      .getLibrarySection('likedSongs', null)
+      .then((tracks) => (collectionStats = computeCollectionStats(tracks)))
+      .catch(() => {});
+    api
+      .getAllPlaylists()
+      .then((pls) => {
+        const match = pls.find(
+          (p) => p.source === 'yandex' && /итоги|перемотка|rewind|2026|2025/i.test(p.title),
+        );
+        if (match) yandexRewindPlaylist = match;
+      })
+      .catch(() => {});
   });
 
   function selectPeriod(next: RecapPeriod) {
@@ -225,6 +265,96 @@
   {#if loading && !recap}
     <div class="empty-box">Собираем твои музыкальные итоги...</div>
   {:else if recap}
+    {#if period === 'year'}
+      <div class="year-rewind-banner">
+        <div class="yr-left">
+          <span class="yr-kicker">Итоги года · Перемотка</span>
+          <h3>Твой музыкальный год</h3>
+          <p>
+            {#if yandexRewindPlaylist}
+              Найден твой плейлист Яндекса «{yandexRewindPlaylist.title}» ({yandexRewindPlaylist.tracks.length} тр.)
+            {:else}
+              Собрано по твоей истории в Flowly — и можно сразу открыть официальную Перемотку Яндекса
+            {/if}
+          </p>
+        </div>
+        <div class="yr-actions">
+          {#if yandexRewindPlaylist && yandexRewindPlaylist.tracks.length > 0}
+            <button
+              type="button"
+              class="play-top-btn"
+              onclick={() =>
+                yandexRewindPlaylist &&
+                onPlayTrack(yandexRewindPlaylist.tracks[0], yandexRewindPlaylist.tracks, 'Итоги года Яндекса')
+              }
+            >
+              <Play size={14} fill="currentColor" />
+              <span>Слушать плейлист Яндекса</span>
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="share-btn"
+            onclick={() => api.openExternalUrl('https://music.yandex.ru/rewind')}
+          >
+            <ExternalLink size={13} />
+            <span>Перемотка Яндекса</span>
+          </button>
+        </div>
+      </div>
+
+      {#if recap.totalPlays > 0}
+        <div class="year-stories-grid">
+          <div class="story-card story-time">
+            <span class="st-label">Время в музыке</span>
+            <strong class="st-val">{formatTotalTime(recap.totalSec)}</strong>
+            <span class="st-sub">{recap.totalPlays} прослушиваний · {recap.uniqueTracks} треков</span>
+          </div>
+          {#if recap.topArtists[0]}
+            {@const topArt = recap.topArtists[0]}
+            <button type="button" class="story-card story-artist" onclick={() => onOpenArtist(topArt.name)}>
+              <span class="st-label">Артист года</span>
+              <div class="st-art-row">
+                <img src={topArt.artwork} alt={topArt.name} />
+                <div>
+                  <strong class="st-val">{topArt.name}</strong>
+                  <span class="st-sub">{topArt.plays} прослушиваний</span>
+                </div>
+              </div>
+            </button>
+          {/if}
+          {#if recap.topTracks[0]}
+            {@const topTr = recap.topTracks[0]}
+            <button
+              type="button"
+              class="story-card story-track"
+              onclick={() => onPlayTrack(topTr.track, recap?.topTracks.map((x) => x.track) ?? [], 'Итоги года')}
+            >
+              <span class="st-label">Трек года</span>
+              <div class="st-art-row">
+                <img src={topTr.track.artwork} alt={topTr.track.title} />
+                <div>
+                  <strong class="st-val">{topTr.track.title}</strong>
+                  <span class="st-sub">{topTr.track.artist} · {topTr.plays} раз</span>
+                </div>
+              </div>
+            </button>
+          {/if}
+          <div class="story-card story-rhythm">
+            <span class="st-label">Главный вайб</span>
+            <strong class="st-val">{recap.topGenre || 'Свой стиль'}</strong>
+            <span class="st-sub">
+              {#if recap.peakHour !== null && recap.peakHour !== undefined}
+                Пик в {String(recap.peakHour).padStart(2, '0')}:00
+              {:else}
+                Серия: {recap.streakDays} дн.
+              {/if}
+            </span>
+          </div>
+        </div>
+      {/if}
+    {/if}
+
     <!-- Hero-карточка вайба -->
     <div
       class="vibe-hero"
@@ -260,6 +390,40 @@
 
       <h3>{recap.summary.headline}</h3>
       <p>{recap.summary.description}</p>
+    </div>
+
+    <!-- Звание и открытые значки -->
+    <div class="recap-rank-strip">
+      <div class="rr-left">
+        <BadgeEmblem
+          gradient={rankProgress.current.gradient}
+          shape={rankProgress.current.shape}
+          size={34}
+          title={rankProgress.current.title}
+        />
+        <div>
+          <div class="rr-title" style={`color: ${rankProgress.current.color}`}>
+            Звание: {rankProgress.current.title}
+          </div>
+          <div class="rr-sub">
+            {#if rankProgress.next}
+              {rankProgress.totalMinutes} мин · до «{rankProgress.next.title}» ещё {rankProgress.minutesToNext} мин
+            {:else}
+              {rankProgress.totalMinutes} мин · максимальное звание
+            {/if}
+          </div>
+        </div>
+      </div>
+      {#if unlockedBadges.length > 0}
+        <div class="rr-badges">
+          {#each unlockedBadges as b (b.id)}
+            <span class="rr-badge-pill" title={`${b.title}: ${b.description}`}>
+              <BadgeEmblem gradient={b.gradient} shape={b.icon} size={20} title={b.title} />
+              <span>{b.title}</span>
+            </span>
+          {/each}
+        </div>
+      {/if}
     </div>
 
     <!-- 4 метрики -->
@@ -396,15 +560,43 @@
               <span class="t-rank">{idx + 1}</span>
               <button
                 type="button"
-                class="t-main"
+                class="t-cover-btn"
                 onclick={() => onPlayTrack(tr, recap?.topTracks.map((x) => x.track) ?? [tr], 'Из итогов')}
+                aria-label={`Воспроизвести ${tr.title}`}
               >
                 <img src={tr.artwork} alt={tr.title} />
-                <div class="t-meta">
-                  <div class="t-title">{tr.title}</div>
-                  <div class="t-sub">{tr.artist}{tr.genre ? ` · ${tr.genre}` : ''}</div>
-                </div>
               </button>
+              <div class="t-meta">
+                <button
+                  type="button"
+                  class="t-title-btn"
+                  onclick={() => {
+                    if (onOpenTrack) onOpenTrack(tr);
+                    else onPlayTrack(tr, recap?.topTracks.map((x) => x.track) ?? [tr], 'Из итогов');
+                  }}
+                >
+                  {tr.title}
+                </button>
+                <div class="t-sub">
+                  <button type="button" class="t-link" onclick={() => onOpenArtist(tr.artist)}>
+                    {tr.artist}
+                  </button>
+                  {#if tr.album && onOpenAlbum}
+                    <span>·</span>
+                    <button
+                      type="button"
+                      class="t-link"
+                      onclick={() => onOpenAlbum(tr.artist, tr.album!)}
+                      title={`Открыть альбом «${tr.album}»`}
+                    >
+                      {tr.album}
+                    </button>
+                  {/if}
+                  {#if tr.genre}
+                    <span>· {tr.genre}</span>
+                  {/if}
+                </div>
+              </div>
               <SourceBadge source={tr.source} showLabel={false} />
               <span class="t-plays">{item.plays}×</span>
               <button
@@ -770,37 +962,50 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .t-main {
-    flex: 1;
+  .t-meta {
     min-width: 0;
+    flex: 1;
     display: flex;
-    align-items: center;
-    gap: 10px;
-    border: none;
-    background: transparent;
-    color: inherit;
-    text-align: left;
-    cursor: pointer;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
   }
 
-  .t-main img {
+  .t-cover-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+  }
+
+  .t-cover-btn img {
     width: 38px;
     height: 38px;
     border-radius: 7px;
     object-fit: cover;
-    flex-shrink: 0;
+    display: block;
   }
 
-  .t-meta {
-    min-width: 0;
-  }
-
-  .t-title {
+  .t-title-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: var(--text-primary);
     font-size: 13px;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    max-width: 100%;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .t-title-btn:hover {
+    text-decoration: underline;
   }
 
   .t-sub {
@@ -809,6 +1014,28 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    max-width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+  }
+
+  .t-link {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 180px;
+  }
+
+  .t-link:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
   }
 
   .t-plays {
@@ -969,5 +1196,156 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .year-rewind-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    padding: 18px 20px;
+    border-radius: 16px;
+    background: linear-gradient(135deg, rgba(255, 193, 7, 0.14), rgba(236, 72, 153, 0.12));
+    border: 1px solid rgba(255, 255, 255, 0.12);
+  }
+
+  .yr-kicker {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+
+  .yr-left h3 {
+    margin: 4px 0 4px;
+    font-size: 18px;
+    font-weight: 800;
+  }
+
+  .yr-left p {
+    margin: 0;
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .yr-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .year-stories-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+  }
+
+  .story-card {
+    text-align: left;
+    padding: 16px;
+    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(255, 255, 255, 0.04);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    color: var(--text-primary);
+    transition: transform 0.15s, border-color 0.15s;
+  }
+
+  button.story-card {
+    cursor: pointer;
+  }
+
+  button.story-card:hover {
+    transform: translateY(-2px);
+    border-color: var(--accent);
+  }
+
+  .st-label {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-secondary);
+  }
+
+  .st-val {
+    font-size: 17px;
+    font-weight: 800;
+    line-height: 1.2;
+    display: block;
+  }
+
+  .st-sub {
+    font-size: 12px;
+    color: var(--text-secondary);
+    display: block;
+  }
+
+  .st-art-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    min-width: 0;
+  }
+
+  .st-art-row img {
+    width: 44px;
+    height: 44px;
+    border-radius: 8px;
+    object-fit: cover;
+    flex-shrink: 0;
+  }
+
+  .recap-rank-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 14px 18px;
+    border-radius: 14px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+  }
+
+  .rr-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .rr-title {
+    font-size: 14px;
+    font-weight: 800;
+  }
+
+  .rr-sub {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .rr-badges {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .rr-badge-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px 4px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
   }
 </style>

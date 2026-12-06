@@ -22,7 +22,7 @@
         "visible": false,
         "backgroundColor": "#0b0b0e",
         "center": true,
-        "maximized": true
+        "maximized": false
       }
     ],
     "security": {

@@ -8,6 +8,7 @@
     Disc3,
     Headphones,
     X,
+    Radio,
   } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
@@ -18,6 +19,7 @@
 
   interface Props {
     artistName: string;
+    initialAlbum?: string | null;
     currentTrackId: string | null;
     likedIds: Set<string>;
     enabledSources?: SourceKind[];
@@ -25,10 +27,12 @@
     onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onToggleLike: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
+    onStartWave?: (seed: string) => void;
   }
 
   let {
     artistName,
+    initialAlbum = null,
     currentTrackId,
     likedIds,
     enabledSources = ['yandex', 'soundcloud'],
@@ -36,6 +40,7 @@
     onPlayTrack,
     onToggleLike,
     onOpenArtist = () => {},
+    onStartWave,
   }: Props = $props();
 
   type ArtistTab = 'overview' | 'tracks' | 'albums' | 'singles' | 'similar';
@@ -90,15 +95,27 @@
 
   const allTracks = $derived.by(() => {
     const q = artistKey(artistName);
-    return groups
-      .flatMap((g) => g.tracks)
-      .filter((t) => enabledSources.includes(t.source))
-      .filter((t) => {
-        // основной артист трека должен совпадать со страницей артиста
-        // (или имя артиста входит в имя трека — фиты вида «Квики, euro91»)
+    const seen = new Set<string>();
+    const merged: Track[] = [];
+    const pushIfNew = (t: Track) => {
+      if (!enabledSources.includes(t.source)) return;
+      if (seen.has(t.id)) return;
+      seen.add(t.id);
+      merged.push(t);
+    };
+
+    for (const t of yandexInfo?.allTracks ?? []) pushIfNew(t);
+    for (const t of yandexInfo?.popularTracks ?? []) pushIfNew(t);
+    for (const g of groups) {
+      for (const t of g.tracks) {
         const k = artistKey(t.artist);
-        return k === q || (q.length >= 3 && (k.includes(q) || q.includes(k)));
-      });
+        const fullArtist = t.artist.toLowerCase().replace(/ё/g, 'е');
+        const matches =
+          k === q || (q.length >= 3 && (k.includes(q) || q.includes(k) || fullArtist.includes(q)));
+        if (matches) pushIfNew(t);
+      }
+    }
+    return merged;
   });
   const popularTracks = $derived(
     yandexInfo?.popularTracks && yandexInfo.popularTracks.length > 0
@@ -115,6 +132,31 @@
 
   // Витрина: показывать все популярные треки или только топ-6
   let showAllTracks = $state(false);
+  let visibleTrackLimit = $state(90);
+  const renderedArtistTracks = $derived(allTracks.slice(0, visibleTrackLimit));
+
+  function observeArtistTracks(node: HTMLElement) {
+    let rafId = 0;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((e) => e.isIntersecting) && allTracks.length > visibleTrackLimit) {
+          visibleTrackLimit += 90;
+          rafId = requestAnimationFrame(() => {
+            observer.unobserve(node);
+            observer.observe(node);
+          });
+        }
+      },
+      { rootMargin: '500px 0px' },
+    );
+    observer.observe(node);
+    return {
+      destroy() {
+        cancelAnimationFrame(rafId);
+        observer.disconnect();
+      },
+    };
+  }
 
   // Колесо над лентой листает только её вбок (как ленты в Трендах)
   function hscroll(node: HTMLElement) {
@@ -139,6 +181,38 @@
     }
   });
 
+  let lastOpenedInitial = '';
+  $effect(() => {
+    const target = initialAlbum?.trim().toLowerCase();
+    if (!target || !yandexInfo || lastOpenedInitial === `${artistName}::${target}`) return;
+    const pool: ArtistRelease[] = [
+      ...(yandexInfo.albums ?? []),
+      ...(yandexInfo.singles ?? []),
+      ...(yandexInfo.latestRelease ? [yandexInfo.latestRelease] : []),
+    ];
+    const match =
+      pool.find((r) => r.title.trim().toLowerCase() === target) ??
+      pool.find((r) => r.title.trim().toLowerCase().includes(target) || target.includes(r.title.trim().toLowerCase()));
+    if (match) {
+      lastOpenedInitial = `${artistName}::${target}`;
+      void openAlbumDrawer(match);
+    }
+  });
+
+  function openAlbumByTitle(title: string) {
+    const target = title.trim().toLowerCase();
+    if (!target || !yandexInfo) return;
+    const pool: ArtistRelease[] = [
+      ...(yandexInfo.albums ?? []),
+      ...(yandexInfo.singles ?? []),
+      ...(yandexInfo.latestRelease ? [yandexInfo.latestRelease] : []),
+    ];
+    const match =
+      pool.find((r) => r.title.trim().toLowerCase() === target) ??
+      pool.find((r) => r.title.trim().toLowerCase().includes(target));
+    if (match) void openAlbumDrawer(match);
+  }
+
   $effect(() => {
     const query = artistName.trim();
     if (!query) return;
@@ -146,6 +220,7 @@
     loading = true;
     yandexInfo = null;
     activeTab = 'overview';
+    visibleTrackLimit = 90;
     openedAlbum = null;
     openedAlbumTracks = [];
 
@@ -256,6 +331,17 @@
             <Sparkles size={14} />
             <span>Микс по артисту</span>
           </button>
+          {#if yandexInfo?.id && onStartWave}
+            <button
+              type="button"
+              class="btn-wave"
+              onclick={() => yandexInfo && onStartWave(`artist:${yandexInfo.id}`)}
+              title="Запустить Мою волну по этому артисту"
+            >
+              <Radio size={14} />
+              <span>Волна по артисту</span>
+            </button>
+          {/if}
           {#if yandexInfo?.externalUrl}
             <button
               type="button"
@@ -471,7 +557,11 @@
                 {tr.title}
               </button>
               <div class="sc-sub">
-                {tr.album}
+                {#if tr.album}
+                  <button type="button" class="inline-album-btn" onclick={() => openAlbumByTitle(tr.album)}>
+                    {tr.album}
+                  </button>
+                {/if}
                 <AiBadge show={behavior.aiLabels && isAiTrack(tr.id)} />
               </div>
             </div>
@@ -596,7 +686,7 @@
         <div class="state-msg">Треки артиста не найдены.</div>
       {:else}
         <div class="tracks-grid">
-          {#each allTracks as tr (tr.id)}
+          {#each renderedArtistTracks as tr (tr.id)}
             {@const active = currentTrackId === tr.id}
             {@const liked = likedIds.has(tr.id)}
             <div class="tk-card" class:active>
@@ -634,12 +724,23 @@
                 {tr.title}
               </button>
               <div class="tk-sub">
-                {tr.album}
+                {#if tr.album}
+                  <button type="button" class="inline-album-btn" onclick={() => openAlbumByTitle(tr.album)}>
+                    {tr.album}
+                  </button>
+                {/if}
                 <AiBadge show={behavior.aiLabels && isAiTrack(tr.id)} />
               </div>
             </div>
           {/each}
         </div>
+        {#if allTracks.length > visibleTrackLimit}
+          <div class="load-more-wrap" use:observeArtistTracks>
+            <button type="button" class="sec-more" onclick={() => (visibleTrackLimit += 90)}>
+              Показать ещё ({allTracks.length - visibleTrackLimit})
+            </button>
+          </div>
+        {/if}
       {/if}
     </div>
   {:else if activeTab === 'albums'}
@@ -1580,5 +1681,19 @@
     font-size: 13px;
     color: var(--text-muted);
     padding: 14px 0;
+  }
+  .inline-album-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    text-align: left;
+  }
+
+  .inline-album-btn:hover {
+    color: var(--accent);
+    text-decoration: underline;
   }
 </style>

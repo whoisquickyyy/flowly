@@ -101,6 +101,8 @@ html.power-save *::after {
   animation-play-state: paused !important;
   animation-duration: 0s !important;
   transition: none !important;
+  -webkit-backdrop-filter: none !important;
+  backdrop-filter: none !important;
 }
 
 /* Текстовые карусели в паузе не тратят ничего дополнительно — уже paused через props */

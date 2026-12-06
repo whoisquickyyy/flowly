@@ -68,7 +68,11 @@
     let lastRender = 0;
 
     const render = (now: number) => {
-      if (document.hidden || now - lastRender < 33) {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
+      if (now - lastRender < 33) {
         rafId = requestAnimationFrame(render);
         return;
       }
@@ -160,9 +164,22 @@
       rafId = requestAnimationFrame(render);
     };
 
-    rafId = requestAnimationFrame(render);
+    const onVis = () => {
+      if (document.hidden) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      } else if (!rafId) {
+        rafId = requestAnimationFrame(render);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVis);
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(render);
+    }
     return () => {
       cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('resize', resize);
     };
   });

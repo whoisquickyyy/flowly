@@ -37,7 +37,32 @@ export interface JamNotePayload {
   text: string;
 }
 
-export type JamSyncPayload = JamStatePayload | JamReadyPayload | JamNotePayload;
+/** Обновление музыкального вкуса участника */
+export interface JamTastePayload {
+  kind: 'taste';
+  tasteLabel: string;
+  trackCount: number;
+  tracks: Track[];
+}
+
+/** Голос участника за пропуск текущего трека */
+export interface JamSkipVotePayload {
+  kind: 'skip_vote';
+}
+
+/** Быстрая реакция на текущий трек */
+export interface JamReactPayload {
+  kind: 'react';
+  emoji: string;
+}
+
+export type JamSyncPayload =
+  | JamStatePayload
+  | JamReadyPayload
+  | JamNotePayload
+  | JamTastePayload
+  | JamSkipVotePayload
+  | JamReactPayload;
 
 export interface JamPlayerSnapshot {
   currentTrack: Track | null;

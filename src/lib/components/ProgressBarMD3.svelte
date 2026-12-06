@@ -66,26 +66,52 @@
   }
 
   onMount(() => {
+    if (!trackEl) return;
+    const measure = () => {
+      if (!trackEl) return;
+      const w = trackEl.clientWidth;
+      if (w > 0 && Math.abs(w - trackWidth) > 1) {
+        trackWidth = w;
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(trackEl);
+    return () => ro.disconnect();
+  });
+
+  $effect(() => {
+    if (!isPlaying) return;
     let raf = 0;
     let last = performance.now();
 
     const tick = (now: number) => {
-      const dt = (now - last) / 1000;
-      last = now;
-      if (isPlaying) {
+      if (!document.hidden) {
+        const dt = (now - last) / 1000;
         phase = (phase + dt * 5.2) % (Math.PI * 2);
       }
-      if (trackEl) {
-        const w = trackEl.clientWidth;
-        if (w > 0 && Math.abs(w - trackWidth) > 1) {
-          trackWidth = w;
-        }
+      last = now;
+      if (!document.hidden) {
+        raf = requestAnimationFrame(tick);
       }
-      raf = requestAnimationFrame(tick);
     };
 
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const onVis = () => {
+      cancelAnimationFrame(raf);
+      if (!document.hidden && isPlaying) {
+        last = performance.now();
+        raf = requestAnimationFrame(tick);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVis);
+    if (!document.hidden) {
+      raf = requestAnimationFrame(tick);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   });
 
   const activeEndX = $derived.by(() => {

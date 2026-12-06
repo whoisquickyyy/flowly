@@ -21,9 +21,16 @@
     const values = new Float32Array(barCount).fill(0.08);
     let raf = 0;
     let phase = 0;
+    let cachedGrad: CanvasGradient | null = null;
+    let cachedGradH = 0;
+    let cachedGradColor = '';
+    let idleFrames = 0;
 
     function render() {
-      if (!canvasEl || !ctx) return;
+      if (!canvasEl || !ctx || document.hidden) {
+        raf = 0;
+        return;
+      }
       const dpr = window.devicePixelRatio || 1;
       const w = canvasEl.clientWidth;
       const h = canvasEl.clientHeight;
@@ -33,6 +40,16 @@
       }
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, w, h);
+
+      if (!cachedGrad || cachedGradH !== h || cachedGradColor !== accentColor) {
+        const g = ctx.createLinearGradient(0, 0, 0, h);
+        g.addColorStop(0, accentColor);
+        g.addColorStop(1, 'rgba(255,255,255,0.12)');
+        cachedGrad = g;
+        cachedGradH = h;
+        cachedGradColor = accentColor;
+      }
+      ctx.fillStyle = cachedGrad;
 
       phase += isPlaying ? 0.08 : 0.015;
       const gap = 3;
@@ -49,6 +66,7 @@
         }
       }
 
+      let maxDiff = 0;
       for (let i = 0; i < barCount; i++) {
         const bandIdx = Math.min(9, Math.floor((i / barCount) * 10));
         const eqBoost = eqEnabled ? 1 + (bands[bandIdx] ?? 0) / 18 : 1;
@@ -70,27 +88,49 @@
           );
         }
 
+        const diff = Math.abs(target - values[i]);
+        if (diff > maxDiff) maxDiff = diff;
         values[i] += (target - values[i]) * 0.22;
 
         const barH = Math.max(3, values[i] * (h - 4));
         const x = i * (barW + gap);
         const y = h - barH;
 
-        const grad = ctx.createLinearGradient(0, y, 0, h);
-        grad.addColorStop(0, accentColor);
-        grad.addColorStop(1, 'rgba(255,255,255,0.12)');
-        ctx.fillStyle = grad;
-
         ctx.beginPath();
         ctx.roundRect(x, y, barW, barH, 2);
         ctx.fill();
       }
 
+      if (!isPlaying && maxDiff < 0.002) {
+        idleFrames += 1;
+        if (idleFrames > 15) {
+          raf = 0;
+          return;
+        }
+      } else {
+        idleFrames = 0;
+      }
+
       raf = requestAnimationFrame(render);
     }
 
-    raf = requestAnimationFrame(render);
-    return () => cancelAnimationFrame(raf);
+    const onVis = () => {
+      if (document.hidden) {
+        cancelAnimationFrame(raf);
+        raf = 0;
+      } else if (!raf) {
+        raf = requestAnimationFrame(render);
+      }
+    };
+
+    document.addEventListener('visibilitychange', onVis);
+    if (!document.hidden) {
+      raf = requestAnimationFrame(render);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   });
 </script>
 
