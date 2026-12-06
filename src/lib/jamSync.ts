@@ -152,12 +152,12 @@ export function expectedPosition(payload: JamStatePayload, clockOffsetMs = 0): n
   return payload.positionMs / 1000 + lag;
 }
 
-/** Найти стартовый индекс в очереди хоста: по index, затем по trackId */
+/** Найти стартовый индекс в очереди хоста: сначала по точному trackId, затем по index */
 export function findStartIndex(queue: Track[], index: number, trackId: string | null): number {
-  if (index >= 0 && index < queue.length) return index;
   if (trackId) {
     const at = queue.findIndex((t) => t.id === trackId);
     if (at >= 0) return at;
   }
+  if (index >= 0 && index < queue.length) return index;
   return 0;
 }

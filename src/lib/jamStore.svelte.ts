@@ -268,18 +268,18 @@ export function createJamStore(deps: JamStoreDeps) {
       room.positionSec = target;
 
       const player = deps.getPlayer();
+      if (payload.queue.length > 0) {
+        room.queue = payload.queue.map(
+          (t) =>
+            ({ track: t, reason: 'Из очереди хоста', matchCount: 1, score: 0 }) as BlendedTrack,
+        );
+      }
       if (player.current_track?.id !== payload.trackId) {
         lastReady = null;
         room.syncStatus = 'catching-up';
-        if (payload.queue.length) {
-          room.queue = payload.queue.map(
-            (t) =>
-              ({ track: t, reason: 'Из очереди хоста', matchCount: 1, score: 0 }) as BlendedTrack,
-          );
-        }
         const queueTracks = room.queue.map((q) => q.track);
         const startIdx = findStartIndex(queueTracks, payload.index, payload.trackId);
-        const startTrack = queueTracks[startIdx] ?? payload.track!;
+        const startTrack = payload.track ?? queueTracks[startIdx];
         if (startTrack) {
           room.currentTrack = startTrack;
           await playLocally(startTrack, !payload.paused, target);
@@ -304,45 +304,62 @@ export function createJamStore(deps: JamStoreDeps) {
     reportReady();
   }
 
-  async function refillQueueIfNeeded() {
+  async function refillQueueIfNeeded(force = false) {
     if (!room.connected || !room.isHost || refillBusy) return;
     const curIdx = room.currentTrack
       ? room.queue.findIndex((q) => q.track.id === room.currentTrack?.id)
       : -1;
     const remaining = curIdx >= 0 ? room.queue.length - 1 - curIdx : room.queue.length;
-    if (remaining > 8) return;
+    if (!force && remaining > 8) return;
 
     refillBusy = true;
     try {
-      const seeds = new Set<string>();
-      if (room.currentTrack?.artist) {
-        seeds.add(room.currentTrack.artist.split(/[,&]/)[0].trim());
-      }
-      for (const m of room.members) {
-        const sample = m.tracks[Math.floor(Math.random() * Math.max(1, m.tracks.length))];
-        if (sample?.artist) seeds.add(sample.artist.split(/[,&]/)[0].trim());
-      }
       const existingKeys = new Set(room.queue.map((q) => trackMatchKey(q.track)));
-      const fresh: BlendedTrack[] = [];
-      for (const seed of [...seeds].slice(0, 3)) {
-        if (!seed) continue;
-        const grouped = await api.searchGrouped(seed, null).catch(() => []);
-        for (const g of grouped) {
-          for (const tr of g.tracks) {
-            const k = trackMatchKey(tr);
-            if (existingKeys.has(k) || playedKeys.has(k)) continue;
-            existingKeys.add(k);
-            fresh.push({
-              track: tr,
-              reason: `Бесконечный Jam · ${seed}`,
-              matchCount: 1,
-              score: 50 + Math.random() * 20,
-            });
+      const excludeKeys = new Set<string>([...existingKeys, ...playedKeys]);
+
+      // 1. Сначала берём ещё не проигранные треки из вкусов участников (честно 50/50)
+      let picked: BlendedTrack[] = buildBlendedQueue(room.members, 30, excludeKeys, true);
+
+      // 2. Если треки участников закончились — добираем по разным артистам (макс. 2 трека на артиста)
+      if (picked.length < 12) {
+        const seeds = new Set<string>();
+        for (const m of room.members) {
+          const shuffled = [...m.tracks].sort(() => Math.random() - 0.5);
+          for (const sample of shuffled.slice(0, 6)) {
+            const art = sample?.artist?.split(/[,&]/)[0]?.trim();
+            if (art && art.length >= 2) seeds.add(art);
           }
         }
+        const seedList = [...seeds].sort(() => Math.random() - 0.5).slice(0, 8);
+        const fresh: BlendedTrack[] = [];
+        for (const seed of seedList) {
+          const grouped = await api.searchGrouped(seed, null).catch(() => []);
+          let perSeed = 0;
+          const seedLower = seed.toLowerCase();
+          for (const g of grouped) {
+            for (const tr of g.tracks) {
+              if (perSeed >= 2) break;
+              const k = trackMatchKey(tr);
+              if (excludeKeys.has(k)) continue;
+              const titleLower = tr.title.toLowerCase();
+              if (/slowed|speed\s*up|bass\s*boost|reverb/i.test(titleLower)) continue;
+              if (!tr.artist.toLowerCase().includes(seedLower)) continue;
+              excludeKeys.add(k);
+              perSeed += 1;
+              fresh.push({
+                track: tr,
+                reason: `Бесконечный Jam · ${seed}`,
+                matchCount: 1,
+                score: 50 + Math.random() * 20,
+              });
+            }
+            if (perSeed >= 2) break;
+          }
+        }
+        picked = [...picked, ...fresh.sort(() => Math.random() - 0.5)].slice(0, 28);
       }
-      if (fresh.length > 0) {
-        const picked = fresh.sort(() => Math.random() - 0.5).slice(0, 32);
+
+      if (picked.length > 0) {
         const baseQueue = curIdx > 15 ? room.queue.slice(curIdx - 5) : room.queue;
         room.queue = [...baseQueue, ...picked];
         pushState(true);
@@ -352,12 +369,21 @@ export function createJamStore(deps: JamStoreDeps) {
     }
   }
 
-  function advanceNext() {
+  async function advanceNext() {
     if (room.queue.length === 0) return;
-    const curIdx = room.currentTrack
+    let curIdx = room.currentTrack
       ? room.queue.findIndex((q) => q.track.id === room.currentTrack?.id)
       : -1;
-    const nextItem = room.queue[(curIdx + 1) % room.queue.length];
+    if (curIdx + 1 >= room.queue.length) {
+      await refillQueueIfNeeded(true);
+      curIdx = room.currentTrack
+        ? room.queue.findIndex((q) => q.track.id === room.currentTrack?.id)
+        : -1;
+    }
+    const nextItem =
+      curIdx >= 0 && curIdx + 1 < room.queue.length
+        ? room.queue[curIdx + 1]
+        : room.queue[0];
     if (!nextItem) return;
     if (room.currentTrack) playedKeys.add(trackMatchKey(room.currentTrack));
     playedKeys.add(trackMatchKey(nextItem.track));
@@ -366,7 +392,8 @@ export function createJamStore(deps: JamStoreDeps) {
     room.isPlaying = true;
     room.positionSec = 0;
     room.skipVotes = [];
-    void playLocally(nextItem.track, true, 0).then(() => pushState(true));
+    await playLocally(nextItem.track, true, 0);
+    pushState(true);
     void refillQueueIfNeeded();
   }
 
@@ -925,16 +952,26 @@ export function createJamStore(deps: JamStoreDeps) {
     const current = room.currentTrack ? trackMatchKey(room.currentTrack) : '';
     if (current) played.add(current);
 
-    const pool = (freshTracks ?? []).filter((t) => !played.has(trackMatchKey(t)));
-    if (pool.length === 0) {
+    if (freshTracks && freshTracks.length > 0) {
+      const me = memberMap.get(room.myId);
+      if (me) {
+        const sample = freshTracks.length > 80 ? freshTracks.slice(0, 80) : freshTracks;
+        const updated: JamMember = { ...me, trackCount: freshTracks.length, tracks: sample };
+        memberMap.set(room.myId, updated);
+        room.members = room.members.map((m) => (m.id === room.myId ? updated : m));
+      }
+    }
+
+    const blended = buildBlendedQueue([...memberMap.values()], 120, played, true);
+    if (blended.length === 0) {
       room.statusText = 'Новых треков в источнике нет — добавьте лайков или смените источник';
       return;
     }
 
-    room.queue = pool
-      .slice(0, 120)
-      .map((t) => ({ track: t, reason: 'Микс хоста', matchCount: 1, score: 0 }) as BlendedTrack);
-    room.statusText = `Микс пересобран: ${room.queue.length} новых треков`;
+    room.queue = room.currentTrack
+      ? [{ track: room.currentTrack, reason: 'Сейчас играет', matchCount: 1, score: 999 }, ...blended]
+      : blended;
+    room.statusText = `Микс пересобран: ${room.queue.length} треков`;
     pushState(true);
   }
 
@@ -956,6 +993,7 @@ export function createJamStore(deps: JamStoreDeps) {
     room.isPlaying = true;
     room.skipVotes = [];
     void playLocally(track, true, 0).then(() => pushState(true));
+    void refillQueueIfNeeded();
   }
 
   async function togglePlay() {
