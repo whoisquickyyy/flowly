@@ -4,9 +4,9 @@ use base64::Engine;
 use lofty::file::{AudioFile, TaggedFileExt};
 use lofty::tag::Accessor;
 
-use crate::models::{SourceKind, Track};
+use crate::models::{SourceKind, Track, DEFAULT_ARTWORK_SVG};
 
-const DEFAULT_LOCAL_ARTWORK: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 120 120'><rect width='120' height='120' rx='18' fill='%23181822'/><circle cx='60' cy='60' r='34' fill='none' stroke='%23a855f7' stroke-width='4' opacity='0.7'/><circle cx='60' cy='60' r='10' fill='%23a855f7'/></svg>";
+const DEFAULT_LOCAL_ARTWORK: &str = DEFAULT_ARTWORK_SVG;
 
 fn is_audio_ext(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {

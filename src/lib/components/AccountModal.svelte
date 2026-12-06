@@ -797,7 +797,7 @@
   }
 
   .p-name span {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     font-size: 12px;
     margin-left: 2px;
   }

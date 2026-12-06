@@ -10,6 +10,7 @@ import {
   type JamRoomState,
 } from './jamRoom';
 import {
+  ClockSampler,
   DRIFT_LIMIT,
   HEARTBEAT_MS,
   PUSH_DEBOUNCE,
@@ -31,6 +32,7 @@ import {
   onTogetherMessage,
   onTogetherStatus,
   relayApi,
+  wsRelay,
   type RelayStatus,
   type TogetherStatus,
 } from './jamTransport';
@@ -74,7 +76,8 @@ export function createJamStore(deps: JamStoreDeps) {
     statusText: '',
   });
 
-  let transportKind = $state<'mashiro' | 'lan'>('mashiro');
+  let transportKind = $state<'ws' | 'mashiro' | 'lan'>('ws');
+  const clockSampler = new ClockSampler();
   let serverAddr = $state('');
   let invite = $state(
     (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_jam_invite')) || '',
@@ -100,7 +103,9 @@ export function createJamStore(deps: JamStoreDeps) {
   let listenersBound = false;
 
   function sendMsg(payload: JamSyncPayload | Record<string, unknown>) {
-    if (transportKind === 'mashiro') {
+    if (transportKind === 'ws') {
+      wsRelay.send(payload as Record<string, unknown>);
+    } else if (transportKind === 'mashiro') {
       void relayApi.send(payload).catch(() => {});
     } else {
       void lanApi.send(payload).catch(() => {});
@@ -154,6 +159,7 @@ export function createJamStore(deps: JamStoreDeps) {
           isPlaying: player.is_playing,
         },
         withQueue,
+        clockSampler.offsetMs(),
       ),
     );
   }
@@ -208,7 +214,7 @@ export function createJamStore(deps: JamStoreDeps) {
     lastState = payload;
     applying = true;
     try {
-      const target = expectedPosition(payload);
+      const target = expectedPosition(payload, clockSampler.offsetMs());
       if (payload.track) {
         room.currentTrack = payload.track;
       }
@@ -575,7 +581,63 @@ export function createJamStore(deps: JamStoreDeps) {
       statusText: 'Подключение...',
     };
 
-    if (transportKind === 'mashiro') {
+    if (transportKind === 'ws') {
+      clockSampler.reset();
+      try {
+        const { peerId } = await wsRelay.connect(serverAddr, code, name, {
+          onClockSample: (c0, s, c1) => clockSampler.push(c0, s, c1),
+          onMessage: (from, nick, rawPayload) => {
+            if (rawPayload && typeof rawPayload === 'object' && (rawPayload as { kind?: string }).kind === 'hello') {
+              const peerKey = String(from);
+              if (!memberMap.has(peerKey)) {
+                const newMember: JamMember = {
+                  id: peerKey,
+                  name: nick || 'Участник',
+                  isHost: false,
+                  tasteLabel: '',
+                  trackCount: 0,
+                  tracks: [],
+                };
+                memberMap.set(peerKey, newMember);
+                room.members = [...memberMap.values()];
+              }
+              if (room.isHost) {
+                pushState(true);
+              }
+              return;
+            }
+            handleTransportMessage({
+              from: from as unknown as number,
+              nick,
+              payload: rawPayload as JamSyncPayload | null,
+            });
+          },
+          onPeerLeft: (peerId) => {
+            memberMap.delete(peerId);
+            waiting.delete(peerId);
+            room.members = [...memberMap.values()];
+          },
+          onClosed: () => {
+            if (!expectedClose) {
+              room.connected = false;
+              room.statusText = 'Соединение с релеем потеряно';
+            }
+          },
+        });
+        room.myId = peerId;
+        room.roomCode = code;
+        room.isHost = isHost;
+        room.connected = true;
+        memberMap.set(peerId, { ...initialMember, id: peerId });
+        room.members = [...memberMap.values()];
+        room.statusText = isHost ? 'Комната создана (Relay)' : 'Подключено к релею';
+      } catch (e) {
+        const raw = e instanceof Error ? e.message : String(e);
+        room.connected = false;
+        room.statusText = `Ошибка подключения к релею: ${raw}`;
+        return;
+      }
+    } else if (transportKind === 'mashiro') {
       const hasSeed = await relayApi.seedExists();
       if (!hasSeed) {
         await relayApi.seedNew(12);
@@ -670,7 +732,7 @@ export function createJamStore(deps: JamStoreDeps) {
 
   async function createRoom(
     name: string,
-    transport: 'mashiro' | 'lan',
+    transport: 'ws' | 'mashiro' | 'lan',
     addr: string,
     nextInvite: string,
     port: number,
@@ -688,17 +750,24 @@ export function createJamStore(deps: JamStoreDeps) {
 
     serverAddr = addr;
     if (!nextInvite.trim()) {
-      try {
-        nextInvite = await relayApi.invite(true);
-      } catch {
+      if (transport === 'ws') {
+        const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+        nextInvite = Array.from({ length: 6 }, () =>
+          chars[Math.floor(Math.random() * chars.length)],
+        ).join('');
+      } else {
         try {
-          nextInvite = await api.relayInviteNew();
+          nextInvite = await relayApi.invite(true);
         } catch {
-          nextInvite = Array.from({ length: 4 }, () =>
-            ['crisp', 'voyage', 'sample', 'fever', 'mimic', 'rally', 'gentle', 'orbit'][
-              Math.floor(Math.random() * 8)
-            ],
-          ).join(' ');
+          try {
+            nextInvite = await api.relayInviteNew();
+          } catch {
+            nextInvite = Array.from({ length: 4 }, () =>
+              ['crisp', 'voyage', 'sample', 'fever', 'mimic', 'rally', 'gentle', 'orbit'][
+                Math.floor(Math.random() * 8)
+              ],
+            ).join(' ');
+          }
         }
       }
     }
@@ -710,7 +779,7 @@ export function createJamStore(deps: JamStoreDeps) {
   function joinRoom(
     target: string,
     name: string,
-    transport: 'mashiro' | 'lan',
+    transport: 'ws' | 'mashiro' | 'lan',
     nextInvite: string,
     port: number,
     tracks: Track[],
@@ -734,7 +803,10 @@ export function createJamStore(deps: JamStoreDeps) {
   function leaveRoom() {
     expectedClose = true;
     setTimeout(() => (expectedClose = false), 3000);
-    if (transportKind === 'mashiro') {
+    if (transportKind === 'ws') {
+      wsRelay.disconnect();
+      clockSampler.reset();
+    } else if (transportKind === 'mashiro') {
       void relayApi.leave().catch(() => {});
     } else {
       void lanApi.leave().catch(() => {});

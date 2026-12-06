@@ -225,8 +225,7 @@ impl SoundCloudProvider {
             .map(|u| u.replace("-large.", "-t500x500."))
             .or_else(|| t["user"]["avatar_url"].as_str().map(String::from))
             .unwrap_or_else(|| {
-                "https://images.unsplash.com/photo-1508700115892-45ecd05ae2ad?w=600&q=80"
-                    .to_string()
+                crate::models::DEFAULT_ARTWORK_SVG.to_string()
             });
 
         let duration = (t["duration"].as_u64().unwrap_or(0) / 1000) as u32;

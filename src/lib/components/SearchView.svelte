@@ -1051,7 +1051,7 @@
     border-radius: var(--radius-sm);
     border: none;
     background: var(--accent, #6366f1);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
@@ -1157,7 +1157,7 @@
     gap: 6px;
     font-size: 12px;
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .search-toolbar {
@@ -1268,7 +1268,7 @@
   }
 
   .s-bento-like.liked {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .s-bento-play {
@@ -1280,7 +1280,7 @@
     height: 42px;
     border-radius: 50%;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     display: grid;
     place-items: center;
     opacity: 0;
@@ -1351,7 +1351,7 @@
   }
 
   .s-link:hover {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     text-decoration: underline;
   }
 </style>

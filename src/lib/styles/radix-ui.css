@@ -4,7 +4,9 @@
   position: fixed;
   inset: 0;
   z-index: 300;
-  background: rgba(6, 7, 11, 0.78);
+  background: rgba(6, 7, 11, 0.72);
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
   animation: rxFadeIn 140ms cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -19,12 +21,14 @@
   max-height: calc(100vh - 36px);
   overflow-y: auto;
   padding: 20px 22px;
-  border-radius: 14px;
-  background: color-mix(in srgb, var(--bg-surface, #14141c) 96%, #1c1d28);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 16px;
+  background: var(--glass-bg-strong);
+  -webkit-backdrop-filter: var(--glass-blur-heavy);
+  backdrop-filter: var(--glass-blur-heavy);
+  border: 1px solid var(--glass-border);
   box-shadow:
     0 24px 64px rgba(0, 0, 0, 0.65),
-    0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+    var(--glass-highlight);
   display: flex;
   flex-direction: column;
   gap: 14px;

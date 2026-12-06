@@ -130,16 +130,15 @@ pub async fn fetch_lyrics(
         .trim()
         .to_string();
 
-    // Порядок источников: auto → lrclib ∥ genius → Яндекс (фоллбэк, чтобы тексты
-    // работали и при zapret без WARP, если lrclib/genius недоступны)
+    // Порядок источников: auto → lrclib ∥ yandex ∥ kugou (без Genius 403)
     match mode {
         "lrclib" => {
             if let Some(res) = lrclib_lyrics(&lrc_client, track, &primary_artist).await {
                 return res;
             }
         }
-        "genius" => {
-            if let Some(res) = crate::genius::genius_lyrics(genius_client(doh), track.clone()).await {
+        "kugou" => {
+            if let Some(res) = kugou_lyrics(&lrc_client, track, &primary_artist).await {
                 return res;
             }
         }
@@ -149,20 +148,21 @@ pub async fn fetch_lyrics(
             }
         }
         _ => {
-            let genius_task =
-                tokio::spawn(crate::genius::genius_lyrics(genius_client(doh), track.clone()));
-            let ym_fut = yandex_lyrics(ym_client, ym_token, track);
-            let (lrc_res, ym_res) = tokio::join!(
+            let (lrc_res, ym_res, kugou_res) = tokio::join!(
                 lrclib_lyrics(&lrc_client, track, &primary_artist),
-                ym_fut
+                yandex_lyrics(ym_client, ym_token, track),
+                kugou_lyrics(&lrc_client, track, &primary_artist)
             );
-            if let Some(res) = lrc_res {
-                return res;
-            }
-            if let Ok(Some(res)) = genius_task.await {
-                return res;
+            if let Some(res) = lrc_res.as_ref().filter(|r| r.synced) {
+                return res.clone();
             }
             if let Some(res) = ym_res {
+                return res;
+            }
+            if let Some(res) = kugou_res {
+                return res;
+            }
+            if let Some(res) = lrc_res {
                 return res;
             }
         }
@@ -175,18 +175,67 @@ pub async fn fetch_lyrics(
     }
 }
 
-fn genius_client(doh: std::sync::Arc<crate::network::doh::DohResolver>) -> Client {
-    Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(4))
-        .timeout(std::time::Duration::from_secs(6))
-        .http1_only()
-        .tcp_nodelay(true)
-        .dns_resolver(doh)
-        .user_agent(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36",
-        )
-        .build()
-        .unwrap_or_else(|_| Client::new())
+async fn kugou_lyrics(
+    client: &Client,
+    track: &Track,
+    primary_artist: &str,
+) -> Option<LyricsResponse> {
+    use base64::Engine;
+
+    let keyword = format!("{} - {}", primary_artist, track.title);
+    let dur_ms = (track.duration as u64).saturating_mul(1000).to_string();
+    let search_resp = client
+        .get("https://lyrics.kugou.com/search")
+        .query(&[
+            ("ver", "1"),
+            ("man", "yes"),
+            ("client", "pc"),
+            ("keyword", keyword.as_str()),
+            ("duration", dur_ms.as_str()),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !search_resp.status().is_success() {
+        return None;
+    }
+    let search_json: Value = search_resp.json().await.ok()?;
+    let cand = search_json["candidates"].as_array()?.first()?;
+    let id = cand["id"].as_str()?;
+    let accesskey = cand["accesskey"].as_str()?;
+
+    let dl_resp = client
+        .get("https://lyrics.kugou.com/download")
+        .query(&[
+            ("ver", "1"),
+            ("client", "pc"),
+            ("id", id),
+            ("accesskey", accesskey),
+            ("fmt", "lrc"),
+            ("charset", "utf8"),
+        ])
+        .send()
+        .await
+        .ok()?;
+    if !dl_resp.status().is_success() {
+        return None;
+    }
+    let dl_json: Value = dl_resp.json().await.ok()?;
+    let encoded = dl_json["content"].as_str()?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()?;
+    let raw_lrc = String::from_utf8(bytes).ok()?;
+    let lines = parse_lrc(&raw_lrc);
+    if lines.is_empty() {
+        return None;
+    }
+
+    Some(LyricsResponse {
+        synced: true,
+        source: "KuGou".into(),
+        lines,
+    })
 }
 
 async fn lrclib_lyrics(

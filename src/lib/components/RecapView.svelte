@@ -916,7 +916,7 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .head-title h2 {
@@ -1185,7 +1185,7 @@
     padding: 2px 6px;
     border-radius: 999px;
     background: rgba(0, 0, 0, 0.55);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .artist-card img {
@@ -1321,7 +1321,7 @@
   .t-plays {
     font-size: 12px;
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     font-variant-numeric: tabular-nums;
     min-width: 32px;
     text-align: right;
@@ -1390,7 +1390,7 @@
   .peak-badge {
     font-size: 11px;
     font-weight: 600;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     background: color-mix(in srgb, var(--accent) 14%, transparent);
     padding: 3px 9px;
     border-radius: 999px;
@@ -1467,7 +1467,7 @@
   }
 
   .disc-artist:hover {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .disc-track {
@@ -1495,7 +1495,7 @@
     font-weight: 700;
     letter-spacing: 0.08em;
     text-transform: uppercase;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .yr-left h3 {

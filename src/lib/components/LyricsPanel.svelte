@@ -1,8 +1,8 @@
 <script lang="ts">
   import { Loader2, Music } from 'lucide-svelte';
   import * as api from '../api';
-  import type { LyricsResponse, Track } from '../types';
-  import { behavior, type LyricsSourceMode } from '../behavior.svelte';
+  import type { LyricsLine, LyricsResponse, Track } from '../types';
+  import { fetchWordSyncedLyrics } from '../lyricsWordSync';
 
   interface Props {
     track: Track;
@@ -46,15 +46,6 @@
     return Math.min(1, Math.max(0, (dotsFill / 100) * 3 - n));
   }
 
-  // Источники текста (как в yandex-music-client): auto = lrclib → genius;
-  // яндекс подключается вручную отдельным режимом
-  const sourceModes: { id: LyricsSourceMode; label: string }[] = [
-    { id: 'auto', label: 'Авто' },
-    { id: 'lrclib', label: 'LRCLIB' },
-    { id: 'genius', label: 'Genius' },
-    { id: 'yandex', label: 'Яндекс' },
-  ];
-
   // Плавное обновление времени: RAF крутится ТОЛЬКО для играющего синхронного текста
   // (как tickOn в yamusic-client) — иначе пустой цикл жжет CPU впустую
   $effect(() => {
@@ -68,7 +59,7 @@
     let lastPush = startPerf;
     let raf = 0;
     function tick(now: number) {
-      if (now - lastPush >= 50) {
+      if (now - lastPush >= 16) {
         lastPush = now;
         smoothMs = baseMs + Math.min(980, now - startPerf);
         updateDots();
@@ -109,31 +100,62 @@
 
   $effect(() => {
     const current = track;
-    const mode = behavior.lyricsSource;
-    const key = `${current?.id ?? ''}|${mode}`;
+    const key = current?.id ?? '';
     if (!current || key === lastKey) return;
     lastKey = key;
     let cancelled = false;
     loading = true;
     lyrics = null;
-    let timeoutId: ReturnType<typeof setTimeout> | null = null;
-    const timeoutPromise = new Promise<LyricsResponse>((resolve) => {
-      timeoutId = setTimeout(
-        () => resolve({ synced: false, source: 'Таймаут', lines: [] }),
-        12000
-      );
-    });
-    Promise.race([api.getTrackLyrics(current, mode), timeoutPromise])
-      .then((res) => {
-        if (!cancelled) lyrics = res;
-      })
-      .catch(() => {
+
+    const withTimeout = <T,>(p: Promise<T>, fallback: T, ms = 10000) =>
+      Promise.race([
+        p,
+        new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+      ]);
+
+    void (async () => {
+      try {
+        const [wordRes, autoRes] = await Promise.all([
+          fetchWordSyncedLyrics(current).catch(() => null),
+          withTimeout(
+            api.getTrackLyrics(current, 'auto'),
+            { synced: false, source: 'Таймаут', lines: [] } as LyricsResponse,
+          ),
+        ]);
+        if (cancelled) return;
+
+        if (wordRes && wordRes.lines.length > 0) {
+          lyrics = { synced: true, source: wordRes.source, lines: wordRes.lines };
+          return;
+        }
+
+        if (autoRes.synced && autoRes.lines.length > 0) {
+          lyrics = autoRes;
+          return;
+        }
+
+        // Если auto не нашёл синхронный текст и трек из ЯМ — пробуем Яндекс автоматически
+        if (current.source === 'yandex') {
+          const ymRes = await withTimeout(
+            api.getTrackLyrics(current, 'yandex'),
+            { synced: false, source: '', lines: [] } as LyricsResponse,
+            7000,
+          );
+          if (cancelled) return;
+          if (ymRes.lines.length > 0 && (ymRes.synced || autoRes.lines.length === 0)) {
+            lyrics = ymRes;
+            return;
+          }
+        }
+
+        lyrics = autoRes;
+      } catch {
         if (!cancelled) lyrics = { synced: false, source: 'Ошибка', lines: [] };
-      })
-      .finally(() => {
-        if (timeoutId) clearTimeout(timeoutId);
+      } finally {
         if (!cancelled) loading = false;
-      });
+      }
+    })();
+
     return () => {
       cancelled = true;
     };
@@ -172,6 +194,34 @@
     return Math.max(0, Math.min(100, ((smoothMs - cur) / span) * 100));
   });
 
+  function calcWordFill(
+    line: LyricsLine,
+    words: string[],
+    wIdx: number,
+    nextLineMs: number | null,
+  ): number {
+    if (line.words && line.words.length === words.length) {
+      const start = line.words[wIdx].timeMs;
+      const end =
+        line.words[wIdx + 1]?.timeMs ??
+        nextLineMs ??
+        start + Math.max(280, words[wIdx].length * 75);
+      const span = Math.max(120, end - start);
+      return Math.max(0, Math.min(100, ((smoothMs - start) / span) * 100));
+    }
+    let totalWeight = 0;
+    let beforeWeight = 0;
+    for (let i = 0; i < words.length; i++) {
+      const w = Math.max(2, words[i].length + 1);
+      if (i < wIdx) beforeWeight += w;
+      totalWeight += w;
+    }
+    const curWeight = Math.max(2, words[wIdx].length + 1);
+    const wStart = (beforeWeight / totalWeight) * 100;
+    const wEnd = ((beforeWeight + curWeight) / totalWeight) * 100;
+    return Math.max(0, Math.min(100, ((activeProgressPct - wStart) / Math.max(1, wEnd - wStart)) * 100));
+  }
+
   $effect(() => {
     const idx = activeIdx;
     if (idx < 0 || !scrollEl) return;
@@ -184,23 +234,6 @@
 </script>
 
 <div class="lyrics-panel">
-  <!-- Выбор источника текста (как в yandex-music-client) -->
-  <div class="l-sources">
-    {#each sourceModes as m (m.id)}
-      <button
-        type="button"
-        class="l-src"
-        class:active={behavior.lyricsSource === m.id}
-        onclick={() => (behavior.lyricsSource = m.id)}
-      >
-        {m.label}
-      </button>
-    {/each}
-    {#if lyrics && lyrics.lines.length > 0}
-      <span class="l-origin">{lyrics.source}</span>
-    {/if}
-  </div>
-
   {#if loading}
     <div class="l-state">
       <Loader2 size={18} class="spin" />
@@ -249,13 +282,12 @@
                 <i style="--f: {isActive ? dotLevel(2) : 0}"></i>
               </span>
             {:else if isActive && words.length > 0}
+              {@const nextLineMs = lyrics.lines[idx + 1]?.timeMs ?? null}
               {#each words as word, wIdx (wIdx)}
-                {@const wStart = (wIdx / words.length) * 100}
-                {@const wEnd = ((wIdx + 1) / words.length) * 100}
-                {@const wFill = Math.max(0, Math.min(100, ((activeProgressPct - wStart) / Math.max(1, wEnd - wStart)) * 100))}
+                {@const wFill = calcWordFill(line, words, wIdx, nextLineMs)}
                 <span
                   class="l-word"
-                  class:lit={wFill > 20}
+                  class:lit={wFill > 18}
                   style="--wfill: {wFill.toFixed(1)}%"
                 >{word}{wIdx < words.length - 1 ? ' ' : ''}</span>
               {/each}
@@ -436,66 +468,32 @@
   }
 
   .l-word {
+    --sweep: calc(var(--wfill, 0%) * 1.28 - 14%);
     display: inline-block;
     white-space: pre;
     background: linear-gradient(
       90deg,
-      #ffffff var(--wfill, 0%),
-      rgba(255, 255, 255, 0.38) var(--wfill, 0%)
+      #ffffff calc(var(--sweep) - 14%),
+      rgba(255, 255, 255, 0.34) calc(var(--sweep) + 14%)
     );
-    -webkit-background-clip: text;
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
+    will-change: transform;
+    transition:
+      transform 0.36s cubic-bezier(0.22, 1, 0.36, 1),
+      text-shadow 0.36s ease;
   }
 
   .l-word.lit {
-    text-shadow: 0 0 12px color-mix(in srgb, var(--accent) 45%, transparent);
+    transform: translateY(-1px);
+    text-shadow: 0 0 16px color-mix(in srgb, var(--accent) 42%, transparent);
   }
 
   .l-source {
     font-size: 9px;
     color: rgba(255, 255, 255, 0.45);
     margin-top: 4px;
-  }
-
-  .l-sources {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-
-  .l-src {
-    padding: 3px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 10.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-  }
-
-  .l-src:hover:not(.active) {
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-primary);
-  }
-
-  .l-src.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-  }
-
-  .l-origin {
-    margin-left: auto;
-    font-size: 10px;
-    font-weight: 700;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-secondary);
   }
 
   .l-state {

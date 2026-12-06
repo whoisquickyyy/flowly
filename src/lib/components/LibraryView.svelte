@@ -797,7 +797,7 @@
 
   .filter-chip.active {
     background: color-mix(in srgb, var(--accent) 18%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     border-color: color-mix(in srgb, var(--accent) 35%, transparent);
   }
 
@@ -1175,7 +1175,7 @@
     border-radius: var(--radius-sm);
     border: none;
     background: var(--accent, #6366f1);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
@@ -1326,7 +1326,7 @@
   }
 
   .bento-like.liked {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   /* Pop сердечка — только на клик (класс just-liked живёт 260 мс) */
@@ -1362,7 +1362,7 @@
     height: 34px;
     border-radius: 50%;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     display: grid;
     place-items: center;
     opacity: 0;
@@ -1544,7 +1544,7 @@
   }
 
   .link-btn:hover {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     text-decoration: underline;
   }
 </style>

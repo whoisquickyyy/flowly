@@ -39,6 +39,8 @@
   import SourceBadge from './SourceBadge.svelte';
   import { shareTrackCardPng } from '../shareCard';
   import AiBadge from './AiBadge.svelte';
+  import MicroBadge from './MicroBadge.svelte';
+  import { getTrackAudioFeatures, camelotCompatibility } from '../camelot';
   import { behavior } from '../behavior.svelte';
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
   import { getOverride, hasOverride, setOverride, clearOverride } from '../censorOverrides';
@@ -82,6 +84,7 @@
     likedIds?: Set<string>;
     layoutStyle?: LayoutStyle;
     focusMode?: boolean;
+    kineticPoster?: boolean;
     isPlaying: boolean;
     positionSec: number;
     volume: number;
@@ -136,6 +139,7 @@
     likedIds = new Set(),
     layoutStyle = 'modern-analog',
     focusMode = false,
+    kineticPoster = false,
     isPlaying,
     positionSec,
     volume,
@@ -510,6 +514,26 @@
     return [...allowed.slice(idx + 1), ...allowed.slice(0, idx)].slice(0, 15);
   });
 
+  const camelotTransition = $derived.by(() => {
+    if (!mix?.enabled || !track || upNext.length === 0) return null;
+    const fA = getTrackAudioFeatures(track);
+    const fB = getTrackAudioFeatures(upNext[0]);
+    const compat = camelotCompatibility(fA.camelot, fB.camelot);
+    const tone = compat >= 0.88 ? 'emerald' : compat >= 0.55 ? 'sky' : 'amber';
+    const hint =
+      compat >= 0.88
+        ? 'Гармоничный переход (Smart Mix)'
+        : compat >= 0.55
+          ? 'Плавный тональный переход (Smart Mix)'
+          : 'Контрастный переход (Smart Mix)';
+    return {
+      from: fA.camelot,
+      to: fB.camelot,
+      tone,
+      title: `${hint}: ${fA.camelot} → ${fB.camelot}`,
+    } as const;
+  });
+
   function toggleMute() {
     if (volume > 0) {
       prevVolume = volume;
@@ -715,7 +739,9 @@
             <button type="button" class="artist-link" onclick={() => onOpenArtist(track.artist)}>
               {track.artist}
             </button>
-            <SourceBadge source={track.source} showLabel={true} />
+            {#if track.source !== 'yandex'}
+              <SourceBadge source={track.source} showLabel={true} />
+            {/if}
           </div>
           {#if track.album || track.releaseYear || track.genre}
             <div class="tv-sub">
@@ -831,7 +857,12 @@
       </div>
     {/each}
   {/snippet}
-  <section class="sc-stage tab-enter" class:jam-stage={jamActive} class:focus-stage={focusMode}>
+  <section
+    class="sc-stage tab-enter"
+    class:jam-stage={jamActive}
+    class:focus-stage={focusMode}
+    class:kinetic-poster-stage={kineticPoster}
+  >
     {#if !jamActive}
       <!-- Левая колонка: Моя волна и Медиатека (скрывается в Jam-комнате и плавно уезжает в Фокус-режиме) -->
       <aside class="side-panel side-left" aria-hidden={focusMode}>
@@ -922,36 +953,6 @@
               Бесконечный поток подбирается автоматически без повторов.
             </p>
 
-            {#if enabledSources.length > 1}
-              <div class="wave-sources">
-                <button
-                  type="button"
-                  class:active={waveConfig.sourceFilter === null}
-                  onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: null })}
-                >
-                  Все
-                </button>
-                {#if enabledSources.includes('yandex')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'yandex'}
-                    onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'yandex' })}
-                  >
-                    ЯМ
-                  </button>
-                {/if}
-                {#if enabledSources.includes('soundcloud')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'soundcloud'}
-                    onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'soundcloud' })}
-                  >
-                    SC
-                  </button>
-                {/if}
-              </div>
-            {/if}
-
             {#if showWaveSettings}
               {@render waveSettings()}
             {/if}
@@ -1021,14 +1022,20 @@
         {#if track.source === 'yandex' && (censorReplaced || censorAvailable)}
           <div class="np-censor">
             {#if censorReplaced}
-              <span class="censor-tag" title="Оригинал заменён на версию без цензуры из FckCensorData">без цензуры</span>
+              <MicroBadge
+                tone="emerald"
+                dot
+                title="Оригинал заменён на версию без цензуры из FckCensorData"
+              >
+                Без цензуры
+              </MicroBadge>
             {:else}
-              <span
-                class="censor-tag muted"
+              <MicroBadge
+                muted
                 title="В базе FckCensorData есть версия без цензуры — включи «Обход цензуры» в настройках, чтобы играть её"
               >
-                с цензурой
-              </span>
+                С цензурой
+              </MicroBadge>
             {/if}
           </div>
         {/if}
@@ -1050,7 +1057,9 @@
             >
               {track.artist}
             </button>
-            <SourceBadge source={track.source} showLabel={true} />
+            {#if track.source !== 'yandex'}
+              <SourceBadge source={track.source} showLabel={true} />
+            {/if}
             <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
           </div>
         {/key}
@@ -1401,7 +1410,20 @@
 
     <!-- Правая колонка: Далее + Настройки звука -->
     <aside class="side-panel side-right" class:analog-right={layoutStyle === 'modern-analog'} aria-hidden={focusMode}>
-      <div class="panel-head">{waveActive ? 'Далее в волне' : 'Далее'}</div>
+      <div class="panel-head">
+        <span>{waveActive ? 'Далее в волне' : 'Далее'}</span>
+        {#if camelotTransition}
+          <MicroBadge
+            tone={camelotTransition.tone}
+            size="sm"
+            dot
+            tabular
+            title={camelotTransition.title}
+          >
+            {camelotTransition.from} → {camelotTransition.to}
+          </MicroBadge>
+        {/if}
+      </div>
       <div class="track-stack">
         {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext) as item (item.id)}
           <div
@@ -1684,7 +1706,15 @@
   }
 
   .sc-stage .now-center {
-    transition: transform 380ms cubic-bezier(0.22, 1, 0.36, 1);
+    transition:
+      transform 380ms cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 260ms ease;
+  }
+
+  .sc-stage.kinetic-poster-stage .now-center {
+    opacity: 0;
+    pointer-events: none;
+    transform: scale(0.95);
   }
 
   .sc-stage.focus-stage .now-center {
@@ -1700,6 +1730,10 @@
   }
 
   .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
     font-size: 13px;
     font-weight: 700;
     color: var(--text-primary);
@@ -1713,19 +1747,28 @@
 
   .wave-sources button {
     flex: 1;
-    padding: 4px 6px;
-    border-radius: 6px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.02);
+    padding: 4px 8px;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill-bg);
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     color: var(--text-secondary);
     font-size: 10px;
     font-weight: 600;
     cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  }
+
+  .wave-sources button:hover:not(.active) {
+    background: var(--glass-pill-hover);
+    color: var(--text-primary);
   }
 
   .wave-sources button.active {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 24%, rgba(255, 255, 255, 0.06));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     color: #fff;
   }
 
@@ -1742,15 +1785,18 @@
     gap: 10px;
     padding: 7px 9px;
     border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.04);
-    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    box-shadow: var(--glass-highlight);
     color: inherit;
     text-align: left;
     transition: background-color 0.14s ease, border-color 0.14s ease, transform 0.1s ease;
   }
 
   .stack-item:hover {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--glass-pill-hover);
   }
 
   .stack-item.dragging {
@@ -1779,7 +1825,7 @@
 
   .stack-grip:active {
     cursor: grabbing;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .stack-item:hover .stack-grip {
@@ -1900,8 +1946,11 @@
     margin-top: auto;
     padding: 12px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.022);
-    border: 1px solid rgba(255, 255, 255, 0.045);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight);
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -1910,10 +1959,11 @@
   .artist-info-box {
     padding: 12px;
     border-radius: 14px;
-    background: rgba(19, 19, 25, 0.72);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-top-color: rgba(255, 255, 255, 0.13);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.25);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight);
     display: flex;
     flex-direction: column;
     gap: 9px;
@@ -1931,7 +1981,7 @@
   .artist-open-link {
     border: none;
     background: transparent;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     font-size: 11px;
     font-weight: 600;
     cursor: pointer;
@@ -2118,7 +2168,7 @@
   }
 
   .side-panel.analog-right .dsp-box {
-    margin-top: 6px;
+    margin-top: 0;
     flex: 0 0 auto;
     padding: 13px 14px;
     gap: 10px;
@@ -2149,7 +2199,7 @@
     border: none;
     background: transparent;
     padding: 0;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     font-size: 11px;
     font-weight: 600;
     cursor: pointer;
@@ -2206,7 +2256,7 @@
 
   .dsp-tile.on .dsp-tile-ico {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
   }
 
   .dsp-tile-meta {
@@ -2275,28 +2325,6 @@
     justify-content: center;
     margin-top: -2px;
     margin-bottom: 4px;
-  }
-
-  .censor-tag {
-    display: inline-flex;
-    align-items: center;
-    padding: 0 6px;
-    border: 1px solid rgb(52, 211, 153);
-    border-radius: 4px;
-    background: rgba(52, 211, 153, 0.12);
-    color: rgb(52, 211, 153);
-    font-size: 10px;
-    font-weight: 700;
-    line-height: 1.6;
-    letter-spacing: 0.02em;
-    cursor: default;
-    white-space: nowrap;
-  }
-
-  .censor-tag.muted {
-    border-color: var(--border-subtle, rgba(255, 255, 255, 0.14));
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-secondary, rgba(255, 255, 255, 0.6));
   }
 
   /* Смена трека: заголовок и артист мягко всплывают (элементы пересоздаются {#key track.id}) */
@@ -2472,11 +2500,11 @@
     width: 280px;
     padding: 10px;
     border-radius: 14px;
-    background: rgba(16, 16, 22, 0.96);
-    border: 1px solid var(--border-subtle);
-    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65);
-    -webkit-backdrop-filter: blur(18px);
-    backdrop-filter: blur(18px);
+    background: var(--glass-bg-strong);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 18px 44px rgba(0, 0, 0, 0.65), var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    backdrop-filter: var(--glass-blur-heavy);
     z-index: 40;
     display: flex;
     flex-direction: column;
@@ -2563,7 +2591,7 @@
     font-weight: 800;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .sample-title {
@@ -2668,8 +2696,11 @@
     gap: 9px;
     padding: 14px 12px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.022);
-    border: 1px solid rgba(255, 255, 255, 0.045);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight);
   }
 
   .wave-card-top {
@@ -2684,9 +2715,16 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, rgba(255, 255, 255, 0.1));
+    background: color-mix(in srgb, var(--accent) 12%, rgba(255, 255, 255, 0.05));
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    font-size: 10.5px;
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .wave-live-dot {
@@ -2703,7 +2741,7 @@
     border-radius: 14px;
     background: color-mix(in srgb, var(--accent) 16%, transparent);
     border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     display: grid;
     place-items: center;
     animation: art-glow-pulse 2.6s ease-in-out infinite alternate;
@@ -2781,10 +2819,13 @@
   }
 
   .wave-set-pill {
-    padding: 4px 8px;
+    padding: 4px 9px;
     border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill-bg);
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     color: var(--text-secondary);
     font-size: 10px;
     font-weight: 600;
@@ -2793,13 +2834,13 @@
   }
 
   .wave-set-pill:hover:not(.active) {
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--glass-pill-hover);
     color: var(--text-primary);
   }
 
   .wave-set-pill.active {
-    background: var(--accent);
-    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 24%, rgba(255, 255, 255, 0.06));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     color: #fff;
   }
 
@@ -2854,7 +2895,7 @@
     display: inline-flex;
     align-items: center;
     gap: 3px;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   /* Pill Waveform */
@@ -2941,7 +2982,7 @@
   }
 
   .t-btn.active {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     background: color-mix(in srgb, var(--accent) 16%, transparent);
     box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 28%, transparent);
   }
@@ -2979,7 +3020,7 @@
   .t-play:hover {
     transform: scale(1.06);
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     box-shadow: 0 10px 28px color-mix(in srgb, var(--accent) 36%, transparent);
   }
 
@@ -3025,7 +3066,7 @@
   .connect-hint {
     border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
     background: color-mix(in srgb, var(--accent) 12%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     font-size: 11px;
     padding: 4px 12px;
     border-radius: 999px;
@@ -3116,10 +3157,11 @@
     height: 38px;
     padding: 0 14px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(15, 20, 32, 0.52);
-    -webkit-backdrop-filter: blur(12px);
-    backdrop-filter: blur(12px);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg);
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     color: var(--text-primary);
     font-size: 12px;
     font-weight: 600;
@@ -3140,10 +3182,11 @@
     width: 38px;
     height: 38px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(15, 20, 32, 0.52);
-    -webkit-backdrop-filter: blur(12px);
-    backdrop-filter: blur(12px);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg);
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     color: var(--text-primary);
     display: grid;
     place-items: center;
@@ -3414,7 +3457,7 @@
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.08em;
-    color: var(--accent, #818cf8);
+    color: var(--accent-text, var(--accent));
     margin-bottom: 2px;
   }
 
@@ -3447,9 +3490,11 @@
     gap: 8px;
     padding: 12px;
     border-radius: 14px;
-    background: rgba(255, 255, 255, 0.022);
-    border: 1px solid rgba(255, 255, 255, 0.045);
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight);
   }
 
   .quick-vibe-row {
@@ -3547,7 +3592,7 @@
   }
 
   .inline-meta-link:hover {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     text-decoration: underline;
   }
 </style>

@@ -510,7 +510,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
                 relaxed.insert(curr.id.clone());
             }
         }
-        for h in state.play_history.read().await.iter().rev().take(5) {
+        for h in state.play_history.read().await.iter().rev().take(30) {
             relaxed.insert(h.id.clone());
         }
         let mut registry = state.registry.write().await;
@@ -1634,11 +1634,13 @@ pub async fn start_my_wave(
         let mut player = state.player.write().await;
         player.shuffle = false;
         player.shuffle_order.clear();
+        player.repeat = RepeatMode::Off;
     }
     state.shuffle_bag.write().await.clear();
     let mut res = play_track_inner(&state, first, Some(wave_tracks), true).await?;
     res.shuffle = false;
     res.shuffle_order.clear();
+    res.repeat = RepeatMode::Off;
     {
         let mut w = state.wave_active.write().await;
         *w = true;
@@ -2024,78 +2026,6 @@ pub async fn warm_up_next_tracks(
         }
     }
     Ok(())
-}
-
-#[tauri::command]
-pub async fn generate_radio_host_line(
-    state: State<'_, AppState>,
-    track: Track,
-    engine: String,
-    voice: String,
-    city: String,
-    local_hour: u8,
-    is_wave: bool,
-) -> Result<crate::radio_host::RadioHostResult, String> {
-    let clean_city = city.trim().to_string();
-    let weather = if !clean_city.is_empty() {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let cached = {
-            let guard = state.weather_cache.read().await;
-            guard.as_ref().and_then(|c| {
-                if c.city.eq_ignore_ascii_case(&clean_city) && now.saturating_sub(c.fetched_at) < 1800 {
-                    Some(c.summary.clone())
-                } else {
-                    None
-                }
-            })
-        };
-        if let Some(w) = cached {
-            Some(w)
-        } else if let Some(fresh) = crate::radio_host::fetch_weather_summary(&clean_city).await {
-            *state.weather_cache.write().await = Some(crate::radio_host::CachedWeather {
-                city: clean_city,
-                summary: fresh.clone(),
-                fetched_at: now,
-            });
-            Some(fresh)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let text = crate::radio_host::build_radio_phrase(&track, local_hour, weather.as_deref(), is_wave);
-
-    let (audio_data_url, used_engine, error) = match engine.as_str() {
-        "piper" => match crate::radio_host::synthesize_piper_tts(&state.app_data_dir, &text, &voice).await {
-            Ok(url) => (Some(url), "piper".to_string(), None),
-            Err(e) => (None, "system".to_string(), Some(e)),
-        },
-        "system" => (None, "system".to_string(), None),
-        _ => match crate::radio_host::synthesize_edge_tts(&text, &voice).await {
-            Ok(url) => (Some(url), "edge".to_string(), None),
-            Err(_) => match crate::radio_host::synthesize_google_tts(&text).await {
-                Ok(url) => (Some(url), "google-neural".to_string(), None),
-                Err(e) => (None, "system".to_string(), Some(e)),
-            },
-        },
-    };
-
-    Ok(crate::radio_host::RadioHostResult {
-        text,
-        audio_data_url,
-        used_engine,
-        error,
-    })
-}
-
-#[tauri::command]
-pub async fn install_piper_tts(state: State<'_, AppState>) -> Result<String, String> {
-    crate::radio_host::install_piper_bundle(&state.app_data_dir).await
 }
 
 #[tauri::command]

@@ -4,9 +4,6 @@ export type RepeatMode = 'off' | 'all' | 'one';
 export type BackgroundMode =
   | 'ambient'
   | 'vibe'
-  | 'blur-cover'
-  | 'aurora'
-  | 'spotlight'
   | 'graphite'
   | 'dynamic-lyrics'
   | 'custom-image';
@@ -198,9 +195,15 @@ export interface AudioEffectsConfig {
   spatial_audio: boolean;
 }
 
+export interface LyricsWord {
+  timeMs: number;
+  text: string;
+}
+
 export interface LyricsLine {
   timeMs: number | null;
   text: string;
+  words?: LyricsWord[];
 }
 
 export interface LyricsResponse {
@@ -339,24 +342,6 @@ export interface TrackSamplesResponse {
   samples: TrackSample[];
   whosampledUrl: string;
 }
-
-export type RadioEngine = 'edge' | 'piper' | 'system';
-
-export interface RadioHostConfig {
-  enabled: boolean;
-  engine: RadioEngine;
-  voice: 'male' | 'female';
-  frequency: 2 | 3 | 5;
-  city: string;
-}
-
-export interface RadioHostResult {
-  text: string;
-  audioDataUrl: string | null;
-  usedEngine: string;
-  error: string | null;
-}
-
 
 export interface PlayerState {
   current_track: Track | null;

@@ -191,7 +191,7 @@ impl YandexMusicProvider {
             .or_else(|| album_obj.and_then(|a| a["coverUri"].as_str()))
             .unwrap_or("");
         let artwork = if cover_uri.is_empty() {
-            "https://images.unsplash.com/photo-1614149162883-504ce4d13909?w=600&q=80".to_string()
+            crate::models::DEFAULT_ARTWORK_SVG.to_string()
         } else {
             format!("https://{}", cover_uri.replace("%%", "600x600"))
         };
@@ -606,7 +606,7 @@ impl YandexMusicProvider {
         let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
         let mut collected: Vec<Track> = Vec::new();
         let mut seen = exclude_ids.clone();
-        let current = seed_track_id.map(|s| s.trim_start_matches("ym:").to_string());
+        let mut current = seed_track_id.map(|s| s.trim_start_matches("ym:").to_string());
 
         // Ротор-сессия: до 3 пакетов с queue=[prev, current] и отложенными
         // фидбеками (протокол оригинала: сессия живёт, сервер видит скипы/дослушивания)
@@ -635,7 +635,8 @@ impl YandexMusicProvider {
                 break;
             }
             // Следующий пакет: последний трек пакета «заиграл»
-            self.rotor_prev = last_raw;
+            self.rotor_prev = last_raw.clone();
+            current = last_raw;
         }
 
         // Если ротор вернул мало треков — добираем похожие треки и перемешанные лайки
@@ -1037,7 +1038,7 @@ impl YandexMusicProvider {
                             .map(|u| format!("https://{}", u.replace("%%", "400x400")))
                             .unwrap_or_else(|| {
                                 artwork.clone().unwrap_or_else(|| {
-                                    "https://images.unsplash.com/photo-1614149162883-504ce4d13909?w=400&q=80".to_string()
+                                    crate::models::DEFAULT_ARTWORK_SVG.to_string()
                                 })
                             });
                         Some(ArtistRelease {

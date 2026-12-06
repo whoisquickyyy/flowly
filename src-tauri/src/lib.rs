@@ -1,7 +1,6 @@
 mod activity;
 mod ai;
 mod auth;
-mod genius;
 mod landing;
 pub mod together;
 mod commands;
@@ -14,7 +13,6 @@ mod network;
 mod player;
 mod providers;
 mod proxy_server;
-mod radio_host;
 mod recap;
 mod samples;
 mod taskbar_controls;
@@ -189,8 +187,6 @@ pub fn run() {
             commands::top_up_wave,
             commands::start_station,
             commands::rotor_track_started,
-            commands::generate_radio_host_line,
-            commands::install_piper_tts,
             commands::get_active_window_info,
             commands::get_audio_proxy_port,
             commands::get_local_folders,

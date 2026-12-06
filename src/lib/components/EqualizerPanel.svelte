@@ -1,5 +1,17 @@
 <script lang="ts">
-  import { Sliders, RotateCcw, Sparkles, Waves, Volume2, Disc, Plus, Trash2, Download, Upload, Copy, Check } from 'lucide-svelte';
+  import { Sliders, RotateCcw, Sparkles, Waves, Volume2, Disc, Plus, Trash2, Download, Upload, Copy, Check, Headphones, Search } from 'lucide-svelte';
+  import {
+    loadAutoEqIndex,
+    searchAutoEq,
+    fetchAutoEqProfile,
+    getActiveAutoEq,
+    setActiveAutoEq,
+    getSavedAutoEqList,
+    removeSavedAutoEq,
+    refreshActiveAutoEqForDevice,
+    type AutoEqEntry,
+    type AutoEqProfile,
+  } from '../autoeq';
   import SpectrumVisualizer from './SpectrumVisualizer.svelte';
   import RadixSlider from './ui/RadixSlider.svelte';
   import RadixSwitch from './ui/RadixSwitch.svelte';
@@ -71,6 +83,88 @@
   let copiedApo = $state(false);
   let draggingBand = $state<number | null>(null);
   let curveSvgEl = $state<SVGSVGElement | undefined>(undefined);
+
+  // AutoEQ (4000+ профилей наушников и IEM)
+  let autoEqQuery = $state('');
+  let autoEqIndex = $state<AutoEqEntry[]>([]);
+  let autoEqLoadingIndex = $state(false);
+  let autoEqApplying = $state<string | null>(null);
+  let autoEqStatus = $state('');
+  let activeAutoEq = $state<AutoEqProfile | null>(getActiveAutoEq());
+  let savedAutoEqs = $state<AutoEqProfile[]>(getSavedAutoEqList());
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onDev = (ev: Event) => {
+      const devId = (ev as CustomEvent<string>).detail || 'default';
+      activeAutoEq = refreshActiveAutoEqForDevice(devId);
+    };
+    window.addEventListener('flowly:output-device-changed', onDev);
+    return () => window.removeEventListener('flowly:output-device-changed', onDev);
+  });
+  const autoEqResults = $derived(
+    autoEqQuery.trim().length >= 2 && autoEqIndex.length > 0
+      ? searchAutoEq(autoEqIndex, autoEqQuery, 12)
+      : [],
+  );
+
+  async function ensureAutoEqIndex() {
+    if (autoEqIndex.length > 0 || autoEqLoadingIndex) return;
+    autoEqLoadingIndex = true;
+    autoEqStatus = '';
+    try {
+      autoEqIndex = await loadAutoEqIndex();
+    } catch (e) {
+      autoEqStatus = e instanceof Error ? e.message : 'Не удалось загрузить базу AutoEQ';
+    } finally {
+      autoEqLoadingIndex = false;
+    }
+  }
+
+  async function applyAutoEq(entry: AutoEqEntry) {
+    autoEqApplying = entry.path;
+    autoEqStatus = '';
+    try {
+      const prof = await fetchAutoEqProfile(entry);
+      setActiveAutoEq(prof);
+      activeAutoEq = prof;
+      savedAutoEqs = getSavedAutoEqList();
+      await onChange({
+        ...effects,
+        eq_enabled: true,
+      });
+      autoEqStatus = `Калибровка ${prof.name} (${entry.source}) активна — любой пресет теперь накладывается поверх`;
+      autoEqQuery = '';
+    } catch (e) {
+      autoEqStatus = e instanceof Error ? e.message : 'Ошибка загрузки профиля';
+    } finally {
+      autoEqApplying = null;
+    }
+  }
+
+  async function selectSavedAutoEq(prof: AutoEqProfile) {
+    setActiveAutoEq(prof);
+    activeAutoEq = prof;
+    autoEqStatus = '';
+    await onChange({
+      ...effects,
+      eq_enabled: true,
+    });
+  }
+
+  async function deleteSavedAutoEq(name: string) {
+    savedAutoEqs = removeSavedAutoEq(name);
+    if (activeAutoEq?.name === name) {
+      await clearAutoEq();
+    }
+  }
+
+  async function clearAutoEq() {
+    setActiveAutoEq(null);
+    activeAutoEq = null;
+    autoEqStatus = '';
+    await onChange({ ...effects });
+  }
 
   function exportApoText(): string {
     const preamp = (effects.preamp_db ?? 0).toFixed(1);
@@ -313,6 +407,93 @@
         eqEnabled={effects.eq_enabled}
         height={64}
       />
+    {/if}
+  </div>
+
+  <!-- AutoEQ (4000+ профилей наушников) -->
+  <div class="autoeq-card">
+    <div class="autoeq-head">
+      <div class="autoeq-title">
+        <Headphones size={15} />
+        <span>AutoEQ — калибровка под ваши наушники</span>
+      </div>
+      {#if autoEqIndex.length > 0}
+        <span class="autoeq-count">{autoEqIndex.length} профилей</span>
+      {/if}
+    </div>
+    <div class="autoeq-search-row">
+      <Search size={14} />
+      <input
+        type="text"
+        bind:value={autoEqQuery}
+        onfocus={ensureAutoEqIndex}
+        placeholder="Модель наушников или IEM (AirPods Pro 2, WH-1000XM5, HD 600...)"
+      />
+      {#if autoEqLoadingIndex}
+        <span class="autoeq-busy">Загрузка базы...</span>
+      {/if}
+    </div>
+    {#if autoEqResults.length > 0}
+      <div class="autoeq-results">
+        {#each autoEqResults as item (`${item.path}-${item.name}`)}
+          <button
+            type="button"
+            class="autoeq-item"
+            disabled={autoEqApplying !== null}
+            onclick={() => applyAutoEq(item)}
+          >
+            <span class="autoeq-item-name">{item.name}</span>
+            <span class="autoeq-item-src">
+              {autoEqApplying === item.path ? 'Загрузка...' : item.source}
+            </span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+    {#if savedAutoEqs.length > 0}
+      <div class="autoeq-saved-row">
+        <button
+          type="button"
+          class="autoeq-saved-chip"
+          class:active={activeAutoEq === null}
+          onclick={clearAutoEq}
+          title="Без калибровки (колонки / обычный звук)"
+        >
+          <span>Без калибровки</span>
+        </button>
+        {#each savedAutoEqs as prof (prof.name)}
+          <div class="autoeq-saved-pill" class:active={activeAutoEq?.name === prof.name}>
+            <button
+              type="button"
+              class="autoeq-saved-btn"
+              onclick={() => selectSavedAutoEq(prof)}
+              title={`Переключиться на ${prof.name} (Preamp ${prof.preampDb} dB)`}
+            >
+              <span>{prof.name}</span>
+            </button>
+            <button
+              type="button"
+              class="autoeq-saved-del"
+              onclick={() => deleteSavedAutoEq(prof.name)}
+              title="Удалить из сохранённых"
+              aria-label={`Удалить ${prof.name}`}
+            >
+              ×
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
+    {#if activeAutoEq}
+      <div class="autoeq-active">
+        <span class="autoeq-active-text">
+          Активно: <strong>{activeAutoEq.name}</strong> (Preamp {activeAutoEq.preampDb} dB) — пресеты ниже работают поверх
+        </span>
+        <button type="button" class="autoeq-clear" onclick={clearAutoEq}>Убрать</button>
+      </div>
+    {/if}
+    {#if autoEqStatus}
+      <div class="autoeq-status">{autoEqStatus}</div>
     {/if}
   </div>
 
@@ -702,7 +883,7 @@
   }
 
   .preset-badge {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .presets-bar {
@@ -775,8 +956,11 @@
     border-radius: 999px;
     font-size: 12px;
     font-weight: 500;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill-bg);
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     color: var(--text-secondary);
     cursor: pointer;
     transition: all 0.15s ease;
@@ -784,7 +968,7 @@
 
   .preset-chip:hover {
     color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--glass-pill-hover);
   }
 
   .preset-chip.active {
@@ -797,8 +981,11 @@
     position: relative;
     padding: 18px 16px;
     border-radius: 16px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight);
     transition: opacity 0.2s ease;
   }
 
@@ -1073,7 +1260,7 @@
   .feat-val {
     font-size: 12px;
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .switch-dot {
@@ -1094,5 +1281,216 @@
     font-size: 11px;
     line-height: 1.4;
     color: var(--text-muted);
+  }
+
+  .autoeq-card {
+    padding: 12px 14px;
+    border-radius: 14px;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .autoeq-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .autoeq-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    font-weight: 700;
+    color: var(--text-primary);
+  }
+
+  .autoeq-count {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .autoeq-search-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--glass-border);
+    background: rgba(10, 10, 14, 0.55);
+    color: var(--text-muted);
+  }
+
+  .autoeq-search-row input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .autoeq-busy {
+    font-size: 10.5px;
+    color: var(--accent-text, var(--accent));
+    white-space: nowrap;
+  }
+
+  .autoeq-results {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 190px;
+    overflow-y: auto;
+  }
+
+  .autoeq-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    border: 1px solid transparent;
+    background: var(--glass-pill-bg);
+    color: var(--text-primary);
+    font-size: 12px;
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .autoeq-item:hover {
+    background: var(--glass-pill-hover);
+    border-color: var(--glass-border);
+  }
+
+  .autoeq-item-name {
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .autoeq-item-src {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .autoeq-saved-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    align-items: center;
+  }
+
+  .autoeq-saved-chip,
+  .autoeq-saved-pill {
+    display: inline-flex;
+    align-items: center;
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill-bg);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .autoeq-saved-chip {
+    padding: 4px 10px;
+    cursor: pointer;
+  }
+
+  .autoeq-saved-chip:hover,
+  .autoeq-saved-pill:hover {
+    background: var(--glass-pill-hover);
+    color: var(--text-primary);
+  }
+
+  .autoeq-saved-chip.active,
+  .autoeq-saved-pill.active {
+    background: color-mix(in srgb, var(--accent) 18%, rgba(255, 255, 255, 0.06));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    color: var(--text-primary);
+  }
+
+  .autoeq-saved-btn {
+    padding: 4px 6px 4px 10px;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font-size: inherit;
+    font-weight: inherit;
+    cursor: pointer;
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .autoeq-saved-del {
+    padding: 3px 8px 4px 2px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 13px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .autoeq-saved-del:hover {
+    color: var(--text-primary);
+  }
+
+  .autoeq-active {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 255, 255, 0.04));
+    border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+    font-size: 11.5px;
+    color: var(--text-primary);
+  }
+
+  .autoeq-active-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .autoeq-clear {
+    flex-shrink: 0;
+    padding: 3px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill-bg);
+    color: var(--text-secondary);
+    font-size: 11px;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  .autoeq-clear:hover {
+    background: var(--glass-pill-hover);
+    color: var(--text-primary);
+  }
+
+  .autoeq-status {
+    font-size: 11px;
+    color: var(--accent-text, var(--accent));
   }
 </style>

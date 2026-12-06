@@ -71,8 +71,40 @@ export interface JamPlayerSnapshot {
   isPlaying: boolean;
 }
 
+/** NTP-калибровка смещения часов относительно релея (порт логики clock.rs из ym-sync) */
+export class ClockSampler {
+  private samples: { rttMs: number; offsetMs: number }[] = [];
+  private readonly maxSamples = 16;
+
+  push(c0: number, s: number, c1: number): void {
+    const rttMs = Math.max(0, c1 - c0);
+    const offsetMs = s - (c0 + Math.floor(rttMs / 2));
+    if (this.samples.length >= this.maxSamples) {
+      this.samples.shift();
+    }
+    this.samples.push({ rttMs, offsetMs });
+  }
+
+  reset(): void {
+    this.samples = [];
+  }
+
+  /** Смещение в мс, которое нужно прибавить к Date.now(), чтобы получить время релея */
+  offsetMs(): number {
+    if (this.samples.length === 0) return 0;
+    const byRtt = [...this.samples].sort((a, b) => a.rttMs - b.rttMs);
+    const fast = byRtt.slice(0, Math.max(1, Math.floor(byRtt.length / 2)));
+    const offsets = fast.map((x) => x.offsetMs).sort((a, b) => a - b);
+    return offsets[Math.floor(offsets.length / 2)];
+  }
+}
+
 /** Собрать состояние хоста: с очередью (полный пуш) или лёгкий пульс без неё */
-export function buildState(host: JamPlayerSnapshot, withQueue = true): JamStatePayload {
+export function buildState(
+  host: JamPlayerSnapshot,
+  withQueue = true,
+  clockOffsetMs = 0,
+): JamStatePayload {
   const trackId = host.currentTrack?.id ?? null;
   const queueTracks = host.queue;
   const index = trackId ? queueTracks.findIndex((t) => t.id === trackId) : -1;
@@ -82,7 +114,7 @@ export function buildState(host: JamPlayerSnapshot, withQueue = true): JamStateP
     trackId,
     positionMs: Math.round(host.positionSec * 1000),
     paused: !host.isPlaying,
-    updatedAt: Date.now(),
+    updatedAt: Math.round(Date.now() + clockOffsetMs),
     title: host.currentTrack?.title ?? null,
     track: host.currentTrack,
     queue: [],
@@ -113,9 +145,10 @@ export function buildState(host: JamPlayerSnapshot, withQueue = true): JamStateP
   return payload;
 }
 
-/** Ожидаемая позиция гостя: позиция хоста + лаг с момента отправки */
-export function expectedPosition(payload: JamStatePayload): number {
-  const lag = payload.paused ? 0 : Math.max(0, Date.now() - payload.updatedAt) / 1000;
+/** Ожидаемая позиция гостя: позиция хоста + лаг с момента отправки (с учётом смещения часов) */
+export function expectedPosition(payload: JamStatePayload, clockOffsetMs = 0): number {
+  const nowServer = Date.now() + clockOffsetMs;
+  const lag = payload.paused ? 0 : Math.max(0, nowServer - payload.updatedAt) / 1000;
   return payload.positionMs / 1000 + lag;
 }
 

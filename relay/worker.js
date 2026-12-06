@@ -16,9 +16,30 @@ export class JamRoom {
     const peerId = crypto.randomUUID();
     this.sessions.set(peerId, server);
 
+    try {
+      server.send(JSON.stringify({ type: 'welcome', peerId, serverTime: Date.now() }));
+    } catch {
+      // ignore
+    }
+
+    const joinMsg = JSON.stringify({ type: 'peer_joined', peerId });
+    for (const [id, ws] of this.sessions.entries()) {
+      if (id !== peerId) {
+        try {
+          ws.send(joinMsg);
+        } catch {
+          this.sessions.delete(id);
+        }
+      }
+    }
+
     server.addEventListener('message', (event) => {
       try {
         const msg = JSON.parse(event.data);
+        if (msg.type === 'clock_ping') {
+          server.send(JSON.stringify({ type: 'clock_pong', c0: msg.c0, s: Date.now() }));
+          return;
+        }
         msg._from = peerId;
         const payload = JSON.stringify(msg);
         for (const [id, ws] of this.sessions.entries()) {

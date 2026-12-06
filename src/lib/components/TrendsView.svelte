@@ -539,7 +539,7 @@
   .t-pill.active {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
   }
 
   .overview-block {
@@ -592,7 +592,7 @@
   }
 
   .more-link:hover {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .block-tabs {
@@ -668,7 +668,7 @@
     border-radius: 50%;
     border: none;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     display: grid;
     place-items: center;
     cursor: pointer;
@@ -784,7 +784,7 @@
   }
 
   .card-likes {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     font-weight: 600;
   }
 
@@ -820,7 +820,7 @@
     border-radius: 999px;
     border: none;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     font-size: 12px;
     font-weight: 700;
     cursor: pointer;
@@ -866,7 +866,7 @@
 
   .tl-trend.t2 { color: rgb(52, 211, 153); }
   .tl-trend.t3 { color: rgb(248, 113, 113); }
-  .tl-trend.t4 { color: var(--accent); }
+  .tl-trend.t4 { color: var(--accent-text, var(--accent)); }
 
   .tl-cover {
     width: 40px;
@@ -938,7 +938,7 @@
   }
 
   .tl-row.active .tl-title {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .tl-like {
@@ -961,7 +961,7 @@
   }
 
   .tl-like.liked {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .tl-like:hover {
@@ -984,7 +984,7 @@
   }
 
   .tl-artist-btn:hover {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     text-decoration: underline;
   }
 </style>

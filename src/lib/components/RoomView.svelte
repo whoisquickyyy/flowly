@@ -30,7 +30,9 @@
   import { ROLE_BADGES } from '../supabase';
   import type { Playlist, Track } from '../types';
   import * as api from '../api';
-  import { relayApi, onRelayTunnelStatus } from '../jamTransport';
+  import { listen } from '@tauri-apps/api/event';
+
+  const RELAY_URL_KEY = 'flowly_jam_relay_url';
 
   interface Props {
     room: JamRoomState;
@@ -41,7 +43,7 @@
     defaultName: string;
     onCreateRoom: (
       name: string,
-      transport: 'mashiro' | 'lan',
+      transport: 'ws' | 'mashiro' | 'lan',
       serverAddr: string,
       invite: string,
       lanPort: number,
@@ -50,7 +52,7 @@
     onJoinRoom: (
       target: string,
       name: string,
-      transport: 'mashiro' | 'lan',
+      transport: 'ws' | 'mashiro' | 'lan',
       invite: string,
       lanPort: number,
       tracks: Track[]
@@ -93,20 +95,39 @@
   let chatInput = $state('');
 
   let displayName = $state('');
-  // Сценарий подключения: хост / по приглашению
+  // Сценарий подключения: хост / по приглашению (локальный встроенный сервер или внешний Relay)
   let mode = $state<'host' | 'invite'>('host');
-  let hostRelay = $state<'self' | 'external'>('self');
+  let hostMode = $state<'local' | 'external'>('local');
   let showHostOptions = $state(false);
+  let startingLocalRelay = $state(false);
+  let localRelayStatus = $state('');
+  let localRelayPort = $state(8787);
+  let localRelayRunningPort = $state<number | null>(null);
+  let localPublicUrl = $state('');
   let inviteInput = $state('');
-  let externalAddr = $state('');
-  let mashiroAddr = $state('');
-  let lanPort = $state(7331);
-  let embeddedRelay = $state(false);
-  let localIpCandidates = $state<{ ip: string; label: string }[]>([]);
-  let selectedLocalIp = $state('');
+  let relayUrl = $state(
+    (typeof localStorage !== 'undefined' && localStorage.getItem(RELAY_URL_KEY)) || '',
+  );
+  let customRoomCode = $state('');
   let tasteSource = $state<'liked' | 'recap' | string>('liked');
   let copied = $state(false);
   let loadingTaste = $state(false);
+
+  $effect(() => {
+    if (!api.isTauri()) return;
+    let unlisten: (() => void) | null = null;
+    void api.getLocalRelayRunning().then((p) => {
+      localRelayRunningPort = p;
+    });
+    void listen<string>('together://relay-tunnel-status', (ev) => {
+      if (ev.payload) localRelayStatus = ev.payload;
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  });
 
   const tasteOptions = $derived<SelectOption[]>([
     { value: 'liked', label: `Мне нравится (${likedTracks.length} тр.)` },
@@ -154,172 +175,110 @@
     }
   }
 
-  let embeddedRelayStarting = $state(false);
-  let tunnelStatus = $state('');
   let relayError = $state('');
 
   $effect(() => {
-    let unlisten: (() => void) | null = null;
-    void onRelayTunnelStatus((msg) => {
-      tunnelStatus = msg || '';
-    }).then((fn) => {
-      unlisten = fn;
-    });
-    return () => {
-      unlisten?.();
-    };
+    if (typeof localStorage !== 'undefined' && relayUrl.trim()) {
+      localStorage.setItem(RELAY_URL_KEY, relayUrl.trim());
+    }
   });
-
-  async function resolveBestIp(
-    upnpExternalIp?: string | null,
-    tunnelUrl?: string | null,
-  ): Promise<string> {
-    const list = await relayApi.serverLocalIps().catch(() => []);
-    const merged: { ip: string; label: string }[] = [...list];
-    if (upnpExternalIp) {
-      const filtered = merged.filter((c) => c.ip !== upnpExternalIp);
-      merged.splice(0, merged.length, { ip: upnpExternalIp, label: 'Внешний IP (UPnP)' }, ...filtered);
-    }
-    if (tunnelUrl) {
-      const host = tunnelUrl.replace(/^wss?:\/\//i, '').replace(/\/ws$/i, '').trim();
-      if (host) {
-        const filtered = merged.filter((c) => c.ip !== host);
-        merged.splice(0, merged.length, { ip: host, label: 'Интернет-туннель (авто)' }, ...filtered);
-      }
-    }
-    if (merged.length > 0) {
-      localIpCandidates = merged;
-      if (!selectedLocalIp || !merged.some((c) => c.ip === selectedLocalIp)) {
-        selectedLocalIp = merged[0].ip;
-      }
-      return selectedLocalIp;
-    }
-    const fallback = (await relayApi.serverLocalIp().catch(() => null)) ?? '127.0.0.1';
-    selectedLocalIp = fallback;
-    return fallback;
-  }
-
-  // Синхронизация с фактическим состоянием релея: компонент пересоздаётся при
-  // каждом заходе на вкладку, а релей в Rust продолжает жить между ними
-  $effect(() => {
-    void (async () => {
-      const runningPort = await relayApi.serverRunning().catch(() => null);
-      if (runningPort) {
-        if (!embeddedRelay) {
-          const info = await relayApi.serverStart(runningPort).catch(() => null);
-          const ip = await resolveBestIp(info?.upnp_external_ip, info?.tunnel_url);
-          lanPort = runningPort;
-          mashiroAddr = info?.tunnel_url ? `ws://127.0.0.1:${runningPort}/ws` : `ws://${ip}:${runningPort}/ws`;
-          embeddedRelay = true;
-        }
-      } else if (embeddedRelay) {
-        embeddedRelay = false;
-      }
-    })();
-  });
-
-  async function toggleEmbeddedRelay() {
-    if (embeddedRelayStarting) return;
-    embeddedRelayStarting = true;
-    relayError = '';
-
-    if (embeddedRelay) {
-      embeddedRelay = false;
-      await relayApi.serverStop().catch(() => {});
-      embeddedRelayStarting = false;
-      return;
-    }
-
-    try {
-      const info = await relayApi.serverStart(lanPort);
-      const ip = await resolveBestIp(info.upnp_external_ip, info.tunnel_url);
-      lanPort = info.port;
-      mashiroAddr = info.tunnel_url ? `ws://127.0.0.1:${info.port}/ws` : `ws://${ip}:${info.port}/ws`;
-      embeddedRelay = true;
-    } catch (e) {
-      console.error('[embedded relay] ошибка запуска:', e);
-      relayError = `Релей не поднялся: ${e}`;
-    }
-    embeddedRelayStarting = false;
-  }
-
-  async function createRoom(transport: 'mashiro' | 'lan', addr: string) {
-    const cleanName = displayName.trim() || 'Хост';
-    const taste = await resolveTasteBundle();
-    onCreateRoom(cleanName, transport, addr, '', lanPort, taste.tracks); // код сгенерируется сам
-  }
 
   async function handleCreate() {
     relayError = '';
-    // Внешний релей: без своего сервера
-    if (hostRelay === 'external') {
-      if (!externalAddr.trim()) {
-        relayError = 'Укажи адрес внешнего релея — например wss://адрес-релея/ws';
+    let addr = relayUrl.trim();
+
+    if (hostMode === 'local') {
+      if (!api.isTauri()) {
+        relayError = 'Локальный сервер доступен только в десктопном приложении Flowly.';
         return;
       }
-      await createRoom('mashiro', externalAddr.trim());
+      startingLocalRelay = true;
+      localRelayStatus = 'Запускаем локальный сервер и туннель...';
+      try {
+        const port = Math.max(1024, Math.min(65535, Number(localRelayPort) || 8787));
+        const info = await api.startLocalRelayServer(port, true);
+        localRelayRunningPort = info.port;
+        if (info.tunnel_url) {
+          localPublicUrl = info.tunnel_url;
+          localRelayStatus = `Сервер и туннель запущены (${info.tunnel_url})`;
+        } else if (info.upnp_external_ip) {
+          localPublicUrl = `ws://${info.upnp_external_ip}:${info.port}/ws`;
+          localRelayStatus = `Сервер запущен (UPnP: ${localPublicUrl})`;
+        } else {
+          const lanIp = await api.getLocalRelayIp();
+          localPublicUrl = `ws://${lanIp || '127.0.0.1'}:${info.port}/ws`;
+          localRelayStatus = `Локальный сервер запущен (${localPublicUrl}) — работает в вашей сети`;
+        }
+        relayUrl = localPublicUrl;
+        // Хост подключается напрямую к 127.0.0.1 без задержки DNS, а друзьям отдаётся localPublicUrl
+        addr = `ws://127.0.0.1:${info.port}/ws`;
+      } catch (e) {
+        relayError = e instanceof Error ? e.message : String(e);
+        localRelayStatus = '';
+        startingLocalRelay = false;
+        return;
+      } finally {
+        startingLocalRelay = false;
+      }
+    } else if (!addr) {
+      relayError =
+        'Укажи адрес Relay-сервера (например wss://flowly-jam-relay.yourname.workers.dev или ws://127.0.0.1:8787)';
+      showHostOptions = true;
       return;
     }
-    // Свой сервер на компе хоста: поднимаем автоматически + UPnP / авто-туннель
-    embeddedRelayStarting = true;
+
+    const cleanName = displayName.trim() || 'Хост';
+    const taste = await resolveTasteBundle();
+    onCreateRoom(cleanName, 'ws', addr, customRoomCode.trim().toUpperCase(), 0, taste.tracks);
+  }
+
+  async function handleStopLocalRelay() {
     try {
-      const runningPort = await relayApi.serverRunning().catch(() => null);
-      const info = await relayApi.serverStart(runningPort ?? lanPort);
-      const ip = await resolveBestIp(info.upnp_external_ip, info.tunnel_url);
-      lanPort = info.port;
-      // Сам хост подключается локально (0 мс), а друзьям уходит внешний IP или туннель из selectedLocalIp
-      mashiroAddr = info.tunnel_url || info.upnp_external_ip
-        ? `ws://127.0.0.1:${info.port}/ws`
-        : `ws://${ip}:${info.port}/ws`;
-      embeddedRelay = true;
+      await api.stopLocalRelayServer();
+      localRelayRunningPort = null;
+      localPublicUrl = '';
+      localRelayStatus = 'Локальный сервер остановлен';
     } catch (e) {
-      console.error('[embedded relay] автозапуск не удался:', e);
-      relayError = `Сервер не поднялся: ${e}`;
-      embeddedRelayStarting = false;
-      return;
+      relayError = e instanceof Error ? e.message : String(e);
     }
-    embeddedRelayStarting = false;
-    await createRoom('mashiro', mashiroAddr);
   }
 
   type ParsedInvite =
-    | { kind: 'mashiro'; address: string; code: string }
-    | { kind: 'lan'; address: string }
+    | { kind: 'ws'; address: string; code: string }
     | { kind: 'code-only'; code: string }
     | { kind: 'junk' };
 
-  // Приглашение — «ip:port · код» или «wss://адрес/ws код». Голый код без адреса комнату не находит.
+  // Приглашение — «wss://relay.url · CODE», «wss://relay.url?room=CODE» или просто «CODE»
   function parseInvite(raw: string): ParsedInvite {
     const text = raw.trim().replace(/[·•|]+/g, ' ').replace(/\s+/g, ' ');
     if (!text) return { kind: 'junk' };
 
     const wsMatch = text.match(/wss?:\/\/\S+/i);
     if (wsMatch) {
-      const address = wsMatch[0];
-      const rest = text.replace(address, '').replace(/[@,;]+/g, ' ').trim();
-      if (rest) return { kind: 'mashiro', address, code: rest };
-      return address.toLowerCase().endsWith('/ws')
-        ? { kind: 'code-only', code: '' }
-        : { kind: 'lan', address };
+      const rawWs = wsMatch[0];
+      try {
+        const u = new URL(rawWs);
+        const qRoom = u.searchParams.get('room');
+        if (qRoom) {
+          u.searchParams.delete('room');
+          return { kind: 'ws', address: u.toString().replace(/\?$/, ''), code: qRoom.trim().toUpperCase() };
+        }
+      } catch {
+        // ignore URL parse error
+      }
+      const rest = text.replace(rawWs, '').replace(/[@,;]+/g, ' ').trim();
+      if (rest) return { kind: 'ws', address: rawWs, code: rest.toUpperCase() };
+      return { kind: 'code-only', code: '' };
     }
 
-    // Короткий формат: «26.12.34.56:7331 word1 word2 ...» или «relay.host word1 word2 ...»
-    const hostPortMatch = text.match(/^([\w.-]+:\d{1,5})\s+(.+)$/);
-    if (hostPortMatch) {
-      const [, hostPort, code] = hostPortMatch;
-      return { kind: 'mashiro', address: hostPort, code: code.trim() };
-    }
-
-    const domainMatch = text.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?)\s+(.+)$/i);
+    const domainMatch = text.match(/^([a-z0-9-]+(?:\.[a-z0-9-]+)+(?::\d{1,5})?)\s+([a-z0-9-]+)$/i);
     if (domainMatch) {
       const [, host, code] = domainMatch;
-      return { kind: 'mashiro', address: host, code: code.trim() };
+      return { kind: 'ws', address: host, code: code.toUpperCase() };
     }
 
-    if (/^[\w.-]+:\d{1,5}$/.test(text)) return { kind: 'lan', address: text };
-
-    if (/^[a-zа-яё\s-]+$/i.test(text) && text.split(' ').length >= 2) {
-      return { kind: 'code-only', code: text };
+    if (/^[a-z0-9-]{3,16}$/i.test(text)) {
+      return { kind: 'code-only', code: text.toUpperCase() };
     }
 
     return { kind: 'junk' };
@@ -330,21 +289,28 @@
     const parsed = parseInvite(inviteInput);
     if (parsed.kind === 'junk') {
       relayError =
-        'Не похоже на приглашение. Вставь строку целиком — её друг копирует кнопкой «Копировать».';
+        'Не похоже на приглашение. Вставь строку целиком («wss://... · CODE») или код комнаты.';
       return;
     }
+    let address = '';
+    let code = parsed.code;
     if (parsed.kind === 'code-only') {
-      relayError =
-        'В приглашении нет адреса сервера — без него комнату не найти. Попроси друга ещё раз нажать «Копировать» и прислать строку целиком.';
-      return;
+      if (!parsed.code) {
+        relayError = 'В ссылке не указан код комнаты.';
+        return;
+      }
+      if (!relayUrl.trim()) {
+        relayError = 'Укажи адрес Relay-сервера или вставь полное приглашение от друга («wss://... · CODE»).';
+        return;
+      }
+      address = relayUrl.trim();
+    } else {
+      address = parsed.address;
+      relayUrl = parsed.address;
     }
     const cleanName = displayName.trim() || 'Гость';
     const taste = await resolveTasteBundle();
-    if (parsed.kind === 'lan') {
-      onJoinRoom(parsed.address, cleanName, 'lan', parsed.address, lanPort, taste.tracks);
-      return;
-    }
-    onJoinRoom(parsed.address, cleanName, 'mashiro', parsed.code, lanPort, taste.tracks);
+    onJoinRoom(address, cleanName, 'ws', code, 0, taste.tracks);
   }
 
   async function handleChangeTaste(nextSource: string) {
@@ -355,22 +321,12 @@
     }
   }
 
-  // Отображаемый и копируемый код: roomCode, а если он пуст — актуальные слова-приглашение
   const displayCode = $derived(room.roomCode || inviteHint);
 
-  // Чистый формат приглашения без технических ws:// и /ws:
-  // «26.12.34.56:7331 · tube parrot glow» (или с выбранным локальным/VPN IP)
   const inviteHostDisplay = $derived.by(() => {
-    const chosen = selectedLocalIp.trim();
-    if (chosen) {
-      const clean = chosen.replace(/^wss?:\/\//i, '').replace(/\/ws$/i, '');
-      // Доменное имя (например *.trycloudflare.com) идёт по стандартному порту 443 без :7331
-      const isDomain = /[a-z]/i.test(clean) && !clean.includes(':');
-      return isDomain ? clean : `${clean}:${lanPort}`;
-    }
-    const raw = serverAddr.trim();
+    const raw = (localPublicUrl || serverAddr || relayUrl).trim();
     if (!raw) return '';
-    return raw.replace(/^wss?:\/\//i, '').replace(/\/ws$/i, '');
+    return raw.replace(/\/+$/, '');
   });
 
   const inviteLine = $derived.by(() => {
@@ -470,8 +426,8 @@
         <div class="scene-tiles">
           <button type="button" class="scene-tile" class:active={mode === 'host'} onclick={() => (mode = 'host')}>
             <Radio size={18} />
-            <span class="st-title">Поднять комнату</span>
-            <span class="st-desc">сервер на твоём ПК + авто-туннель</span>
+            <span class="st-title">Создать комнату</span>
+            <span class="st-desc">на своём ПК или Relay</span>
           </button>
           <button
             type="button"
@@ -481,65 +437,94 @@
           >
             <Ticket size={18} />
             <span class="st-title">Войти по приглашению</span>
-            <span class="st-desc">вставь строку от друга</span>
+            <span class="st-desc">код или строка от друга</span>
           </button>
         </div>
 
         {#if mode === 'host'}
+          <div class="host-mode-seg">
+            <button
+              type="button"
+              class:active={hostMode === 'local'}
+              onclick={() => (hostMode = 'local')}
+            >
+              Свой сервер (на ПК)
+            </button>
+            <button
+              type="button"
+              class:active={hostMode === 'external'}
+              onclick={() => (hostMode = 'external')}
+            >
+              Внешний Relay
+            </button>
+          </div>
+
           <button
             type="button"
             class="btn-primary create-btn"
-            disabled={loadingTaste || embeddedRelayStarting}
+            disabled={loadingTaste || startingLocalRelay}
             onclick={handleCreate}
           >
             <Sparkles size={16} />
-            <span>{tunnelStatus || (embeddedRelayStarting ? 'Запуск сервера...' : loadingTaste ? 'Подготовка...' : 'Поднять комнату')}</span>
+            <span>
+              {#if startingLocalRelay}
+                Запуск сервера...
+              {:else if loadingTaste}
+                Подготовка...
+              {:else if hostMode === 'local'}
+                Запустить сервер и создать
+              {:else}
+                Создать комнату
+              {/if}
+            </span>
           </button>
+
+          {#if localRelayStatus}
+            <div class="status-msg">{localRelayStatus}</div>
+          {/if}
+
+          {#if localRelayRunningPort !== null}
+            <button type="button" class="adv-toggle" onclick={handleStopLocalRelay}>
+              <span>Остановить локальный сервер (порт {localRelayRunningPort})</span>
+            </button>
+          {/if}
 
           <button type="button" class="adv-toggle" onclick={() => (showHostOptions = !showHostOptions)}>
             <ChevronDown size={13} class={showHostOptions ? 'open' : ''} />
-            <span>Другой сервер</span>
+            <span>Настройки {hostMode === 'local' ? 'сервера' : 'Relay'}</span>
           </button>
 
-          {#if showHostOptions}
+          {#if showHostOptions || (hostMode === 'external' && !relayUrl.trim())}
             <div class="adv-body">
-              <div class="preset-row">
-                <button
-                  type="button"
-                  class="preset-pill"
-                  class:active={hostRelay === 'self'}
-                  onclick={() => (hostRelay = 'self')}
-                >
-                  Свой сервер в этом окне
-                </button>
-                <button
-                  type="button"
-                  class="preset-pill"
-                  class:active={hostRelay === 'external'}
-                  onclick={() => (hostRelay = 'external')}
-                >
-                  Внешний релей (интернет)
-                </button>
-              </div>
-
-              {#if hostRelay === 'self'}
-                <div class="adv-status">
-                  {#if embeddedRelay}
-                    <span class="ok-dot"></span>
-                    <span class="adv-addr">Сервер запущен: {mashiroAddr}</span>
-                    <button type="button" class="preset-pill" onclick={toggleEmbeddedRelay}>
-                      Остановить
-                    </button>
-                  {:else}
-                    <span class="adv-addr">Сервер поднимется автоматически при создании комнаты</span>
-                  {/if}
-                </div>
+              {#if hostMode === 'local'}
+                <label class="field">
+                  <span>Порт локального сервера</span>
+                  <input
+                    type="number"
+                    min="1024"
+                    max="65535"
+                    bind:value={localRelayPort}
+                    placeholder="8787"
+                  />
+                </label>
               {:else}
                 <label class="field">
-                  <span>Адрес релея</span>
-                  <input type="text" bind:value={externalAddr} placeholder="wss://адрес-релея/ws" />
+                  <span>Адрес Relay-сервера</span>
+                  <input
+                    type="text"
+                    bind:value={relayUrl}
+                    placeholder="wss://flowly-jam-relay.yourname.workers.dev"
+                  />
                 </label>
               {/if}
+              <label class="field">
+                <span>Код комнаты (необязательно)</span>
+                <input
+                  type="text"
+                  bind:value={customRoomCode}
+                  placeholder="Сгенерируется сам (например K7M9P2)"
+                />
+              </label>
             </div>
           {/if}
         {:else}
@@ -553,14 +538,14 @@
             <input
               type="text"
               bind:value={inviteInput}
-              placeholder="Вставь приглашение: 26.x.x.x:7331 · turtle beyond..."
+              placeholder="wss://relay.workers.dev · K7M9P2 или просто код"
             />
             <button type="submit" class="btn-secondary" disabled={loadingTaste || !inviteInput.trim()}>
               Войти
             </button>
           </form>
           <p class="hint">
-            Друг нажимает «Копировать» рядом с кодом комнаты и присылает строку целиком — поддерживаются и короткий формат, и ws:// ссылки.
+            Друг нажимает «Копировать» и присылает приглашение целиком — или вставь просто код комнаты, если адрес релея уже указан.
           </p>
         {/if}
 
@@ -605,22 +590,7 @@
           </button>
         </div>
         {#if room.isHost}
-          {#if localIpCandidates.length > 1}
-            <div class="ip-switch-row">
-              {#each localIpCandidates as cand (cand.ip)}
-                <button
-                  type="button"
-                  class="preset-pill"
-                  class:active={selectedLocalIp === cand.ip}
-                  onclick={() => (selectedLocalIp = cand.ip)}
-                >
-                  {cand.label} ({cand.ip})
-                </button>
-              {/each}
-            </div>
-          {:else}
-            <span class="invite-hint">отправь другу целиком — адрес и код уже внутри</span>
-          {/if}
+          <span class="invite-hint">отправь другу целиком — адрес Relay и код уже внутри</span>
         {/if}
         <span class="role-badge" class:host={room.isHost}>
           {#if room.isHost}
@@ -941,7 +911,7 @@
   .handoff-btn:hover {
     background: color-mix(in srgb, var(--accent) 22%, transparent);
     border-color: var(--accent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .react-bar {
@@ -995,7 +965,7 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .head-title h2 {
@@ -1073,7 +1043,7 @@
   .scene-tile.active {
     border-color: var(--accent);
     background: color-mix(in srgb, var(--accent) 12%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .st-title {
@@ -1096,14 +1066,6 @@
   .invite-hint {
     font-size: 10.5px;
     color: var(--text-muted);
-  }
-
-  .ip-switch-row {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-    margin-top: 4px;
   }
 
   .create-btn {
@@ -1150,29 +1112,6 @@
     gap: 10px;
   }
 
-  .adv-status {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    font-size: 12px;
-    color: var(--text-secondary);
-    flex-wrap: wrap;
-  }
-
-  .adv-addr {
-    min-width: 0;
-    word-break: break-all;
-  }
-
-  .ok-dot {
-    width: 8px;
-    height: 8px;
-    border-radius: 50%;
-    background: rgb(52, 211, 153);
-    box-shadow: 0 0 8px rgba(52, 211, 153, 0.6);
-    flex: 0 0 auto;
-  }
-
   .lobby-card {
     padding: 18px 20px;
     border-radius: 16px;
@@ -1207,39 +1146,37 @@
     outline: none;
   }
 
-  .preset-row {
-    display: flex;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .preset-pill {
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    cursor: pointer;
-    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-  }
-
-  .preset-pill:hover:not(.active) {
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-primary);
-  }
-
-  .preset-pill.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: #fff;
-    font-weight: 600;
-  }
-
   .hint {
     font-size: 12.5px;
     line-height: 1.5;
     color: var(--text-secondary);
+  }
+
+  .host-mode-seg {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 4px;
+    padding: 3px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .host-mode-seg button {
+    padding: 7px 10px;
+    border: none;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  .host-mode-seg button.active {
+    background: rgba(255, 255, 255, 0.1);
+    color: var(--text-primary);
   }
 
   .relay-error {
@@ -1289,7 +1226,7 @@
 
   .status-msg {
     font-size: 12px;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .active-top {
@@ -1357,7 +1294,7 @@
 
   .role-badge.host {
     background: color-mix(in srgb, var(--accent) 22%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .members-strip {
@@ -1462,7 +1399,7 @@
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .now-title {
@@ -1674,7 +1611,7 @@
 
   .chat-author {
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     margin-right: 5px;
   }
 

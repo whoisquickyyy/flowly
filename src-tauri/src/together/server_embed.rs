@@ -426,6 +426,7 @@ pub async fn relay_server_start(
     });
 
     log::write(&app, "relay-server", &format!("релей слушает {address}"));
+    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     Ok(RelayServerInfo {
         address,
         port,

@@ -151,3 +151,165 @@ export function onTogetherClosed(handler: (closed: { reason: string }) => void):
 export function onTogetherLog(handler: (log: { target: string; message: string }) => void): Promise<UnlistenFn> {
   return listen<{ target: string; message: string }>('together://log', (event) => handler(event.payload));
 }
+
+export interface WsRelayCallbacks {
+  onMessage: (from: string, nick: string, payload: unknown) => void;
+  onPeerJoined?: (peerId: string) => void;
+  onPeerLeft?: (peerId: string) => void;
+  onClockSample?: (c0: number, s: number, c1: number) => void;
+  onClosed?: (reason: string) => void;
+}
+
+export function normalizeRelayWsUrl(rawUrl: string, roomCode: string): string {
+  let base = rawUrl.trim();
+  if (!/^wss?:\/\//i.test(base)) {
+    const isLocal = /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(base);
+    base = `${isLocal ? 'ws' : 'wss'}://${base}`;
+  }
+  const u = new URL(base);
+  u.searchParams.set('room', roomCode.trim().toUpperCase());
+  return u.toString();
+}
+
+let activeWs: WebSocket | null = null;
+let activeWsNick = 'Участник';
+let activePingTimer: ReturnType<typeof setInterval> | null = null;
+
+export const wsRelay = {
+  connect(
+    relayUrl: string,
+    roomCode: string,
+    nick: string,
+    callbacks: WsRelayCallbacks,
+  ): Promise<{ peerId: string }> {
+    this.disconnect();
+    activeWsNick = nick.trim() || 'Участник';
+    const wsUrl = normalizeRelayWsUrl(relayUrl, roomCode);
+
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let myPeerId = '';
+      const ws = new WebSocket(wsUrl);
+      activeWs = ws;
+
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          reject(new Error('Релей-сервер не ответил вовремя'));
+        }
+      }, 8000);
+
+      const sendPing = () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          try {
+            ws.send(JSON.stringify({ type: 'clock_ping', c0: Date.now() }));
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      ws.onopen = () => {
+        sendPing();
+        activePingTimer = setInterval(sendPing, 5000);
+        try {
+          ws.send(JSON.stringify({ kind: 'hello', nick: activeWsNick }));
+        } catch {
+          // ignore
+        }
+        // Если сервер не шлёт welcome (старый worker.js), всё равно резолвим через 350мс
+        setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            clearTimeout(timer);
+            resolve({ peerId: myPeerId || `p-${Date.now()}` });
+          }
+        }, 350);
+      };
+
+      ws.onmessage = (event) => {
+        try {
+          const msg = JSON.parse(String(event.data));
+          if (msg?.type === 'welcome' && typeof msg.peerId === 'string') {
+            myPeerId = msg.peerId;
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve({ peerId: myPeerId });
+            }
+            return;
+          }
+          if (msg?.type === 'clock_pong' && typeof msg.c0 === 'number' && typeof msg.s === 'number') {
+            callbacks.onClockSample?.(msg.c0, msg.s, Date.now());
+            return;
+          }
+          if (msg?.type === 'peer_joined' && typeof msg.peerId === 'string') {
+            callbacks.onPeerJoined?.(msg.peerId);
+            return;
+          }
+          if (msg?.type === 'peer_left' && typeof msg.peerId === 'string') {
+            callbacks.onPeerLeft?.(msg.peerId);
+            return;
+          }
+          const from = typeof msg?._from === 'string' ? msg._from : 'peer';
+          const senderNick = typeof msg?._nick === 'string' ? msg._nick : 'Участник';
+          callbacks.onMessage(from, senderNick, msg);
+        } catch {
+          // ignore invalid json
+        }
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          reject(new Error('Не удалось подключиться к релей-серверу'));
+        }
+      };
+
+      ws.onclose = (ev) => {
+        clearTimeout(timer);
+        if (activePingTimer) {
+          clearInterval(activePingTimer);
+          activePingTimer = null;
+        }
+        if (activeWs === ws) {
+          activeWs = null;
+        }
+        if (!settled) {
+          settled = true;
+          reject(new Error(ev.reason || 'Соединение с релеем закрыто'));
+          return;
+        }
+        callbacks.onClosed?.(ev.reason || 'Соединение закрыто');
+      };
+    });
+  },
+
+  send(payload: Record<string, unknown>) {
+    if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+      activeWs.send(JSON.stringify({ ...payload, _nick: activeWsNick }));
+    }
+  },
+
+  disconnect() {
+    if (activePingTimer) {
+      clearInterval(activePingTimer);
+      activePingTimer = null;
+    }
+    if (activeWs) {
+      try {
+        activeWs.onclose = null;
+        activeWs.close();
+      } catch {
+        // ignore
+      }
+      activeWs = null;
+    }
+  },
+};

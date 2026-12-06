@@ -116,7 +116,7 @@
     padding: 4px 10px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--accent) 18%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .wn-close {
@@ -207,7 +207,7 @@
   }
 
   .wn-item :global(.wn-item-icon) {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     margin-top: 2px;
     flex-shrink: 0;
   }
@@ -245,7 +245,7 @@
 
   .wn-btn.primary {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
   }
 
   .wn-btn.primary:hover {

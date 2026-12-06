@@ -149,3 +149,87 @@ export async function extractCoverPalette(
     img.src = src;
   });
 }
+
+function parseHexRgb(hex: string): [number, number, number] | null {
+  const m = /^#?([0-9a-f]{6})$/i.exec((hex || '').trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+
+function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  if (max === min) return [0, 0, l];
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h = 0;
+  if (max === rn) h = (gn - bn) / d + (gn < bn ? 6 : 0);
+  else if (max === gn) h = (bn - rn) / d + 2;
+  else h = (rn - gn) / d + 4;
+  return [h / 6, s, l];
+}
+
+function hslToRgb(h: number, s: number, l: number): [number, number, number] {
+  if (s === 0) {
+    const v = Math.round(l * 255);
+    return [v, v, v];
+  }
+  const q = l < 0.5 ? l * (1 + s) : l + s - l * s;
+  const p = 2 * l - q;
+  const hue2rgb = (t: number) => {
+    let tn = t;
+    if (tn < 0) tn += 1;
+    if (tn > 1) tn -= 1;
+    if (tn < 1 / 6) return p + (q - p) * 6 * tn;
+    if (tn < 1 / 2) return q;
+    if (tn < 2 / 3) return p + (q - p) * (2 / 3 - tn) * 6;
+    return p;
+  };
+  return [
+    Math.round(hue2rgb(h + 1 / 3) * 255),
+    Math.round(hue2rgb(h) * 255),
+    Math.round(hue2rgb(h - 1 / 3) * 255),
+  ];
+}
+
+function relativeLuminance(r: number, g: number, b: number): number {
+  const toLin = (c: number) => {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+  };
+  return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+}
+
+/** Нормализует акцент: не даёт ему быть слишком тёмным или выбеленным */
+export function normalizeAccentHex(hex: string): string {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return hex;
+  const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+  const clampedL = Math.max(0.44, Math.min(0.66, l));
+  const clampedS = s > 0.08 ? Math.max(0.32, s) : s;
+  const [r, g, b] = hslToRgb(h, clampedS, clampedL);
+  return rgbToHex(r, g, b);
+}
+
+/** Контрастный цвет текста поверх заливки --accent (#0b0b0e или #ffffff по WCAG) */
+export function getOnAccentColor(hex: string): '#0b0b0e' | '#ffffff' {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return '#ffffff';
+  const lum = relativeLuminance(rgb[0], rgb[1], rgb[2]);
+  return lum > 0.179 ? '#0b0b0e' : '#ffffff';
+}
+
+/** Гарантированно читаемый оттенок акцента для текста/ссылок на тёмном стекле */
+export function getAccentTextColor(hex: string): string {
+  const rgb = parseHexRgb(hex);
+  if (!rgb) return hex;
+  const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
+  const textL = Math.max(0.64, Math.min(0.78, l));
+  const [r, g, b] = hslToRgb(h, s, textL);
+  return rgbToHex(r, g, b);
+}

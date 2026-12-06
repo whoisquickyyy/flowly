@@ -242,7 +242,7 @@
     padding: 4px 10px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--accent) 18%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .ob-skip {
@@ -301,7 +301,7 @@
     border: 1px solid rgba(255, 255, 255, 0.14);
     display: grid;
     place-items: center;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .mock-meta {
@@ -363,7 +363,7 @@
     gap: 8px;
     font-size: 13px;
     font-weight: 700;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .mock-row-head span {
@@ -410,7 +410,7 @@
   }
 
   .mock-search-bar b {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .mock-wave-box {
@@ -421,7 +421,7 @@
     border-radius: 14px;
     background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 22%, transparent), rgba(255, 255, 255, 0.03));
     border: 1px solid color-mix(in srgb, var(--accent) 38%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .mw-title {

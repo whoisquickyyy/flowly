@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Mic, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon } from 'lucide-svelte';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
@@ -19,7 +19,6 @@
     Playlist,
     ProxyConfig,
     ProxyMode,
-    RadioHostConfig,
     SourceKind,
     SourceStatus,
   } from '../types';
@@ -40,10 +39,6 @@
     activeCssThemeId?: string;
     customThemeCss?: string;
     onApplyCssTheme?: (id: string, css: string) => void;
-    radio?: RadioHostConfig;
-    radioStatus?: string;
-    onRadioChange?: (next: RadioHostConfig) => void;
-    onTestRadio?: () => void;
     ramSaverEnabled?: boolean;
     onRamSaverChange?: (next: boolean) => void;
     initialTab?: SettingsTabId;
@@ -87,10 +82,6 @@
     activeCssThemeId = 'default',
     customThemeCss = '',
     onApplyCssTheme = () => {},
-    radio = { enabled: false, engine: 'edge', voice: 'male', frequency: 3, city: '' },
-    radioStatus = '',
-    onRadioChange = () => {},
-    onTestRadio = () => {},
     ramSaverEnabled = false,
     onRamSaverChange = () => {},
     initialTab = 'services',
@@ -222,8 +213,6 @@
     }
   }
 
-  let installingPiper = $state(false);
-  let piperInstallMsg = $state('');
 
   let audioOutputs = $state<{ value: string; label: string }[]>([
     { value: 'default', label: 'По умолчанию (системное)' },
@@ -359,19 +348,6 @@
     } catch (e) {
       updateError = String(e);
       updateStatus = 'error';
-    }
-  }
-
-  async function handleInstallPiper() {
-    if (installingPiper) return;
-    installingPiper = true;
-    piperInstallMsg = 'Скачивание Piper и русских моделей (~130 МБ)...';
-    try {
-      piperInstallMsg = await api.installPiperTts();
-    } catch (e) {
-      piperInstallMsg = String(e);
-    } finally {
-      installingPiper = false;
     }
   }
 
@@ -2072,88 +2048,6 @@
     </div>
   </div>
 
-  <!-- Симуляция радио (Виртуальный ведущий) -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Mic size={16} />
-        <span class="net-title">Симуляция радио (Виртуальный ведущий)</span>
-      </div>
-      <div class="card-actions">
-        {#if radio.engine === 'piper'}
-          <button
-            type="button"
-            class="btn-sm"
-            disabled={installingPiper}
-            onclick={handleInstallPiper}
-          >
-            <Download size={12} />
-            <span>{installingPiper ? 'Установка...' : 'Установить Piper'}</span>
-          </button>
-        {/if}
-        <button type="button" class="btn-sm" onclick={onTestRadio}>
-          Тест голоса
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          class:active-pill={radio.enabled}
-          onclick={() => onRadioChange({ ...radio, enabled: !radio.enabled })}
-        >
-          {radio.enabled ? 'Ведущий: ВКЛ' : 'Ведущий: ВЫКЛ'}
-        </button>
-      </div>
-    </div>
-
-    <p class="active-src-desc">
-      Объявляет треки и погоду в эфире, когда трек заканчивается сам (не срабатывает при ручном перелистывании).
-    </p>
-
-    <div class="radio-grid">
-      <div class="radio-group">
-        <span class="rg-lbl">Движок озвучки</span>
-        <div class="mode-pills">
-          <button type="button" class:active={radio.engine === 'edge'} onclick={() => onRadioChange({ ...radio, engine: 'edge' })}>Edge Neural</button>
-          <button type="button" class:active={radio.engine === 'piper'} onclick={() => onRadioChange({ ...radio, engine: 'piper' })}>Piper (локально)</button>
-          <button type="button" class:active={radio.engine === 'system'} onclick={() => onRadioChange({ ...radio, engine: 'system' })}>Системный</button>
-        </div>
-      </div>
-
-      <div class="radio-group">
-        <span class="rg-lbl">Голос</span>
-        <div class="mode-pills">
-          <button type="button" class:active={radio.voice === 'male'} onclick={() => onRadioChange({ ...radio, voice: 'male' })}>Дмитрий</button>
-          <button type="button" class:active={radio.voice === 'female'} onclick={() => onRadioChange({ ...radio, voice: 'female' })}>Светлана</button>
-        </div>
-      </div>
-
-      <div class="radio-group">
-        <span class="rg-lbl">Частота выхода</span>
-        <div class="mode-pills">
-          <button type="button" class:active={radio.frequency === 2} onclick={() => onRadioChange({ ...radio, frequency: 2 })}>Раз в 2</button>
-          <button type="button" class:active={radio.frequency === 3} onclick={() => onRadioChange({ ...radio, frequency: 3 })}>Раз в 3</button>
-          <button type="button" class:active={radio.frequency === 5} onclick={() => onRadioChange({ ...radio, frequency: 5 })}>Раз в 5</button>
-        </div>
-      </div>
-
-      <div class="radio-group">
-        <span class="rg-lbl">Город (для погоды в эфире)</span>
-        <input
-          type="text"
-          class="radio-city-input"
-          value={radio.city}
-          placeholder="Например: Москва"
-          oninput={(e) => onRadioChange({ ...radio, city: (e.target as HTMLInputElement).value })}
-        />
-      </div>
-    </div>
-    {#if piperInstallMsg}
-      <div class="feedback">{piperInstallMsg}</div>
-    {/if}
-    {#if radioStatus}
-      <div class="feedback">{radioStatus}</div>
-    {/if}
-  </div>
   {/if}
 
   {#if settingsTab === 'account'}
@@ -2451,7 +2345,7 @@
     height: 22px;
     border-radius: 50%;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2539,7 +2433,7 @@
     font-size: 11.5px;
     font-weight: 700;
     font-variant-numeric: tabular-nums;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     background: color-mix(in srgb, var(--accent) 14%, transparent);
     padding: 2px 8px;
     border-radius: 999px;
@@ -2719,10 +2613,11 @@
   }
 
   .service-card {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-top-color: rgba(255, 255, 255, 0.11);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22), var(--glass-highlight);
     border-radius: var(--radius-md);
     padding: 16px 18px;
     display: flex;
@@ -2824,7 +2719,7 @@
     background: var(--bg-elevated);
     padding: 1px 5px;
     border-radius: 4px;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .auth-row {
@@ -3125,9 +3020,12 @@
     align-items: center;
     gap: 8px;
     padding: 7px 12px;
-    border-radius: 10px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.025);
+    border-radius: 999px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-pill-bg);
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 600;
@@ -3138,7 +3036,7 @@
   .src-toggle-pill.on {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
   }
 
   .src-state {
@@ -3194,7 +3092,7 @@
     padding: 3px 8px;
     border-radius: 999px;
     background: color-mix(in srgb, var(--accent) 18%, transparent);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
   }
 
@@ -3499,15 +3397,5 @@
   .rg-lbl {
     font-size: 11px;
     color: var(--text-secondary);
-  }
-
-  .radio-city-input {
-    padding: 7px 11px;
-    border-radius: 9px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(10, 10, 14, 0.7);
-    color: var(--text-primary);
-    font-size: 12px;
-    outline: none;
   }
 </style>

@@ -7,7 +7,6 @@ import type {
   LandingBlock,
   LandingSkeleton,
   ListeningRecap,
-  RadioHostResult,
   RecapPeriod,
   TrackSamplesResponse,
   LibrarySection,
@@ -315,28 +314,6 @@ export async function preloadNextTrack(): Promise<Track | null> {
   return invoke<Track | null>('preload_next_track');
 }
 
-export async function generateRadioHostLine(
-  track: Track,
-  engine: string,
-  voice: string,
-  city: string,
-  isWave: boolean
-): Promise<RadioHostResult> {
-  const localHour = new Date().getHours();
-  return invoke<RadioHostResult>('generate_radio_host_line', {
-    track,
-    engine,
-    voice,
-    city,
-    localHour,
-    isWave,
-  });
-}
-
-export async function installPiperTts(): Promise<string> {
-  return invoke<string>('install_piper_tts');
-}
-
 export async function getActiveWindowInfo(customGames: string[]): Promise<ActivityInfo> {
   if (!isTauri()) return { category: 'other', appName: '', title: '' };
   return invoke<ActivityInfo>('get_active_window_info', { customGames });
@@ -482,5 +459,38 @@ export async function saveCustomBackgroundBytes(ext: string, bytes: number[]): P
 export async function clearCustomBackground(): Promise<void> {
   if (!isTauri()) return;
   await invoke('clear_custom_background');
+}
+
+export interface LocalRelayServerInfo {
+  address: string;
+  port: number;
+  upnp_external_ip: string | null;
+  upnp_mapped: boolean;
+  tunnel_url: string | null;
+}
+
+export async function startLocalRelayServer(
+  port = 8787,
+  useTunnel = true,
+): Promise<LocalRelayServerInfo> {
+  return invoke<LocalRelayServerInfo>('relay_server_start', {
+    port,
+    useTunnel,
+  });
+}
+
+export async function stopLocalRelayServer(): Promise<void> {
+  if (!isTauri()) return;
+  await invoke('relay_server_stop');
+}
+
+export async function getLocalRelayRunning(): Promise<number | null> {
+  if (!isTauri()) return null;
+  return invoke<number | null>('relay_server_running').catch(() => null);
+}
+
+export async function getLocalRelayIp(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string | null>('relay_server_local_ip').catch(() => null);
 }
 

@@ -556,7 +556,7 @@
   .pl-add-toggle.active {
     background: var(--accent);
     border-color: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
   }
 
   .create-form {
@@ -587,7 +587,7 @@
     border-radius: 8px;
     border: none;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
@@ -895,7 +895,7 @@
 
   .btn-hero-play {
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
   }
 
@@ -992,7 +992,7 @@
   }
 
   .pl-row.current .num-txt {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     font-weight: 700;
   }
 
@@ -1088,7 +1088,7 @@
   }
 
   .pl-row.current .pl-t {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .pl-a {

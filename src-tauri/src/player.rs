@@ -6,7 +6,6 @@ use crate::auth::{SecretStore, SoundCloudOAuthState};
 use crate::discord_rpc::DiscordRpcHandle;
 use crate::models::{AudioEffectsConfig, PlayerState, SourceKind, Track};
 use crate::providers::ProviderRegistry;
-use crate::radio_host::CachedWeather;
 use crate::recap::RecapStore;
 
 pub struct AppState {
@@ -16,7 +15,6 @@ pub struct AppState {
     pub vault: RwLock<SecretStore>,
     pub recap: RwLock<RecapStore>,
     pub app_data_dir: PathBuf,
-    pub weather_cache: RwLock<Option<CachedWeather>>,
     pub audio_proxy_port: u16,
     pub wave_active: RwLock<bool>,
     pub wave_source: RwLock<Option<SourceKind>>,
@@ -100,7 +98,6 @@ impl AppState {
             vault: RwLock::new(store),
             recap: RwLock::new(recap_store),
             app_data_dir,
-            weather_cache: RwLock::new(None),
             audio_proxy_port,
             wave_active: RwLock::new(false),
             wave_source: RwLock::new(None),

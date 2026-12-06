@@ -256,7 +256,8 @@
     inset: 0;
     z-index: 9500;
     background: rgba(6, 7, 12, 0.62);
-    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     display: flex;
     align-items: flex-start;
     justify-content: center;
@@ -266,9 +267,11 @@
   .cp-modal {
     width: min(580px, calc(100vw - 32px));
     border-radius: 16px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(18, 19, 27, 0.96);
-    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.72);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg-strong);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    backdrop-filter: var(--glass-blur-heavy);
+    box-shadow: 0 28px 70px rgba(0, 0, 0, 0.72), var(--glass-highlight);
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -333,7 +336,7 @@
     height: 26px;
     border-radius: 7px;
     background: rgba(255, 255, 255, 0.06);
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     display: grid;
     place-items: center;
     flex-shrink: 0;

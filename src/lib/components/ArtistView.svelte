@@ -924,7 +924,7 @@
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.08em;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .hero-genre {
@@ -1063,7 +1063,7 @@
     border-radius: 50%;
     border: none;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     display: grid;
     place-items: center;
     opacity: 0;
@@ -1128,7 +1128,7 @@
   }
 
   .tk-like.liked {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .tk-title {
@@ -1215,7 +1215,7 @@
     height: 34px;
     border-radius: 50%;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     display: grid;
     place-items: center;
     opacity: 0;
@@ -1342,7 +1342,7 @@
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.06em;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .rel-title-btn {
@@ -1447,7 +1447,7 @@
   .sec-more {
     border: none;
     background: transparent;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
@@ -1674,7 +1674,7 @@
   }
 
   .t-act.liked {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .state-msg {
@@ -1693,7 +1693,7 @@
   }
 
   .inline-album-btn:hover {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     text-decoration: underline;
   }
 </style>

@@ -20,9 +20,21 @@ wss.on('connection', (ws, req) => {
   const peers = rooms.get(roomCode);
   peers.set(peerId, ws);
 
+  ws.send(JSON.stringify({ type: 'welcome', peerId, serverTime: Date.now() }));
+  const joinMsg = JSON.stringify({ type: 'peer_joined', peerId });
+  for (const [id, client] of peers.entries()) {
+    if (id !== peerId && client.readyState === 1) {
+      client.send(joinMsg);
+    }
+  }
+
   ws.on('message', (raw) => {
     try {
       const msg = JSON.parse(raw.toString());
+      if (msg.type === 'clock_ping') {
+        ws.send(JSON.stringify({ type: 'clock_pong', c0: msg.c0, s: Date.now() }));
+        return;
+      }
       msg._from = peerId;
       const payload = JSON.stringify(msg);
       for (const [id, client] of peers.entries()) {

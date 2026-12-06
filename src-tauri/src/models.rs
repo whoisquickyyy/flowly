@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub const DEFAULT_ARTWORK_SVG: &str = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 240 240'><defs><radialGradient id='g' cx='50%25' cy='45%25' r='68%25'><stop offset='0%25' stop-color='%23292044'/><stop offset='55%25' stop-color='%23161622'/><stop offset='100%25' stop-color='%230c0c12'/></radialGradient><linearGradient id='w' x1='0%25' y1='0%25' x2='100%25' y2='0%25'><stop offset='0%25' stop-color='%23a855f7'/><stop offset='50%25' stop-color='%23818cf8'/><stop offset='100%25' stop-color='%2338bdf8'/></linearGradient></defs><rect width='240' height='240' fill='url(%23g)'/><circle cx='120' cy='120' r='82' fill='none' stroke='%23ffffff' stroke-opacity='0.06' stroke-width='1.5'/><circle cx='120' cy='120' r='58' fill='none' stroke='%23a855f7' stroke-opacity='0.14' stroke-width='1.5'/><rect x='76' y='76' width='88' height='88' rx='24' fill='%23181726' stroke='url(%23w)' stroke-opacity='0.45' stroke-width='2.5'/><path d='M96 132 C104 108 112 108 120 120 C128 132 136 132 144 108' fill='none' stroke='url(%23w)' stroke-width='6.5' stroke-linecap='round' stroke-linejoin='round'/><circle cx='144' cy='108' r='4.5' fill='%23ffffff'/></svg>";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceKind {

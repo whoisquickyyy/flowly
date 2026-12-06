@@ -1,3 +1,4 @@
+import { getActiveAutoEq } from './autoeq';
 import type { AudioEffectsConfig, CrossfadeCurve, MixPreset } from './types';
 
 const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
@@ -22,6 +23,16 @@ class AudioEngine {
   private delayR: DelayNode | null = null;
   private analyser: AnalyserNode | null = null;
   private freqBuf: Uint8Array<ArrayBuffer> | null = null;
+  private preNormAnalyser: AnalyserNode | null = null;
+  private normTimeBuf: Float32Array<ArrayBuffer> | null = null;
+  private normTimer: ReturnType<typeof setInterval> | null = null;
+  private normEnabled = false;
+  private normTrackId: string | null = null;
+  private normLocked = false;
+  private normSamples: number[] = [];
+  private normCache: Record<string, number> | null = null;
+  private readonly NORM_TARGET_DB = -14.5;
+  private readonly NORM_CACHE_KEY = 'flowly_track_norm_db_v1';
   private initialized = false;
   private pendingSinkId = 'default';
   private beatmatchRaf = new WeakMap<HTMLAudioElement, number>();
@@ -193,7 +204,11 @@ class AudioEngine {
       this.bassFilter.frequency.value = 75;
       this.bassFilter.gain.value = 0;
 
-      // Volume Normalization (Compressor + Makeup)
+      // Volume Normalization (Pre-Norm RMS Analyser + Gentle Compressor + Adaptive Makeup AGC)
+      this.preNormAnalyser = this.ctx.createAnalyser();
+      this.preNormAnalyser.fftSize = 2048;
+      this.normTimeBuf = new Float32Array(new ArrayBuffer(this.preNormAnalyser.fftSize * 4));
+
       this.compressor = this.ctx.createDynamicsCompressor();
       this.compressor.threshold.value = -16;
       this.compressor.knee.value = 18;
@@ -279,7 +294,12 @@ class AudioEngine {
         node = f;
       }
       node.connect(this.bassFilter);
-      this.bassFilter.connect(this.compressor);
+      if (this.preNormAnalyser) {
+        this.bassFilter.connect(this.preNormAnalyser);
+        this.preNormAnalyser.connect(this.compressor);
+      } else {
+        this.bassFilter.connect(this.compressor);
+      }
       this.compressor.connect(this.makeupGain);
 
       // Dry path (transparent bypass when Spatial is OFF)
@@ -318,6 +338,111 @@ class AudioEngine {
       this.analyser.connect(this.ctx.destination);
     } catch (e) {
       console.warn('Web Audio API init failed:', e);
+    }
+  }
+
+  private loadNormCache(): Record<string, number> {
+    if (this.normCache) return this.normCache;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        const raw = localStorage.getItem(this.NORM_CACHE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Record<string, number>;
+          if (parsed && typeof parsed === 'object') {
+            this.normCache = parsed;
+            return this.normCache;
+          }
+        }
+      }
+    } catch {
+      // ignore
+    }
+    this.normCache = {};
+    return this.normCache;
+  }
+
+  private saveNormGain(trackId: string, gainDb: number) {
+    const cache = this.loadNormCache();
+    cache[trackId] = Math.round(gainDb * 10) / 10;
+    const keys = Object.keys(cache);
+    if (keys.length > 400) {
+      delete cache[keys[0]];
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(this.NORM_CACHE_KEY, JSON.stringify(cache));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  setNormalizationTrack(trackId: string | null) {
+    if (trackId === this.normTrackId) return;
+    this.normTrackId = trackId;
+    this.normSamples = [];
+    this.normLocked = false;
+
+    if (!this.ctx || !this.makeupGain || !this.normEnabled) return;
+    const now = this.ctx.currentTime;
+    if (trackId) {
+      this.normCache = null;
+      const cached = this.loadNormCache()[trackId];
+      if (typeof cached === 'number' && Number.isFinite(cached)) {
+        this.normLocked = true;
+        this.makeupGain.gain.setTargetAtTime(Math.pow(10, cached / 20), now, 0.18);
+        return;
+      }
+    }
+    this.makeupGain.gain.setTargetAtTime(1.0, now, 0.18);
+  }
+
+  private startNormLoop() {
+    if (this.normTimer !== null) return;
+    this.normTimer = setInterval(() => {
+      if (
+        !this.normEnabled ||
+        this.normLocked ||
+        !this.ctx ||
+        this.ctx.state !== 'running' ||
+        !this.preNormAnalyser ||
+        !this.normTimeBuf ||
+        !this.makeupGain
+      ) {
+        return;
+      }
+      this.preNormAnalyser.getFloatTimeDomainData(this.normTimeBuf);
+      let sumSq = 0;
+      const buf = this.normTimeBuf;
+      for (let i = 0; i < buf.length; i++) {
+        const s = buf[i];
+        sumSq += s * s;
+      }
+      const rms = Math.sqrt(sumSq / buf.length);
+      if (rms < 0.015) return; // тишина / вступление: ждём основную часть трека
+
+      const instDb = 20 * Math.log10(rms);
+      this.normSamples.push(instDb);
+
+      // Набираем ~20 активных замеров (~2.4 сек музыки) и сохраняем в кэш для следующих запусков,
+      // но НЕ меняем громкость резко посреди уже играющего трека!
+      if (this.normSamples.length < 20) return;
+
+      const sorted = [...this.normSamples].sort((a, b) => a - b);
+      const refDb = sorted[Math.floor(sorted.length * 0.7)];
+      const gainDb = Math.max(-9, Math.min(7, this.NORM_TARGET_DB - refDb));
+
+      this.normLocked = true;
+      if (this.normTrackId) {
+        this.saveNormGain(this.normTrackId, gainDb);
+      }
+    }, 120);
+  }
+
+  private stopNormLoop() {
+    if (this.normTimer !== null) {
+      clearInterval(this.normTimer);
+      this.normTimer = null;
     }
   }
 
@@ -684,14 +809,18 @@ class AudioEngine {
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
 
+    const autoEq = getActiveAutoEq();
     if (this.preampGain) {
-      const clampedDb = Math.max(-24, Math.min(6, effects.preamp_db ?? 0));
+      const autoPreamp = autoEq ? autoEq.preampDb : 0;
+      const clampedDb = Math.max(-24, Math.min(6, (effects.preamp_db ?? 0) + autoPreamp));
       const linear = effects.eq_enabled ? Math.pow(10, clampedDb / 20) : 1.0;
       this.preampGain.gain.setTargetAtTime(linear, now, 0.03);
     }
 
     this.filters.forEach((f, idx) => {
-      const targetGain = effects.eq_enabled ? (effects.bands[idx] ?? 0) : 0;
+      const autoBand = autoEq ? (autoEq.bands[idx] ?? 0) : 0;
+      const rawGain = (effects.bands[idx] ?? 0) + autoBand;
+      const targetGain = effects.eq_enabled ? Math.max(-18, Math.min(18, rawGain)) : 0;
       f.gain.setTargetAtTime(targetGain, now, 0.03);
     });
 
@@ -701,13 +830,22 @@ class AudioEngine {
     }
 
     if (this.compressor && this.makeupGain) {
+      // Компрессор оставляем в bypass, чтобы не ломать динамику внутри одного трека
+      this.compressor.threshold.setTargetAtTime(0, now, 0.04);
+      this.compressor.ratio.setTargetAtTime(1, now, 0.04);
       if (effects.normalize_volume) {
-        this.compressor.threshold.setTargetAtTime(-18, now, 0.04);
-        this.compressor.ratio.setTargetAtTime(4.5, now, 0.04);
-        this.makeupGain.gain.setTargetAtTime(1.18, now, 0.04);
+        this.normEnabled = true;
+        if (this.normTrackId) {
+          const cached = this.loadNormCache()[this.normTrackId];
+          if (typeof cached === 'number' && Number.isFinite(cached)) {
+            this.normLocked = true;
+            this.makeupGain.gain.setTargetAtTime(Math.pow(10, cached / 20), now, 0.18);
+          }
+        }
+        this.startNormLoop();
       } else {
-        this.compressor.threshold.setTargetAtTime(0, now, 0.04);
-        this.compressor.ratio.setTargetAtTime(1, now, 0.04);
+        this.normEnabled = false;
+        this.stopNormLoop();
         this.makeupGain.gain.setTargetAtTime(1.0, now, 0.04);
       }
     }

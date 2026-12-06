@@ -47,6 +47,7 @@
     Moon,
     SlidersHorizontal,
     Eye,
+    Image,
   } from 'lucide-svelte';
 
   import DetailsView from './lib/components/DetailsView.svelte';
@@ -55,6 +56,7 @@
   import PlaylistsView from './lib/components/PlaylistsView.svelte';
   import SourceBadge from './lib/components/SourceBadge.svelte';
   import AiBadge from './lib/components/AiBadge.svelte';
+  import MicroBadge from './lib/components/MicroBadge.svelte';
   import FlowlyLogo from './lib/components/FlowlyLogo.svelte';
   import ArtistView from './lib/components/ArtistView.svelte';
   import AccountModal from './lib/components/AccountModal.svelte';
@@ -72,7 +74,10 @@
   import { ensureCensorList, censorUrl, isCensored, prefersOriginal, censorVersion } from './lib/censor.svelte';
   import { overrideUrl } from './lib/censorOverrides';
   import { ensureAiTracks, isAiTrack } from './lib/aiTag.svelte';
-  import { extractCoverPalette, type CoverPalette } from './lib/colorExtract';
+  import { extractCoverPalette, normalizeAccentHex, getOnAccentColor, getAccentTextColor, type CoverPalette } from './lib/colorExtract';
+  import { refreshActiveAutoEqForDevice } from './lib/autoeq';
+  import { planAutoTransition } from './lib/transitionPlanner';
+  import { analyzeTrackAudio } from './lib/trackAnalyzer';
   import * as api from './lib/api';
   import type {
     AudioEffectsConfig,
@@ -85,7 +90,6 @@
     MixPreset,
     PlayerState,
     Playlist,
-    RadioHostConfig,
     SourceStatus,
     Track,
     WaveConfig,
@@ -353,82 +357,15 @@
     }
   }
 
-  let radioAudioEl: HTMLAudioElement | undefined = $state();
-  let radioConfig = $state<RadioHostConfig>(
-    (() => {
-      try {
-        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('flowly_radio_host') : null;
-        if (raw) return JSON.parse(raw);
-      } catch {
-        // ignore
-      }
-      return { enabled: false, engine: 'edge', voice: 'male', frequency: 3, city: '' };
-    })()
-  );
-  let radioTrackCount = 0;
-  let lastRadioTrackId: string | null = null;
-  let radioStatus = $state('');
-
-  function updateRadioConfig(next: RadioHostConfig) {
-    radioConfig = next;
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('flowly_radio_host', JSON.stringify(next));
-    }
-  }
-
-  function toAudioVolume(pct: number): number {
-    const norm = Math.max(0, Math.min(1, pct / 100));
-    return Math.pow(norm, 2.0);
-  }
-
-  function calcRadioVoiceVolume(audioVol: number): number {
-    return Math.max(0.28, Math.min(0.88, audioVol * 1.65 + 0.12));
-  }
-
   function setMusicDucking(ducked: boolean, factor = 0.26) {
     const targetVol = (ducked ? factor : 1.0) * toAudioVolume(player.volume);
     const cur = getActiveAudio();
     if (cur) cur.volume = Math.max(0, Math.min(1, targetVol));
   }
 
-  async function triggerRadioHost(track: Track, isTest = false) {
-    try {
-      const res = await api.generateRadioHostLine(
-        track,
-        radioConfig.engine,
-        radioConfig.voice,
-        radioConfig.city,
-        waveActive
-      );
-      if (!isTest && player.current_track?.id !== track.id) return;
-
-      if (isTest) {
-        radioStatus = res.error
-          ? `Fallback (${res.usedEngine}): ${res.error}`
-          : `Движок: ${res.usedEngine} — «${res.text}»`;
-      }
-
-      setMusicDucking(true);
-      const voiceVol = calcRadioVoiceVolume(toAudioVolume(player.volume));
-      if (res.audioDataUrl && radioAudioEl) {
-        radioAudioEl.src = res.audioDataUrl;
-        radioAudioEl.volume = voiceVol;
-        radioAudioEl.onended = () => setMusicDucking(false);
-        radioAudioEl.onerror = () => setMusicDucking(false);
-        await radioAudioEl.play().catch(() => setMusicDucking(false));
-      } else if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-        const utter = new SpeechSynthesisUtterance(res.text);
-        utter.lang = 'ru-RU';
-        utter.volume = voiceVol;
-        utter.onend = () => setMusicDucking(false);
-        utter.onerror = () => setMusicDucking(false);
-        window.speechSynthesis.speak(utter);
-      } else {
-        setMusicDucking(false);
-      }
-    } catch {
-      setMusicDucking(false);
-    }
+  function toAudioVolume(pct: number): number {
+    const norm = Math.max(0, Math.min(1, pct / 100));
+    return Math.pow(norm, 2.0);
   }
 
   function normalizeMixPreset(p: string): 'auto' | 'fade' {
@@ -486,6 +423,7 @@
     if (typeof window === 'undefined') return;
     const onDevChanged = (ev: Event) => {
       const nextDev = (ev as CustomEvent<string>).detail || 'default';
+      refreshActiveAutoEqForDevice(nextDev);
       try {
         const raw = localStorage.getItem(DEVICE_EQ_KEY);
         const map = raw ? (JSON.parse(raw) as Record<string, { preset: string; bands: number[]; eq_enabled: boolean }>) : {};
@@ -497,6 +435,8 @@
             bands: saved.bands,
             eq_enabled: saved.eq_enabled,
           });
+        } else {
+          audioEngine.applyEffects(effects);
         }
       } catch {
         // ignore
@@ -545,22 +485,7 @@
     jam.schedulePush();
   });
 
-  function pickAutoTransition(
-    outgoing: Track,
-    incoming: Track,
-    base: number,
-  ): { preset: MixPreset; curve: CrossfadeCurve; sec: number } {
-    const fA = getTrackAudioFeatures(outgoing);
-    const fB = getTrackAudioFeatures(incoming);
-    const bpmDiff = Math.abs(fA.bpm - fB.bpm);
-    const compat = camelotCompatibility(fA.camelot, fB.camelot);
-    // Близкий темп → beatmatch: time-stretch входящего (переход чуть длиннее)
-    if (bpmDiff < 8) return { preset: 'fade', curve: 'equal-power', sec: Math.min(12, base + 2) };
-    // Конфликт тональностей → Muffle прячет столкновение гармоний
-    if (compat <= 0.35) return { preset: 'muffle', curve: 'equal-power', sec: base };
-    // Другой темп, дружелюбная тональность → Rise со свипом фильтра
-    return { preset: 'rise', curve: 's-curve', sec: base };
-  }
+  // Авто-планировщик переходов: логика вынесена в src/lib/transitionPlanner.ts
 
   function effectiveCrossfadeSec(nextTrack?: Track | null): number {
     if (!mixConfig.enabled) return 0;
@@ -585,7 +510,7 @@
       return (raw as LayoutStyle | null) || 'modern-analog';
     })()
   );
-  const BG_MODES: BackgroundMode[] = ['ambient', 'vibe', 'blur-cover', 'aurora', 'spotlight', 'graphite', 'dynamic-lyrics'];
+  const BG_MODES: BackgroundMode[] = ['ambient', 'vibe', 'graphite', 'dynamic-lyrics'];
   let bgMode = $state<BackgroundMode>(
     (() => {
       const raw = typeof localStorage !== 'undefined' ? (localStorage.getItem('ma_bg_mode') as BackgroundMode | null) : null;
@@ -743,18 +668,21 @@
   }
 
   const bgOptions: { id: BackgroundMode; label: string; desc: string }[] = [
+    { id: 'vibe', label: 'Вайб Яндекса', desc: 'Пятно волны и мягкая обложка на фоне' },
     { id: 'ambient', label: 'Ambient Light', desc: 'Мягкое свечение из цветов обложки' },
-    { id: 'blur-cover', label: 'Размытая обложка', desc: 'Атмосферный фон из арта трека' },
-    { id: 'aurora', label: 'Аврора', desc: 'Плавный живой градиент' },
-    { id: 'spotlight', label: 'Студийный свет', desc: 'Сфокусированный верхний прожектор' },
-    { id: 'graphite', label: 'Чистый графит', desc: 'Минимализм без лишних эффектов' },
     { id: 'dynamic-lyrics', label: 'Живая типографика', desc: 'Крупный текст песни на фоне' },
-    { id: 'vibe', label: 'Вайб Яндекса', desc: 'Пятно официальной волны: шум, искры, отклик на звук' },
+    { id: 'graphite', label: 'Чистый графит', desc: 'Минимализм без лишних эффектов' },
     { id: 'custom-image', label: 'Свой фон', desc: 'Твоя картинка или GIF' },
   ];
 
   function selectBgMode(mode: BackgroundMode) {
+    const prevBg = bgMode;
     bgMode = mode;
+    if (mode === 'dynamic-lyrics') {
+      focusMode = true;
+    } else if (prevBg === 'dynamic-lyrics') {
+      focusMode = false;
+    }
     showToolsMenu = false;
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('ma_bg_mode', mode);
@@ -908,13 +836,16 @@
     };
   });
 
-  const accentColor = $derived(
+  const rawAccentColor = $derived(
     bgMode === 'custom-image' && customBgConfig.accentFromBg && customBgAccent
       ? customBgAccent
       : behavior.adaptiveCoverAccent && coverAccent
         ? coverAccent
         : palette.primary || player.current_track?.accentColor || '#ff3b5c'
   );
+  const accentColor = $derived(normalizeAccentHex(rawAccentColor));
+  const onAccentColor = $derived(getOnAccentColor(accentColor));
+  const accentTextColor = $derived(getAccentTextColor(accentColor));
   const authStatuses = $derived(sources.map((s) => s.auth));
   const anyEnabledServiceConnected = $derived(
     sources.some((s) => enabledSources.includes(s.source) && s.auth.connected),
@@ -933,7 +864,6 @@
       ramSaverEnabled,
       effects,
       mixConfig,
-      radioConfig,
       activityConfig,
       waveConfig,
       enabledSources,
@@ -957,9 +887,6 @@
       }
       if (data.mixConfig && typeof data.mixConfig === 'object') {
         updateMixConfig(data.mixConfig as MixConfig);
-      }
-      if (data.radioConfig && typeof data.radioConfig === 'object') {
-        updateRadioConfig(data.radioConfig as RadioHostConfig);
       }
       if (data.activityConfig && typeof data.activityConfig === 'object') {
         updateActivityConfig(data.activityConfig as ActivityConfig);
@@ -986,7 +913,6 @@
     void ramSaverEnabled;
     void effects;
     void mixConfig;
-    void radioConfig;
     void activityConfig;
     void waveConfig;
     void enabledSources;
@@ -1350,6 +1276,7 @@
 
   $effect(() => {
     const tr = player.current_track;
+    audioEngine.setNormalizationTrack(tr?.id ?? null);
     const fallback = tr?.accentColor ?? '#ff3b5c';
     if (!tr?.artwork) {
       palette = {
@@ -1486,6 +1413,10 @@
       crossfadeTriggeredForId = null;
       stallAttempts = {};
 
+      if (url && player.current_track?.id && mixConfig.enabled && mixConfig.preset === 'auto') {
+        void analyzeTrackAudio(player.current_track.id, url);
+      }
+
       if (url) {
         const targetDeck: 'A' | 'B' =
           canCrossfade && prevDeck && !prevDeck.paused ? (activeDeck === 'A' ? 'B' : 'A') : activeDeck;
@@ -1530,21 +1461,33 @@
           let beatDelaySec = 0;
 
           if (isAuto && outgoingTrackForMix && player.current_track) {
-            // Авто: сам выбирает тип эффекта и длительность по темпу/тональности
-            const picked = pickAutoTransition(outgoingTrackForMix, player.current_track, baseXf);
-            chosenPreset = picked.preset;
-            chosenCurve = picked.curve;
-            xfTargetSec = picked.sec;
-            if (picked.preset === 'fade') {
-              // Момент: старт перехода на бите уходящего трека
-              const beatSec = 60 / Math.max(60, getTrackAudioFeatures(outgoingTrackForMix).bpm);
+            // Умный планировщик (Inzx / BitChord): учёт spoken/live, BPM, вокала и Camelot
+            const plan = planAutoTransition(outgoingTrackForMix, player.current_track, baseXf);
+            chosenPreset = plan.preset;
+            chosenCurve = plan.curve;
+            xfTargetSec = plan.sec;
+            cleanupSec = plan.sec;
+            if (plan.incomingCueSec > 0.4) {
+              const seekCue = () => {
+                try {
+                  if (incoming.currentTime < plan.incomingCueSec) {
+                    incoming.currentTime = plan.incomingCueSec;
+                  }
+                } catch {
+                  // ignore
+                }
+              };
+              if (incoming.readyState >= 1) seekCue();
+              else incoming.addEventListener('loadedmetadata', seekCue, { once: true });
+            }
+            if (plan.beatmatch) {
+              const beatSec = 60 / Math.max(60, plan.bpmOut);
               const pos = prevDeck ? prevDeck.currentTime : 0;
-              const beatDelaySec = Math.max(0, Math.min(beatSec, beatSec - (pos % beatSec)));
+              beatDelaySec = Math.max(0, Math.min(beatSec, beatSec - (pos % beatSec)));
               xfTargetSec += beatDelaySec;
-              const bpmOut = getTrackAudioFeatures(outgoingTrackForMix).bpm;
-              const bpmIn = getTrackAudioFeatures(player.current_track).bpm;
+              cleanupSec = xfTargetSec;
               const stretch = Math.max(1, xfTargetSec - beatDelaySec);
-              const applyBeat = () => audioEngine.beatmatchTransition(incoming, bpmOut, bpmIn, stretch);
+              const applyBeat = () => audioEngine.beatmatchTransition(incoming, plan.bpmOut, plan.bpmIn, stretch);
               if (beatDelaySec > 0) setTimeout(applyBeat, beatDelaySec * 1000);
               else applyBeat();
             } else {
@@ -1567,14 +1510,6 @@
           incoming.play().catch((e) => {
             console.error('[play] отказ деки', targetDeck, ':', e);
           });
-          const tid = player.current_track?.id ?? null;
-          if (naturalEnd && tid && tid !== lastRadioTrackId) {
-            lastRadioTrackId = tid;
-            radioTrackCount += 1;
-            if (radioConfig.enabled && radioTrackCount % radioConfig.frequency === 0 && player.current_track) {
-              triggerRadioHost(player.current_track);
-            }
-          }
         }
 
         if (cleanupSec <= 0 && outgoing && !outgoing.paused) {
@@ -1645,7 +1580,7 @@
 
   function handleCreateRoomJam(
     name: string,
-    transport: 'mashiro' | 'lan',
+    transport: 'ws' | 'mashiro' | 'lan',
     serverAddr: string,
     invite: string,
     lanPort: number,
@@ -1657,7 +1592,7 @@
   function handleJoinRoomJam(
     target: string,
     name: string,
-    transport: 'mashiro' | 'lan',
+    transport: 'ws' | 'mashiro' | 'lan',
     invite: string,
     lanPort: number,
     tracks: Track[]
@@ -1787,7 +1722,8 @@
             .then((st) => {
               if (
                 st.current_track?.id === next.current_track?.id &&
-                st.queue.length > next.queue.length
+                (st.queue.length !== next.queue.length ||
+                  st.queue[st.queue.length - 1]?.id !== next.queue[next.queue.length - 1]?.id)
               ) {
                 player = st;
                 waveTracks = st.queue;
@@ -1909,8 +1845,23 @@
     }
     const attempts = stallAttempts[tr.id] ?? 0;
     if (attempts >= 2) {
-      // Дважды не помогло — переходим дальше, чтобы музыка не стояла
       stallAttempts[tr.id] = attempts + 1;
+      // Пробуем автоматически подхватить этот же трек с другого источника
+      const altSource = tr.source === 'yandex' ? 'soundcloud' : 'yandex';
+      const altConnected = sources.some((s) => s.source === altSource && s.auth.connected);
+      if (altConnected && tr.source !== 'local') {
+        try {
+          const res = await api.searchGrouped(`${tr.artist} ${tr.title}`, altSource);
+          const alt = res.flatMap((g) => g.tracks).find((c) => c.source === altSource && c.id !== tr.id);
+          if (alt) {
+            console.info(`[deck ${deck}] авто-фолбэк "${tr.title}" на ${altSource}`);
+            player = await api.playTrack(alt, player.queue);
+            return;
+          }
+        } catch {
+          // fallback failed -> advance to next track
+        }
+      }
       console.error(`[deck ${deck}] зависание трека "${tr.title}" не устранилось, переключаюсь`);
       void handleNext();
       return;
@@ -2128,9 +2079,6 @@
     player.volume = clamped;
     if (audioA) audioA.volume = audioVol;
     if (audioB) audioB.volume = audioVol;
-    if (radioAudioEl && !radioAudioEl.paused) {
-      radioAudioEl.volume = calcRadioVoiceVolume(audioVol);
-    }
     audioEngine.resume();
 
     if (volumeSaveTimer) clearTimeout(volumeSaveTimer);
@@ -2525,12 +2473,11 @@
   onended={() => handleTrackEnded('B')}
   onerror={() => handleDeckStall('B', 'element-error')}
 ></audio>
-<audio bind:this={radioAudioEl}></audio>
 
 <div
   class="shell"
   class:list-tab={!bgFullView}
-  style="--accent: {accentColor}; --ambient-1: {palette.primary}; --ambient-2: {palette.secondary}; --ambient-3: {palette.tertiary}; --ambient-4: {palette.quaternary}; --ambient-5: {palette.quinary}"
+  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --ambient-1: {palette.primary}; --ambient-2: {palette.secondary}; --ambient-3: {palette.tertiary}; --ambient-4: {palette.quaternary}; --ambient-5: {palette.quinary}"
 >
   {#if bgMode === 'custom-image' && customBgUrl && (!customBgConfig.detailsOnly || bgFullView)}
     <div class="bg-layer bg-custom-wrap">
@@ -2546,6 +2493,12 @@
   {:else if bgMode === 'vibe' && bgFullView && !ecoMode && !ramSaverEnabled}
     <!-- Вайб живёт только на вкладке плеера: на остальных вкладках при нём —
          чистый графит. В режимах экономии тоже не рендерится -->
+    {#if player.current_track?.artwork}
+      <div class="bg-layer bg-vibe-wrap">
+        <img class="bg-vibe-img" src={player.current_track.artwork} alt="" />
+        <div class="bg-vibe-scrim"></div>
+      </div>
+    {/if}
     <VibeBackground
       color={palette.primary}
       playing={player.is_playing}
@@ -2554,18 +2507,6 @@
   {:else if bgMode === 'ambient'}
     <div class="bg-layer bg-ambient" class:playing={player.is_playing}></div>
     <div class="bg-layer bg-ambient-orb" class:playing={player.is_playing}></div>
-  {:else if bgMode === 'blur-cover'}
-    {#if player.current_track?.artwork}
-      <div
-        class="bg-layer bg-blur-cover"
-        style="background-image: url('{player.current_track.artwork}')"
-      ></div>
-      <div class="bg-layer bg-blur-scrim"></div>
-    {/if}
-  {:else if bgMode === 'aurora'}
-    <div class="bg-layer bg-aurora" class:playing={player.is_playing}></div>
-  {:else if bgMode === 'spotlight'}
-    <div class="bg-layer bg-spotlight"></div>
   {:else if bgMode === 'dynamic-lyrics' && !bgFullView}
     <!-- На вкладках-списках «Живая типографика» превращается в палитровую подсветку -->
     <div class="bg-layer bg-ambient" class:playing={player.is_playing}></div>
@@ -2580,6 +2521,7 @@
       proxyPort={audioProxyPort}
       beatEnergy={audioBeatEnergy}
       syncOffsetMs={lyricsOffsetMs}
+      posterMode={bgMode === 'dynamic-lyrics' && focusMode && !activeArtist && activeTab === 'details'}
     />
   {/if}
 
@@ -2666,6 +2608,7 @@
         <button
           type="button"
           class="win-btn sleep-btn"
+          class:has-badge={sleepTimerSec !== null || sleepOnTrackEnd}
           class:active={showToolsMenu || sleepTimerSec !== null || sleepOnTrackEnd || ramSaverEnabled}
           onclick={() => (showToolsMenu = !showToolsMenu)}
           title="Вид, фон и таймер сна"
@@ -2681,7 +2624,7 @@
         {#if showToolsMenu}
           <div class="bg-popover tools-popover">
             <div class="tools-section">
-              <div class="bg-pop-title">Фон плеера</div>
+              <div class="bg-pop-title"><Palette size={11} /><span>Фон плеера</span></div>
               <div class="tools-grid-2">
                 {#each bgOptions as opt (opt.id)}
                   <button
@@ -2689,14 +2632,25 @@
                     class="tool-chip"
                     class:active={bgMode === opt.id}
                     onclick={() => selectBgMode(opt.id)}
+                    title={opt.desc}
                   >
-                    <span>{opt.label}</span>
+                    <span
+                      class="bg-swatch swatch-{opt.id}"
+                      style={opt.id === 'custom-image' && customBgUrl ? `background-image: url('${customBgUrl}'); background-size: cover; background-position: center;` : undefined}
+                    >
+                      {#if opt.id === 'dynamic-lyrics'}
+                        <span class="swatch-aa">Aa</span>
+                      {:else if opt.id === 'custom-image' && !customBgUrl}
+                        <Image size={10} />
+                      {/if}
+                    </span>
+                    <span class="tool-chip-label">{opt.label}</span>
                   </button>
                 {/each}
               </div>
             </div>
             <div class="tools-section">
-              <div class="bg-pop-title">Макет</div>
+              <div class="bg-pop-title"><LayoutGrid size={11} /><span>Макет</span></div>
               <div class="tools-seg-2">
                 {#each layoutOptions as opt (opt.id)}
                   <button
@@ -2711,7 +2665,7 @@
               </div>
             </div>
             <div class="tools-section">
-              <div class="bg-pop-title">Таймер сна</div>
+              <div class="bg-pop-title"><Moon size={11} /><span>Таймер сна</span></div>
               <div class="tools-seg-5">
                 <button type="button" class="seg-btn" class:active={sleepTimerSec === null && !sleepOnTrackEnd} onclick={() => setSleepTimer(null)}>Выкл</button>
                 <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec <= 15 * 60 && sleepTimerSec > 0} onclick={() => setSleepTimer(15)}>15м</button>
@@ -2726,9 +2680,10 @@
               class:active={ramSaverEnabled}
               onclick={() => updateRamSaver(!ramSaverEnabled)}
             >
+              <span class="ram-ico"><CircuitBoard size={14} /></span>
               <span class="ram-row-meta">
                 <span class="bg-opt-name">Экономия ОЗУ</span>
-                <span class="bg-opt-desc">Отключает тяжёлые эффекты фона</span>
+                <span class="bg-opt-desc">Отключает тяжёлые эффекты</span>
               </span>
               <span class="ram-pill" class:on={ramSaverEnabled}>{ramSaverEnabled ? 'Вкл' : 'Выкл'}</span>
             </button>
@@ -2896,7 +2851,7 @@
       </button>
     </nav>
 
-    <main class="main-area" class:has-floating-bar={activeTab !== 'details'} bind:this={mainAreaEl}>
+    <main class="main-area" class:has-floating-bar={activeTab !== 'details' || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist)} bind:this={mainAreaEl}>
       {#if sources.length > 0 && !anyEnabledServiceConnected && activeTab !== 'settings'}
         <div class="global-unauth-banner">
           <div class="global-unauth-copy">
@@ -3001,6 +2956,7 @@
           {likedIds}
           {layoutStyle}
           {focusMode}
+          kineticPoster={bgMode === 'dynamic-lyrics' && focusMode}
           isPlaying={player.is_playing}
           positionSec={player.position_sec}
           volume={player.volume}
@@ -3121,13 +3077,6 @@
             {activeCssThemeId}
             {customThemeCss}
             onApplyCssTheme={applyCssTheme}
-            radio={radioConfig}
-            {radioStatus}
-            onRadioChange={updateRadioConfig}
-            onTestRadio={() => {
-              const tr = player.current_track ?? likedTracks[0];
-              if (tr) triggerRadioHost(tr, true);
-            }}
             {ramSaverEnabled}
             onRamSaverChange={updateRamSaver}
             initialTab={settingsInitialTab}
@@ -3328,7 +3277,7 @@
   </RadixDialog>
 
   <!-- Парящий мини-плеер (скрыт на главном экране Details, чтобы не дублировать контролы) -->
-  {#if activeTab !== 'details'}
+  {#if activeTab !== 'details' || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist)}
     <footer class="player-bar">
       <div class="pb-top">
         <button type="button" class="np-left" onclick={() => (activeTab = 'details')}>
@@ -3338,11 +3287,26 @@
               <div class="np-title"><MarqueeText text={player.current_track.title} paused={ramSaverEnabled} /></div>
               <div class="np-sub">
                 <span>{player.current_track.artist}</span>
-                <SourceBadge source={player.current_track.source} showLabel={false} />
+                {#if player.current_track.source !== 'yandex'}
+                  <SourceBadge source={player.current_track.source} showLabel={false} />
+                {/if}
                 {#if behavior.censorBadge && censorReplacedNow}
-                  <span class="censor-tag" title="Оригинал заменён на версию без цензуры из FckCensorData">без цензуры</span>
+                  <MicroBadge
+                    tone="emerald"
+                    size="sm"
+                    dot
+                    title="Оригинал заменён на версию без цензуры из FckCensorData"
+                  >
+                    Без цензуры
+                  </MicroBadge>
                 {:else if behavior.censorBadge && censorAvailableNow}
-                  <span class="censor-tag muted" title="Играет версия с цензурой. Без цензуры доступна в базе FckCensorData — включи обход в настройках">с цензурой</span>
+                  <MicroBadge
+                    size="sm"
+                    muted
+                    title="Играет версия с цензурой. Без цензуры доступна в базе FckCensorData — включи обход в настройках"
+                  >
+                    С цензурой
+                  </MicroBadge>
                 {/if}
                 <AiBadge show={behavior.aiLabels && isAiTrack(player.current_track.id)} />
 </div>
@@ -3639,7 +3603,7 @@
 
   .mini-lyric {
     font-size: 10.5px;
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -3676,14 +3640,14 @@
   }
 
   .mini-btn.liked {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .mini-play-btn {
     width: 32px;
     height: 32px;
     background: var(--accent);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
   }
 
   .mini-play-btn:hover {
@@ -3825,49 +3789,31 @@
     }
   }
 
-  .bg-blur-cover {
-    inset: -40px;
-    background-size: cover;
-    background-position: center;
-    filter: blur(56px) saturate(1.35);
-    opacity: 0.34;
-    transform: scale(1.08);
+
+
+  .bg-vibe-wrap {
+    overflow: hidden;
   }
 
-  .bg-blur-scrim {
-    background: radial-gradient(circle at 50% 35%, rgba(11, 11, 14, 0.45), rgba(11, 11, 14, 0.92) 80%);
+  .bg-vibe-img {
+    position: absolute;
+    inset: -24px;
+    width: calc(100% + 48px);
+    height: calc(100% + 48px);
+    object-fit: cover;
+    filter: blur(18px) saturate(1.18) brightness(0.58);
+    opacity: 0.64;
+    transform: scale(1.04);
   }
 
-  .bg-aurora {
-    background:
-      radial-gradient(circle at 30% 20%, color-mix(in srgb, var(--ambient-1) 28%, transparent), transparent 52%),
-      radial-gradient(circle at 75% 35%, color-mix(in srgb, var(--ambient-2) 22%, transparent), transparent 55%),
-      radial-gradient(circle at 50% 85%, color-mix(in srgb, var(--ambient-3) 18%, transparent), transparent 55%);
-    filter: blur(28px);
-  }
-
-  .bg-aurora.playing {
-    animation: aurora-drift 14s ease-in-out infinite alternate;
-  }
-
-  @keyframes aurora-drift {
-    0% {
-      transform: translate3d(-2%, -1%, 0) scale(1);
-    }
-    100% {
-      transform: translate3d(2%, 2%, 0) scale(1.06);
-    }
-  }
-
-  .bg-spotlight {
-    background:
-      conic-gradient(from 165deg at 50% -10%, transparent 0deg, color-mix(in srgb, var(--ambient-1) 22%, transparent) 18deg, transparent 42deg),
-      radial-gradient(ellipse 60% 36% at 50% 80%, color-mix(in srgb, var(--ambient-2) 10%, transparent), transparent 70%);
+  .bg-vibe-scrim {
+    position: absolute;
+    inset: 0;
+    background: radial-gradient(circle at 50% 44%, rgba(7, 8, 13, 0.24) 0%, rgba(7, 8, 13, 0.58) 72%, rgba(7, 8, 13, 0.78) 100%);
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .bg-ambient.playing,
-    .bg-aurora.playing {
+    .bg-ambient.playing {
       animation: none;
     }
   }
@@ -3894,11 +3840,11 @@
     width: 240px;
     padding: 10px;
     border-radius: 14px;
-    background: rgba(17, 18, 24, 0.92);
-    backdrop-filter: blur(22px);
-    -webkit-backdrop-filter: blur(22px);
-    border: 1px solid rgba(255, 255, 255, 0.1);
-    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.68);
+    background: var(--glass-bg-strong);
+    backdrop-filter: var(--glass-blur-heavy);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    border: 1px solid var(--glass-border);
+    box-shadow: 0 20px 48px rgba(0, 0, 0, 0.68), var(--glass-highlight);
     display: flex;
     flex-direction: column;
     gap: 8px;
@@ -3914,39 +3860,6 @@
     letter-spacing: 0.06em;
     color: var(--text-muted);
     padding: 4px 8px;
-  }
-
-  .bg-opt {
-    display: flex;
-    flex-direction: column;
-    align-items: flex-start;
-    gap: 2px;
-    padding: 7px 9px;
-    border-radius: var(--radius-sm);
-    border: 1px solid transparent;
-    background: transparent;
-    text-align: left;
-    cursor: pointer;
-    color: var(--text-primary);
-  }
-
-  .bg-opt:hover {
-    background: var(--bg-elevated);
-  }
-
-  .bg-opt.active {
-    background: color-mix(in srgb, var(--accent) 16%, var(--bg-elevated));
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-  }
-
-  .bg-opt-name {
-    font-size: 12px;
-    font-weight: 600;
-  }
-
-  .bg-opt-desc {
-    font-size: 10px;
-    color: var(--text-secondary);
   }
 
   .topbar {
@@ -4161,37 +4074,97 @@
   }
 
   .tools-popover {
-    width: 292px;
-    padding: 12px;
-    gap: 10px;
+    width: 318px;
+    padding: 14px;
+    gap: 12px;
   }
 
   .tools-section {
     display: flex;
     flex-direction: column;
-    gap: 5px;
+    gap: 6px;
+  }
+
+  .tools-popover .bg-pop-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 0 2px;
   }
 
   .tools-grid-2 {
     display: grid;
     grid-template-columns: repeat(2, 1fr);
-    gap: 5px;
+    gap: 6px;
   }
 
   .tool-chip {
-    padding: 6px 9px;
-    border-radius: 8px;
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 10px;
+    border: 1px solid rgba(255, 255, 255, 0.07);
     background: rgba(255, 255, 255, 0.03);
     color: var(--text-secondary);
     font-size: 11px;
     font-weight: 600;
     text-align: left;
+    min-width: 0;
+    cursor: pointer;
+    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease;
+  }
+
+  .tool-chip-label {
+    min-width: 0;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    cursor: pointer;
-    transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 100ms ease;
+  }
+
+  .bg-swatch {
+    width: 26px;
+    height: 19px;
+    border-radius: 5px;
+    flex-shrink: 0;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    display: grid;
+    place-items: center;
+    overflow: hidden;
+    position: relative;
+  }
+
+  .bg-swatch.swatch-vibe {
+    background:
+      radial-gradient(circle at 50% 50%, color-mix(in srgb, var(--accent) 85%, #fff) 0%, color-mix(in srgb, var(--ambient-2) 55%, transparent) 48%, rgba(12, 13, 20, 0.95) 85%);
+  }
+
+  .bg-swatch.swatch-ambient {
+    background:
+      radial-gradient(circle at 28% 30%, color-mix(in srgb, var(--ambient-1) 72%, transparent), transparent 65%),
+      radial-gradient(circle at 75% 70%, color-mix(in srgb, var(--ambient-2) 70%, transparent), transparent 65%),
+      #0c0d14;
+  }
+
+  .bg-swatch.swatch-dynamic-lyrics {
+    background: linear-gradient(135deg, #16161d, #0a0a0f);
+  }
+
+  .swatch-aa {
+    font-size: 9.5px;
+    font-weight: 900;
+    letter-spacing: -0.04em;
+    color: #f4f1ea;
+    line-height: 1;
+  }
+
+  .bg-swatch.swatch-graphite {
+    background: linear-gradient(135deg, #22242c, #0d0e12);
+  }
+
+  .bg-swatch.swatch-custom-image {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text-secondary);
   }
 
   .tool-chip:hover {
@@ -4205,8 +4178,8 @@
   }
 
   .tool-chip.active {
-    background: rgba(255, 255, 255, 0.1);
-    border-color: color-mix(in srgb, var(--accent) 55%, rgba(255, 255, 255, 0.2));
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 255, 255, 0.06));
+    border-color: color-mix(in srgb, var(--accent) 60%, rgba(255, 255, 255, 0.2));
     color: var(--text-primary);
   }
 
@@ -4253,8 +4226,7 @@
   .ram-row-btn {
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 10px;
+    gap: 9px;
     padding: 8px 10px;
     border-radius: 10px;
     border: 1px solid rgba(255, 255, 255, 0.06);
@@ -4268,7 +4240,25 @@
     background: rgba(255, 255, 255, 0.06);
   }
 
+  .ram-ico {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .ram-row-btn.active .ram-ico {
+    background: color-mix(in srgb, var(--accent) 20%, transparent);
+    color: var(--text-primary);
+  }
+
   .ram-row-meta {
+    flex: 1;
+    min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 1px;
@@ -4304,12 +4294,18 @@
 
   .win-btn.sleep-btn {
     position: relative;
-    width: auto;
-    min-width: clamp(28px, 2.1vw, 32px);
-    padding: 0 6px;
+    width: clamp(28px, 2.1vw, 32px);
+    padding: 0;
     display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 4px;
+  }
+
+  .win-btn.sleep-btn.has-badge {
+    width: auto;
+    min-width: clamp(28px, 2.1vw, 32px);
+    padding: 0 7px;
   }
 
   .sleep-badge {
@@ -4361,10 +4357,10 @@
     z-index: 20;
     width: clamp(60px, 4.5vw, 68px);
     flex-shrink: 0;
-    border-right: 1px solid var(--border-subtle);
-    background: rgba(16, 16, 21, 0.78);
-    -webkit-backdrop-filter: blur(14px);
-    backdrop-filter: blur(14px);
+    border-right: 1px solid var(--glass-border);
+    background: var(--glass-bg-strong);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     padding: 10px 9px;
     display: flex;
     flex-direction: column;
@@ -4427,7 +4423,7 @@
 
   .rail-btn.active {
     background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.04));
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .rail-btn.active::before {
@@ -4560,7 +4556,7 @@
     border-radius: var(--radius-sm);
     border: none;
     background: var(--accent, #6366f1);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
@@ -4595,13 +4591,13 @@
     width: min(clamp(820px, 64vw, 1080px), calc(100vw - 104px));
     padding: 11px 18px 9px;
     border-radius: 18px;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: color-mix(in srgb, var(--bg-surface, #131318) 80%, transparent);
-    -webkit-backdrop-filter: blur(20px);
-    backdrop-filter: blur(20px);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg-strong);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    backdrop-filter: var(--glass-blur-heavy);
     box-shadow:
       0 18px 48px rgba(0, 0, 0, 0.58),
-      0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+      var(--glass-highlight);
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -4654,31 +4650,6 @@
     color: var(--text-secondary);
   }
 
-  /* Плашка «без цензуры»/«с цензурой» у текущего трека */
-  .censor-tag {
-    display: inline-flex;
-    align-items: center;
-    padding: 0 5px;
-    border: 1px solid rgb(52, 211, 153);
-    border-radius: 4px;
-    background: rgba(52, 211, 153, 0.12);
-    color: rgb(52, 211, 153);
-    font-size: 10px;
-    font-weight: 600;
-    line-height: 1.5;
-    letter-spacing: 0.02em;
-    vertical-align: middle;
-    flex: 0 0 auto;
-    cursor: default;
-    white-space: nowrap;
-  }
-
-  .censor-tag.muted {
-    border-color: var(--border-subtle, rgba(255, 255, 255, 0.14));
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-secondary, rgba(255, 255, 255, 0.6));
-  }
-
   .np-empty {
     font-size: 12px;
     color: var(--text-muted);
@@ -4704,11 +4675,11 @@
 
   .c-btn:hover,
   .c-btn.active {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .c-btn.liked-btn {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .play-btn {
@@ -4822,7 +4793,7 @@
     font-weight: 600;
     text-transform: uppercase;
     letter-spacing: 0.05em;
-    color: var(--accent, #818cf8);
+    color: var(--accent-text, var(--accent));
   }
 
   .update-head h3 {
@@ -4964,7 +4935,7 @@
 
   .update-now-btn {
     background: var(--accent, #6366f1);
-    color: #fff;
+    color: var(--on-accent, #ffffff);
   }
 
   .update-now-btn:hover:not(:disabled) {
