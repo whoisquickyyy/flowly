@@ -57,7 +57,7 @@ jobs:
           tagName: v__VERSION__
           releaseName: 'Flowly v__VERSION__'
           releaseBody: |
-            ## Что нового в Flowly v0.1.8
+            ## Что нового в Flowly v0.1.9
 
             **Новое**
             - 🏆 **Итоги года и звания** — годовая статистика с интеграцией Яндекс Rewind, система званий и коллекционные SVG-значки в профиле

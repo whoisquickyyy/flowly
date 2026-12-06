@@ -6,7 +6,7 @@
 
 десктоп-плеер: яндекс музыка, soundcloud и локальные файлы в одном приложении
 
-[![версия](https://img.shields.io/badge/версия-0.1.8-fa2d48?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
+[![версия](https://img.shields.io/badge/версия-0.1.9-fa2d48?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
 [![статус](https://img.shields.io/badge/статус-бета-orange?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
 [![платформы](https://img.shields.io/badge/платформы-windows-lightgrey?style=flat-square)](#сборка)
 
