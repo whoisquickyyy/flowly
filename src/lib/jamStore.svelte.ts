@@ -160,8 +160,8 @@ export function createJamStore(deps: JamStoreDeps) {
 
   async function playLocally(track: Track, shouldPlay: boolean, posSec = 0) {
     await audioEngine.resume();
-    const player = deps.getPlayer();
-    const queueTracks = player.queue.length > 0 ? player.queue : room.queue.map((q) => q.track);
+    const jamQueueTracks = room.queue.map((q) => q.track);
+    const queueTracks = jamQueueTracks.length > 0 ? jamQueueTracks : deps.getPlayer().queue;
     let targetTrack = track;
     const isSrcConnected = deps
       .getSources()
@@ -345,6 +345,7 @@ export function createJamStore(deps: JamStoreDeps) {
         const picked = fresh.sort(() => Math.random() - 0.5).slice(0, 32);
         const baseQueue = curIdx > 15 ? room.queue.slice(curIdx - 5) : room.queue;
         room.queue = [...baseQueue, ...picked];
+        pushState(true);
       }
     } finally {
       refillBusy = false;
@@ -602,13 +603,14 @@ export function createJamStore(deps: JamStoreDeps) {
     expectedClose = false;
     deps.setPlaySource(null);
     memberMap.clear();
+    const hostSample = isHost && tracks.length > 80 ? tracks.slice(0, 80) : tracks;
     const initialMember: JamMember = {
       id: '0',
       name,
       isHost,
       tasteLabel: isHost ? 'хост' : 'участник',
       trackCount: tracks.length,
-      tracks,
+      tracks: hostSample,
     };
     room = {
       ...room,
@@ -617,7 +619,7 @@ export function createJamStore(deps: JamStoreDeps) {
       connected: false,
       members: [initialMember],
       queue: isHost
-        ? tracks.map((t) => ({ track: t, reason: 'Очередь хоста', matchCount: 1, score: 0 }))
+        ? hostSample.map((t) => ({ track: t, reason: 'Очередь хоста', matchCount: 1, score: 0 }))
         : [],
       currentTrack: null,
       isPlaying: false,

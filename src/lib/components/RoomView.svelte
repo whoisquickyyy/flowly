@@ -794,6 +794,61 @@
       </div>
     {/if}
 
+    <!-- Быстрые реакции + Чат комнаты (наверху) -->
+    <div class="react-bar">
+      <div class="react-pills">
+        {#each ['🔥', '❤️', '⚡', '🎧'] as emoji (emoji)}
+          <button type="button" class="react-btn" onclick={() => onSendReaction(emoji)}>
+            {emoji}
+          </button>
+        {/each}
+      </div>
+      {#if reactions.length > 0}
+        <div class="react-feed">
+          {#each reactions as r (r.id)}
+            <span class="react-toast">{r.emoji} {r.senderName}</span>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <div class="chat-card">
+      <div class="q-head">
+        <span style="display:inline-flex;align-items:center;gap:6px;"><MessageCircle size={14} /> Чат комнаты</span>
+      </div>
+      <div class="chat-list">
+        {#if !room.chat || room.chat.length === 0}
+          <div class="chat-empty">Напишите что-нибудь участникам комнаты...</div>
+        {:else}
+          {#each room.chat as msg (msg.id)}
+            <div class="chat-msg" class:mine={msg.senderId === room.myId}>
+              <span class="chat-author">{msg.senderName}:</span>
+              <span class="chat-text">{msg.text}</span>
+            </div>
+          {/each}
+        {/if}
+      </div>
+      <form
+        class="chat-form"
+        onsubmit={(e) => {
+          e.preventDefault();
+          if (!chatInput.trim()) return;
+          onSendChat(chatInput);
+          chatInput = '';
+        }}
+      >
+        <input
+          type="text"
+          bind:value={chatInput}
+          placeholder="Сообщение в комнату..."
+          maxlength="240"
+        />
+        <button type="submit" class="btn-sm" aria-label="Отправить">
+          <Send size={13} />
+        </button>
+      </form>
+    </div>
+
     <!-- Общая смешанная очередь -->
     <div class="queue-card">
       <div class="q-head">
@@ -855,99 +910,6 @@
       {/if}
     </div>
 
-    <!-- Сейчас играет в комнате -->
-    {#if room.currentTrack}
-      {@const cur = room.currentTrack}
-      <div class="now-sync-card">
-        <img src={cur.artwork} alt={cur.title} />
-        <div class="now-meta">
-          <span class="now-tag">Сейчас играет в комнате</span>
-          <div class="now-title">{cur.title}</div>
-          <div class="now-artist">{cur.artist}</div>
-        </div>
-        <div class="now-actions">
-          {#if room.isHost}
-            <button type="button" class="btn-circle" onclick={onTogglePlay} aria-label="Пауза / Плей">
-              {#if room.isPlaying}
-                <Pause size={16} fill="currentColor" />
-              {:else}
-                <Play size={16} fill="currentColor" />
-              {/if}
-            </button>
-            <button type="button" class="btn-skip" onclick={onSkip}>
-              <SkipForward size={14} />
-              <span>Скип</span>
-            </button>
-          {:else}
-            <button
-              type="button"
-              class="btn-skip"
-              disabled={alreadyVoted}
-              onclick={onSkip}
-              title="Проголосовать за пропуск трека"
-            >
-              <SkipForward size={14} />
-              <span>{alreadyVoted ? 'Голос учтён' : `Скип (${room.skipVotes.length}/${votesNeeded})`}</span>
-            </button>
-          {/if}
-        </div>
-      </div>
-    {/if}
-
-        <!-- Быстрые реакции + Чат комнаты -->
-    <div class="react-bar">
-      <div class="react-pills">
-        {#each ['🔥', '❤️', '⚡', '🎧'] as emoji (emoji)}
-          <button type="button" class="react-btn" onclick={() => onSendReaction(emoji)}>
-            {emoji}
-          </button>
-        {/each}
-      </div>
-      {#if reactions.length > 0}
-        <div class="react-feed">
-          {#each reactions as r (r.id)}
-            <span class="react-toast">{r.emoji} {r.senderName}</span>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    <div class="chat-card">
-      <div class="q-head">
-        <span style="display:inline-flex;align-items:center;gap:6px;"><MessageCircle size={14} /> Чат комнаты</span>
-      </div>
-      <div class="chat-list">
-        {#if !room.chat || room.chat.length === 0}
-          <div class="chat-empty">Напишите что-нибудь участникам комнаты...</div>
-        {:else}
-          {#each room.chat as msg (msg.id)}
-            <div class="chat-msg" class:mine={msg.senderId === room.myId}>
-              <span class="chat-author">{msg.senderName}:</span>
-              <span class="chat-text">{msg.text}</span>
-            </div>
-          {/each}
-        {/if}
-      </div>
-      <form
-        class="chat-form"
-        onsubmit={(e) => {
-          e.preventDefault();
-          if (!chatInput.trim()) return;
-          onSendChat(chatInput);
-          chatInput = '';
-        }}
-      >
-        <input
-          type="text"
-          bind:value={chatInput}
-          placeholder="Сообщение в комнату..."
-          maxlength="240"
-        />
-        <button type="submit" class="btn-sm" aria-label="Отправить">
-          <Send size={13} />
-        </button>
-      </form>
-    </div>
   {/if}
 </section>
 

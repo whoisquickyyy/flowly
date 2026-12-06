@@ -136,7 +136,6 @@ export function buildBlendedQueue(
   }
 
   const sharedMatches: BlendedTrack[] = [];
-  const sharedArtists: BlendedTrack[] = [];
   const byMember = new Map<string, BlendedTrack[]>();
   for (const m of members) byMember.set(m.id, []);
 
@@ -158,22 +157,19 @@ export function buildBlendedQueue(
         matchCount,
         score: matchCount * 100 + genreBoost + jitter,
       });
-    } else if (artMatch >= 2) {
-      sharedArtists.push({
-        track: info.track,
-        reason: `Общий артист · ${info.ownerNames[0]}`,
-        matchCount: 1,
-        score: artMatch * 40 + genreBoost + jitter,
-      });
     } else {
       const firstOwnerId = [...info.owners][0];
       const list = byMember.get(firstOwnerId);
       if (list) {
+        const artistBoost = artMatch >= 2 ? 40 : 0;
         list.push({
           track: info.track,
-          reason: `Из вкусов: ${info.ownerNames[0]}`,
+          reason:
+            artMatch >= 2
+              ? `Общий артист · ${info.ownerNames[0]}`
+              : `Из вкусов: ${info.ownerNames[0]}`,
           matchCount: 1,
-          score: genreBoost * 10 + Math.random() * (shuffleJitter ? 30 : 5),
+          score: artistBoost + genreBoost * 10 + Math.random() * (shuffleJitter ? 30 : 5),
         });
       }
     }
@@ -181,9 +177,8 @@ export function buildBlendedQueue(
   }
 
   sharedMatches.sort((a, b) => b.score - a.score);
-  sharedArtists.sort((a, b) => b.score - a.score);
 
-  // Сортируем индивидуальные треки по популярности жанра в комнате + лёгкий рандом
+  // Сортируем индивидуальные треки каждого участника по приоритету, затем строго чередуем 1:1
   for (const list of byMember.values()) {
     list.sort((a, b) => b.score - a.score);
   }
@@ -204,7 +199,7 @@ export function buildBlendedQueue(
     idx += 1;
   }
 
-  const combined = [...sharedMatches, ...sharedArtists, ...roundRobin];
+  const combined = [...sharedMatches.slice(0, 12), ...roundRobin];
   const deduped: BlendedTrack[] = [];
   const seen = new Set<string>();
   for (const item of combined) {

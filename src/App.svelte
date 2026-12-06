@@ -1629,6 +1629,7 @@
         jam.room.statusText = 'В Jam-комнате треками управляет хост';
         return;
       }
+    if (jamRoom.connected && !jamRoom.isHost) return;
       jam.playTrack(track);
       return;
     }
@@ -2062,6 +2063,7 @@
     const trackId = player.current_track?.id ?? null;
     if (
       !ramSaverEnabled &&
+      !(jamRoom.connected && !jamRoom.isHost) &&
       player.is_playing &&
       player.repeat !== 'one' &&
       trackId &&
@@ -2120,6 +2122,7 @@
     const expectedDur = player.current_track?.duration ?? 0;
     if (
       xf > 0 &&
+      !(jamRoom.connected && !jamRoom.isHost) &&
       player.is_playing &&
       player.repeat !== 'one' &&
       trackId &&
