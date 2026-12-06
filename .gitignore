@@ -19,3 +19,8 @@ src-tauri/gen/
 .video_agent/
 .wrangler/
 check_out.txt
+
+# AI agent / editor metadata
+.agents/
+.codex/
+.zcode/
