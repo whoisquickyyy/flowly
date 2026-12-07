@@ -72,12 +72,51 @@ export function parseTtmlLyrics(ttml: string): LyricsLine[] {
 
     if (spanNodes.length > 0) {
       const words: LyricsWord[] = [];
-      for (const sp of spanNodes) {
-        const wBegin = sp.getAttribute('begin');
-        const txt = (sp.textContent || '').trim();
-        if (!wBegin || !txt) continue;
-        words.push({ timeMs: parseClockMs(wBegin), text: txt });
+      let curText = '';
+      let curStart = 0;
+
+      const flush = () => {
+        if (curText) {
+          words.push({ timeMs: curStart, text: curText });
+          curText = '';
+        }
+      };
+
+      const walk = (node: Node) => {
+        if (node.nodeType === 3) {
+          if (/\s/.test(node.textContent || '')) {
+            flush();
+          }
+          return;
+        }
+        if (node.nodeType !== 1) return;
+        const el = node as Element;
+        if (el.tagName.toLowerCase() === 'span' && el.hasAttribute('begin') && !el.querySelector('span[begin]')) {
+          const wBegin = el.getAttribute('begin');
+          const raw = el.textContent || '';
+          if (/^\s/.test(raw)) {
+            flush();
+          }
+          const txt = raw.trim();
+          if (wBegin && txt) {
+            if (!curText) curStart = parseClockMs(wBegin);
+            curText += txt;
+          }
+          if (/\s$/.test(raw)) {
+            flush();
+          }
+          return;
+        }
+        for (const child of Array.from(el.childNodes)) {
+          walk(child);
+        }
+      };
+
+      for (const child of Array.from(p.childNodes)) {
+        walk(child);
       }
+      flush();
+
       const lineText = words.map((w) => w.text).join(' ').trim();
       if (lineText) {
         lines.push({ timeMs: lineMs, text: lineText, words });
@@ -218,7 +257,19 @@ function mergeLyricsPlusSyllables(
 
   for (const s of syllabus) {
     const rawText = s.text;
-    if (!rawText || !rawText.trim() || typeof s.time !== 'number') continue;
+    if (!rawText) continue;
+    if (!rawText.trim()) {
+      if (cur) {
+        words.push({ timeMs: start, text: cur });
+        cur = '';
+      }
+      continue;
+    }
+    if (typeof s.time !== 'number') continue;
+    if (/^\s/.test(rawText) && cur) {
+      words.push({ timeMs: start, text: cur });
+      cur = '';
+    }
     if (!cur) start = s.time;
     cur += rawText.trim();
     if (rawText.endsWith(' ') || rawText.endsWith('\t')) {

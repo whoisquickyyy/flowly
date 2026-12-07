@@ -16,6 +16,7 @@ pub struct SoundCloudProvider {
     account_name: Option<String>,
     auto_client_id: std::sync::Arc<tokio::sync::RwLock<Option<String>>>,
     auto_fail_until: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    bypass_worker: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SoundCloudProvider {
@@ -34,10 +35,14 @@ impl SoundCloudProvider {
             account_name,
             auto_client_id: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             auto_fail_until: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            bypass_worker: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
     pub fn sc_endpoint(&self, target: &str) -> String {
+        if self.bypass_worker.load(std::sync::atomic::Ordering::Relaxed) {
+            return target.to_string();
+        }
         super::wrap_sc_url(&self.proxy.mode, target)
     }
 
@@ -156,26 +161,39 @@ impl SoundCloudProvider {
                 ("https://api-v2.soundcloud.com/me", format!("OAuth {}", tok)),
                 ("https://api-v2.soundcloud.com/me", format!("Bearer {}", tok)),
             ] {
-                match self
-                    .client
-                    .get(self.sc_endpoint(url))
-                    .header("Authorization", auth_val)
-                    .header("Accept", "application/json")
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
-                    .send()
-                    .await
-                {
-                    Ok(resp) => match resp.error_for_status() {
-                        Ok(ok_r) => match ok_r.json::<Value>().await {
-                            Ok(j) => {
-                                me_json = Some(j);
-                                break;
-                            }
+                let endpoint = self.sc_endpoint(url);
+                let mut attempts = vec![(endpoint.clone(), false)];
+                if endpoint != url {
+                    attempts.push((url.to_string(), true));
+                }
+                for (req_url, is_direct_fallback) in attempts {
+                    match self
+                        .client
+                        .get(&req_url)
+                        .header("Authorization", &auth_val)
+                        .header("Accept", "application/json")
+                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => match resp.error_for_status() {
+                            Ok(ok_r) => match ok_r.json::<Value>().await {
+                                Ok(j) => {
+                                    if is_direct_fallback {
+                                        self.bypass_worker.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                    me_json = Some(j);
+                                    break;
+                                }
+                                Err(e) => last_err = Some(e.into()),
+                            },
                             Err(e) => last_err = Some(e.into()),
                         },
                         Err(e) => last_err = Some(e.into()),
-                    },
-                    Err(e) => last_err = Some(e.into()),
+                    }
+                }
+                if me_json.is_some() {
+                    break;
                 }
             }
 
