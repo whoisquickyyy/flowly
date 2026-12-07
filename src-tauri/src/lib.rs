@@ -281,6 +281,8 @@ pub fn run() {
             commands::dislike_track,
             commands::start_my_wave,
             commands::get_wave_state,
+            commands::get_snippet_feed,
+            commands::get_snippet_peak,
             commands::reset_wave_to_library,
             commands::toggle_playback,
             commands::next_track,

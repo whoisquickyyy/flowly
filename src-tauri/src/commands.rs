@@ -1735,6 +1735,60 @@ pub async fn get_wave_state(state: State<'_, AppState>) -> Result<(bool, Option<
 }
 
 #[tauri::command]
+pub async fn get_snippet_feed(
+    state: State<'_, AppState>,
+    source_filter: Option<SourceKind>,
+    exclude_ids: Option<Vec<String>>,
+) -> Result<Vec<Track>, String> {
+    ensure_sc_token_fresh(&state).await;
+    let mut ex = {
+        let vault = state.vault.read().await;
+        vault.data.disliked_ids.clone()
+    };
+    if let Some(extra) = exclude_ids {
+        ex.extend(extra);
+    }
+    let weights_snap = state.wave_weights.read().await.clone();
+    let mut tracks = {
+        let mut registry = state.registry.write().await;
+        registry
+            .generate_wave_queue_excluding(source_filter, &ex, None, &weights_snap)
+            .await
+    };
+    if tracks.is_empty() && source_filter.is_some() {
+        let mut relaxed = {
+            let vault = state.vault.read().await;
+            vault.data.disliked_ids.clone()
+        };
+        if let Some(extra) = state.play_history.read().await.iter().rev().take(5).next() {
+            relaxed.insert(extra.id.clone());
+        }
+        let mut registry = state.registry.write().await;
+        tracks = registry
+            .generate_wave_queue_excluding(source_filter, &relaxed, None, &weights_snap)
+            .await;
+    }
+    tracks.truncate(18);
+    Ok(tracks)
+}
+
+#[tauri::command]
+pub async fn get_snippet_peak(
+    state: State<'_, AppState>,
+    track_id: String,
+    duration_sec: u32,
+) -> Result<Option<f64>, String> {
+    if track_id.starts_with("sc:") {
+        let registry = state.registry.read().await;
+        return Ok(registry
+            .soundcloud
+            .fetch_snippet_peak_sec(&track_id, duration_sec)
+            .await);
+    }
+    Ok(None)
+}
+
+#[tauri::command]
 pub async fn reset_wave_to_library(
     state: State<'_, AppState>,
     source_filter: Option<SourceKind>,

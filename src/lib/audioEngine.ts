@@ -22,6 +22,7 @@ class AudioEngine {
   private limiter: DynamicsCompressorNode | null = null;
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
+  private vibeReverbGain: GainNode | null = null;
   private delayL: DelayNode | null = null;
   private delayR: DelayNode | null = null;
   private analyser: AnalyserNode | null = null;
@@ -32,6 +33,7 @@ class AudioEngine {
   private playbackSpeed = 1.0;
   private pitchAuto = true;
   private pitchSemitones = 0;
+  private vibeReverbAmount = 0;
   private initialized = false;
   private pendingSinkId = 'default';
   private beatmatchRaf = new WeakMap<HTMLAudioElement, number>();
@@ -102,6 +104,22 @@ class AudioEngine {
     this.pitchAuto = pitchAuto;
     this.pitchSemitones = Math.max(-12, Math.min(12, pitchSemitones));
     this.applySpeedPitchToElements();
+  }
+
+  /**
+   * Nightcore / Slowed+Reverb трансформация:
+   * - preservesPitch = false связывает скорость и тон как на виниле/плёнке
+   * - reverbAmount (0..0.6) подмешивает мягкий стерео-реверб
+   */
+  setVibeTransform(rate: number, preservesPitch: boolean, reverbAmount: number) {
+    this.playbackSpeed = Math.max(0.5, Math.min(1.8, rate));
+    this.pitchAuto = preservesPitch;
+    this.pitchSemitones = 0;
+    this.vibeReverbAmount = Math.max(0, Math.min(0.8, reverbAmount));
+    this.applySpeedPitchToElements();
+    if (this.vibeReverbGain && this.ctx) {
+      this.vibeReverbGain.gain.setTargetAtTime(this.vibeReverbAmount, this.ctx.currentTime, 0.05);
+    }
   }
 
   /**
@@ -357,6 +375,30 @@ class AudioEngine {
       roomGain.connect(this.wetGain);
 
       this.wetGain.connect(this.limiter);
+
+      // Slowed+Reverb convolver bus (мягкий длинный хвост для Slowed)
+      const vibeConv = this.ctx.createConvolver();
+      const vibeIrLen = Math.floor(this.ctx.sampleRate * 1.9);
+      const vibePre = Math.floor(this.ctx.sampleRate * 0.018);
+      const vibeIr = this.ctx.createBuffer(2, vibeIrLen, this.ctx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = vibeIr.getChannelData(ch);
+        for (let i = vibePre; i < vibeIrLen; i++) {
+          const t = (i - vibePre) / (vibeIrLen - vibePre);
+          d[i] = (Math.random() * 2 - 1) * Math.pow(1 - t, 2.7) * 0.42;
+        }
+      }
+      vibeConv.buffer = vibeIr;
+      const vibeLp = this.ctx.createBiquadFilter();
+      vibeLp.type = 'lowpass';
+      vibeLp.frequency.value = 3800;
+      this.vibeReverbGain = this.ctx.createGain();
+      this.vibeReverbGain.gain.value = this.vibeReverbAmount;
+
+      this.compressor.connect(vibeConv);
+      vibeConv.connect(vibeLp);
+      vibeLp.connect(this.vibeReverbGain);
+      this.vibeReverbGain.connect(this.limiter);
 
       this.limiter.connect(this.analyser);
       this.analyser.connect(this.ctx.destination);

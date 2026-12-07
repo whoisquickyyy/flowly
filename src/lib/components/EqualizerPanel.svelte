@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Sliders, RotateCcw, Sparkles, Waves, Volume2, Disc, Plus, Trash2, Download, Upload, Copy, Check, Headphones, Search, Gauge, Music2 } from 'lucide-svelte';
+  import { Sliders, RotateCcw, Sparkles, Waves, Volume2, Disc, Plus, Trash2, Download, Upload, Copy, Check, Headphones, Search, Gauge } from 'lucide-svelte';
   import {
     loadAutoEqIndex,
     searchAutoEq,
@@ -21,6 +21,7 @@
     CrossfadeCurve,
     MixConfig,
     MixPreset,
+    VibePreset,
   } from '../types';
 
   interface Props {
@@ -29,12 +30,12 @@
     isPlaying: boolean;
     accentColor: string;
     powerSave?: boolean;
-    playbackSpeed?: number;
-    pitchAuto?: boolean;
-    pitchSemitones?: number;
+    vibeMode?: VibePreset;
+    vibeEffective?: 'off' | 'slowed' | 'nightcore';
+    vibeRate?: number;
     onChange: (next: AudioEffectsConfig) => Promise<void>;
     onMixChange: (next: MixConfig) => void;
-    onSpeedPitchChange?: (speed: number, pitchAuto: boolean, semitones: number) => void;
+    onVibeChange?: (mode: VibePreset, rate?: number) => void;
   }
 
   let {
@@ -43,12 +44,12 @@
     isPlaying,
     accentColor,
     powerSave = false,
-    playbackSpeed = 1,
-    pitchAuto = true,
-    pitchSemitones = 0,
+    vibeMode = 'off',
+    vibeEffective = 'off',
+    vibeRate = 1,
     onChange,
     onMixChange,
-    onSpeedPitchChange = () => {},
+    onVibeChange = () => {},
   }: Props = $props();
 
   const mixModes: { id: MixPreset; label: string; desc: string }[] = [
@@ -594,11 +595,8 @@
     </div>
 
     <div class="eq-board">
-      <svg
-        bind:this={curveSvgEl}
-        class="curve-svg"
-        viewBox="0 0 600 140"
-        preserveAspectRatio="none"
+      <div
+        class="curve-wrap"
         role="presentation"
         onpointermove={(e) => {
           if (draggingBand !== null) updateBandFromSvgPointer(e, draggingBand);
@@ -606,26 +604,31 @@
         onpointerup={() => (draggingBand = null)}
         onpointerleave={() => (draggingBand = null)}
       >
-        <defs>
-          <linearGradient id="eqAreaGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color={accentColor} stop-opacity="0.24" />
-            <stop offset="100%" stop-color={accentColor} stop-opacity="0.0" />
-          </linearGradient>
-        </defs>
-        <line x1="0" y1="70" x2="600" y2="70" stroke="rgba(255,255,255,0.08)" stroke-dasharray="4 4" />
-        <path d={svgAreaPath} fill="url(#eqAreaGrad)" />
-        <path d={svgPath} fill="none" stroke={accentColor} stroke-width="2.5" opacity="0.9" />
+        <svg
+          bind:this={curveSvgEl}
+          class="curve-svg"
+          viewBox="0 0 600 140"
+          preserveAspectRatio="none"
+          role="presentation"
+        >
+          <defs>
+            <linearGradient id="eqAreaGrad" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0%" stop-color={accentColor} stop-opacity="0.24" />
+              <stop offset="100%" stop-color={accentColor} stop-opacity="0.0" />
+            </linearGradient>
+          </defs>
+          <line x1="0" y1="70" x2="600" y2="70" stroke="rgba(255,255,255,0.08)" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
+          <path d={svgAreaPath} fill="url(#eqAreaGrad)" />
+          <path d={svgPath} fill="none" stroke={accentColor} stroke-width="2.2" opacity="0.92" vector-effect="non-scaling-stroke" />
+        </svg>
+
         {#each svgPoints as [cx, cy], idx (idx)}
-          <circle
-            cx={cx}
-            cy={cy}
-            r={draggingBand === idx ? 6 : 4.5}
-            fill="#fff"
-            stroke={accentColor}
-            stroke-width="2"
-            class="curve-dot"
+          <button
+            type="button"
+            class="curve-dot-btn"
+            class:dragging={draggingBand === idx}
+            style={`left: ${(cx / 600) * 100}%; top: ${(cy / 140) * 100}%; --dot-accent: ${accentColor}`}
             role="slider"
-            tabindex="0"
             aria-label={`Кривая ${bandLabels[idx]} Гц`}
             aria-valuemin={-12}
             aria-valuemax={12}
@@ -636,9 +639,9 @@
               (e.currentTarget as Element).setPointerCapture(e.pointerId);
               updateBandFromSvgPointer(e, idx);
             }}
-          />
+          ></button>
         {/each}
-      </svg>
+      </div>
 
       <div class="sliders-grid">
         {#each effects.bands as val, idx (idx)}
@@ -784,41 +787,46 @@
       <div class="feat-top">
         <div class="feat-title">
           <Gauge size={16} />
-          <span>Скорость</span>
+          <span>Nightcore / Slowed+Reverb</span>
         </div>
-        <span class="feat-val">{playbackSpeed.toFixed(2).replace(/\.?0+$/, '')}X</span>
+        <span class="feat-val">
+          {vibeEffective === 'off' ? 'Обычный' : `${vibeRate.toFixed(2).replace(/\.?0+$/, '')}X`}
+        </span>
       </div>
-      <RadixSlider
-        value={playbackSpeed}
-        min={0.5}
-        max={1.5}
-        step={0.05}
-        ariaLabel="Скорость воспроизведения"
-        onValueChange={(v) => onSpeedPitchChange(v, pitchAuto, pitchSemitones)}
-      />
-      <div class="feat-top" style="margin-top: 6px;">
-        <div class="feat-title">
-          <Music2 size={16} />
-          <span>Питч</span>
+      <div class="vibe-seg-row">
+        {#each [
+          { id: 'off', lbl: 'Обычный' },
+          { id: 'slowed', lbl: 'Slowed' },
+          { id: 'nightcore', lbl: 'Nightcore' },
+          { id: 'auto', lbl: 'Авто' },
+        ] as opt (opt.id)}
           <button
             type="button"
-            class="pitch-auto-pill"
-            class:on={pitchAuto}
-            onclick={() => onSpeedPitchChange(playbackSpeed, !pitchAuto, pitchSemitones)}
+            class="vibe-seg-btn"
+            class:on={vibeMode === opt.id}
+            onclick={() => onVibeChange(opt.id as VibePreset)}
           >
-            Авто
+            {opt.lbl}
           </button>
-        </div>
-        <span class="feat-val">{pitchSemitones > 0 ? `+${pitchSemitones}` : pitchSemitones}</span>
+        {/each}
       </div>
-      <RadixSlider
-        value={pitchSemitones}
-        min={-6}
-        max={6}
-        step={1}
-        ariaLabel="Питч в полутонах"
-        onValueChange={(v) => onSpeedPitchChange(playbackSpeed, false, v)}
-      />
+      {#if vibeEffective !== 'off'}
+        {@const isSlow = vibeEffective === 'slowed'}
+        {@const semi = Math.round(12 * Math.log2(vibeRate) * 10) / 10}
+        <RadixSlider
+          value={vibeRate}
+          min={isSlow ? 0.72 : 1.06}
+          max={isSlow ? 0.95 : 1.38}
+          step={0.01}
+          ariaLabel="Интенсивность Nightcore / Slowed"
+          onValueChange={(v) => onVibeChange(vibeMode, v)}
+        />
+        <p>
+          {vibeMode === 'auto' ? `Авто → ${isSlow ? 'Slowed + Reverb' : 'Nightcore'}` : (isSlow ? 'Slowed + Reverb' : 'Nightcore')} · тон {semi > 0 ? `+${semi}` : semi} ст.
+        </p>
+      {:else}
+        <p>Режим «Авто» сам выбирает Nightcore или Slowed+Reverb под жанр и темп трека.</p>
+      {/if}
     </div>
   </div>
 </section>
@@ -1038,20 +1046,41 @@
     transition: opacity 0.2s ease;
   }
 
-  .curve-svg {
+  .curve-wrap {
     position: relative;
     width: 100%;
     height: 112px;
     margin-bottom: 10px;
     cursor: crosshair;
+    touch-action: none;
   }
 
-  .curve-dot {
+  .curve-svg {
+    width: 100%;
+    height: 100%;
+    display: block;
+    overflow: visible;
+  }
+
+  .curve-dot-btn {
+    position: absolute;
+    width: 11px;
+    height: 11px;
+    border-radius: 999px;
+    padding: 0;
+    background: #fff;
+    border: 2.2px solid var(--dot-accent, var(--accent));
+    transform: translate(-50%, -50%);
     cursor: grab;
-    transition: r 100ms ease;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+    transition: transform 100ms ease, width 100ms ease, height 100ms ease;
+    z-index: 2;
   }
 
-  .curve-dot:active {
+  .curve-dot-btn:hover,
+  .curve-dot-btn.dragging {
+    width: 14px;
+    height: 14px;
     cursor: grabbing;
   }
 
@@ -1326,11 +1355,21 @@
     color: #09090d;
   }
 
-  .pitch-auto-pill {
-    padding: 2px 8px;
-    border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.05);
+  .vibe-seg-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    padding: 3px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .vibe-seg-btn {
+    padding: 5px 4px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
     color: var(--muted, #8e8e98);
     font-size: 11px;
     font-weight: 600;
@@ -1338,9 +1377,8 @@
     transition: all 0.14s ease;
   }
 
-  .pitch-auto-pill.on {
+  .vibe-seg-btn.on {
     background: var(--accent);
-    border-color: var(--accent);
     color: #09090d;
   }
 

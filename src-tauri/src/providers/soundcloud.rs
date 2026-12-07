@@ -899,6 +899,52 @@ impl SoundCloudProvider {
         Ok(result)
     }
 
+    /// Находит самый энергичный 22-секундный фрагмент (дроп) трека по JSON-форме волны SoundCloud.
+    pub async fn fetch_snippet_peak_sec(&self, track_id: &str, duration_sec: u32) -> Option<f64> {
+        let dur = duration_sec as f64;
+        if dur < 35.0 {
+            return None;
+        }
+        let cid = self.resolve_public_client_id_inner().await?;
+        let raw_id = track_id.trim_start_matches("sc:");
+        let meta_url = format!(
+            "https://api-v2.soundcloud.com/tracks/{}?client_id={}",
+            raw_id, cid
+        );
+        let resp = self.sc_get_with_fallback(&meta_url, None).await.ok()?.error_for_status().ok()?;
+        let json: Value = resp.json().await.ok()?;
+        let raw_wave = json["waveform_url"].as_str()?;
+        let wave_json = raw_wave
+            .replace("http://", "https://")
+            .replace(".png", ".json");
+
+        let wresp = self.sc_get_with_fallback(&wave_json, None).await.ok()?.error_for_status().ok()?;
+        let wjson: Value = wresp.json().await.ok()?;
+        let samples = wjson["samples"].as_array()?;
+        let n = samples.len();
+        if n < 20 {
+            return None;
+        }
+        let vals: Vec<f64> = samples.iter().map(|v| v.as_f64().unwrap_or(0.0)).collect();
+        let win = ((22.0 / dur) * n as f64).round().max(4.0) as usize;
+        if win >= n {
+            return None;
+        }
+        let start_idx = (n as f64 * 0.12) as usize;
+        let end_idx = ((n as f64 * 0.85) as usize).saturating_sub(win).max(start_idx + 1);
+        let mut best_idx = start_idx;
+        let mut best_energy = -1.0_f64;
+        for i in start_idx..end_idx.min(n - win) {
+            let energy: f64 = vals[i..i + win].iter().map(|x| x * x).sum();
+            if energy > best_energy {
+                best_energy = energy;
+                best_idx = i;
+            }
+        }
+        let sec = (best_idx as f64 / n as f64) * dur;
+        Some(sec.max(5.0).min((dur - 24.0).max(5.0)))
+    }
+
     #[allow(dead_code)]
     pub async fn fetch_wave_tracks(&mut self) -> Result<Vec<Track>, ProviderError> {
         let empty_ex = std::collections::HashSet::new();

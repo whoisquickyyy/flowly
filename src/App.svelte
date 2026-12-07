@@ -31,6 +31,7 @@
     CircuitBoard,
     BarChart3,
     Flame,
+    Zap,
     Radio,
     User,
     Heart,
@@ -88,6 +89,7 @@
     MixConfig,
     CrossfadeCurve,
     MixPreset,
+    VibePreset,
     PlayerState,
     Playlist,
     SourceStatus,
@@ -97,7 +99,7 @@
     ActivityConfig,
   } from './lib/types';
 
-  type TabId = 'details' | 'trends' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'settings';
+  type TabId = 'details' | 'trends' | 'snippets' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'settings';
 
   const ALL_SOURCES: import('./lib/types').SourceKind[] = ['yandex', 'soundcloud'];
 
@@ -196,6 +198,81 @@
   let playbackSpeed = $state(1.0);
   let pitchAuto = $state(true);
   let pitchSemitones = $state(0);
+
+  const VIBE_STORAGE_KEY = 'flowly_vibe_v1';
+  const savedVibe = (() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(VIBE_STORAGE_KEY) : null;
+      if (raw) return JSON.parse(raw) as { mode?: VibePreset; slowRate?: number; fastRate?: number };
+    } catch {
+      // ignore
+    }
+    return {};
+  })();
+  let vibeMode = $state<VibePreset>(savedVibe.mode ?? 'off');
+  let vibeSlowRate = $state<number>(savedVibe.slowRate ?? 0.85);
+  let vibeFastRate = $state<number>(savedVibe.fastRate ?? 1.2);
+
+  function pickAutoVibeKind(tr: Track | null): 'slowed' | 'nightcore' {
+    if (!tr) return 'slowed';
+    const text = `${tr.genre ?? ''} ${tr.title ?? ''}`.toLowerCase();
+    const fastWords = [
+      'electronic', 'dance', 'pop', 'hyperpop', 'eurodance', 'dnb', 'drum',
+      'edm', 'trance', 'techno', 'house', 'anime', 'nightcore', 'club', 'hardstyle', 'electro',
+    ];
+    const slowWords = [
+      'rap', 'hip', 'trap', 'r&b', 'rnb', 'soul', 'lofi', 'lo-fi', 'ambient',
+      'chill', 'indie', 'sad', 'acoustic', 'jazz', 'cloud', 'phonk', 'рок', 'рэп',
+    ];
+    if (fastWords.some((w) => text.includes(w))) return 'nightcore';
+    if (slowWords.some((w) => text.includes(w))) return 'slowed';
+    return tr.duration > 0 && tr.duration < 155 ? 'nightcore' : 'slowed';
+  }
+
+  const resolvedVibe = $derived.by(() => {
+    if (vibeMode === 'off') {
+      return { mode: 'off' as VibePreset, effective: 'off' as const, rate: 1.0, reverb: 0 };
+    }
+    const effective: 'slowed' | 'nightcore' =
+      vibeMode === 'auto' ? pickAutoVibeKind(player.current_track) : vibeMode;
+    if (effective === 'slowed') {
+      return { mode: vibeMode, effective, rate: vibeSlowRate, reverb: 0.28 };
+    }
+    return { mode: vibeMode, effective, rate: vibeFastRate, reverb: 0 };
+  });
+
+  function updateVibe(nextMode: VibePreset, nextRate?: number) {
+    vibeMode = nextMode;
+    if (typeof nextRate === 'number' && Number.isFinite(nextRate)) {
+      const targetKind =
+        nextMode === 'slowed'
+          ? 'slowed'
+          : nextMode === 'nightcore'
+            ? 'nightcore'
+            : nextMode === 'auto'
+              ? pickAutoVibeKind(player.current_track)
+              : null;
+      if (targetKind === 'slowed') {
+        vibeSlowRate = Math.max(0.72, Math.min(0.95, nextRate));
+      } else if (targetKind === 'nightcore') {
+        vibeFastRate = Math.max(1.06, Math.min(1.38, nextRate));
+      }
+    }
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem(
+        VIBE_STORAGE_KEY,
+        JSON.stringify({ mode: vibeMode, slowRate: vibeSlowRate, fastRate: vibeFastRate }),
+      );
+    }
+  }
+
+  $effect(() => {
+    const v = resolvedVibe;
+    playbackSpeed = v.rate;
+    pitchAuto = v.effective === 'off';
+    pitchSemitones = v.effective === 'off' ? 0 : Math.round(12 * Math.log2(v.rate));
+    audioEngine.setVibeTransform(v.rate, v.effective === 'off', v.reverb);
+  });
   let abLoop = $state<{ a: number | null; b: number | null }>({ a: null, b: null });
   let defaultSoundSnapshot: { effects: AudioEffectsConfig; speed: number; pitchAuto: boolean; pitchSemitones: number } | null = null;
   let trackRemembered = $state(false);
@@ -2406,7 +2483,7 @@
     });
   }
 
-  const TAB_ORDER: TabId[] = ['details', 'trends', 'library', 'playlists', 'search', 'recap', 'room', 'equalizer', 'settings'];
+  const TAB_ORDER: TabId[] = ['details', 'trends', 'snippets', 'library', 'playlists', 'search', 'recap', 'room', 'equalizer', 'settings'];
 
   // AI-проверка текущего трека (для бейджа в плеере) + автодизлайк и скип ИИ-треков
   const aiSkippedIds = new Set<string>();
@@ -2962,6 +3039,16 @@
           <span class="rail-icon"><Flame size={18} /></span>
           <span class="rail-label">Тренды</span>
         </button>
+        <button
+          type="button"
+          class="rail-btn"
+          class:active={!activeArtist && activeTab === 'snippets'}
+          onclick={() => goTab('snippets')}
+          data-tip="Сниппеты (как в Spotify)"
+        >
+          <span class="rail-icon"><Zap size={18} /></span>
+          <span class="rail-label">Сниппеты</span>
+        </button>
       {/if}
       {#if !jamRoom.connected}
         <button
@@ -3170,7 +3257,11 @@
           shuffle={player.shuffle}
           repeat={player.repeat}
           {effects}
+          vibeMode={vibeMode}
+          vibeEffective={resolvedVibe.effective}
+          vibeRate={resolvedVibe.rate}
           {authStatuses}
+          onVibeChange={updateVibe}
           onTogglePlay={handleToggle}
           onPrev={handlePrev}
           onNext={() => handleNext(true)}
@@ -3211,6 +3302,27 @@
           onOpenAlbum={handleOpenAlbum}
           onOpenTrack={handleOpenTrack}
         />
+      {:else if !activeArtist && activeTab === 'snippets'}
+        {#await import('./lib/components/SnippetsView.svelte') then { default: SnippetsView }}
+          <SnippetsView
+            {enabledSources}
+            {likedIds}
+            {localPlaylists}
+            volume={player.volume}
+            {audioProxyPort}
+            mainIsPlaying={player.is_playing}
+            onPauseMain={() => {
+              if (player.is_playing) void handleToggle();
+            }}
+            onPlayFullTrack={(tr, q, src) => {
+              void handlePlayTrack(tr, q, src);
+              goTab('details');
+            }}
+            onToggleLike={handleToggleLike}
+            onAddToPlaylist={handleAddToPlaylist}
+            onOpenArtist={handleOpenArtist}
+          />
+        {/await}
       {:else if !activeArtist && activeTab === 'recap'}
         {#await import('./lib/components/RecapView.svelte') then { default: RecapView }}
           <RecapView
@@ -3260,12 +3372,12 @@
               isPlaying={player.is_playing}
               {accentColor}
               powerSave={ramSaverEnabled}
-              {playbackSpeed}
-              {pitchAuto}
-              {pitchSemitones}
+              vibeMode={vibeMode}
+              vibeEffective={resolvedVibe.effective}
+              vibeRate={resolvedVibe.rate}
               onChange={saveEffects}
               onMixChange={updateMixConfig}
-              onSpeedPitchChange={applySpeedPitch}
+              onVibeChange={updateVibe}
             />
           {/await}
 </div>
@@ -3500,7 +3612,7 @@
               <div class="np-title"><MarqueeText text={player.current_track.title} paused={ramSaverEnabled} /></div>
               <div class="np-sub">
                 <span>{player.current_track.artist}</span>
-                {#if player.current_track.source !== 'yandex'}
+                {#if enabledSources.length > 1 || player.current_track.source === 'local'}
                   <SourceBadge source={player.current_track.source} showLabel={false} />
                 {/if}
                 {#if behavior.censorBadge && censorReplacedNow}

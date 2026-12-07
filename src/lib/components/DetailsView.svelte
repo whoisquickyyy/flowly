@@ -28,6 +28,7 @@
     Radio,
     Maximize2,
     Minimize2,
+    Gauge,
     User,
     Library,
     X,
@@ -46,7 +47,9 @@
   import { getOverride, hasOverride, setOverride, clearOverride } from '../censorOverrides';
   import LyricsPanel from './LyricsPanel.svelte';
   import ProgressBarMD3 from './ProgressBarMD3.svelte';
+  import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
+  import { audioEngine } from '../audioEngine';
   import type {
     ArtistYandexInfo,
     AudioEffectsConfig,
@@ -58,6 +61,7 @@
     RepeatMode,
     SourceKind,
     Track,
+    VibePreset,
     WaveConfig,
     WaveMood,
     WaveSettingGroupUI,
@@ -91,6 +95,9 @@
     shuffle: boolean;
     repeat: RepeatMode;
     effects: AudioEffectsConfig;
+    vibeMode?: VibePreset;
+    vibeEffective?: 'off' | 'slowed' | 'nightcore';
+    vibeRate?: number;
     authStatuses: AuthStatus[];
     onTogglePlay: () => void;
     onPrev: () => void;
@@ -112,6 +119,7 @@
     onToggleEq: () => void;
     onOpenEqTab: () => void;
     onGoSettings: () => void;
+    onVibeChange?: (mode: VibePreset, rate?: number) => void;
     audioProxyPort?: number;
     onDuckMainAudio?: (duck: boolean) => void;
     onPlayNext?: (track: Track) => void;
@@ -146,6 +154,9 @@
     shuffle,
     repeat,
     effects,
+    vibeMode = 'off',
+    vibeEffective = 'off',
+    vibeRate = 1,
     authStatuses,
     onTogglePlay,
     onPrev,
@@ -167,6 +178,7 @@
     onToggleEq,
     onOpenEqTab,
     onGoSettings,
+    onVibeChange = () => {},
     audioProxyPort = 0,
     onDuckMainAudio = () => {},
     onPlayNext,
@@ -245,6 +257,7 @@
   let prevVolume = $state(80);
   let waveBusy = $state(false);
   let showWaveSettings = $state(false);
+  let showSpeedPitchPop = $state(false);
   let showMoreMenu = $state(false);
   let showLyrics = $state(false);
   // Свой звук без цензуры (override) для текущего трека
@@ -743,8 +756,9 @@
           : rawUrl;
       const startAt = tr.duration > 40 ? Math.min(45, Math.floor(tr.duration * 0.3)) : 0;
       previewStartSec = startAt;
+      audioEngine.attachExtraAudio(previewAudioEl);
       previewAudioEl.src = proxied;
-      previewAudioEl.volume = Math.max(0.08, Math.min(0.85, (volume / 100) * 0.72));
+      previewAudioEl.volume = Math.max(0.05, Math.min(1, volume / 100));
       const startPlay = () => {
         if (!previewAudioEl || previewArtistId !== artistId) return;
         if (startAt > 0 && Number.isFinite(previewAudioEl.duration) && previewAudioEl.duration > startAt + 5) {
@@ -834,7 +848,7 @@
             <button type="button" class="artist-link" onclick={() => onOpenArtist(track.artist)}>
               {track.artist}
             </button>
-            {#if track.source !== 'yandex'}
+            {#if enabledSources.length > 1 || track.source === 'local'}
               <SourceBadge source={track.source} showLabel={true} />
             {/if}
           </div>
@@ -1249,7 +1263,7 @@
             >
               {track.artist}
             </button>
-            {#if track.source !== 'yandex'}
+            {#if enabledSources.length > 1 || track.source === 'local'}
               <SourceBadge source={track.source} showLabel={true} />
             {/if}
             <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
@@ -1816,13 +1830,74 @@
               </span>
             </span>
           </button>
+          <button
+            type="button"
+            class="dsp-tile dsp-tile-wide"
+            class:on={vibeMode !== 'off' || showSpeedPitchPop}
+            onclick={() => (showSpeedPitchPop = !showSpeedPitchPop)}
+          >
+            <span class="dsp-tile-ico"><Gauge size={13} /></span>
+            <span class="dsp-tile-meta">
+              <span class="dsp-tile-name">Темп / Vibe</span>
+              <span class="dsp-tile-val">
+                {#if vibeMode === 'off'}
+                  Обычный
+                {:else if vibeMode === 'auto'}
+                  Авто → {vibeEffective === 'slowed' ? 'Slowed' : 'Nightcore'} {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                {:else if vibeMode === 'slowed'}
+                  Slowed + Reverb · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                {:else}
+                  Nightcore · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                {/if}
+              </span>
+            </span>
+          </button>
         </div>
+        {#if showSpeedPitchPop}
+          {@const semi = vibeEffective === 'off' ? 0 : Math.round(12 * Math.log2(vibeRate) * 10) / 10}
+          <div class="dsp-vibe-pop">
+            <div class="dsp-vibe-seg">
+              {#each [
+                { id: 'off', lbl: 'Обычный' },
+                { id: 'slowed', lbl: 'Slowed' },
+                { id: 'nightcore', lbl: 'Nightcore' },
+                { id: 'auto', lbl: 'Авто' },
+              ] as opt (opt.id)}
+                <button
+                  type="button"
+                  class="dsp-vibe-opt"
+                  class:active={vibeMode === opt.id}
+                  onclick={() => onVibeChange(opt.id as VibePreset)}
+                >
+                  {opt.lbl}
+                </button>
+              {/each}
+            </div>
+
+            {#if vibeEffective !== 'off'}
+              {@const isSlow = vibeEffective === 'slowed'}
+              <div class="dsp-vibe-slider-head">
+                <span>{isSlow ? 'Slowed + Reverb' : 'Nightcore (скорость ↔ тон)'}</span>
+                <b>{vibeRate.toFixed(2).replace(/\.?0+$/, '')}X · {semi > 0 ? `+${semi}` : semi} ст</b>
+              </div>
+              <RadixSlider
+                value={vibeRate}
+                min={isSlow ? 0.72 : 1.06}
+                max={isSlow ? 0.95 : 1.38}
+                step={0.01}
+                ariaLabel="Сила эффекта"
+                onValueChange={(v) => onVibeChange(vibeMode, v)}
+              />
+            {/if}
+          </div>
+        {/if}
       </div>
     </aside>
   </section>
 
   <audio
     bind:this={previewAudioEl}
+    crossorigin="anonymous"
     ontimeupdate={handlePreviewTimeUpdate}
     onended={stopArtistPreview}
     onerror={stopArtistPreview}
@@ -2401,6 +2476,65 @@
   .dsp-open-btn:hover {
     opacity: 1;
     text-decoration: underline;
+  }
+
+  .dsp-tile-wide {
+    grid-column: span 2;
+  }
+
+  .dsp-vibe-pop {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-top: 8px;
+    border-top: 1px solid rgba(255, 255, 255, 0.07);
+  }
+
+  .dsp-vibe-seg {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 4px;
+    padding: 3px;
+    border-radius: 10px;
+    background: rgba(0, 0, 0, 0.25);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .dsp-vibe-opt {
+    padding: 5px 4px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.14s ease;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .dsp-vibe-opt:hover {
+    color: var(--text-primary);
+  }
+
+  .dsp-vibe-opt.active {
+    background: var(--accent);
+    color: #09090d;
+  }
+
+  .dsp-vibe-slider-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-secondary);
+  }
+
+  .dsp-vibe-slider-head b {
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
   }
 
   .dsp-grid {

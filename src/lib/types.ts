@@ -184,6 +184,8 @@ export interface LandingBlock {
   target: string | null;
 }
 
+export type VibePreset = 'off' | 'slowed' | 'nightcore' | 'auto';
+
 export interface AudioEffectsConfig {
   eq_enabled: boolean;
   preset: string;

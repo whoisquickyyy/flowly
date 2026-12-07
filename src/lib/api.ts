@@ -447,6 +447,22 @@ export async function getWaveState(): Promise<[boolean, SourceKind | null]> {
   return invoke<[boolean, SourceKind | null]>('get_wave_state').catch(() => [false, null]);
 }
 
+export async function getSnippetFeed(
+  sourceFilter: SourceKind | null,
+  excludeIds: string[] = [],
+): Promise<Track[]> {
+  if (!isTauri()) return [];
+  return invoke<Track[]>('get_snippet_feed', {
+    sourceFilter,
+    excludeIds,
+  }).catch(() => []);
+}
+
+export async function getSnippetPeak(trackId: string, durationSec: number): Promise<number | null> {
+  if (!isTauri()) return null;
+  return invoke<number | null>('get_snippet_peak', { trackId, durationSec }).catch(() => null);
+}
+
 export interface FlowlyBackup {
   version: number;
   exported_at: number;
