@@ -135,7 +135,7 @@ pub async fn get_library_section(
         remote = merged;
     } else if matches!(section, LibrarySection::LikedSongs | LibrarySection::AllTracks) {
         let vault = state.vault.read().await;
-        let mut combined: Vec<Track> = vault
+        let combined: Vec<Track> = vault
             .data
             .liked_tracks
             .iter()
@@ -143,17 +143,7 @@ pub async fn get_library_section(
             .cloned()
             .collect();
 
-        // Для раздела «Все треки» добавляем также историю прослушиваний и локальные файлы,
-        // чтобы «Все треки» отличались от «Любимых»
-        if section == LibrarySection::AllTracks {
-            drop(vault);
-            let hist = state.play_history.read().await.clone();
-            for t in hist.into_iter().rev() {
-                if source_filter.is_none() || source_filter == Some(t.source) {
-                    combined.push(t);
-                }
-            }
-        }
+        drop(vault);
 
         if !combined.is_empty() || section == LibrarySection::AllTracks {
             let mut merged = Vec::with_capacity(combined.len() + remote.len());
