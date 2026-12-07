@@ -42,7 +42,31 @@ impl AppState {
             store.data.doh_enabled.unwrap_or(true),
             store.data.doh_provider.as_deref().unwrap_or("cloudflare"),
         );
-        let registry = ProviderRegistry::from_secrets(&store.data);
+        let mut registry = ProviderRegistry::from_secrets(&store.data);
+        let restored_wave_active = store.data.wave_active && store.data.last_track.is_some();
+        let restored_wave_source = store.data.wave_source;
+        if restored_wave_active && !store.data.wave_seeds.is_empty() {
+            let ym_seeds: Vec<String> = store
+                .data
+                .wave_seeds
+                .iter()
+                .filter(|s| !s.starts_with("sc:"))
+                .cloned()
+                .collect();
+            let sc_seeds: Vec<String> = store
+                .data
+                .wave_seeds
+                .iter()
+                .filter(|s| s.starts_with("sc:"))
+                .cloned()
+                .collect();
+            if !ym_seeds.is_empty() {
+                registry.yandex.set_wave_tuned_seeds(ym_seeds);
+            }
+            if !sc_seeds.is_empty() {
+                registry.soundcloud.set_wave_seeds(sc_seeds);
+            }
+        }
 
         let mut player = PlayerState::default();
         if let Some(v) = store.data.volume {
@@ -101,8 +125,8 @@ impl AppState {
             recap: RwLock::new(recap_store),
             app_data_dir,
             audio_proxy_port,
-            wave_active: RwLock::new(false),
-            wave_source: RwLock::new(None),
+            wave_active: RwLock::new(restored_wave_active),
+            wave_source: RwLock::new(restored_wave_source),
             play_history: RwLock::new(Vec::new()),
             forward_history: RwLock::new(Vec::new()),
             shuffle_bag: RwLock::new(init_bag),

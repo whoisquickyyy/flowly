@@ -5,6 +5,8 @@ const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
 class AudioEngine {
   private ctx: AudioContext | null = null;
+  private elA: HTMLAudioElement | null = null;
+  private elB: HTMLAudioElement | null = null;
   private sourceA: MediaElementAudioSourceNode | null = null;
   private sourceB: MediaElementAudioSourceNode | null = null;
   private deckGainA: GainNode | null = null;
@@ -27,6 +29,9 @@ class AudioEngine {
   private normEnabled = false;
   private deckNormTrackKey: Record<'A' | 'B', string | null> = { A: null, B: null };
   private deckNormGainLinear: Record<'A' | 'B', number> = { A: 1.0, B: 1.0 };
+  private playbackSpeed = 1.0;
+  private pitchAuto = true;
+  private pitchSemitones = 0;
   private initialized = false;
   private pendingSinkId = 'default';
   private beatmatchRaf = new WeakMap<HTMLAudioElement, number>();
@@ -67,10 +72,36 @@ class AudioEngine {
       cancelAnimationFrame(raf);
       this.beatmatchRaf.delete(el);
     }
-    this.setPreservesPitch(el, true);
-    if (Math.abs(el.playbackRate - 1) > 0.001) {
-      el.playbackRate = 1;
+    this.setPreservesPitch(el, this.pitchAuto);
+    const targetRate = this.computeEffectiveRate();
+    if (Math.abs(el.playbackRate - targetRate) > 0.001) {
+      el.playbackRate = targetRate;
     }
+  }
+
+  private computeEffectiveRate(): number {
+    const base = Math.max(0.5, Math.min(2.0, this.playbackSpeed));
+    if (this.pitchAuto || this.pitchSemitones === 0) return base;
+    const pitchFactor = Math.pow(2, this.pitchSemitones / 12);
+    return Math.max(0.5, Math.min(2.0, base * pitchFactor));
+  }
+
+  private applySpeedPitchToElements() {
+    const rate = this.computeEffectiveRate();
+    for (const el of [this.elA, this.elB]) {
+      if (!el) continue;
+      this.setPreservesPitch(el, this.pitchAuto);
+      if (Math.abs(el.playbackRate - rate) > 0.001) {
+        el.playbackRate = rate;
+      }
+    }
+  }
+
+  setPlaybackSpeedAndPitch(speed: number, pitchAuto: boolean, pitchSemitones: number) {
+    this.playbackSpeed = Math.max(0.5, Math.min(2.0, speed));
+    this.pitchAuto = pitchAuto;
+    this.pitchSemitones = Math.max(-12, Math.min(12, pitchSemitones));
+    this.applySpeedPitchToElements();
   }
 
   /**
@@ -136,6 +167,9 @@ class AudioEngine {
   }
 
   initDecks(elA: HTMLAudioElement, elB: HTMLAudioElement) {
+    this.elA = elA;
+    this.elB = elB;
+    this.applySpeedPitchToElements();
     if (this.initialized && this.ctx) return;
 
     const AudioCtx =

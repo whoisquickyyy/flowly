@@ -19,13 +19,124 @@ mod samples;
 mod taskbar_controls;
 mod track_cache;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use player::AppState;
+use serde::{Deserialize, Serialize};
 use tauri::{
     menu::{MenuBuilder, MenuItemBuilder},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager,
+    Manager, PhysicalPosition, PhysicalSize,
 };
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SavedWindowState {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    maximized: bool,
+}
+
+fn window_state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("window_state.json")
+}
+
+fn intersects_any_monitor(win: &tauri::WebviewWindow, x: i32, y: i32, w: u32, h: u32) -> bool {
+    let Ok(monitors) = win.available_monitors() else {
+        return false;
+    };
+    if monitors.is_empty() {
+        return false;
+    }
+    let rx2 = x.saturating_add(w as i32);
+    let ry2 = y.saturating_add(h as i32);
+    monitors.into_iter().any(|m| {
+        let pos = m.position();
+        let sz = m.size();
+        let mx1 = pos.x;
+        let my1 = pos.y;
+        let mx2 = pos.x.saturating_add(sz.width as i32);
+        let my2 = pos.y.saturating_add(sz.height as i32);
+        let overlap_w = rx2.min(mx2) - x.max(mx1);
+        let overlap_h = ry2.min(my2) - y.max(my1);
+        overlap_w >= 80 && overlap_h >= 80
+    })
+}
+
+fn restore_window_state(win: &tauri::WebviewWindow, data_dir: &Path) {
+    let path = window_state_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return;
+    };
+    let Ok(saved) = serde_json::from_str::<SavedWindowState>(&raw) else {
+        return;
+    };
+    let w = saved.width.max(1060);
+    let h = saved.height.max(740);
+    if !intersects_any_monitor(win, saved.x, saved.y, w, h) {
+        return;
+    }
+    let _ = win.set_size(PhysicalSize::new(w, h));
+    let _ = win.set_position(PhysicalPosition::new(saved.x, saved.y));
+    if saved.maximized {
+        let _ = win.maximize();
+    }
+}
+
+fn save_window_state(win: &tauri::WebviewWindow, data_dir: &Path) {
+    if win.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let maximized = win.is_maximized().unwrap_or(false);
+    let path = window_state_path(data_dir);
+    let prev = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<SavedWindowState>(&s).ok());
+
+    let next = if maximized {
+        // Сохраняем координаты текущего монитора (чтобы при развороте окно открылось на том же мониторе)
+        let (x, y) = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .map(|m| {
+                let p = m.position();
+                (p.x + 40, p.y + 40)
+            })
+            .unwrap_or_else(|| {
+                prev.as_ref().map(|p| (p.x, p.y)).unwrap_or((40, 40))
+            });
+        SavedWindowState {
+            x,
+            y,
+            width: prev.as_ref().map(|p| p.width).unwrap_or(1280),
+            height: prev.as_ref().map(|p| p.height).unwrap_or(840),
+            maximized: true,
+        }
+    } else {
+        let Ok(pos) = win.outer_position() else {
+            return;
+        };
+        let Ok(size) = win.outer_size() else {
+            return;
+        };
+        if size.width < 400 || size.height < 300 {
+            return;
+        }
+        SavedWindowState {
+            x: pos.x,
+            y: pos.y,
+            width: size.width,
+            height: size.height,
+            maximized: false,
+        }
+    };
+
+    if let Ok(json) = serde_json::to_string(&next) {
+        let _ = std::fs::write(&path, json.as_bytes());
+    }
+}
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -50,6 +161,11 @@ pub fn run() {
             app.manage(together::relay::RelayState::default());
             app.manage(together::server_embed::RelayServerState::default());
             app.manage(state);
+
+            if let Some(win) = app.get_webview_window("main") {
+                let dir = app.state::<AppState>().app_data_dir.clone();
+                restore_window_state(&win, &dir);
+            }
 
             // Прогреваем playback_url последнего трека в фоне после холодного старта
             let warm_handle = app.handle().clone();
@@ -89,6 +205,10 @@ pub fn run() {
                         }
                     }
                     "quit" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let dir = app.state::<AppState>().app_data_dir.clone();
+                            save_window_state(&win, &dir);
+                        }
                         app.exit(0);
                     }
                     _ => {}
@@ -116,13 +236,27 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                let state = window.state::<AppState>();
-                let close_to_tray = state.vault.blocking_read().data.close_to_tray.unwrap_or(false);
-                if close_to_tray {
-                    api.prevent_close();
-                    let _ = window.hide();
+            match event {
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    if let Some(win) = window.app_handle().get_webview_window("main") {
+                        if win.is_visible().unwrap_or(false) {
+                            let dir = window.state::<AppState>().app_data_dir.clone();
+                            save_window_state(&win, &dir);
+                        }
+                    }
                 }
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    let state = window.state::<AppState>();
+                    if let Some(win) = window.app_handle().get_webview_window("main") {
+                        save_window_state(&win, &state.app_data_dir);
+                    }
+                    let close_to_tray = state.vault.blocking_read().data.close_to_tray.unwrap_or(false);
+                    if close_to_tray {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
+                _ => {}
             }
         })
         .on_page_load(|window, _| {
@@ -146,6 +280,7 @@ pub fn run() {
             commands::get_disliked_ids,
             commands::dislike_track,
             commands::start_my_wave,
+            commands::get_wave_state,
             commands::reset_wave_to_library,
             commands::toggle_playback,
             commands::next_track,
@@ -162,6 +297,7 @@ pub fn run() {
             commands::connect_soundcloud,
             commands::start_soundcloud_oauth,
             commands::poll_soundcloud_oauth,
+            commands::set_soundcloud_profile,
             commands::cancel_soundcloud_oauth,
             commands::disconnect_source,
             commands::get_all_playlists,

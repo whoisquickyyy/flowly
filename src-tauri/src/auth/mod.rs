@@ -63,6 +63,12 @@ pub struct StoredSecrets {
     pub weather_city: Option<String>,
     #[serde(default)]
     pub local_folders: Vec<String>,
+    #[serde(default)]
+    pub wave_active: bool,
+    #[serde(default)]
+    pub wave_source: Option<SourceKind>,
+    #[serde(default)]
+    pub wave_seeds: Vec<String>,
 }
 
 /// Состояние OAuth-сессии SoundCloud в Rust (единственный источник правды).

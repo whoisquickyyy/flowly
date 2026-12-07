@@ -305,7 +305,7 @@ dependencies = [
 
 [[package]]
 name = "aura-music"
-version = "0.1.14"
+version = "0.1.17"
 dependencies = [
  "active-win-pos-rs",
  "async-trait",

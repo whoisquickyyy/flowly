@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Sliders, RotateCcw, Sparkles, Waves, Volume2, Disc, Plus, Trash2, Download, Upload, Copy, Check, Headphones, Search } from 'lucide-svelte';
+  import { Sliders, RotateCcw, Sparkles, Waves, Volume2, Disc, Plus, Trash2, Download, Upload, Copy, Check, Headphones, Search, Gauge, Music2 } from 'lucide-svelte';
   import {
     loadAutoEqIndex,
     searchAutoEq,
@@ -29,8 +29,12 @@
     isPlaying: boolean;
     accentColor: string;
     powerSave?: boolean;
+    playbackSpeed?: number;
+    pitchAuto?: boolean;
+    pitchSemitones?: number;
     onChange: (next: AudioEffectsConfig) => Promise<void>;
     onMixChange: (next: MixConfig) => void;
+    onSpeedPitchChange?: (speed: number, pitchAuto: boolean, semitones: number) => void;
   }
 
   let {
@@ -39,8 +43,12 @@
     isPlaying,
     accentColor,
     powerSave = false,
+    playbackSpeed = 1,
+    pitchAuto = true,
+    pitchSemitones = 0,
     onChange,
     onMixChange,
+    onSpeedPitchChange = () => {},
   }: Props = $props();
 
   const mixModes: { id: MixPreset; label: string; desc: string }[] = [
@@ -765,12 +773,53 @@
       <div class="feat-top">
         <div class="feat-title">
           <Sparkles size={16} />
-          <span>Spatial 3D-сцена</span>
+          <span>8D / Spatial-сцена</span>
         </div>
         <span class="switch-dot">{effects.spatial_audio ? 'ВКЛ' : 'ВЫКЛ'}</span>
       </div>
-      <p>Лёгкое расширение стереобазы для наушников.</p>
+      <p>Лёгкое расширение стереобазы и объёмный 8D-эффект для наушников.</p>
     </button>
+
+    <div class="feat-card">
+      <div class="feat-top">
+        <div class="feat-title">
+          <Gauge size={16} />
+          <span>Скорость</span>
+        </div>
+        <span class="feat-val">{playbackSpeed.toFixed(2).replace(/\.?0+$/, '')}X</span>
+      </div>
+      <RadixSlider
+        value={playbackSpeed}
+        min={0.5}
+        max={1.5}
+        step={0.05}
+        ariaLabel="Скорость воспроизведения"
+        onValueChange={(v) => onSpeedPitchChange(v, pitchAuto, pitchSemitones)}
+      />
+      <div class="feat-top" style="margin-top: 6px;">
+        <div class="feat-title">
+          <Music2 size={16} />
+          <span>Питч</span>
+          <button
+            type="button"
+            class="pitch-auto-pill"
+            class:on={pitchAuto}
+            onclick={() => onSpeedPitchChange(playbackSpeed, !pitchAuto, pitchSemitones)}
+          >
+            Авто
+          </button>
+        </div>
+        <span class="feat-val">{pitchSemitones > 0 ? `+${pitchSemitones}` : pitchSemitones}</span>
+      </div>
+      <RadixSlider
+        value={pitchSemitones}
+        min={-6}
+        max={6}
+        step={1}
+        ariaLabel="Питч в полутонах"
+        onValueChange={(v) => onSpeedPitchChange(playbackSpeed, false, v)}
+      />
+    </div>
   </div>
 </section>
 
@@ -1274,6 +1323,24 @@
 
   .feat-card.toggleable.on .switch-dot {
     background: var(--accent);
+    color: #09090d;
+  }
+
+  .pitch-auto-pill {
+    padding: 2px 8px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--muted, #8e8e98);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 0.14s ease;
+  }
+
+  .pitch-auto-pill.on {
+    background: var(--accent);
+    border-color: var(--accent);
     color: #09090d;
   }
 

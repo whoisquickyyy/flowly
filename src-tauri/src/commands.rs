@@ -369,11 +369,16 @@ async fn play_track_inner(
 
     if let Some(q) = queue {
         *state.wave_active.write().await = false;
+        {
+            let mut vault = state.vault.write().await;
+            vault.data.wave_active = false;
+        }
         // Явный источник (плейлист/станция/медиатека) гасит rotor-сессию —
         // иначе она протянула бы устаревший контекст до следующего запуска волны
         {
             let mut registry = state.registry.write().await;
             registry.yandex.reset_rotor();
+            registry.soundcloud.reset_wave_session();
         }
         let hist = state.play_history.read().await.clone();
         let mut player = state.player.write().await;
@@ -490,10 +495,11 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         exclude_ids.extend(vault.data.disliked_ids.iter().cloned());
     }
     let wave_src = *state.wave_source.read().await;
+    let weights_snap = state.wave_weights.read().await.clone();
     let mut more = {
         let mut registry = state.registry.write().await;
         registry
-            .generate_wave_queue_excluding(wave_src, &exclude_ids, ym_seed.as_deref())
+            .generate_wave_queue_excluding(wave_src, &exclude_ids, ym_seed.as_deref(), &weights_snap)
             .await
     };
     if more.is_empty() {
@@ -515,7 +521,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         }
         let mut registry = state.registry.write().await;
         more = registry
-            .generate_wave_queue_excluding(wave_src, &relaxed, ym_seed.as_deref())
+            .generate_wave_queue_excluding(wave_src, &relaxed, ym_seed.as_deref(), &weights_snap)
             .await;
         // Разрешаем добавлять такие треки в хвост очереди, если не совпадают с текущим/недавними
         exclude_ids = relaxed;
@@ -634,11 +640,13 @@ pub async fn clear_restored_session(state: State<'_, AppState>) -> Result<Player
     player.queue = Vec::new();
     player.position_sec = 0;
     player.is_playing = false;
+    *state.wave_active.write().await = false;
     {
         let mut vault = state.vault.write().await;
         vault.data.last_track = None;
         vault.data.last_queue = Vec::new();
         vault.data.last_position_sec = None;
+        vault.data.wave_active = false;
         let _ = vault.save();
     }
     Ok(player.clone())
@@ -798,12 +806,27 @@ pub async fn next_track(
                     ex.extend(vault.data.disliked_ids.iter().cloned());
                 }
                 drop(player);
+                let wave_src = *state.wave_source.read().await;
+                let weights_snap = state.wave_weights.read().await.clone();
                 let mut more = {
                     let mut registry = state.registry.write().await;
                     registry
-                        .generate_wave_queue_excluding(None, &ex, ym_seed.as_deref())
+                        .generate_wave_queue_excluding(wave_src, &ex, ym_seed.as_deref(), &weights_snap)
                         .await
                 };
+                if more.is_empty() {
+                    let mut relaxed = {
+                        let vault = state.vault.read().await;
+                        vault.data.disliked_ids.clone()
+                    };
+                    if let Some(ref cid) = curr_id {
+                        relaxed.insert(cid.clone());
+                    }
+                    let mut registry = state.registry.write().await;
+                    more = registry
+                        .generate_wave_queue_excluding(wave_src, &relaxed, ym_seed.as_deref(), &weights_snap)
+                        .await;
+                }
                 {
                     let weights = state.wave_weights.read().await;
                     if !weights.is_empty() {
@@ -1220,7 +1243,22 @@ pub async fn poll_soundcloud_oauth(
                                         .verify_credentials(Some(tok.clone()), None)
                                         .await
                                     {
-                                        Ok(acc) => Ok(acc),
+                                        Ok(acc) => {
+                                            if acc == "SoundCloud User" {
+                                                if let Some(uname) = worker_username {
+                                                    reg.soundcloud.set_credentials(
+                                                        Some(tok.clone()),
+                                                        None,
+                                                        Some(uname.clone()),
+                                                    );
+                                                    Ok(uname)
+                                                } else {
+                                                    Ok(acc)
+                                                }
+                                            } else {
+                                                Ok(acc)
+                                            }
+                                        }
                                         Err(e) => {
                                             if let Some(uname) = worker_username {
                                                 reg.soundcloud.set_credentials(
@@ -1293,6 +1331,36 @@ pub async fn poll_soundcloud_oauth(
         None
     };
     Ok(SoundCloudPollResult { status, sources })
+}
+
+#[tauri::command]
+pub async fn set_soundcloud_profile(
+    state: State<'_, AppState>,
+    profile: String,
+) -> Result<Vec<SourceStatus>, String> {
+    let raw = profile.trim();
+    let slug = raw
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or(raw)
+        .trim()
+        .to_string();
+    if slug.is_empty() {
+        return Err("Укажите ник или ссылку на профиль SoundCloud".to_string());
+    }
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.soundcloud_account = Some(slug.clone());
+        let _ = vault.save();
+    }
+    let mut reg = state.registry.write().await;
+    let (tok, cid) = {
+        let v = state.vault.read().await;
+        (v.data.soundcloud_token.clone(), v.data.soundcloud_client_id.clone())
+    };
+    reg.soundcloud.set_credentials(tok, cid, Some(slug));
+    Ok(reg.all_statuses())
 }
 
 #[tauri::command]
@@ -1615,16 +1683,26 @@ pub async fn start_my_wave(
         }
         ex
     };
+    let saved_seeds = seeds.clone().unwrap_or_default();
+    let weights_snap = state.wave_weights.read().await.clone();
     let wave_tracks = {
         let mut registry = state.registry.write().await;
-        // Явно выбранные настройки волны применяются к сессии ротора до генерации очереди
+        // Разделяем seeds для Яндекса (rotor) и SoundCloud (sc:*)
         if let Some(seeds) = seeds {
-            registry.yandex.set_wave_tuned_seeds(seeds);
+            let ym_seeds: Vec<String> = seeds.iter().filter(|s| !s.starts_with("sc:")).cloned().collect();
+            let sc_seeds: Vec<String> = seeds.iter().filter(|s| s.starts_with("sc:")).cloned().collect();
+            if ym_seeds.is_empty() {
+                registry.yandex.reset_rotor();
+            } else {
+                registry.yandex.set_wave_tuned_seeds(ym_seeds);
+            }
+            registry.soundcloud.set_wave_seeds(sc_seeds);
         } else {
             registry.yandex.reset_rotor();
+            registry.soundcloud.reset_wave_session();
         }
         registry
-            .generate_wave_queue_excluding(source_filter, &exclude_ids, None)
+            .generate_wave_queue_excluding(source_filter, &exclude_ids, None, &weights_snap)
             .await
     };
     let Some(first) = wave_tracks.first().cloned() else {
@@ -1649,7 +1727,21 @@ pub async fn start_my_wave(
         let mut ws = state.wave_source.write().await;
         *ws = source_filter;
     }
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.wave_active = true;
+        vault.data.wave_source = source_filter;
+        vault.data.wave_seeds = saved_seeds;
+        let _ = vault.save();
+    }
     Ok(res)
+}
+
+#[tauri::command]
+pub async fn get_wave_state(state: State<'_, AppState>) -> Result<(bool, Option<SourceKind>), String> {
+    let active = *state.wave_active.read().await;
+    let source = *state.wave_source.read().await;
+    Ok((active, source))
 }
 
 #[tauri::command]
@@ -1659,6 +1751,11 @@ pub async fn reset_wave_to_library(
 ) -> Result<PlayerState, String> {
     *state.wave_active.write().await = false;
     *state.wave_source.write().await = None;
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.wave_active = false;
+        let _ = vault.save();
+    }
 
     let mut lib_tracks = get_library_section(state.clone(), LibrarySection::AllTracks, source_filter).await?;
     let disliked = { state.vault.read().await.data.disliked_ids.clone() };
@@ -2406,11 +2503,13 @@ pub async fn report_wave_feedback(
     drop(weights);
 
     if *state.wave_active.read().await {
-        // Пока жива rotor-сессия, хвост курует сервер: локальная пересортировка
-        // по псевдо-BPM перетасовывала бы его выдачу. Веса всё равно копятся.
-        let rotor_curates = {
+        // Пока жива rotor-сессия для Яндекс-треков, хвост курует сервер ЯМ.
+        // Для SoundCloud-волны локальная пересортировка по весам работает всегда.
+        let rotor_curates = if track.source == SourceKind::Yandex {
             let registry = state.registry.read().await;
             registry.yandex.rotor_active()
+        } else {
+            false
         };
         if !rotor_curates {
             let mut player = state.player.write().await;

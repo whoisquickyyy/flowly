@@ -452,6 +452,73 @@
     selectedSeeds = restored;
   });
 
+  // ── Настройки SoundCloud SoundWave (как в SoundCloud-Desktop) ──────────────
+  type ScWaveMode = 'user' | 'from-track';
+  const scGenresList: { id: string; label: string }[] = [
+    { id: 'electronic', label: 'Электроника' },
+    { id: 'hiphoprap', label: 'Хип-хоп' },
+    { id: 'phonk', label: 'Фонк' },
+    { id: 'trap', label: 'Трэп' },
+    { id: 'rock', label: 'Рок' },
+    { id: 'indie', label: 'Инди' },
+    { id: 'pop', label: 'Поп' },
+    { id: 'lofi', label: 'Лоу-фай' },
+    { id: 'ambient', label: 'Амбиент' },
+    { id: 'metal', label: 'Метал' },
+  ];
+
+  let scWaveMode = $state<ScWaveMode>('user');
+  let scSelectedGenres = $state<string[]>([]);
+  let scHideListened = $state<boolean>(true);
+
+  $effect(() => {
+    const saved = waveConfig.seeds ?? [];
+    const genres = saved
+      .filter((s) => s.startsWith('sc:genre:'))
+      .map((s) => s.slice('sc:genre:'.length));
+    if (genres.length > 0) scSelectedGenres = genres;
+    if (saved.some((s) => s.startsWith('sc:mode:from-track:'))) scWaveMode = 'from-track';
+    if (saved.includes('sc:hide_listened')) scHideListened = true;
+  });
+
+  function buildScSeeds(): string[] {
+    const out: string[] = [];
+    if (scWaveMode === 'from-track' && track?.source === 'soundcloud') {
+      out.push(`sc:mode:from-track:${track.id.replace(/^sc:/, '')}`);
+    }
+    for (const g of scSelectedGenres) {
+      out.push(`sc:genre:${g}`);
+    }
+    if (scHideListened) {
+      out.push('sc:hide_listened');
+    }
+    return out;
+  }
+
+  function syncAllSeedsToConfig() {
+    const combined = [...Object.values(selectedSeeds), ...buildScSeeds()];
+    onWaveConfigChange({ ...waveConfig, seeds: combined });
+  }
+
+  function toggleScGenre(id: string) {
+    if (scSelectedGenres.includes(id)) {
+      scSelectedGenres = scSelectedGenres.filter((g) => g !== id);
+    } else {
+      scSelectedGenres = [...scSelectedGenres, id];
+    }
+    syncAllSeedsToConfig();
+  }
+
+  function setScMode(mode: ScWaveMode) {
+    scWaveMode = mode;
+    syncAllSeedsToConfig();
+  }
+
+  function toggleScHideListened() {
+    scHideListened = !scHideListened;
+    syncAllSeedsToConfig();
+  }
+
   function toggleWaveSeed(group: string, seed: string) {
     const next = { ...selectedSeeds };
     if (next[group] === seed) {
@@ -460,8 +527,29 @@
       next[group] = seed;
     }
     selectedSeeds = next;
-    onWaveConfigChange({ ...waveConfig, seeds: Object.values(next) });
+    syncAllSeedsToConfig();
   }
+
+  const effectiveWaveSource = $derived<SourceKind | 'mix'>(
+    waveConfig.sourceFilter ??
+      (enabledSources.length === 1 ? enabledSources[0] : 'mix'),
+  );
+
+  const waveCardTitle = $derived(
+    effectiveWaveSource === 'soundcloud'
+      ? 'SoundWave · SC'
+      : effectiveWaveSource === 'yandex'
+        ? 'Волна · Яндекс'
+        : 'Общая волна',
+  );
+
+  const waveTuneCount = $derived(
+    effectiveWaveSource === 'soundcloud'
+      ? scSelectedGenres.length + (scWaveMode === 'from-track' ? 1 : 0)
+      : effectiveWaveSource === 'yandex'
+        ? Object.keys(selectedSeeds).length
+        : Object.keys(selectedSeeds).length + scSelectedGenres.length,
+  );
 
   const djPresetLabels: Record<MixPreset, string> = {
     auto: 'Auto',
@@ -543,10 +631,17 @@
     }
   }
 
-  async function launchWave() {
+  async function launchWave(overrideSource?: SourceKind | null) {
     waveBusy = true;
+    const targetSource = overrideSource !== undefined ? overrideSource : waveConfig.sourceFilter;
     try {
-      await onStartWave(waveConfig.sourceFilter, Object.values(selectedSeeds));
+      const seeds =
+        targetSource === 'soundcloud'
+          ? buildScSeeds()
+          : targetSource === 'yandex'
+            ? Object.values(selectedSeeds)
+            : [...Object.values(selectedSeeds), ...buildScSeeds()];
+      await onStartWave(targetSource, seeds);
       showWaveSettings = false;
     } finally {
       waveBusy = false;
@@ -835,27 +930,82 @@
 {:else}
 <div class="details-root">
   {#snippet waveSettings()}
-    {#if waveGroups.length === 0}
-      <div class="wave-set-loading">Загружаем настройки волны...</div>
+    {#if effectiveWaveSource === 'yandex' || effectiveWaveSource === 'mix'}
+      {#if enabledSources.includes('yandex')}
+        {#if waveGroups.length === 0}
+          <div class="wave-set-loading">Загружаем настройки волны ЯМ...</div>
+        {/if}
+        {#each waveGroups as g (g.name)}
+          <div class="wave-set-group">
+            <span class="wave-set-name">{g.name}</span>
+            <div class="wave-set-row">
+              {#each g.options as o (o.seed)}
+                <button
+                  type="button"
+                  class="wave-set-pill"
+                  class:active={selectedSeeds[g.name] === o.seed}
+                  title={o.name}
+                  onclick={() => toggleWaveSeed(g.name, o.seed)}
+                >
+                  {o.name}
+                </button>
+              {/each}
+            </div>
+          </div>
+        {/each}
+      {/if}
     {/if}
-    {#each waveGroups as g (g.name)}
-      <div class="wave-set-group">
-        <span class="wave-set-name">{g.name}</span>
-        <div class="wave-set-row">
-          {#each g.options as o (o.seed)}
+
+    {#if effectiveWaveSource === 'soundcloud' || effectiveWaveSource === 'mix'}
+      {#if enabledSources.includes('soundcloud')}
+        <div class="wave-set-group">
+          <span class="wave-set-name">Режим SoundWave</span>
+          <div class="wave-set-row">
             <button
               type="button"
               class="wave-set-pill"
-              class:active={selectedSeeds[g.name] === o.seed}
-              title={o.name}
-              onclick={() => toggleWaveSeed(g.name, o.seed)}
+              class:active={scWaveMode === 'user'}
+              onclick={() => setScMode('user')}
             >
-              {o.name}
+              По моим лайкам
             </button>
-          {/each}
+            <button
+              type="button"
+              class="wave-set-pill"
+              class:active={scWaveMode === 'from-track'}
+              disabled={track?.source !== 'soundcloud'}
+              title={track?.source === 'soundcloud' ? 'Подобрать похожие на текущий трек' : 'Включите трек SoundCloud'}
+              onclick={() => setScMode('from-track')}
+            >
+              По треку
+            </button>
+            <button
+              type="button"
+              class="wave-set-pill"
+              class:active={scHideListened}
+              onclick={toggleScHideListened}
+            >
+              Без повторов
+            </button>
+          </div>
         </div>
-      </div>
-    {/each}
+        <div class="wave-set-group">
+          <span class="wave-set-name">Жанры SoundCloud</span>
+          <div class="wave-set-row">
+            {#each scGenresList as g (g.id)}
+              <button
+                type="button"
+                class="wave-set-pill"
+                class:active={scSelectedGenres.includes(g.id)}
+                onclick={() => toggleScGenre(g.id)}
+              >
+                {g.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+    {/if}
   {/snippet}
   <section
     class="sc-stage tab-enter"
@@ -871,17 +1021,10 @@
             <div class="wave-stub-icon">
               <Radio size={20} />
             </div>
-            <div class="wave-stub-title">Моя волна</div>
+            <div class="wave-stub-title">{waveCardTitle}</div>
 
             {#if enabledSources.length > 1}
               <div class="wave-sources">
-                <button
-                  type="button"
-                  class:active={waveConfig.sourceFilter === null}
-                  onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: null })}
-                >
-                  Все
-                </button>
                 {#if enabledSources.includes('yandex')}
                   <button
                     type="button"
@@ -900,18 +1043,25 @@
                     SC
                   </button>
                 {/if}
+                <button
+                  type="button"
+                  class:active={waveConfig.sourceFilter === null}
+                  onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: null })}
+                >
+                  Микс
+                </button>
               </div>
             {/if}
 
             <button type="button" class="wave-tune-toggle" onclick={() => (showWaveTuning = !showWaveTuning)}>
               <ChevronDown size={12} class={showWaveTuning ? 'open' : ''} />
-              <span>Настроить волну{Object.keys(selectedSeeds).length > 0 ? ` (${Object.keys(selectedSeeds).length})` : ''}</span>
+              <span>Настроить волну{waveTuneCount > 0 ? ` (${waveTuneCount})` : ''}</span>
             </button>
             {#if showWaveTuning}
               {@render waveSettings()}
             {/if}
 
-            <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={launchWave}>
+            <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={() => launchWave()}>
               <Sparkles size={14} />
               <span>{waveBusy ? 'Подбираем треки...' : 'Включить волну'}</span>
             </button>
@@ -921,7 +1071,7 @@
             <div class="wave-card-top">
               <span class="wave-live-pill">
                 <span class="wave-live-dot"></span>
-                Моя волна
+                {waveCardTitle}
               </span>
               <div class="wave-head-acts">
                 <button
@@ -945,19 +1095,61 @@
                 </button>
               </div>
             </div>
+            {#if enabledSources.length > 1}
+              <div class="wave-sources">
+                {#if enabledSources.includes('yandex')}
+                  <button
+                    type="button"
+                    class:active={waveConfig.sourceFilter === 'yandex'}
+                    onclick={() => {
+                      onWaveConfigChange({ ...waveConfig, sourceFilter: 'yandex' });
+                      void launchWave('yandex');
+                    }}
+                  >
+                    ЯМ
+                  </button>
+                {/if}
+                {#if enabledSources.includes('soundcloud')}
+                  <button
+                    type="button"
+                    class:active={waveConfig.sourceFilter === 'soundcloud'}
+                    onclick={() => {
+                      onWaveConfigChange({ ...waveConfig, sourceFilter: 'soundcloud' });
+                      void launchWave('soundcloud');
+                    }}
+                  >
+                    SC
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class:active={waveConfig.sourceFilter === null}
+                  onclick={() => {
+                    onWaveConfigChange({ ...waveConfig, sourceFilter: null });
+                    void launchWave(null);
+                  }}
+                >
+                  Микс
+                </button>
+              </div>
+            {/if}
             <div class="wave-stub-icon" class:spinning={isPlaying}>
               <Radio size={22} />
             </div>
             <div class="wave-stub-title">Волна активна</div>
             <p class="wave-stub-desc">
-              Бесконечный поток подбирается автоматически без повторов.
+              {effectiveWaveSource === 'soundcloud'
+                ? 'SoundWave: похожие треки, жанры и фидбэк без повторов.'
+                : effectiveWaveSource === 'yandex'
+                  ? 'Яндекс Ротор: персональный поток по вашему вкусу.'
+                  : 'Бесконечный поток подбирается автоматически без повторов.'}
             </p>
 
             {#if showWaveSettings}
               {@render waveSettings()}
             {/if}
 
-            <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={launchWave}>
+            <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={() => launchWave()}>
               <Sparkles size={14} />
               <span>{waveBusy ? 'Подбираем...' : 'Применить и обновить'}</span>
             </button>

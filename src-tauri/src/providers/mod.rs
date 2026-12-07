@@ -5,7 +5,6 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use async_trait::async_trait;
-use rand::seq::SliceRandom;
 use reqwest::Client;
 use thiserror::Error;
 
@@ -307,6 +306,7 @@ impl ProviderRegistry {
         source_filter: Option<SourceKind>,
         exclude_ids: &std::collections::HashSet<String>,
         ym_seed: Option<&str>,
+        sc_weights: &std::collections::HashMap<String, f32>,
     ) -> Vec<Track> {
         let mut ym = Vec::new();
         let mut sc = Vec::new();
@@ -324,15 +324,17 @@ impl ProviderRegistry {
             }
         }
         if want_sc && self.soundcloud.auth_status().connected {
-            if let Ok(mut list) = self.soundcloud.fetch_wave_tracks().await {
+            if let Ok(mut list) = self
+                .soundcloud
+                .fetch_wave_tracks_with_options(exclude_ids, sc_weights)
+                .await
+            {
                 list.retain(|t| !exclude_ids.contains(&t.id));
                 sc = list;
             }
         }
 
-        let mut rng = rand::thread_rng();
-        // Яндекс-ротор отдаёт уже отсортированную последовательность — не перемешиваем её
-        sc.shuffle(&mut rng);
+        // Яндекс-ротор и SoundWave уже отранжированы — сохраняем порядок выгрузки
 
         // Перемешиваем треки со всех подключённых площадок (round-robin) с дедупликацией
         let mut mixed = Vec::new();
@@ -354,7 +356,8 @@ impl ProviderRegistry {
     #[allow(dead_code)]
     pub async fn generate_wave_queue(&mut self, source_filter: Option<SourceKind>) -> Vec<Track> {
         let empty = std::collections::HashSet::new();
-        self.generate_wave_queue_excluding(source_filter, &empty, None)
+        let empty_w = std::collections::HashMap::new();
+        self.generate_wave_queue_excluding(source_filter, &empty, None, &empty_w)
             .await
     }
 }

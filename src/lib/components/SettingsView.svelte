@@ -537,6 +537,7 @@
   let yandexToken = $state('');
   let scToken = $state('');
   let scClientId = $state('');
+  let scProfileInput = $state('');
 
   let busy = $state<Record<string, boolean>>({});
   let feedback = $state<Record<string, string>>({});
@@ -1413,6 +1414,35 @@
                 >
                   <KeyRound size={13} />
                   <span>Подключить</span>
+                </button>
+              </div>
+            {/if}
+            {#if src.auth.connected}
+              <div class="auth-row" style="margin-top: 8px;">
+                <input
+                  type="text"
+                  bind:value={scProfileInput}
+                  placeholder="Профиль для лайков (напр. whoisquickyyy или ссылка)"
+                />
+                <button
+                  type="button"
+                  class="btn-sm"
+                  disabled={busy.soundcloud || !scProfileInput.trim()}
+                  onclick={async () => {
+                    busy.soundcloud = true;
+                    feedback.soundcloud = '';
+                    try {
+                      const next = await api.setSoundCloudProfile(scProfileInput.trim());
+                      onSourcesChanged(next);
+                      feedback.soundcloud = 'Профиль сохранён! Нажмите ↻ в Библиотеке, чтобы загрузить лайки.';
+                    } catch (e) {
+                      feedback.soundcloud = e instanceof Error ? e.message : String(e);
+                    } finally {
+                      busy.soundcloud = false;
+                    }
+                  }}
+                >
+                  <span>Сохранить профиль</span>
                 </button>
               </div>
             {/if}

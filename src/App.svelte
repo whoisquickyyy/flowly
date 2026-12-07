@@ -193,6 +193,81 @@
   let sleepOnTrackEnd = $state(false);
   let sleepIntervalId: ReturnType<typeof setInterval> | null = null;
   let sleepBaseVolume: number | null = null;
+  let playbackSpeed = $state(1.0);
+  let pitchAuto = $state(true);
+  let pitchSemitones = $state(0);
+  let abLoop = $state<{ a: number | null; b: number | null }>({ a: null, b: null });
+  let defaultSoundSnapshot: { effects: AudioEffectsConfig; speed: number; pitchAuto: boolean; pitchSemitones: number } | null = null;
+  let trackRemembered = $state(false);
+  const TRACK_SOUND_KEY = 'flowly_track_sound_v1';
+
+  interface SavedTrackSound {
+    effects: AudioEffectsConfig;
+    speed: number;
+    pitchAuto: boolean;
+    pitchSemitones: number;
+  }
+
+  function loadTrackSoundMap(): Record<string, SavedTrackSound> {
+    try {
+      if (typeof localStorage === 'undefined') return {};
+      const raw = localStorage.getItem(TRACK_SOUND_KEY);
+      return raw ? (JSON.parse(raw) as Record<string, SavedTrackSound>) : {};
+    } catch {
+      return {};
+    }
+  }
+
+  function applySpeedPitch(speed: number, auto: boolean, semitones: number) {
+    playbackSpeed = Math.max(0.5, Math.min(2.0, speed));
+    pitchAuto = auto;
+    pitchSemitones = Math.max(-12, Math.min(12, semitones));
+    audioEngine.setPlaybackSpeedAndPitch(playbackSpeed, pitchAuto, pitchSemitones);
+  }
+
+  function toggleRememberCurrentTrack() {
+    const tr = player.current_track;
+    if (!tr) return;
+    const map = loadTrackSoundMap();
+    if (map[tr.id]) {
+      delete map[tr.id];
+      trackRemembered = false;
+    } else {
+      map[tr.id] = {
+        effects: JSON.parse(JSON.stringify(effects)) as AudioEffectsConfig,
+        speed: playbackSpeed,
+        pitchAuto,
+        pitchSemitones,
+      };
+      trackRemembered = true;
+    }
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(TRACK_SOUND_KEY, JSON.stringify(map));
+      }
+    } catch {}
+  }
+
+  function toggleAbLoopPoint(point: 'a' | 'b') {
+    const cur = getActiveAudio();
+    const pos = cur && Number.isFinite(cur.currentTime) ? cur.currentTime : player.position_sec;
+    if (point === 'a') {
+      if (abLoop.a !== null) {
+        abLoop = { a: null, b: null };
+      } else {
+        abLoop = { a: pos, b: abLoop.b !== null && abLoop.b > pos + 0.3 ? abLoop.b : null };
+      }
+    } else {
+      if (abLoop.b !== null) {
+        abLoop = { ...abLoop, b: null };
+      } else {
+        const startA = abLoop.a ?? 0;
+        if (pos > startA + 0.3) {
+          abLoop = { a: startA, b: pos };
+        }
+      }
+    }
+  }
 
   function clearSleepTimer(restoreVolume = true) {
     if (sleepIntervalId !== null) {
@@ -1044,12 +1119,13 @@
     }, 200);
 
     try {
-      const [st, src, eq, port, savedLikes] = await Promise.all([
+      const [st, src, eq, port, savedLikes, waveState] = await Promise.all([
         api.getPlayerState(),
         api.getSourcesStatus(),
         api.getAudioEffects(),
         api.getAudioProxyPort(),
         api.getLikedIds(),
+        api.getWaveState(),
       ]);
       player = st;
       // Восстановительный сик вооружается ТОЛЬКО при старте приложения:
@@ -1057,6 +1133,13 @@
       resumeSeekArmed = behavior.resumeSession && player.position_sec > 3;
       sources = src;
       effects = eq;
+      if (waveState[0] && st.current_track && behavior.resumeSession) {
+        waveActive = true;
+        waveTracks = st.queue;
+        if (waveState[1] !== waveConfig.sourceFilter) {
+          updateWaveConfig({ ...waveConfig, sourceFilter: waveState[1] });
+        }
+      }
       if (typeof localStorage !== 'undefined') {
         localStorage.setItem('flowly_effects', JSON.stringify(eq));
       }
@@ -1481,7 +1564,34 @@
       censorReplacedNow = useReplacement;
       censorAvailableNow = player.current_track ? isCensored(player.current_track.id) : false;
       crossfadeTriggeredForId = null;
-      stallAttempts = {};
+      abLoop = { a: null, b: null };
+      if (player.current_track?.id) {
+        const savedMap = loadTrackSoundMap();
+        const savedForTrack = savedMap[player.current_track.id];
+        if (savedForTrack) {
+          if (!defaultSoundSnapshot) {
+            defaultSoundSnapshot = {
+              effects: JSON.parse(JSON.stringify(effects)) as AudioEffectsConfig,
+              speed: playbackSpeed,
+              pitchAuto,
+              pitchSemitones,
+            };
+          }
+          trackRemembered = true;
+          void saveEffects(savedForTrack.effects);
+          applySpeedPitch(savedForTrack.speed, savedForTrack.pitchAuto, savedForTrack.pitchSemitones);
+        } else {
+          trackRemembered = false;
+          if (defaultSoundSnapshot) {
+            const snap = defaultSoundSnapshot;
+            defaultSoundSnapshot = null;
+            void saveEffects(snap.effects);
+            applySpeedPitch(snap.speed, snap.pitchAuto, snap.pitchSemitones);
+          }
+        }
+      } else {
+        trackRemembered = false;
+      }      stallAttempts = {};
 
       if (url && player.current_track?.id && mixConfig.enabled && mixConfig.preset === 'auto') {
         void analyzeTrackAudio(player.current_track.id, url);
@@ -2035,6 +2145,9 @@
 
   function handleDeckTimeUpdate(deck: 'A' | 'B', el: HTMLAudioElement) {
     if (deck !== activeDeck || Number.isNaN(el.currentTime)) return;
+    if (abLoop.a !== null && abLoop.b !== null && abLoop.b > abLoop.a + 0.3 && el.currentTime >= abLoop.b) {
+      el.currentTime = abLoop.a;
+    }
     const nextSec = Math.floor(el.currentTime);
     if (player.position_sec !== nextSec) {
       player.position_sec = nextSec;
@@ -3147,8 +3260,12 @@
               isPlaying={player.is_playing}
               {accentColor}
               powerSave={ramSaverEnabled}
+              {playbackSpeed}
+              {pitchAuto}
+              {pitchSemitones}
               onChange={saveEffects}
               onMixChange={updateMixConfig}
+              onSpeedPitchChange={applySpeedPitch}
             />
           {/await}
 </div>

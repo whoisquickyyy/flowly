@@ -17,6 +17,8 @@ pub struct SoundCloudProvider {
     auto_client_id: std::sync::Arc<tokio::sync::RwLock<Option<String>>>,
     auto_fail_until: std::sync::Arc<std::sync::atomic::AtomicU64>,
     bypass_worker: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    wave_seen: std::collections::HashSet<String>,
+    wave_seeds: Vec<String>,
 }
 
 impl SoundCloudProvider {
@@ -36,7 +38,19 @@ impl SoundCloudProvider {
             auto_client_id: std::sync::Arc::new(tokio::sync::RwLock::new(None)),
             auto_fail_until: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             bypass_worker: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            wave_seen: std::collections::HashSet::new(),
+            wave_seeds: Vec::new(),
         }
+    }
+
+    pub fn set_wave_seeds(&mut self, seeds: Vec<String>) {
+        self.wave_seeds = seeds;
+        self.wave_seen.clear();
+    }
+
+    pub fn reset_wave_session(&mut self) {
+        self.wave_seeds.clear();
+        self.wave_seen.clear();
     }
 
     pub fn sc_endpoint(&self, target: &str) -> String {
@@ -44,6 +58,49 @@ impl SoundCloudProvider {
             return target.to_string();
         }
         super::wrap_sc_url(&self.proxy.mode, target)
+    }
+
+    /// Выполняет GET-запрос; если в режиме Direct воркер sc-proxy вернул 403/ошибку,
+    /// автоматически пробует прямой запрос (например, через WARP/VPN) и запоминает обход.
+    async fn sc_get_with_fallback(
+        &self,
+        url: &str,
+        auth_header: Option<&str>,
+    ) -> Result<reqwest::Response, reqwest::Error> {
+        let apply_headers = |mut req: reqwest::RequestBuilder| -> reqwest::RequestBuilder {
+            if let Some(auth) = auth_header {
+                req = req.header("Authorization", auth);
+            }
+            req.header("Accept", "application/json")
+                .header("Origin", "https://soundcloud.com")
+                .header("Referer", "https://soundcloud.com/")
+                .header(
+                    "User-Agent",
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36",
+                )
+        };
+
+        let endpoint = self.sc_endpoint(url);
+        let first = apply_headers(self.client.get(&endpoint)).send().await;
+        if endpoint == url {
+            return first;
+        }
+        let should_fallback = match &first {
+            Ok(resp) => {
+                let s = resp.status();
+                s == reqwest::StatusCode::FORBIDDEN || s.is_server_error()
+            }
+            Err(_) => true,
+        };
+        if should_fallback {
+            if let Ok(direct_resp) = apply_headers(self.client.get(url)).send().await {
+                if direct_resp.status().is_success() {
+                    self.bypass_worker.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                return Ok(direct_resp);
+            }
+        }
+        first
     }
 
     pub async fn resolve_public_client_id(&self) -> Option<String> {
@@ -68,11 +125,10 @@ impl SoundCloudProvider {
         let html = tokio::time::timeout(
             std::time::Duration::from_secs(6),
             async {
-                self.client
-                    .get(self.sc_endpoint("https://soundcloud.com"))
-                    .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
-                    .send()
+                self.sc_get_with_fallback("https://soundcloud.com", None)
                     .await
+                    .ok()?
+                    .error_for_status()
                     .ok()?
                     .text()
                     .await
@@ -106,7 +162,7 @@ impl SoundCloudProvider {
         for js_url in script_urls.into_iter().rev().take(12) {
             let Ok(Ok(resp)) = tokio::time::timeout(
                 std::time::Duration::from_secs(5),
-                self.client.get(self.sc_endpoint(&js_url)).send(),
+                self.sc_get_with_fallback(&js_url, None),
             )
             .await
             else {
@@ -154,12 +210,23 @@ impl SoundCloudProvider {
             // Сначала проверяем официальный OAuth 2.1 эндпоинт (Bearer), затем fallback на api-v2 (OAuth)
             let mut me_json: Option<Value> = None;
             let mut last_err: Option<ProviderError> = None;
+            let mut saw_403 = false;
+            let mut saw_401 = false;
+            let cid = match client_id {
+                Some(ref c) if !c.trim().is_empty() => Some(c.clone()),
+                _ => self.resolve_public_client_id().await,
+            };
+
+            let v2_me = match cid {
+                Some(ref c) => format!("https://api-v2.soundcloud.com/me?client_id={}", c),
+                None => "https://api-v2.soundcloud.com/me".to_string(),
+            };
 
             for (url, auth_val) in [
                 ("https://api.soundcloud.com/me", format!("Bearer {}", tok)),
                 ("https://api.soundcloud.com/me", format!("OAuth {}", tok)),
-                ("https://api-v2.soundcloud.com/me", format!("OAuth {}", tok)),
-                ("https://api-v2.soundcloud.com/me", format!("Bearer {}", tok)),
+                (v2_me.as_str(), format!("OAuth {}", tok)),
+                (v2_me.as_str(), format!("Bearer {}", tok)),
             ] {
                 let endpoint = self.sc_endpoint(url);
                 let mut attempts = vec![(endpoint.clone(), false)];
@@ -172,29 +239,52 @@ impl SoundCloudProvider {
                         .get(&req_url)
                         .header("Authorization", &auth_val)
                         .header("Accept", "application/json")
+                        .header("Origin", "https://soundcloud.com")
+                        .header("Referer", "https://soundcloud.com/")
                         .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
                         .send()
                         .await
                     {
-                        Ok(resp) => match resp.error_for_status() {
-                            Ok(ok_r) => match ok_r.json::<Value>().await {
-                                Ok(j) => {
-                                    if is_direct_fallback {
-                                        self.bypass_worker.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Ok(resp) => {
+                            let status = resp.status();
+                            if status == reqwest::StatusCode::FORBIDDEN {
+                                saw_403 = true;
+                            } else if status == reqwest::StatusCode::UNAUTHORIZED {
+                                saw_401 = true;
+                            }
+                            match resp.error_for_status() {
+                                Ok(ok_r) => match ok_r.json::<Value>().await {
+                                    Ok(j) => {
+                                        if is_direct_fallback {
+                                            self.bypass_worker.store(true, std::sync::atomic::Ordering::Relaxed);
+                                        }
+                                        me_json = Some(j);
+                                        break;
                                     }
-                                    me_json = Some(j);
-                                    break;
-                                }
+                                    Err(e) => last_err = Some(e.into()),
+                                },
                                 Err(e) => last_err = Some(e.into()),
-                            },
-                            Err(e) => last_err = Some(e.into()),
-                        },
+                            }
+                        }
                         Err(e) => last_err = Some(e.into()),
                     }
                 }
                 if me_json.is_some() {
                     break;
                 }
+            }
+
+            if me_json.is_none() && saw_403 && !saw_401 && !tok.trim().is_empty() {
+                // IP воркера или WARP попал под DataDome 403 на /me, но токен не получил 401 — не блокируем вход
+                self.bypass_worker.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.oauth_token = oauth_token;
+                if client_id.is_some() {
+                    self.client_id = client_id;
+                } else if self.client_id.is_none() {
+                    self.client_id = cid;
+                }
+                self.account_name = Some("SoundCloud User".to_string());
+                return Ok("SoundCloud User".to_string());
             }
 
             let json = match me_json {
@@ -276,6 +366,75 @@ impl SoundCloudProvider {
         })
     }
 
+    async fn resolve_user_id(&self) -> Option<u64> {
+        if let Some(ref tok) = self.oauth_token {
+            // 1) SoundCloud OAuth токен формата 2-<app_id>-<user_id>-<hash>
+            if let Some(uid_str) = tok.split('-').nth(2) {
+                if let Ok(uid) = uid_str.parse::<u64>() {
+                    if uid > 0 {
+                        return Some(uid);
+                    }
+                }
+            }
+            // 2) JWT-токен (OAuth 2.1): достаём sub / user_id из payload
+            if let Some(payload_b64) = tok.split('.').nth(1) {
+                use base64::Engine;
+                if let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) {
+                    if let Ok(j) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(uid) = j["sub"]
+                            .as_u64()
+                            .or_else(|| j["sub"].as_str().and_then(|s| s.parse::<u64>().ok()))
+                            .or_else(|| j["user_id"].as_u64())
+                        {
+                            if uid > 0 {
+                                return Some(uid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let name = self.account_name.as_deref()?.trim();
+        if name.is_empty() || name == "SoundCloud User" || name == "SoundCloud Client" {
+            return None;
+        }
+        let cid = self.resolve_public_client_id().await?;
+        let profile_url = format!("https://soundcloud.com/{}", name);
+        let resolve_url = format!(
+            "https://api-v2.soundcloud.com/resolve?url={}&client_id={}",
+            url::form_urlencoded::byte_serialize(profile_url.as_bytes()).collect::<String>(),
+            cid
+        );
+        if let Ok(resp) = self.sc_get_with_fallback(&resolve_url, None).await {
+            if let Ok(ok_r) = resp.error_for_status() {
+                if let Ok(json) = ok_r.json::<Value>().await {
+                    if let Some(uid) = json["id"].as_u64() {
+                        return Some(uid);
+                    }
+                }
+            }
+        }
+        let search_url = format!(
+            "https://api-v2.soundcloud.com/search/users?q={}&limit=1&client_id={}",
+            url::form_urlencoded::byte_serialize(name.as_bytes()).collect::<String>(),
+            cid
+        );
+        if let Ok(resp) = self.sc_get_with_fallback(&search_url, None).await {
+            if let Ok(ok_r) = resp.error_for_status() {
+                if let Ok(json) = ok_r.json::<Value>().await {
+                    if let Some(uid) = json["collection"]
+                        .as_array()
+                        .and_then(|a| a.first())
+                        .and_then(|u| u["id"].as_u64())
+                    {
+                        return Some(uid);
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub async fn fetch_liked_tracks(&self) -> Result<Vec<Track>, ProviderError> {
         if let Some(ref tok) = self.oauth_token {
             // 1. Официальный OAuth 2.1 эндпоинт /me/likes/tracks и /me/favorites (Bearer, с пагинацией до 3 страниц)
@@ -288,12 +447,7 @@ impl SoundCloudProvider {
                 for _ in 0..3 {
                     let Some(cur_url) = next_url.take() else { break };
                     let Ok(resp) = self
-                        .client
-                        .get(self.sc_endpoint(&cur_url))
-                        .header("Authorization", format!("Bearer {}", tok))
-                        .header("Accept", "application/json")
-                        .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0 Safari/537.36")
-                        .send()
+                        .sc_get_with_fallback(&cur_url, Some(&format!("Bearer {}", tok)))
                         .await
                     else {
                         break;
@@ -376,7 +530,48 @@ impl SoundCloudProvider {
                 }
             }
 
-            // 3. Fallback через v2 /me/play-history/tracks (работает только с OAuth токеном)
+            // 3. Fallback через публичный /users/{user_id}/track_likes (как на сайте soundcloud.com)
+            if let (Some(uid), Some(cid)) = (self.resolve_user_id().await, self.resolve_public_client_id().await) {
+                let mut collected: Vec<Track> = Vec::new();
+                let mut next_url: Option<String> = Some(format!(
+                    "https://api-v2.soundcloud.com/users/{}/track_likes?client_id={}&limit=100&linked_partitioning=1",
+                    uid, cid
+                ));
+                for _ in 0..3 {
+                    let Some(cur_url) = next_url.take() else { break };
+                    let Ok(resp) = self.sc_get_with_fallback(&cur_url, None).await else {
+                        break;
+                    };
+                    let Ok(ok_r) = resp.error_for_status() else { break };
+                    let Ok(json) = ok_r.json::<Value>().await else { break };
+                    if let Some(arr) = json["collection"].as_array() {
+                        for item in arr {
+                            let tr = if item["track"].is_object() {
+                                Self::parse_track(&item["track"])
+                            } else {
+                                Self::parse_track(item)
+                            };
+                            if let Some(t) = tr {
+                                collected.push(t);
+                            }
+                        }
+                    }
+                    next_url = json["next_href"].as_str().map(|u| {
+                        if u.contains("client_id=") {
+                            u.to_string()
+                        } else if u.contains('?') {
+                            format!("{}&client_id={}", u, cid)
+                        } else {
+                            format!("{}?client_id={}", u, cid)
+                        }
+                    });
+                }
+                if !collected.is_empty() {
+                    return Ok(collected);
+                }
+            }
+
+            // 4. Fallback через v2 /me/play-history/tracks (работает только с OAuth токеном)
             if let Ok(resp) = self
                 .client
                 .get(self.sc_endpoint("https://api-v2.soundcloud.com/me/play-history/tracks"))
@@ -430,72 +625,285 @@ impl SoundCloudProvider {
         Err(ProviderError::Unauthorized)
     }
 
-    pub async fn fetch_wave_tracks(&self) -> Result<Vec<Track>, ProviderError> {
-        use rand::seq::SliceRandom;
-
-        let mut base = self.fetch_liked_tracks().await.unwrap_or_default();
-        if let Ok(recent) = self.fetch_recently_played().await {
-            for t in recent {
-                if !base.iter().any(|x| x.id == t.id) {
-                    base.push(t);
+    async fn fetch_related_for_seed(
+        &self,
+        seed_id: &str,
+        limit: &str,
+        cid: Option<&str>,
+    ) -> Vec<Track> {
+        let Some(c) = cid else { return Vec::new(); };
+        let raw_id = seed_id.trim_start_matches("sc:");
+        let url = format!(
+            "https://api-v2.soundcloud.com/tracks/{}/related?limit={}&client_id={}",
+            raw_id, limit, c
+        );
+        if let Ok(resp) = self.sc_get_with_fallback(&url, None).await {
+            if let Ok(ok_r) = resp.error_for_status() {
+                if let Ok(json) = ok_r.json::<Value>().await {
+                    if let Some(arr) = json["collection"].as_array() {
+                        return arr.iter().filter_map(Self::parse_track).collect();
+                    }
                 }
             }
         }
-        {
-            let mut rng = rand::thread_rng();
-            base.shuffle(&mut rng);
-        }
+        Vec::new()
+    }
 
-        let seed_ids: Vec<String> = base
-            .iter()
-            .take(5)
-            .map(|t| t.id.trim_start_matches("sc:").to_string())
-            .collect();
-
-        let base_ids: std::collections::HashSet<String> =
-            base.iter().map(|t| t.id.clone()).collect();
-        let mut related_pool: Vec<Track> = Vec::new();
-        let mut seen_related: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-        for seed_id in seed_ids {
-            let mut req = self
-                .client
-                .get(self.sc_endpoint(&format!(
-                    "https://api-v2.soundcloud.com/tracks/{}/related",
-                    seed_id
-                )))
-                .query(&[("limit", "25")]);
-            if let Some(ref cid) = self.client_id {
-                req = req.query(&[("client_id", cid.as_str())]);
-            }
-            if let Some(ref tok) = self.oauth_token {
-                req = req.header("Authorization", format!("OAuth {}", tok));
-            }
-            if let Ok(resp) = req.send().await {
-                if let Ok(ok_r) = resp.error_for_status() {
-                    if let Ok(json) = ok_r.json::<Value>().await {
-                        if let Some(arr) = json["collection"].as_array() {
-                            let related: Vec<Track> = arr.iter().filter_map(Self::parse_track).collect();
-                            for t in related {
-                                if !base_ids.contains(&t.id) && seen_related.insert(t.id.clone()) {
-                                    related_pool.push(t);
-                                }
-                            }
+    async fn fetch_genre_chart_tracks(&self, genre_slug: &str, cid: Option<&str>) -> Vec<Track> {
+        let Some(c) = cid else { return Vec::new(); };
+        // 1. Пробуем чарты жанра
+        let chart_url = format!(
+            "https://api-v2.soundcloud.com/charts?kind=top&genre=soundcloud%3Agenres%3A{}&limit=25&client_id={}",
+            genre_slug, c
+        );
+        if let Ok(resp) = self.sc_get_with_fallback(&chart_url, None).await {
+            if let Ok(ok_r) = resp.error_for_status() {
+                if let Ok(json) = ok_r.json::<Value>().await {
+                    if let Some(arr) = json["collection"].as_array() {
+                        let parsed: Vec<Track> = arr
+                            .iter()
+                            .filter_map(|item| Self::parse_track(&item["track"]))
+                            .collect();
+                        if !parsed.is_empty() {
+                            return parsed;
                         }
                     }
                 }
             }
         }
-        if related_pool.is_empty() {
-            let mut rng = rand::thread_rng();
-            base.shuffle(&mut rng);
-            return Ok(base);
+        // 2. Надёжный фолбэк: поиск треков по жанру/тегу
+        let q: String = url::form_urlencoded::byte_serialize(genre_slug.as_bytes()).collect();
+        let search_url = format!(
+            "https://api-v2.soundcloud.com/search/tracks?q={}&filter.genre_or_tag={}&limit=25&client_id={}",
+            q, q, c
+        );
+        if let Ok(resp) = self.sc_get_with_fallback(&search_url, None).await {
+            if let Ok(ok_r) = resp.error_for_status() {
+                if let Ok(json) = ok_r.json::<Value>().await {
+                    if let Some(arr) = json["collection"].as_array() {
+                        return arr.iter().filter_map(Self::parse_track).collect();
+                    }
+                }
+            }
         }
-        {
-            let mut rng = rand::thread_rng();
-            related_pool.shuffle(&mut rng);
+        Vec::new()
+    }
+
+    /// Умная SoundWave-генерация для SoundCloud:
+    /// - режимы `sc:mode:from-track:<id>` и `sc:mode:from-artist:<id>` (как в SoundCloud-Desktop)
+    /// - фильтр по жанрам `sc:genre:<slug>` (чарты + буст совпадений)
+    /// - `sc:hide_listened` + stateful-курсор `wave_seen`, чтобы пачки не повторялись
+    /// - ранжирование по весам фидбэка `wave_weights` (артист / жанр)
+    pub async fn fetch_wave_tracks_with_options(
+        &mut self,
+        exclude_ids: &std::collections::HashSet<String>,
+        weights: &std::collections::HashMap<String, f32>,
+    ) -> Result<Vec<Track>, ProviderError> {
+        use rand::seq::SliceRandom;
+        use rand::Rng;
+
+        let cid = self.resolve_public_client_id_inner().await;
+        let mut from_track: Option<String> = None;
+        let mut from_artist: Option<String> = None;
+        let mut genres: Vec<String> = Vec::new();
+        let mut hide_listened = false;
+
+        for s in &self.wave_seeds {
+            if let Some(id) = s.strip_prefix("sc:mode:from-track:") {
+                if !id.is_empty() {
+                    from_track = Some(id.to_string());
+                }
+            } else if let Some(id) = s.strip_prefix("sc:mode:from-artist:") {
+                if !id.is_empty() {
+                    from_artist = Some(id.to_string());
+                }
+            } else if let Some(g) = s.strip_prefix("sc:genre:") {
+                if !g.is_empty() {
+                    genres.push(g.to_lowercase());
+                }
+            } else if s == "sc:hide_listened" {
+                hide_listened = true;
+            }
         }
-        Ok(related_pool)
+
+        let mut pool: Vec<Track> = Vec::new();
+        let mut seen_local: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut base_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+        let push_candidate = |t: Track, pool: &mut Vec<Track>, seen: &mut std::collections::HashSet<String>| {
+            if exclude_ids.contains(&t.id) {
+                return;
+            }
+            if hide_listened && self.wave_seen.contains(&t.id) {
+                return;
+            }
+            if !hide_listened && self.wave_seen.contains(&t.id) {
+                return;
+            }
+            if seen.insert(t.id.clone()) {
+                pool.push(t);
+            }
+        };
+
+        if let Some(ref tid) = from_track {
+            let related = self.fetch_related_for_seed(tid, "35", cid.as_deref()).await;
+            for t in related {
+                push_candidate(t, &mut pool, &mut seen_local);
+            }
+        } else if let Some(ref aid) = from_artist {
+            let raw_aid = aid.trim_start_matches("sc:user:").trim_start_matches("sc:");
+            let mut artist_tracks: Vec<Track> = Vec::new();
+            if let Some(ref c) = cid {
+                let url = format!(
+                    "https://api-v2.soundcloud.com/users/{}/tracks?limit=15&client_id={}",
+                    raw_aid, c
+                );
+                if let Ok(resp) = self.sc_get_with_fallback(&url, None).await {
+                    if let Ok(ok_r) = resp.error_for_status() {
+                        if let Ok(json) = ok_r.json::<Value>().await {
+                            if let Some(arr) = json["collection"].as_array() {
+                                artist_tracks = arr.iter().filter_map(Self::parse_track).collect();
+                            }
+                        }
+                    }
+                }
+            }
+            for t in &artist_tracks {
+                push_candidate(t.clone(), &mut pool, &mut seen_local);
+            }
+            for t in artist_tracks.iter().take(3) {
+                let rel = self.fetch_related_for_seed(&t.id, "20", cid.as_deref()).await;
+                for r in rel {
+                    push_candidate(r, &mut pool, &mut seen_local);
+                }
+            }
+        }
+
+        if !genres.is_empty() {
+            for g in genres.iter().take(3) {
+                let chart = self.fetch_genre_chart_tracks(g, cid.as_deref()).await;
+                for t in chart {
+                    push_candidate(t, &mut pool, &mut seen_local);
+                }
+            }
+        }
+
+        if pool.len() < 15 {
+            let mut base = self.fetch_liked_tracks().await.unwrap_or_default();
+            if let Ok(recent) = self.fetch_recently_played().await {
+                for t in recent {
+                    if !base.iter().any(|x| x.id == t.id) {
+                        base.push(t);
+                    }
+                }
+            }
+            for t in &base {
+                base_ids.insert(t.id.clone());
+            }
+            {
+                let mut rng = rand::thread_rng();
+                base.shuffle(&mut rng);
+            }
+
+            // Если выбраны жанры — приоритет отдаём сидам с подходящим жанром
+            if !genres.is_empty() {
+                base.sort_by_key(|t| {
+                    let g = t.genre.as_deref().unwrap_or("").to_lowercase();
+                    if genres.iter().any(|want| g.contains(want)) { 0 } else { 1 }
+                });
+            }
+
+            let seed_ids: Vec<String> = base
+                .iter()
+                .take(5)
+                .map(|t| t.id.trim_start_matches("sc:").to_string())
+                .collect();
+
+            for seed_id in seed_ids {
+                let related = self.fetch_related_for_seed(&seed_id, "25", cid.as_deref()).await;
+                for t in related {
+                    if !base_ids.contains(&t.id) {
+                        push_candidate(t, &mut pool, &mut seen_local);
+                    }
+                }
+            }
+
+            // Если /related дал мало треков — добираем свежие треки по жанру/поиску, чтобы волна не состояла из 1 трека
+            if pool.len() < 8 {
+                let q_genre = genres
+                    .first()
+                    .cloned()
+                    .or_else(|| base.iter().find_map(|t| t.genre.clone()).map(|g| g.to_lowercase()))
+                    .unwrap_or_else(|| "electronic".to_string());
+                let extra = self.fetch_genre_chart_tracks(&q_genre, cid.as_deref()).await;
+                for t in extra {
+                    push_candidate(t, &mut pool, &mut seen_local);
+                }
+            }
+
+            if pool.is_empty() {
+                for t in base {
+                    if !exclude_ids.contains(&t.id) && seen_local.insert(t.id.clone()) {
+                        pool.push(t);
+                    }
+                }
+            }
+        }
+
+        // Если курсор wave_seen всё отфильтровал (пользователь пролистал всю выдачу) — сбрасываем курсор и пробуем без него
+        if pool.is_empty() && !self.wave_seen.is_empty() {
+            self.wave_seen.clear();
+            let liked = self.fetch_liked_tracks().await.unwrap_or_default();
+            for t in liked.iter().take(3) {
+                let rel = self.fetch_related_for_seed(&t.id, "25", cid.as_deref()).await;
+                for r in rel {
+                    if !exclude_ids.contains(&r.id) && seen_local.insert(r.id.clone()) {
+                        pool.push(r);
+                    }
+                }
+            }
+        }
+
+        // Ранжирование с учётом весов фидбэка (артист/жанр), выбранных жанров и свежего рандома
+        let mut rng = rand::thread_rng();
+        let mut scored: Vec<(f32, Track)> = pool
+            .into_iter()
+            .map(|t| {
+                let art = t
+                    .artist
+                    .split(&[',', '&'][..])
+                    .next()
+                    .unwrap_or(&t.artist)
+                    .trim()
+                    .to_lowercase();
+                let mut score = *weights.get(&format!("a:{}", art)).unwrap_or(&0.0);
+                if let Some(ref g) = t.genre {
+                    let gl = g.trim().to_lowercase();
+                    if !gl.is_empty() {
+                        score += *weights.get(&format!("g:{}", gl)).unwrap_or(&0.0);
+                        if genres.iter().any(|want| gl.contains(want)) {
+                            score += 2.0;
+                        }
+                    }
+                }
+                score += rng.gen_range(0.0..1.4);
+                (score, t)
+            })
+            .collect();
+
+        scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let result: Vec<Track> = scored.into_iter().map(|(_, t)| t).collect();
+        for t in &result {
+            self.wave_seen.insert(t.id.clone());
+        }
+        Ok(result)
+    }
+
+    #[allow(dead_code)]
+    pub async fn fetch_wave_tracks(&mut self) -> Result<Vec<Track>, ProviderError> {
+        let empty_ex = std::collections::HashSet::new();
+        let empty_w = std::collections::HashMap::new();
+        self.fetch_wave_tracks_with_options(&empty_ex, &empty_w).await
     }
 
     pub async fn set_track_like(&self, track_id: &str, liked: bool) -> Result<(), ProviderError> {
@@ -619,35 +1027,81 @@ impl SoundCloudProvider {
         if let Some(ref cid) = self.client_id {
             req = req.query(&[("client_id", cid.as_str())]);
         }
-        let resp = req.send().await?.error_for_status()?;
-        let json: Value = resp.json().await?;
-        Ok(json["collection"]
-            .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|p| {
-                        let id = p["id"].as_u64()?;
-                        let title = p["title"].as_str()?.to_string();
-                        let artwork = p["artwork_url"]
-                            .as_str()
-                            .map(|u| u.replace("-large.", "-t500x500."));
-                        let tracks = p["tracks"]
-                            .as_array()
-                            .map(|ts| ts.iter().filter_map(Self::parse_track).collect())
-                            .unwrap_or_default();
-                        Some(Playlist {
-                            id: format!("sc-pl:{}", id),
-                            title,
-                            description: p["description"].as_str().map(String::from),
-                            source: Some(SourceKind::SoundCloud),
-                            is_local: false,
-                            artwork,
-                            tracks,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default())
+        if let Ok(resp) = req.send().await {
+            if let Ok(ok_r) = resp.error_for_status() {
+                if let Ok(json) = ok_r.json::<Value>().await {
+                    if let Some(arr) = json["collection"].as_array() {
+                        let pls: Vec<Playlist> = arr
+                            .iter()
+                            .filter_map(|p| {
+                                let id = p["id"].as_u64()?;
+                                let title = p["title"].as_str()?.to_string();
+                                let artwork = p["artwork_url"]
+                                    .as_str()
+                                    .map(|u| u.replace("-large.", "-t500x500."));
+                                let tracks = p["tracks"]
+                                    .as_array()
+                                    .map(|ts| ts.iter().filter_map(Self::parse_track).collect())
+                                    .unwrap_or_default();
+                                Some(Playlist {
+                                    id: format!("sc-pl:{}", id),
+                                    title,
+                                    description: p["description"].as_str().map(String::from),
+                                    source: Some(SourceKind::SoundCloud),
+                                    is_local: false,
+                                    artwork,
+                                    tracks,
+                                })
+                            })
+                            .collect();
+                        if !pls.is_empty() {
+                            return Ok(pls);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Fallback через публичный /users/{user_id}/playlists
+        if let (Some(uid), Some(cid)) = (self.resolve_user_id().await, self.resolve_public_client_id().await) {
+            let url = format!(
+                "https://api-v2.soundcloud.com/users/{}/playlists?client_id={}&limit=25",
+                uid, cid
+            );
+            if let Ok(resp) = self.sc_get_with_fallback(&url, None).await {
+                if let Ok(ok_r) = resp.error_for_status() {
+                    if let Ok(json) = ok_r.json::<Value>().await {
+                        if let Some(arr) = json["collection"].as_array() {
+                            let pls: Vec<Playlist> = arr
+                                .iter()
+                                .filter_map(|p| {
+                                    let id = p["id"].as_u64()?;
+                                    let title = p["title"].as_str()?.to_string();
+                                    let artwork = p["artwork_url"]
+                                        .as_str()
+                                        .map(|u| u.replace("-large.", "-t500x500."));
+                                    let tracks = p["tracks"]
+                                        .as_array()
+                                        .map(|ts| ts.iter().filter_map(Self::parse_track).collect())
+                                        .unwrap_or_default();
+                                    Some(Playlist {
+                                        id: format!("sc-pl:{}", id),
+                                        title,
+                                        description: p["description"].as_str().map(String::from),
+                                        source: Some(SourceKind::SoundCloud),
+                                        is_local: false,
+                                        artwork,
+                                        tracks,
+                                    })
+                                })
+                                .collect();
+                            return Ok(pls);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Vec::new())
     }
 }
 

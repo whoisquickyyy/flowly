@@ -209,6 +209,10 @@ export async function cancelSoundCloudOAuth(): Promise<SoundCloudOAuthStatus> {
   return invoke<SoundCloudOAuthStatus>('cancel_soundcloud_oauth');
 }
 
+export async function setSoundCloudProfile(profile: string): Promise<SourceStatus[]> {
+  return invoke<SourceStatus[]>('set_soundcloud_profile', { profile });
+}
+
 
 export async function disconnectSource(source: SourceKind): Promise<SourceStatus[]> {
   return invoke<SourceStatus[]>('disconnect_source', { source });
@@ -436,6 +440,11 @@ export async function reportWaveFeedback(
 ): Promise<void> {
   if (!isTauri()) return;
   await invoke('report_wave_feedback', { track, positive, playedSec: playedSec ?? null }).catch(() => {});
+}
+
+export async function getWaveState(): Promise<[boolean, SourceKind | null]> {
+  if (!isTauri()) return [false, null];
+  return invoke<[boolean, SourceKind | null]>('get_wave_state').catch(() => [false, null]);
 }
 
 export interface FlowlyBackup {
