@@ -308,31 +308,35 @@ impl ProviderRegistry {
         ym_seed: Option<&str>,
         sc_weights: &std::collections::HashMap<String, f32>,
     ) -> Vec<Track> {
-        let mut ym = Vec::new();
-        let mut sc = Vec::new();
+        let want_ym = (source_filter.is_none() || source_filter == Some(SourceKind::Yandex))
+            && self.yandex.auth_status().connected;
+        let want_sc = (source_filter.is_none() || source_filter == Some(SourceKind::SoundCloud))
+            && self.soundcloud.auth_status().connected;
 
-        let want_ym = source_filter.is_none() || source_filter == Some(SourceKind::Yandex);
-        let want_sc = source_filter.is_none() || source_filter == Some(SourceKind::SoundCloud);
-
-        if want_ym && self.yandex.auth_status().connected {
-            if let Ok(list) = self
-                .yandex
-                .fetch_wave_tracks_excluding(exclude_ids, ym_seed)
-                .await
-            {
-                ym = list;
+        let yandex_fut = async {
+            if want_ym {
+                self.yandex
+                    .fetch_wave_tracks_excluding(exclude_ids, ym_seed)
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
             }
-        }
-        if want_sc && self.soundcloud.auth_status().connected {
-            if let Ok(mut list) = self
-                .soundcloud
-                .fetch_wave_tracks_with_options(exclude_ids, sc_weights)
-                .await
-            {
+        };
+        let sc_fut = async {
+            if want_sc {
+                let mut list = self
+                    .soundcloud
+                    .fetch_wave_tracks_with_options(exclude_ids, sc_weights)
+                    .await
+                    .unwrap_or_default();
                 list.retain(|t| !exclude_ids.contains(&t.id));
-                sc = list;
+                list
+            } else {
+                Vec::new()
             }
-        }
+        };
+        let (ym, sc) = tokio::join!(yandex_fut, sc_fut);
 
         // Яндекс-ротор и SoundWave уже отранжированы — сохраняем порядок выгрузки
 

@@ -780,8 +780,12 @@ impl SoundCloudProvider {
         }
 
         if !genres.is_empty() {
-            for g in genres.iter().take(3) {
-                let chart = self.fetch_genre_chart_tracks(g, cid.as_deref()).await;
+            let genre_futs: Vec<_> = genres
+                .iter()
+                .take(3)
+                .map(|g| self.fetch_genre_chart_tracks(g, cid.as_deref()))
+                .collect();
+            for chart in futures_util::future::join_all(genre_futs).await {
                 for t in chart {
                     push_candidate(t, &mut pool, &mut seen_local);
                 }
@@ -789,8 +793,12 @@ impl SoundCloudProvider {
         }
 
         if pool.len() < 15 {
-            let mut base = self.fetch_liked_tracks().await.unwrap_or_default();
-            if let Ok(recent) = self.fetch_recently_played().await {
+            let (liked_res, recent_res) = tokio::join!(
+                self.fetch_liked_tracks(),
+                self.fetch_recently_played()
+            );
+            let mut base = liked_res.unwrap_or_default();
+            if let Ok(recent) = recent_res {
                 for t in recent {
                     if !base.iter().any(|x| x.id == t.id) {
                         base.push(t);
@@ -819,8 +827,11 @@ impl SoundCloudProvider {
                 .map(|t| t.id.trim_start_matches("sc:").to_string())
                 .collect();
 
-            for seed_id in seed_ids {
-                let related = self.fetch_related_for_seed(&seed_id, "25", cid.as_deref()).await;
+            let rel_futs: Vec<_> = seed_ids
+                .iter()
+                .map(|seed_id| self.fetch_related_for_seed(seed_id, "25", cid.as_deref()))
+                .collect();
+            for related in futures_util::future::join_all(rel_futs).await {
                 for t in related {
                     if !base_ids.contains(&t.id) {
                         push_candidate(t, &mut pool, &mut seen_local);

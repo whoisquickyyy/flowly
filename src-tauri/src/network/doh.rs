@@ -315,13 +315,23 @@ impl DohResolver {
             }
         }
 
-        // Fallback на системный DNS
+        // Fallback на системный DNS (тоже кэшируем на 120с, чтобы не повторять резолв)
         let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
             .await?
             .map(|sa| sa.ip())
             .collect();
         if addrs.is_empty() {
             return Err("DNS lookup returned no addresses".into());
+        }
+        {
+            let mut cache = self.cache.write().await;
+            cache.insert(
+                host.to_string(),
+                CachedEntry {
+                    ips: addrs.clone(),
+                    expires_at: Instant::now() + Duration::from_secs(120),
+                },
+            );
         }
         Ok(addrs)
     }
