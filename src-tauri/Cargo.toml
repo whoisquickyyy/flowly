@@ -1,6 +1,6 @@
 [package]
 name = "aura-music"
-version = "0.1.18"
+version = "0.1.19"
 description = "Modern Analog — Multi-Streaming Music Player"
 authors = ["Aura Team"]
 edition = "2021"
