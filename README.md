@@ -4,11 +4,11 @@
 
 # flowly
 
-десктоп-плеер: яндекс музыка, soundcloud и локальные файлы в одном приложении
+десктоп-плеер: музыка, волна, клипы и локальные файлы в одном приложении
 
-[![версия](https://img.shields.io/badge/версия-0.1.13-fa2d48?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
+[![версия](https://img.shields.io/badge/версия-0.1.19-fa2d48?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
 [![статус](https://img.shields.io/badge/статус-бета-orange?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
-[![платформы](https://img.shields.io/badge/платформы-windows-lightgrey?style=flat-square)](#сборка)
+[![платформы](https://img.shields.io/badge/платформы-windows%20%7C%20macOS-lightgrey?style=flat-square)](#сборка)
 
 [![tauri](https://img.shields.io/badge/tauri-2-24C8DB?style=flat-square&logo=tauri&logoColor=white)](https://tauri.app)
 [![svelte](https://img.shields.io/badge/svelte-5-FF3E00?style=flat-square&logo=svelte&logoColor=white)](https://svelte.dev)
