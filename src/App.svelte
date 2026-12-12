@@ -101,7 +101,7 @@
 
   type TabId = 'details' | 'trends' | 'snippets' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'settings';
 
-  const ALL_SOURCES: import('./lib/types').SourceKind[] = ['yandex', 'soundcloud'];
+  const ALL_SOURCES: import('./lib/types').SourceKind[] = ['yandex'];
 
   let enabledSources = $state<import('./lib/types').SourceKind[]>(
     (() => {
@@ -691,6 +691,14 @@
 
   $effect(() => {
     if (typeof document === 'undefined') return;
+    const savedScale = Number(localStorage.getItem('flowly_ui_scale') || '1');
+    if (Number.isFinite(savedScale) && savedScale >= 0.8 && savedScale <= 1.3) {
+      document.documentElement.style.zoom = String(savedScale);
+    }
+    const savedFont = localStorage.getItem('flowly_ui_font');
+    if (savedFont) {
+      document.documentElement.style.setProperty('--ui-font', savedFont);
+    }
     let styleEl = document.getElementById('flowly-custom-theme') as HTMLStyleElement | null;
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -822,7 +830,7 @@
   }
 
   const bgOptions: { id: BackgroundMode; label: string; desc: string }[] = [
-    { id: 'vibe', label: 'Вайб Яндекса', desc: 'Пятно волны и мягкая обложка на фоне' },
+    { id: 'vibe', label: 'Живой Вайб', desc: 'Пятно волны и мягкая обложка на фоне' },
     { id: 'ambient', label: 'Ambient Light', desc: 'Мягкое свечение из цветов обложки' },
     { id: 'dynamic-lyrics', label: 'Живая типографика', desc: 'Крупный текст песни на фоне' },
     { id: 'graphite', label: 'Чистый графит', desc: 'Минимализм без лишних эффектов' },
@@ -1110,6 +1118,21 @@
     jam.bindListeners();
     if (api.isTauri()) {
       getCurrentWindow().show().catch(() => {});
+      void listen<{ cmd: string; val: number }>('web-remote-cmd', ({ payload }) => {
+        if (!payload) return;
+        const { cmd, val } = payload;
+        if (cmd === 'toggle') void handleToggle();
+        else if (cmd === 'next') void handleNext(true);
+        else if (cmd === 'prev') void handlePrev();
+        else if (cmd === 'seek') void handleSeekVal(val);
+        else if (cmd === 'volume') void handleVolumeVal(val);
+        else if (cmd === 'like' && player.current_track) void handleToggleLike(player.current_track);
+        else if (cmd === 'wave') void handleStartWave(null);
+        else if (cmd === 'playIndex') {
+          const t = player.queue[Math.floor(val)];
+          if (t) void handlePlayTrack(t, player.queue, 'С телефона');
+        }
+      });
     }
 
     // Сторож дек: «играющий» плеер без продвижения позиции — зависшая загрузка
@@ -1161,9 +1184,11 @@
       if (!tr || !player.is_playing || advanceInFlight) {
         if (audioBeatEnergy > 0.01) audioBeatEnergy = audioBeatEnergy * 0.65;
         else if (audioBeatEnergy !== 0) audioBeatEnergy = 0;
-        if (!player.is_playing && !advanceInFlight) {
+        if (!player.is_playing && !advanceInFlight && !audioEngine.hasActiveExtraAudio()) {
           pausedTicks += 1;
           if (pausedTicks === 10) void audioEngine.suspend();
+        } else {
+          pausedTicks = 0;
         }
         return;
       }
@@ -1195,8 +1220,17 @@
       }
     }, 200);
 
+    const hideSplash = () => {
+      const splash = typeof document !== 'undefined' ? document.getElementById('flowly-splash') : null;
+      if (splash && !splash.classList.contains('hide')) {
+        splash.classList.add('hide');
+        setTimeout(() => splash.remove(), 420);
+      }
+    };
+    const splashGuard = setTimeout(hideSplash, 8000);
+
     try {
-      const [st, src, eq, port, savedLikes, waveState] = await Promise.all([
+      const results = await Promise.allSettled([
         api.getPlayerState(),
         api.getSourcesStatus(),
         api.getAudioEffects(),
@@ -1204,35 +1238,56 @@
         api.getLikedIds(),
         api.getWaveState(),
       ]);
-      player = st;
-      // Восстановительный сик вооружается ТОЛЬКО при старте приложения:
-      // position_sec здесь ≠ 0, только если сессия восстановлена из vault
-      resumeSeekArmed = behavior.resumeSession && player.position_sec > 3;
-      sources = src;
-      effects = eq;
-      if (waveState[0] && st.current_track && behavior.resumeSession) {
-        waveActive = true;
-        waveTracks = st.queue;
-        if (waveState[1] !== waveConfig.sourceFilter) {
-          updateWaveConfig({ ...waveConfig, sourceFilter: waveState[1] });
+      const [stR, srcR, eqR, portR, likesR, waveR] = results;
+      if (stR.status === 'fulfilled') {
+        player = stR.value;
+        resumeSeekArmed = behavior.resumeSession && player.position_sec > 3;
+      } else {
+        console.error('getPlayerState failed:', stR.reason);
+      }
+      if (srcR.status === 'fulfilled') {
+        sources = srcR.value;
+        const avail = new Set(srcR.value.map((s) => s.source));
+        const filtered = enabledSources.filter((s) => avail.has(s));
+        if (filtered.length > 0 && filtered.length !== enabledSources.length) {
+          enabledSources = filtered;
+        }
+      } else {
+        console.error('getSourcesStatus failed:', srcR.reason);
+        setTimeout(() => {
+          void api.getSourcesStatus().then((s) => { if (s?.length) sources = s; }).catch(() => {});
+        }, 1200);
+      }
+      if (eqR.status === 'fulfilled') {
+        effects = eqR.value;
+        if (typeof localStorage !== 'undefined') {
+          localStorage.setItem('flowly_effects', JSON.stringify(eqR.value));
         }
       }
-      if (typeof localStorage !== 'undefined') {
-        localStorage.setItem('flowly_effects', JSON.stringify(eq));
+      if (portR.status === 'fulfilled') {
+        audioProxyPort = portR.value;
       }
-      audioProxyPort = port;
-      likedIds = new Set<string>(savedLikes);
+      if (likesR.status === 'fulfilled') {
+        likedIds = new Set<string>(likesR.value);
+      }
+      if (waveR.status === 'fulfilled' && stR.status === 'fulfilled') {
+        const waveState = waveR.value;
+        if (waveState[0] && stR.value.current_track && behavior.resumeSession) {
+          waveActive = true;
+          waveTracks = stR.value.queue;
+          if (waveState[1] !== waveConfig.sourceFilter) {
+            updateWaveConfig({ ...waveConfig, sourceFilter: waveState[1] });
+          }
+        }
+      }
       void api.getCustomBackground().then((p) => {
         if (p) customBgPath = p;
       });
     } catch (e) {
       console.error('Ошибка инициализации:', e);
     } finally {
-      const splash = typeof document !== 'undefined' ? document.getElementById('flowly-splash') : null;
-      if (splash) {
-        splash.classList.add('hide');
-        setTimeout(() => splash.remove(), 420);
-      }
+      clearTimeout(splashGuard);
+      hideSplash();
     }
 
     api.setTrackCacheEnabled(!ramSaverEnabled);
@@ -1419,15 +1474,13 @@
     }, 2000);
     void actTimer;
 
-    // Загружаем сетевую медиатеку в фоне, чтобы не блокировать экран запуска
-    Promise.all([
-      api.getAllPlaylists().catch(() => []),
-      api.getLibrarySection('likedSongs', null).catch(() => []),
-      api.getLibrarySection('recentlyPlayed', null).catch(() => []),
-    ]).then(([pls, liked, recent]) => {
+    // Загружаем сетевую медиатеку в фоне независимо друг от друга
+    void api.getAllPlaylists().then((pls) => {
       playlists = pls;
+    }).catch(() => {});
+
+    void api.getLibrarySection('likedSongs', null).then((liked) => {
       likedTracks = liked;
-      recentTracks = recent;
       if (liked.length > 0) {
         const merged = new Set<string>(likedIds);
         for (const t of liked) merged.add(t.id);
@@ -1454,7 +1507,11 @@
         const info = await api.startLocalRelayServer(savedPort, true);
         return `ws://127.0.0.1:${info.port}/ws`;
       });
-    });
+    }).catch(() => {});
+
+    void api.getLibrarySection('recentlyPlayed', null).then((recent) => {
+      recentTracks = recent;
+    }).catch(() => {});
   });
 
   function calcGainLinearFromLufs(integratedLufs: number, targetLufs: number): number {
@@ -2688,6 +2745,7 @@
     const el = e.target as HTMLElement | null;
     const tag = el?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
+    if (!behavior.hotkeysEnabled) return;
     const hk = behavior.hotkeys;
     if (e.code === hk.togglePlay) {
       e.preventDefault();
@@ -3044,7 +3102,7 @@
           class="rail-btn"
           class:active={!activeArtist && activeTab === 'snippets'}
           onclick={() => goTab('snippets')}
-          data-tip="Сниппеты (как в Spotify)"
+          data-tip="Сниппеты · превью"
         >
           <span class="rail-icon"><Zap size={18} /></span>
           <span class="rail-label">Сниппеты</span>
@@ -3150,7 +3208,7 @@
         <div class="global-unauth-banner">
           <div class="global-unauth-copy">
             <strong>Вы не авторизованы</strong>
-            <span>Подключите Яндекс Музыку или SoundCloud, чтобы слушать треки, искать музыку и запускать «Мою волну».</span>
+            <span>Подключите Яндекс Музыку, чтобы слушать треки, искать музыку и запускать «Мою волну».</span>
 </div>
           <button
             type="button"
@@ -3247,6 +3305,7 @@
           {likedTracks}
           {recentTracks}
           {localPlaylists}
+          totalPlaylistsCount={playlists.length}
           {likedIds}
           {layoutStyle}
           {focusMode}
@@ -3283,6 +3342,9 @@
           onReorderQueue={handleReorderQueue}
           onRemoveFromQueue={handleRemoveFromQueue}
           onToggleEq={() => saveEffects({ ...effects, eq_enabled: !effects.eq_enabled })}
+          onToggleNormalize={() => saveEffects({ ...effects, normalize_volume: !effects.normalize_volume })}
+          onToggleSpatial={() => saveEffects({ ...effects, spatial_audio: !effects.spatial_audio })}
+          onToggleMix={() => updateMixConfig({ ...mixConfig, enabled: !mixConfig.enabled })}
           onOpenEqTab={() => goTab('equalizer')}
           onGoSettings={() => goTab('settings')}
           {audioProxyPort}

@@ -236,10 +236,14 @@ export async function restoreSession(): Promise<{
         method: 'POST',
         headers: baseHeaders(),
         body: JSON.stringify({ refresh_token: session.refresh_token }),
+        signal: AbortSignal.timeout(6000),
       });
       if (!resp.ok) {
-        saveSession(null, null);
-        return { session: null, profile: null };
+        if (resp.status === 400 || resp.status === 401) {
+          saveSession(null, null);
+          return { session: null, profile: null };
+        }
+        return { session, profile: getCachedProfile() };
       }
       const data = await resp.json();
       session = {

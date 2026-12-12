@@ -3,6 +3,7 @@
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
   import { behavior } from '../behavior.svelte';
+  import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
   import * as api from '../api';
   import { fuzzySearchTracks, hasCyrillic, transliterateRuToEn } from '../fuzzySearch';
@@ -561,6 +562,8 @@
             class:featured={idx === 0 && mergedTracks.length > 3}
             role="button"
             tabindex="0"
+            onmouseenter={() => scheduleHoverPreload(track)}
+            onmouseleave={cancelHoverPreload}
             onclick={() => onPlayTrack(track, mergedTracks, 'Из поиска')}
             onkeydown={(e) => {
               if (e.key === 'Enter' || e.key === ' ') {

@@ -229,6 +229,10 @@ export interface NetworkLyricsSettings {
   doh_provider: string;
   discord_rpc_enabled: boolean;
   discord_client_id: string;
+  discord_rpc_mode?: 'track' | 'artist' | 'activity';
+  discord_rpc_status?: 'app' | 'track' | 'artist';
+  discord_rpc_hide_paused?: boolean;
+  discord_rpc_show_button?: boolean;
   close_to_tray: boolean;
   dynamic_theme_enabled: boolean;
   weather_city: string;

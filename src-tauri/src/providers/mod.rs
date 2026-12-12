@@ -18,6 +18,10 @@ use crate::network::proxy::NetworkError;
 use soundcloud::SoundCloudProvider;
 use yandex::YandexMusicProvider;
 
+/// Временный рубильник SoundCloud: `false` полностью отключает все сетевые запросы к СК/воркеру,
+/// чтобы не тормозить приложение до переноса на свой сервер. Для возврата достаточно поставить `true`.
+pub const ENABLE_SOUNDCLOUD: bool = false;
+
 /// URL Cloudflare Worker для проксирования SoundCloud API/CDN в режиме Direct.
 pub fn sc_worker_endpoint(target: &str) -> String {
     let worker = option_env!("FLOWLY_SC_OAUTH_URL")
@@ -91,12 +95,27 @@ impl ProviderRegistry {
             .cloned()
             .unwrap_or_else(|| ProxyConfig::local_socks5(1080));
 
+        let mut yandex = YandexMusicProvider::new(
+            yandex_proxy,
+            secrets.yandex_token.clone(),
+            secrets.yandex_account.clone(),
+        );
+        if let Some(ref did) = secrets.yandex_device_id {
+            yandex.set_device_id(did.clone());
+        }
+        yandex.set_quality(secrets.yandex_quality.unwrap_or(0));
+        if let (Some(ref sid), Some(saved_at)) = (&secrets.wave_session_id, secrets.wave_saved_at) {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if now.saturating_sub(saved_at) < 9 * 3600 {
+                yandex.restore_wave_session(sid.clone(), secrets.wave_last_track_id.clone());
+            }
+        }
+
         Self {
-            yandex: YandexMusicProvider::new(
-                yandex_proxy,
-                secrets.yandex_token.clone(),
-                secrets.yandex_account.clone(),
-            ),
+            yandex,
             soundcloud: SoundCloudProvider::new(
                 sc_proxy,
                 secrets.soundcloud_token.clone(),
@@ -140,10 +159,14 @@ impl ProviderRegistry {
     }
 
     pub fn all_statuses(&self) -> Vec<SourceStatus> {
-        [SourceKind::Yandex, SourceKind::SoundCloud]
-            .into_iter()
-            .map(|k| self.status_for(k))
-            .collect()
+        if ENABLE_SOUNDCLOUD {
+            [SourceKind::Yandex, SourceKind::SoundCloud]
+                .into_iter()
+                .map(|k| self.status_for(k))
+                .collect()
+        } else {
+            vec![self.status_for(SourceKind::Yandex)]
+        }
     }
 
     pub fn status_for(&self, source: SourceKind) -> SourceStatus {
@@ -257,7 +280,7 @@ impl ProviderRegistry {
         };
 
         let sc_fut = async {
-            if !include_sc || !self.soundcloud.auth_status().connected {
+            if !ENABLE_SOUNDCLOUD || !include_sc || !self.soundcloud.auth_status().connected {
                 return Vec::new();
             }
             let res = match section {
@@ -281,7 +304,7 @@ impl ProviderRegistry {
                 all.append(&mut ym);
             }
         }
-        if self.soundcloud.auth_status().connected {
+        if ENABLE_SOUNDCLOUD && self.soundcloud.auth_status().connected {
             if let Ok(mut sc) = self.soundcloud.fetch_playlists().await {
                 all.append(&mut sc);
             }
@@ -310,7 +333,8 @@ impl ProviderRegistry {
     ) -> Vec<Track> {
         let want_ym = (source_filter.is_none() || source_filter == Some(SourceKind::Yandex))
             && self.yandex.auth_status().connected;
-        let want_sc = (source_filter.is_none() || source_filter == Some(SourceKind::SoundCloud))
+        let want_sc = ENABLE_SOUNDCLOUD
+            && (source_filter.is_none() || source_filter == Some(SourceKind::SoundCloud))
             && self.soundcloud.auth_status().connected;
 
         let yandex_fut = async {
@@ -354,7 +378,8 @@ impl ProviderRegistry {
         }
 
         mixed.truncate(60);
-        mixed
+        let filtered = apply_skip_penalties(mixed, sc_weights);
+        spread_same_artist(filtered)
     }
 
     #[allow(dead_code)]
@@ -364,4 +389,99 @@ impl ProviderRegistry {
         self.generate_wave_queue_excluding(source_filter, &empty, None, &empty_w)
             .await
     }
+}
+
+/// Ослабляет или отсекает треки артистов/жанров, которых пользователь скипал (отрицательный вес в wave_weights).
+fn apply_skip_penalties(tracks: Vec<Track>, weights: &HashMap<String, f32>) -> Vec<Track> {
+    if weights.is_empty() || tracks.len() <= 4 {
+        return tracks;
+    }
+    let track_penalty = |t: &Track| -> f32 {
+        let a_key = format!("artist:{}", t.artist.to_lowercase());
+        let a_w = weights.get(&a_key).copied().unwrap_or(0.0);
+        let g_w = t
+            .genre
+            .as_deref()
+            .map(|g| weights.get(&format!("genre:{}", g.to_lowercase())).copied().unwrap_or(0.0))
+            .unwrap_or(0.0);
+        a_w + g_w * 0.5
+    };
+
+    // Если артист заскипан >= 2 раз (вес <= -1.4), стараемся не включать его в волну вообще
+    let non_skipped: Vec<Track> = tracks
+        .iter()
+        .filter(|t| track_penalty(t) > -1.4)
+        .cloned()
+        .collect();
+    let mut base = if non_skipped.len() >= 5 {
+        non_skipped
+    } else {
+        tracks
+    };
+
+    // Треки с мягким штрафом (от -1.4 до -0.2) сдвигаем ниже, чтобы включались реже
+    base.sort_by(|a, b| {
+        let pa = track_penalty(a).min(0.0);
+        let pb = track_penalty(b).min(0.0);
+        pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    base
+}
+
+/// Разносит треки одного и того же артиста, чтобы в волне не шли 2+ трека подряд от одного исполнителя.
+fn spread_same_artist(tracks: Vec<Track>) -> Vec<Track> {
+    if tracks.len() <= 2 {
+        return tracks;
+    }
+    let primary_artist = |t: &Track| -> String {
+        t.artist
+            .split(&[',', '&'][..])
+            .next()
+            .unwrap_or(&t.artist)
+            .split(" feat.")
+            .next()
+            .unwrap_or(&t.artist)
+            .trim()
+            .to_lowercase()
+    };
+
+    let mut pool: std::collections::VecDeque<Track> = tracks.into_iter().collect();
+    let mut out: Vec<Track> = Vec::with_capacity(pool.len());
+    let mut artist_counts: HashMap<String, usize> = HashMap::new();
+
+    while !pool.is_empty() {
+        let recent_1 = out.last().map(primary_artist);
+        let recent_2 = if out.len() >= 2 {
+            Some(primary_artist(&out[out.len() - 2]))
+        } else {
+            None
+        };
+
+        // Ищем первый трек, чьего артиста не было в последних 2 слотах и который встречался < 2 раз
+        let pick_idx = pool
+            .iter()
+            .position(|t| {
+                let a = primary_artist(t);
+                Some(&a) != recent_1.as_ref()
+                    && Some(&a) != recent_2.as_ref()
+                    && artist_counts.get(&a).copied().unwrap_or(0) < 2
+            })
+            .or_else(|| {
+                pool.iter().position(|t| {
+                    let a = primary_artist(t);
+                    Some(&a) != recent_1.as_ref() && Some(&a) != recent_2.as_ref()
+                })
+            })
+            .or_else(|| {
+                pool.iter().position(|t| Some(&primary_artist(t)) != recent_1.as_ref())
+            })
+            .unwrap_or(0);
+
+        if let Some(t) = pool.remove(pick_idx) {
+            let a = primary_artist(&t);
+            *artist_counts.entry(a).or_insert(0) += 1;
+            out.push(t);
+        }
+    }
+    out
 }

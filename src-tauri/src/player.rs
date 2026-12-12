@@ -3,13 +3,13 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 
 use crate::auth::{SecretStore, SoundCloudOAuthState};
-use crate::discord_rpc::DiscordRpcHandle;
+use crate::discord_rpc::{DiscordRpcConfig, DiscordRpcHandle};
 use crate::models::{AudioEffectsConfig, PlayerState, SourceKind, Track};
 use crate::providers::ProviderRegistry;
 use crate::recap::RecapStore;
 
 pub struct AppState {
-    pub player: RwLock<PlayerState>,
+    pub player: Arc<RwLock<PlayerState>>,
     pub registry: Arc<RwLock<ProviderRegistry>>,
     pub effects: RwLock<AudioEffectsConfig>,
     pub vault: RwLock<SecretStore>,
@@ -34,9 +34,18 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(app_data_dir: PathBuf, audio_proxy_port: u16) -> Self {
-        let track_cache = crate::track_cache::TrackCache::new(&app_data_dir);
         let loudness_cache = Arc::new(crate::loudness::LoudnessCache::load(&app_data_dir));
         let store = SecretStore::load(app_data_dir.clone());
+        let custom_cache = store
+            .data
+            .custom_cache_dir
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let track_cache = crate::track_cache::TrackCache::new_with_dir(&app_data_dir, custom_cache.as_deref());
+        if let Some(limit_mb) = store.data.audio_cache_limit_mb {
+            track_cache.set_limit_mb(limit_mb);
+        }
         let recap_store = RecapStore::load(app_data_dir.clone());
         crate::network::doh::set_doh_config(
             store.data.doh_enabled.unwrap_or(true),
@@ -110,15 +119,27 @@ impl AppState {
         }
 
         let effects = store.data.effects.clone().unwrap_or_default();
-        let discord_rpc = DiscordRpcHandle::spawn(
-            store.data.discord_rpc_enabled.unwrap_or(true),
-            store.data.discord_client_id.clone().unwrap_or_default(),
-        );
+        let discord_rpc = DiscordRpcHandle::spawn(DiscordRpcConfig {
+            enabled: store.data.discord_rpc_enabled.unwrap_or(true),
+            client_id: store.data.discord_client_id.clone().unwrap_or_default(),
+            mode: store
+                .data
+                .discord_rpc_mode
+                .clone()
+                .unwrap_or_else(|| "track".to_string()),
+            status: store
+                .data
+                .discord_rpc_status
+                .clone()
+                .unwrap_or_else(|| "app".to_string()),
+            hide_paused: store.data.discord_rpc_hide_paused.unwrap_or(true),
+            show_button: store.data.discord_rpc_show_button.unwrap_or(true),
+        });
 
         let sc_oauth = SoundCloudOAuthState::from_secrets(&store.data);
 
         Self {
-            player: RwLock::new(player),
+            player: Arc::new(RwLock::new(player)),
             registry: Arc::new(RwLock::new(registry)),
             effects: RwLock::new(effects),
             vault: RwLock::new(store),

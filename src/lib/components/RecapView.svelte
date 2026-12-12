@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { formatGenre } from '../genres';
   import {
     BarChart3,
     Clock,
@@ -729,7 +730,7 @@
             <div
               class="genre-seg"
               style={`width: ${Math.max(g.percent, 4)}%; background: ${genrePalette[i % genrePalette.length]}`}
-              title={`${g.genre}: ${g.percent}%`}
+              title={`${formatGenre(g.genre)}: ${g.percent}%`}
             ></div>
           {/each}
         </div>
@@ -737,7 +738,7 @@
           {#each recap.genres as g, i (g.genre)}
             <span class="g-tag">
               <span class="g-dot" style={`background: ${genrePalette[i % genrePalette.length]}`}></span>
-              <span>{g.genre}</span>
+              <span>{formatGenre(g.genre)}</span>
               <span class="g-pct">{g.percent}%</span>
             </span>
           {/each}
@@ -806,7 +807,7 @@
                     </button>
                   {/if}
                   {#if tr.genre}
-                    <span>· {tr.genre}</span>
+                    <span>· {formatGenre(tr.genre)}</span>
                   {/if}
                 </div>
               </div>

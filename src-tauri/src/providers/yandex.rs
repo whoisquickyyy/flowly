@@ -1,7 +1,13 @@
 use async_trait::async_trait;
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
 use md5::{Digest, Md5};
 use reqwest::Client;
 use serde_json::Value;
+use sha2::Sha256;
+
+const DESKTOP_CLIENT: &str = "YandexMusicDesktopAppWindows/5.126.1";
+const SIGN_KEY: &str = "p93jhgh689SBReK6ghtw62";
 
 use crate::models::{
     ArtistRelease, ArtistYandexInfo, AuthStatus, Playlist, ProviderCapabilities, ProxyConfig,
@@ -30,6 +36,12 @@ pub struct YandexMusicProvider {
     /// Явно выбранные в Flowly настройки волны (serializedSeed'ы из rotor/wave/settings).
     /// Some — перекрывает rotor_settings (пустой vec = «любое» по всем группам)
     wave_tuned_seeds: Option<Vec<String>>,
+    /// Постоянный 32-символьный device_id для заголовков десктопного клиента и OAuth
+    device_id: String,
+    /// Качество звука: 0 = FLAC / Превосходное, 1 = Оптимальное (320), 2 = Экономичное
+    quality: u8,
+    /// Флаг клонирования восстановленной сессии волны (TTL 9ч)
+    clone_pending: bool,
     /// Кэш резолвов playback_url: preload и advance должны получить ОДИН И ТОТ ЖЕ
     /// URL (Яндекс ротирует CDN-хосты — два резолва давали разные ссылки и убивали
     /// предзагрузку). Ограничен, чистится при смене кредов.
@@ -46,6 +58,9 @@ impl YandexMusicProvider {
             rotor_deferred: Vec::new(),
             rotor_settings: None,
             wave_tuned_seeds: None,
+            device_id: format!("{:032x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos()),
+            quality: 0,
+            clone_pending: false,
             resolve_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
             proxy,
             client,
@@ -54,6 +69,61 @@ impl YandexMusicProvider {
             uid: None,
             liked_cache: None,
         }
+    }
+
+    pub fn set_device_id(&mut self, device_id: String) {
+        if device_id.len() == 32 {
+            self.device_id = device_id;
+        }
+    }
+
+    pub fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
+    pub fn set_quality(&mut self, quality: u8) {
+        let q = quality.min(2);
+        if self.quality != q {
+            self.quality = q;
+            self.resolve_cache.lock().unwrap().clear();
+        }
+    }
+
+    pub fn quality(&self) -> u8 {
+        self.quality
+    }
+
+    pub fn restore_wave_session(&mut self, session_id: String, last_track: Option<String>) {
+        if !session_id.is_empty() {
+            self.rotor_session = Some(session_id);
+            self.rotor_prev = last_track.map(|s| s.trim_start_matches("ym:").to_string());
+            self.clone_pending = true;
+        }
+    }
+
+    pub fn wave_session_snapshot(&self) -> (Option<String>, Option<String>) {
+        (self.rotor_session.clone(), self.rotor_prev.clone())
+    }
+
+    fn device_header(&self) -> String {
+        let id = if self.device_id.len() >= 32 {
+            &self.device_id[..32]
+        } else {
+            "00000000000000000000000000000000"
+        };
+        let uuid = format!(
+            "{}-{}-{}-{}-{}",
+            &id[..8],
+            &id[8..12],
+            &id[12..16],
+            &id[16..20],
+            &id[20..32]
+        );
+        let dev_hash: String = Sha256::digest(id.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        format!("manufacturer=; model=; uuid={uuid}; os=win32; os_version=; device_id={dev_hash}; clid=0")
     }
 
     pub fn set_credentials(&mut self, token: Option<String>, account_name: Option<String>, uid: Option<u64>) {
@@ -111,15 +181,29 @@ impl YandexMusicProvider {
     /// с сервера (/rotor/wave/settings → settingRestrictions + blocks[contexts])
     pub async fn fetch_wave_setting_groups(&self) -> Result<Value, ProviderError> {
         let v = self.yandex_get("/rotor/wave/settings").await?;
-        Ok(v["result"].clone())
+        if let Some(res) = v.get("result").filter(|r| !r.is_null()) {
+            Ok(res.clone())
+        } else {
+            Ok(v)
+        }
     }
 
     /// Обычный GET к API Яндекса с авторизацией (для лендинга и прочих «плоских» запросов)
-    pub async fn yandex_get(&self, path: &str) -> Result<Value, ProviderError> {        let mut req = self
+    pub async fn yandex_get(&self, path: &str) -> Result<Value, ProviderError> {
+        let use_desktop = path.starts_with("/landing") || path.starts_with("/rotor") || path.starts_with("/wheel");
+        let mut req = self
             .client
             .get(format!("https://api.music.yandex.net{path}"))
             .header("User-Agent", "Yandex-Music-API")
-            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621");
+            .header(
+                "X-Yandex-Music-Client",
+                if use_desktop { DESKTOP_CLIENT } else { "YandexMusicAndroid/24023621" },
+            );
+        if use_desktop {
+            req = req
+                .header("X-Yandex-Music-Device", self.device_header())
+                .header("X-Yandex-Music-Without-Invocation-Info", "1");
+        }
         if let Some(ref token) = self.token {
             req = req.header("Authorization", format!("OAuth {}", token));
         }
@@ -383,7 +467,9 @@ impl YandexMusicProvider {
             .post(url)
             .header("Authorization", format!("OAuth {}", token))
             .header("User-Agent", "Yandex-Music-API")
-            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .header("X-Yandex-Music-Client", DESKTOP_CLIENT)
+            .header("X-Yandex-Music-Device", self.device_header())
+            .header("X-Yandex-Music-Without-Invocation-Info", "1")
             .json(body)
             .send()
             .await?;
@@ -455,26 +541,56 @@ impl YandexMusicProvider {
         queue: Vec<String>,
     ) -> Result<(String, Vec<Track>), ProviderError> {
         if let Some(ref sid) = self.rotor_session.clone() {
-            let mut body = serde_json::json!({ "queue": queue, "includeTracksInResponse": true });
-            let deferred = std::mem::take(&mut self.rotor_deferred);
-            if !deferred.is_empty() {
-                body["feedbacks"] = serde_json::json!(deferred);
-            }
-            match self
-                .rotor_post(
-                    &format!("https://api.music.yandex.net/rotor/session/{sid}/tracks"),
-                    &body,
-                )
-                .await
-            {
-                Ok(v) => {
+            let was_clone = self.clone_pending;
+            self.clone_pending = false;
+            if was_clone {
+                let clone_body = serde_json::json!({
+                    "queue": queue,
+                    "includeTracksInResponse": true,
+                    "includeWaveModel": true,
+                    "interactive": false,
+                });
+                if let Ok(v) = self
+                    .rotor_post(
+                        &format!("https://api.music.yandex.net/rotor/session/{sid}/clone"),
+                        &clone_body,
+                    )
+                    .await
+                {
+                    let new_sid = v["result"]["radioSessionId"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if let Some(ns) = new_sid {
+                        self.rotor_session = Some(ns);
+                    }
                     if let Some((bid, tracks)) = Self::parse_rotor_batch(&v) {
                         return Ok((bid, tracks));
                     }
                 }
-                Err(_) => {
-                    // Сессия истекла/сломалась — начнём новую ниже
-                    self.rotor_session = None;
+                self.rotor_session = None;
+            } else {
+                let mut body = serde_json::json!({ "queue": queue, "includeTracksInResponse": true });
+                let deferred = std::mem::take(&mut self.rotor_deferred);
+                if !deferred.is_empty() {
+                    body["feedbacks"] = serde_json::json!(deferred);
+                }
+                match self
+                    .rotor_post(
+                        &format!("https://api.music.yandex.net/rotor/session/{sid}/tracks"),
+                        &body,
+                    )
+                    .await
+                {
+                    Ok(v) => {
+                        if let Some((bid, tracks)) = Self::parse_rotor_batch(&v) {
+                            return Ok((bid, tracks));
+                        }
+                    }
+                    Err(_) => {
+                        // Сессия истекла/сломалась — начнём новую ниже
+                        self.rotor_session = None;
+                    }
                 }
             }
         }
@@ -524,16 +640,25 @@ impl YandexMusicProvider {
             .as_secs_f64();
         let mut event = serde_json::json!({ "type": kind, "timestamp": now });
         if kind == "radioStarted" {
-            event["from"] = serde_json::json!("flowly-wave");
+            event["from"] = serde_json::json!("desktop-wave_landing_screen-my_wave-radio-default");
         }
         if let Some(t) = track_id {
             event["trackId"] = serde_json::json!(t.trim_start_matches("ym:"));
         }
         if let Some(p) = played_sec {
-            event["totalPlayedSeconds"] = serde_json::json!(p);
+            event["totalPlayedSeconds"] = serde_json::json!((p * 1000.0).round() / 1000.0);
         }
-        let body = serde_json::json!({ "event": event, "from": "flowly-wave" });
-        if let Some(ref sid) = self.rotor_session.clone() {
+        if let Some(ref bid) = self.rotor_batch_id {
+            event["batchId"] = serde_json::json!(bid);
+        }
+        let body = serde_json::json!({
+            "event": event,
+            "from": "desktop-wave_landing_screen-my_wave-radio-default"
+        });
+        // Как в yamusic-rs: skip/dislike/trackFinished накапливаются и уходят вместе со следующим /tracks
+        if self.rotor_session.is_some() && matches!(kind, "skip" | "dislike" | "trackFinished") {
+            self.rotor_deferred.push(body);
+        } else if let Some(ref sid) = self.rotor_session.clone() {
             let url = format!("https://api.music.yandex.net/rotor/session/{sid}/feedback/");
             let _ = self.rotor_post(&url, &body).await;
         } else {
@@ -568,13 +693,17 @@ impl YandexMusicProvider {
             .as_secs_f64();
         let mut play = serde_json::json!({
             "trackId": raw,
-            "from": now - played_sec.min(3600.0),
-            "to": now,
+            "from": "desktop-wave_landing_screen-my_wave-radio-default",
+            "totalPlayedSeconds": (played_sec.min(3600.0) * 1000.0).round() / 1000.0,
+            "endPositionSeconds": (played_sec.min(3600.0) * 1000.0).round() / 1000.0,
             "timestamp": now,
-            "context": { "type": "radio", "station": "user:onyourwave" },
+            "context": "radio",
+            "contextItem": "user:onyourwave",
             "audioOutputType": "Speaker",
             "maxPlayerStage": "play",
+            "changeReason": if finished { "finish" } else { "skip" },
             "isFromAutoflow": false,
+            "isFromPumpkin": false,
         });
         if let Some(ref bid) = self.rotor_batch_id {
             play["batchId"] = serde_json::json!(bid);
@@ -606,41 +735,32 @@ impl YandexMusicProvider {
         let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
         let mut collected: Vec<Track> = Vec::new();
         let mut seen = exclude_ids.clone();
-        let mut current = seed_track_id.map(|s| s.trim_start_matches("ym:").to_string());
+        let current = seed_track_id.map(|s| s.trim_start_matches("ym:").to_string());
 
-        // Ротор-сессия: до 3 пакетов с queue=[prev, current] и отложенными
-        // фидбеками (протокол оригинала: сессия живёт, сервер видит скипы/дослушивания)
-        for _ in 0..3 {
-            let mut queue: Vec<String> = Vec::new();
-            if let Some(ref p) = self.rotor_prev {
-                queue.push(p.clone());
-            }
-            if let Some(ref c) = current {
+        // Как в yamusic-rs (rotor_queue): 1 честный запрос с [prev, current] без фейкового сдвига
+        let mut queue: Vec<String> = Vec::new();
+        if let Some(ref p) = self.rotor_prev {
+            queue.push(p.clone());
+        }
+        if let Some(ref c) = current {
+            if queue.last() != Some(c) {
                 queue.push(c.clone());
             }
-            let Ok((batch_id, batch)) = self.rotor_session_tracks(queue).await else {
-                break;
-            };
+        }
+        if let Ok((batch_id, batch)) = self.rotor_session_tracks(queue).await {
             self.rotor_batch_id = Some(batch_id);
-            self.rotor_prev = current.clone();
-            let mut last_raw = current.clone();
+            if let Some(c) = current.clone() {
+                self.rotor_prev = Some(c);
+            }
             for t in &batch {
-                let raw = t.id.trim_start_matches("ym:").to_string();
                 if seen.insert(t.id.clone()) {
                     collected.push(t.clone());
                 }
-                last_raw = Some(raw);
             }
-            if collected.len() >= 15 || batch.is_empty() {
-                break;
-            }
-            // Следующий пакет: последний трек пакета «заиграл»
-            self.rotor_prev = last_raw.clone();
-            current = last_raw;
         }
 
-        // Если ротор вернул мало треков — добираем похожие треки и перемешанные лайки
-        if collected.len() < 12 {
+        // Добираем похожие треки и лайки только если ротор вернул совсем мало (< 4 треков)
+        if collected.len() < 4 {
             let sim_seed = seed_track_id
                 .map(|s| s.trim_start_matches("ym:").to_string())
                 .or_else(|| collected.first().map(|t| t.id.trim_start_matches("ym:").to_string()));
@@ -672,7 +792,8 @@ impl YandexMusicProvider {
             }
         }
 
-        if collected.len() < 12 {
+        // Свои лайки берём только как крайний фолбэк, если Ротор вообще не дал ни одного нового трека
+        if collected.is_empty() {
             let mut liked = self.fetch_liked_tracks().await.unwrap_or_default();
             {
                 let mut rng = rand::thread_rng();
@@ -1357,6 +1478,18 @@ impl MusicProvider for YandexMusicProvider {
             return Ok(Some(cached.clone()));
         }
 
+        // Если качество = 0 (Превосходное), сначала пробуем получить FLAC через get-file-info
+        if self.quality == 0 {
+            if let Ok(Some(flac_url)) = self.fetch_file_info_url(raw_id, "lossless", "flac-mp4,flac").await {
+                let mut cache = self.resolve_cache.lock().unwrap();
+                if cache.len() > 64 {
+                    cache.clear();
+                }
+                cache.insert(raw_id.to_string(), flac_url.clone());
+                return Ok(Some(flac_url));
+            }
+        }
+
         let info_resp = self
             .client
             .get(format!("https://api.music.yandex.net/tracks/{}/download-info", raw_id))
@@ -1369,10 +1502,22 @@ impl MusicProvider for YandexMusicProvider {
         let best = info_json["result"]
             .as_array()
             .and_then(|arr| {
-                arr.iter()
+                let mut mp3s: Vec<&Value> = arr
+                    .iter()
                     .filter(|item| item["codec"].as_str() == Some("mp3"))
-                    .max_by_key(|item| item["bitrateInKbps"].as_u64().unwrap_or(0))
-                    .or_else(|| arr.first())
+                    .collect();
+                mp3s.sort_by_key(|item| item["bitrateInKbps"].as_u64().unwrap_or(0));
+                match self.quality {
+                    2 => mp3s.first().copied(),
+                    1 => mp3s
+                        .iter()
+                        .rev()
+                        .find(|item| item["bitrateInKbps"].as_u64().unwrap_or(0) <= 192)
+                        .copied()
+                        .or_else(|| mp3s.last().copied()),
+                    _ => mp3s.last().copied(),
+                }
+                .or_else(|| arr.first())
             })
             .ok_or_else(|| ProviderError::Api("Поток воспроизведения недоступен".into()))?;
 
@@ -1406,6 +1551,109 @@ impl MusicProvider for YandexMusicProvider {
         }
         cache.insert(raw_id.to_string(), url.clone());
         Ok(Some(url))
+    }
+}
+
+impl YandexMusicProvider {
+    async fn fetch_file_info_url(
+        &self,
+        track_id: &str,
+        quality: &str,
+        codecs: &str,
+    ) -> Result<Option<String>, ProviderError> {
+        let token = self.token.as_ref().ok_or(ProviderError::Unauthorized)?;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs()
+            .to_string();
+        let transports = "raw";
+        let payload = format!("{ts}{track_id}{quality}{codecs}{transports}").replace(',', "");
+        let mut mac = Hmac::<Sha256>::new_from_slice(SIGN_KEY.as_bytes())
+            .map_err(|e| ProviderError::Api(format!("hmac: {e}")))?;
+        mac.update(payload.as_bytes());
+        let mut sg = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
+        sg.pop();
+
+        let resp = self
+            .client
+            .get("https://api.music.yandex.net/get-file-info")
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .query(&[
+                ("ts", ts.as_str()),
+                ("trackId", track_id),
+                ("quality", quality),
+                ("codecs", codecs),
+                ("transports", transports),
+                ("sign", sg.as_str()),
+            ])
+            .send()
+            .await?
+            .error_for_status()?;
+        let v: Value = resp.json().await?;
+        let di = &v["result"]["downloadInfo"];
+        let codec = di["codec"].as_str().unwrap_or("");
+        if !codec.starts_with("flac") {
+            return Ok(None);
+        }
+        let url = di["url"]
+            .as_str()
+            .or_else(|| di["urls"][0].as_str())
+            .map(String::from);
+        Ok(url)
+    }
+
+    /// Старт входа по коду устройства (ya.ru/device)
+    pub async fn start_device_auth(&self) -> Result<(String, String, u64), ProviderError> {
+        let resp = self
+            .client
+            .post("https://oauth.yandex.ru/device/code")
+            .form(&[
+                ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
+                ("device_id", self.device_id.as_str()),
+                ("device_name", "Flowly (PC)"),
+                ("scope", "music:content music:read music:write"),
+            ])
+            .send()
+            .await?;
+        let v: Value = resp.json().await?;
+        let device_code = v["device_code"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| ProviderError::Api(v["error_description"].as_str().unwrap_or("Не удалось получить код").into()))?;
+        let user_code = v["user_code"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| ProviderError::Api("Отсутствует user_code".into()))?;
+        let interval = v["interval"].as_u64().unwrap_or(5).max(2);
+        Ok((device_code, user_code, interval))
+    }
+
+    /// Опрос токена по device_code; Ok(Some(token)) — готов, Ok(None) — пользователь ещё вводит код
+    pub async fn poll_device_auth(&self, device_code: &str) -> Result<Option<String>, ProviderError> {
+        let resp = self
+            .client
+            .post("https://oauth.yandex.ru/token")
+            .form(&[
+                ("grant_type", "device_code"),
+                ("code", device_code),
+                ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
+                ("client_secret", "53bc75238f0c4d08a118e51fe9203300"),
+            ])
+            .send()
+            .await?;
+        let v: Value = resp.json().await?;
+        if let Some(tok) = v["access_token"].as_str() {
+            return Ok(Some(tok.to_string()));
+        }
+        match v["error"].as_str() {
+            Some("authorization_pending") | Some("slow_down") => Ok(None),
+            _ => Err(ProviderError::Api(
+                v["error_description"].as_str().unwrap_or("Вход не удался или код истёк").into(),
+            )),
+        }
     }
 }
 

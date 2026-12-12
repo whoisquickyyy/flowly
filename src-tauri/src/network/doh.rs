@@ -49,8 +49,8 @@ pub fn get_doh_config() -> (bool, String) {
 
 pub fn endpoint_for_provider(provider: &str) -> &'static str {
     match provider {
-        "google" => "https://dns.google/dns-query",
-        "cloudflare" => "https://cloudflare-dns.com/dns-query",
+        "google" => "https://8.8.8.8/dns-query",
+        "cloudflare" => "https://1.1.1.1/dns-query",
         "quad9" => "https://dns.quad9.net/dns-query",
         "controld" => "https://freedns.controld.com/p0",
         "dns4eu" => "https://unfiltered.joindns4.eu/dns-query",
@@ -185,8 +185,8 @@ pub struct DohResolver {
 impl DohResolver {
     pub fn new() -> Self {
         let doh_client = Client::builder()
-            .connect_timeout(Duration::from_secs(2))
-            .timeout(Duration::from_secs(2))
+            .connect_timeout(Duration::from_millis(1200))
+            .timeout(Duration::from_millis(1500))
             .http1_only()
             .tcp_nodelay(true)
             .no_proxy()
@@ -290,15 +290,22 @@ impl DohResolver {
         let (doh_enabled, provider) = get_doh_config();
         if doh_enabled {
             let primary = endpoint_for_provider(&provider);
-            let doh_res = match self.query_doh_endpoint(primary, host).await {
-                Some(r) => Some(r),
-                None => {
-                    let fallback = if primary == "https://dns.google/dns-query" {
-                        "https://cloudflare-dns.com/dns-query"
-                    } else {
-                        "https://dns.google/dns-query"
-                    };
-                    self.query_doh_endpoint(fallback, host).await
+            let fallback = if primary == "https://8.8.8.8/dns-query" {
+                "https://1.1.1.1/dns-query"
+            } else {
+                "https://8.8.8.8/dns-query"
+            };
+            // Запускаем оба запроса одновременно и не перезапускаем второй при отказе первого
+            let f1 = self.query_doh_endpoint(primary, host);
+            let f2 = self.query_doh_endpoint(fallback, host);
+            tokio::pin!(f1);
+            tokio::pin!(f2);
+            let doh_res = tokio::select! {
+                res = &mut f1 => {
+                    if res.is_some() { res } else { f2.await }
+                }
+                res = &mut f2 => {
+                    if res.is_some() { res } else { f1.await }
                 }
             };
 
@@ -315,11 +322,12 @@ impl DohResolver {
             }
         }
 
-        // Fallback на системный DNS (тоже кэшируем на 120с, чтобы не повторять резолв)
-        let addrs: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
+        // Fallback на системный DNS (IPv4 ставим первыми, т.к. IPv6 под zapret часто висит до таймаута)
+        let mut addrs: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
             .await?
             .map(|sa| sa.ip())
             .collect();
+        addrs.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
         if addrs.is_empty() {
             return Err("DNS lookup returned no addresses".into());
         }

@@ -765,7 +765,7 @@
         </div>
         <span class="switch-dot">{effects.normalize_volume ? 'ВКЛ' : 'ВЫКЛ'}</span>
       </div>
-      <p>Единая громкость для Яндекс Музыки, SoundCloud и локальных файлов ({effects.loudness_target_lufs ?? -14} LUFS).</p>
+      <p>Единая громкость для Яндекс Музыки и локальных файлов ({effects.loudness_target_lufs ?? -14} LUFS).</p>
     </button>
 
     <button

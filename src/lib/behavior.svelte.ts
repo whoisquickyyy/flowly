@@ -24,6 +24,10 @@ export interface BehaviorSettings {
   lyricsSource: LyricsSourceMode;
   // Автоматический акцентный цвет интерфейса по обложке текущего трека
   adaptiveCoverAccent: boolean;
+  // Предзагружать трек при наведении курсора (280мс задержка)
+  hoverPreload: boolean;
+  // Включены ли глобальные горячие клавиши плеера
+  hotkeysEnabled: boolean;
   // Настраиваемые горячие клавиши (KeyboardEvent.code)
   hotkeys: {
     togglePlay: string;
@@ -53,6 +57,8 @@ const DEFAULTS: BehaviorSettings = {
   resumeAutoplay: true,
   lyricsSource: 'auto',
   adaptiveCoverAccent: false,
+  hoverPreload: true,
+  hotkeysEnabled: true,
   hotkeys: { ...DEFAULT_HOTKEYS },
 };
 

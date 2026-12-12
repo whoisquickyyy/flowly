@@ -26,6 +26,8 @@
     MoreHorizontal,
     SlidersHorizontal,
     Radio,
+    Sun,
+    Moon,
     Maximize2,
     Minimize2,
     Gauge,
@@ -35,6 +37,7 @@
     Image as ImageIcon,
     ListPlus,
     GripVertical,
+    Film,
   } from 'lucide-svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import SourceBadge from './SourceBadge.svelte';
@@ -49,6 +52,7 @@
   import ProgressBarMD3 from './ProgressBarMD3.svelte';
   import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
+  import { formatGenre } from '../genres';
   import { audioEngine } from '../audioEngine';
   import type {
     ArtistYandexInfo,
@@ -85,6 +89,7 @@
     likedTracks?: Track[];
     recentTracks?: Track[];
     localPlaylists?: Playlist[];
+    totalPlaylistsCount?: number;
     likedIds?: Set<string>;
     layoutStyle?: LayoutStyle;
     focusMode?: boolean;
@@ -117,6 +122,9 @@
     onOpenAlbum?: (artist: string, albumTitle: string) => void;
     onAddToPlaylist: (playlistId: string, track: Track) => void;
     onToggleEq: () => void;
+    onToggleNormalize?: () => void;
+    onToggleSpatial?: () => void;
+    onToggleMix?: () => void;
     onOpenEqTab: () => void;
     onGoSettings: () => void;
     onVibeChange?: (mode: VibePreset, rate?: number) => void;
@@ -144,6 +152,7 @@
     likedTracks = [],
     recentTracks = [],
     localPlaylists = [],
+    totalPlaylistsCount,
     likedIds = new Set(),
     layoutStyle = 'modern-analog',
     focusMode = false,
@@ -176,6 +185,9 @@
     onOpenAlbum = () => {},
     onAddToPlaylist,
     onToggleEq,
+    onToggleNormalize = () => onOpenEqTab(),
+    onToggleSpatial = () => onOpenEqTab(),
+    onToggleMix = () => onOpenEqTab(),
     onOpenEqTab,
     onGoSettings,
     onVibeChange = () => {},
@@ -185,6 +197,314 @@
     onReorderQueue,
     onRemoveFromQueue,
   }: Props = $props();
+
+  // ── Клип (YouTube через yt-dlp + локальный прокси) ─────────────────────────
+  type ClipMode = 'cover' | 'clip' | 'cinema';
+  let clipMode = $state<ClipMode>('cover');
+  let clipInfo = $state<api.ClipInfo | null>(null);
+  let clipLoading = $state(false);
+  let clipError = $state<string | null>(null);
+  let clipTrackId = $state<string | null>(null);
+  let clipVideoEl = $state<HTMLVideoElement | null>(null);
+  let cinemaVideoEl = $state<HTMLVideoElement | null>(null);
+  const clipMemory = new Map<string, api.ClipInfo | null>();
+
+  async function requestClip(targetMode: 'clip' | 'cinema' = 'clip', force = false) {
+    if (!track || clipLoading) return;
+    const tid = track.id;
+    if (!force && clipMemory.has(tid)) {
+      const cached = clipMemory.get(tid) ?? null;
+      clipInfo = cached;
+      clipTrackId = tid;
+      if (cached) {
+        clipError = null;
+        clipMode = targetMode;
+      } else {
+        clipError = 'Клип не найден';
+        clipMode = 'cover';
+      }
+      return;
+    }
+
+    clipLoading = true;
+    clipError = null;
+    try {
+      const found = await api.findTrackClip(
+        tid,
+        track.artist,
+        track.title,
+        Math.round(track.duration || 0),
+        force,
+      );
+      clipMemory.set(tid, found);
+      if (track?.id === tid) {
+        clipInfo = found;
+        clipTrackId = tid;
+        if (found) {
+          clipMode = targetMode;
+        } else {
+          clipError = 'Клип не найден';
+          clipMode = 'cover';
+        }
+      }
+    } catch (e) {
+      if (track?.id === tid) {
+        clipError = e instanceof Error ? e.message : String(e);
+        clipMode = 'cover';
+      }
+    } finally {
+      clipLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const tid = track?.id ?? null;
+    if (tid === clipTrackId) return;
+    clipTrackId = tid;
+    clipError = null;
+    if (!tid) {
+      clipInfo = null;
+      clipMode = 'cover';
+      return;
+    }
+    if (clipMemory.has(tid)) {
+      const cached = clipMemory.get(tid) ?? null;
+      clipInfo = cached;
+      if (!cached) clipMode = 'cover';
+    } else {
+      clipInfo = null;
+      if (clipMode !== 'cover') {
+        void requestClip(clipMode);
+      }
+    }
+  });
+
+  $effect(() => {
+    const video = clipMode === 'cinema' ? cinemaVideoEl : clipMode === 'clip' ? clipVideoEl : null;
+    if (!video || !clipInfo?.streamUrl) return;
+    const targetRate = vibeRate || 1;
+    if (Math.abs(video.playbackRate - targetRate) > 0.02) {
+      video.playbackRate = targetRate;
+    }
+    if (Number.isFinite(positionSec) && video.readyState >= 1) {
+      const dur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+      const targetTime = Math.min(positionSec, dur);
+      if (Math.abs(video.currentTime - targetTime) > 0.7) {
+        try {
+          video.currentTime = targetTime;
+        } catch {
+          // ignore seek before metadata
+        }
+      }
+    }
+    if (isPlaying && video.paused) {
+      void video.play().catch(() => {});
+    } else if (!isPlaying && !video.paused) {
+      video.pause();
+    }
+  });
+
+  // ── Автоскрытие интерфейса в «Кинотеатре» + живой ambient-фон из видео ──
+  let cinemaIdle = $state(false);
+  let cinemaPillarbox = $state(false);
+  let cinemaAmbientCanvas = $state<HTMLCanvasElement | null>(null);
+  let cinemaIdleTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function bumpCinemaActivity() {
+    cinemaIdle = false;
+    if (cinemaIdleTimer) clearTimeout(cinemaIdleTimer);
+    if (clipMode === 'cinema') {
+      cinemaIdleTimer = setTimeout(() => {
+        if (clipMode === 'cinema') cinemaIdle = true;
+      }, 3200);
+    }
+  }
+
+  $effect(() => {
+    if (clipMode === 'cinema' && clipInfo?.streamUrl) {
+      bumpCinemaActivity();
+      return () => {
+        if (cinemaIdleTimer) {
+          clearTimeout(cinemaIdleTimer);
+          cinemaIdleTimer = null;
+        }
+      };
+    } else {
+      cinemaIdle = false;
+      cinemaPillarbox = false;
+      if (cinemaIdleTimer) {
+        clearTimeout(cinemaIdleTimer);
+        cinemaIdleTimer = null;
+      }
+    }
+  });
+
+  $effect(() => {
+    if (clipMode !== 'cinema' || !cinemaVideoEl || !cinemaAmbientCanvas) return;
+    const video = cinemaVideoEl;
+    const canvas = cinemaAmbientCanvas;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) return;
+
+    let rafId = 0;
+    let lastDraw = 0;
+    const tick = (ts: number) => {
+      rafId = requestAnimationFrame(tick);
+      if (ts - lastDraw < 75 || video.readyState < 2) return;
+      lastDraw = ts;
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      if (!vw || !vh) return;
+      try {
+        // Рисуем центральные 68% ширины, чтобы даже у 4:3 клипа с вшитыми чёрными полями
+        // по бокам был живой цвет кадра, а не чернота.
+        const sx = Math.round(vw * 0.16);
+        const sw = Math.round(vw * 0.68);
+        ctx.drawImage(video, sx, 0, sw, vh, 0, 0, canvas.width, canvas.height);
+
+        // Проверяем крайние 6% самого кадра на вшитые чёрные полосы (pillarbox)
+        const probeW = 4;
+        const probeCtx = ctx;
+        const tmp = document.createElement('canvas');
+        tmp.width = 16;
+        tmp.height = 9;
+        const tctx = tmp.getContext('2d');
+        if (tctx) {
+          tctx.drawImage(video, 0, 0, 16, 9);
+          const leftPx = tctx.getImageData(0, 4, 1, 1).data;
+          const rightPx = tctx.getImageData(15, 4, 1, 1).data;
+          const centerPx = tctx.getImageData(8, 4, 1, 1).data;
+          const luma = (d: Uint8ClampedArray) => (d[0] + d[1] + d[2]) / 3;
+          cinemaPillarbox = luma(leftPx) < 12 && luma(rightPx) < 12 && luma(centerPx) > 16;
+          void probeW;
+          void probeCtx;
+        }
+      } catch {
+        // fallback if canvas readback fails
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  });
+
+  const MOOD_LABELS: Record<string, string> = {
+    energetic: 'Бодрое',
+    chill: 'Чилл',
+    focus: 'Фокус',
+    romantic: 'Романтика',
+  };
+
+  let greetingMode = $state<'greeting' | 'context'>((() => {
+    try {
+      if (typeof sessionStorage !== 'undefined' && typeof localStorage !== 'undefined') {
+        if (!sessionStorage.getItem('flowly_greeting_flipped')) {
+          const prev = localStorage.getItem('flowly_greeting_mode') || 'greeting';
+          const next = prev === 'greeting' ? 'context' : 'greeting';
+          localStorage.setItem('flowly_greeting_mode', next);
+          sessionStorage.setItem('flowly_greeting_flipped', '1');
+          return next as 'greeting' | 'context';
+        }
+        return (localStorage.getItem('flowly_greeting_mode') as 'greeting' | 'context') || 'context';
+      }
+    } catch {
+      // ignore
+    }
+    return 'context';
+  })());
+
+  function toggleGreetingMode() {
+    greetingMode = greetingMode === 'greeting' ? 'context' : 'greeting';
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('flowly_greeting_mode', greetingMode);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  const phraseSeed = Math.floor(Math.random() * 12);
+
+  const userDisplayName = $derived(
+    authStatuses.find((s) => s.source === 'yandex' && s.connected && s.account_name)?.account_name ||
+      authStatuses.find((s) => s.connected && s.account_name)?.account_name ||
+      '',
+  );
+
+  function getTimeGreetingParts(name: string): { lead: string; name: string; suffix: string; kind: 'sun' | 'moon' } {
+    const now = new Date();
+    const h = now.getHours();
+    const day = now.getDay();
+    let pool: string[];
+    let kind: 'sun' | 'moon' = 'sun';
+
+    if (h >= 0 && h < 5) {
+      pool = ['Ночной вайб', 'Не спится', 'Ночная сессия', 'Поздняя волна'];
+      kind = 'moon';
+    } else if (h >= 5 && h < 12) {
+      pool =
+        day === 5
+          ? ['Доброе утро', 'Отличной пятницы', 'Бодрого утра']
+          : day === 0 || day === 6
+            ? ['Доброе утро', 'Отличных выходных', 'Доброго уикенда']
+            : ['Доброе утро', 'Продуктивного дня', 'Бодрого утра'];
+      kind = 'sun';
+    } else if (h >= 12 && h < 18) {
+      pool = ['Добрый день', 'Хорошего дня', 'На своей волне'];
+      kind = 'sun';
+    } else {
+      pool = ['Добрый вечер', 'Время выдохнуть', 'Вечерний вайб'];
+      kind = 'moon';
+    }
+
+    const phrase = pool[phraseSeed % pool.length];
+    const isQuestion = phrase === 'Не спится';
+    if (!name) {
+      return { lead: isQuestion ? `${phrase}?` : phrase, name: '', suffix: '', kind };
+    }
+    return {
+      lead: `${phrase}, `,
+      name,
+      suffix: isQuestion ? '?' : '',
+      kind,
+    };
+  }
+
+  const centerBanner = $derived.by(() => {
+    const base = getTimeGreetingParts(userDisplayName);
+    if (greetingMode === 'greeting' || !track) return base;
+    if (vibeEffective === 'slowed') {
+      return { lead: 'Ночной вайб · ', name: 'Slowed + Reverb', suffix: '', kind: 'moon' as const };
+    }
+    if (vibeEffective === 'nightcore') {
+      return { lead: 'Ускоренный вайб · ', name: 'Nightcore', suffix: '', kind: 'sparkles' as const };
+    }
+    if (waveActive && waveConfig.mood && waveConfig.mood !== 'mix') {
+      return {
+        lead: 'Твоя волна · ',
+        name: MOOD_LABELS[waveConfig.mood] ?? waveConfig.mood,
+        suffix: '',
+        kind: 'sparkles' as const,
+      };
+    }
+    if (likedIds.has(track.id)) {
+      return {
+        lead: userDisplayName ? 'В твоём любимом, ' : 'В твоём любимом',
+        name: userDisplayName,
+        suffix: '',
+        kind: 'sparkles' as const,
+      };
+    }
+    if (track.audioQuality?.toLowerCase().includes('flac')) {
+      return {
+        lead: 'Lossless FLAC',
+        name: userDisplayName ? ` · ${userDisplayName}` : '',
+        suffix: '',
+        kind: 'sparkles' as const,
+      };
+    }
+    return base;
+  });
 
   let dragQueueId = $state<string | null>(null);
   let dragOverQueueId = $state<string | null>(null);
@@ -410,6 +730,8 @@
   let waveGroups = $state<WaveSettingGroupUI[]>([]);
   let selectedSeeds = $state<Record<string, string>>({});
   let waveGroupsLoaded = false;
+  let waveGroupsLoading = false;
+  let waveGroupsError = $state(false);
   let showWaveTuning = $state(false);
 
   function parseWaveGroups(raw: Record<string, unknown>): WaveSettingGroupUI[] {
@@ -444,12 +766,37 @@
     return groups;
   }
 
+  function loadWaveGroups() {
+    if (waveGroupsLoaded || waveGroupsLoading || !enabledSources.includes('yandex')) return;
+    waveGroupsLoading = true;
+    waveGroupsError = false;
+    void api
+      .waveSettingGroups()
+      .then((res) => {
+        const parsed = res ? parseWaveGroups(res) : [];
+        if (parsed.length > 0) {
+          waveGroups = parsed;
+          waveGroupsLoaded = true;
+        } else {
+          waveGroupsError = true;
+        }
+      })
+      .catch(() => {
+        waveGroupsError = true;
+      })
+      .finally(() => {
+        waveGroupsLoading = false;
+      });
+  }
+
   $effect(() => {
-    if (waveGroupsLoaded || !enabledSources.includes('yandex')) return;
-    waveGroupsLoaded = true;
-    void api.waveSettingGroups().then((res) => {
-      if (res) waveGroups = parseWaveGroups(res);
-    });
+    loadWaveGroups();
+  });
+
+  $effect(() => {
+    if ((showWaveTuning || showWaveSettings) && !waveGroupsLoaded && waveGroupsError) {
+      loadWaveGroups();
+    }
   });
 
   // Восстановить выбор из сохранённой конфигурации, когда группы загрузились
@@ -552,7 +899,7 @@
     effectiveWaveSource === 'soundcloud'
       ? 'SoundWave · SC'
       : effectiveWaveSource === 'yandex'
-        ? 'Волна · Яндекс'
+        ? 'Моя волна'
         : 'Общая волна',
   );
 
@@ -860,7 +1207,7 @@
                 </button>
               {/if}
               {#if track.releaseYear} · {track.releaseYear}{/if}
-              {#if track.genre} · {track.genre}{/if}
+              {#if track.genre} · {formatGenre(track.genre)}{/if}
             </div>
           {/if}
         </div>
@@ -947,7 +1294,13 @@
     {#if effectiveWaveSource === 'yandex' || effectiveWaveSource === 'mix'}
       {#if enabledSources.includes('yandex')}
         {#if waveGroups.length === 0}
-          <div class="wave-set-loading">Загружаем настройки волны ЯМ...</div>
+          {#if waveGroupsError}
+            <button type="button" class="wave-set-loading wave-set-retry" onclick={() => loadWaveGroups()}>
+              Не удалось загрузить настройки · Повторить
+            </button>
+          {:else}
+            <div class="wave-set-loading">Загружаем настройки волны...</div>
+          {/if}
         {/if}
         {#each waveGroups as g (g.name)}
           <div class="wave-set-group">
@@ -1024,9 +1377,58 @@
   <section
     class="sc-stage tab-enter"
     class:jam-stage={jamActive}
-    class:focus-stage={focusMode}
+    class:focus-stage={focusMode || clipMode === 'cinema'}
+    class:cinema-stage={clipMode === 'cinema' && !!clipInfo?.streamUrl}
+    class:cinema-idle={clipMode === 'cinema' && !!clipInfo?.streamUrl && cinemaIdle}
     class:kinetic-poster-stage={kineticPoster}
+    onmousemove={clipMode === 'cinema' ? bumpCinemaActivity : undefined}
+    onpointerdown={clipMode === 'cinema' ? bumpCinemaActivity : undefined}
   >
+    {#if clipMode === 'cinema' && clipInfo?.streamUrl}
+      <div class="cinema-bg" aria-hidden="true">
+        <canvas bind:this={cinemaAmbientCanvas} width="64" height="36" class="cinema-ambient"></canvas>
+        <video
+          bind:this={cinemaVideoEl}
+          class="cinema-video"
+          class:pillarbox={cinemaPillarbox}
+          src={clipInfo.streamUrl}
+          crossorigin="anonymous"
+          muted
+          playsinline
+          preload="auto"
+          onloadedmetadata={() => {
+            if (cinemaVideoEl && Number.isFinite(positionSec)) {
+              try {
+                cinemaVideoEl.currentTime = positionSec;
+              } catch {}
+            }
+            if (cinemaVideoEl && isPlaying) void cinemaVideoEl.play().catch(() => {});
+          }}
+        ></video>
+        <div class="cinema-vignette"></div>
+      </div>
+      <div class="cinema-hud">
+        <span class="cinema-title" title={clipInfo.title}>{clipInfo.title}</span>
+        <button
+          type="button"
+          class="clip-pill-btn"
+          onclick={() => (clipMode = 'clip')}
+          title="Вернуть в рамку постера"
+        >
+          <Minimize2 size={13} />
+          <span>Постер</span>
+        </button>
+        <button
+          type="button"
+          class="clip-pill-btn"
+          onclick={() => (clipMode = 'cover')}
+          title="Показать обложку"
+        >
+          <ImageIcon size={13} />
+          <span>Обложка</span>
+        </button>
+      </div>
+    {/if}
     {#if !jamActive}
       <!-- Левая колонка: Моя волна и Медиатека (скрывается в Jam-комнате и плавно уезжает в Фокус-режиме) -->
       <aside class="side-panel side-left" aria-hidden={focusMode}>
@@ -1155,7 +1557,7 @@
               {effectiveWaveSource === 'soundcloud'
                 ? 'SoundWave: похожие треки, жанры и фидбэк без повторов.'
                 : effectiveWaveSource === 'yandex'
-                  ? 'Яндекс Ротор: персональный поток по вашему вкусу.'
+                  ? 'Бесконечный поток музыки под ваш вкус и настроение.'
                   : 'Бесконечный поток подбирается автоматически без повторов.'}
             </p>
 
@@ -1180,7 +1582,7 @@
           </div>
           <div class="lib-quick-sub">
             {#if collectionTracks.length > 0}
-              Любимые ({likedTracks.length}) · Плейлисты ({localPlaylists.length})
+              Любимые ({likedTracks.length}) · Плейлисты ({totalPlaylistsCount ?? localPlaylists.length})
             {:else}
               Лайкните треки или добавьте плейлисты
             {/if}
@@ -1217,6 +1619,25 @@
     <!-- Центральная сцена -->
     <div class="now-center">
       {#if track}
+        {#key centerBanner.lead + centerBanner.name}
+          <button
+            type="button"
+            class="np-greeting"
+            onclick={toggleGreetingMode}
+            title="Нажмите, чтобы переключить приветствие / статус"
+          >
+            <span class="np-greeting-ico" class:live={isPlaying}>
+              {#if centerBanner.kind === 'sun'}
+                <Sun size={15} />
+              {:else if centerBanner.kind === 'moon'}
+                <Moon size={15} />
+              {:else}
+                <Sparkles size={15} />
+              {/if}
+            </span>
+            <span>{centerBanner.lead}{#if centerBanner.name}<span class="np-greeting-name">{centerBanner.name}</span>{/if}{centerBanner.suffix}</span>
+          </button>
+        {/key}
         <div class="np-caption">{sourceLabel}</div>
         {#key track.id}
           <h1 class="np-heading">
@@ -1246,11 +1667,88 @@
           </div>
         {/if}
 
-        <div class="artwork-wrap" class:playing={isPlaying} class:lyrics-art={showLyrics}>
+        <div
+          class="artwork-wrap"
+          class:playing={isPlaying}
+          class:lyrics-art={showLyrics && clipMode !== 'clip'}
+          class:clip-art={clipMode === 'clip' && !!clipInfo?.streamUrl}
+          class:cinema-hidden={clipMode === 'cinema' && !!clipInfo?.streamUrl}
+        >
           <div class="artwork-glow"></div>
-          {#key track.id}
-            <img class="artwork-img" src={track.artwork} alt={track.title} />
-          {/key}
+          <div class="artwork-media-box">
+            {#key track.id}
+              <img
+                class="artwork-img"
+                class:media-out={clipMode === 'clip' && !!clipInfo?.streamUrl}
+                src={track.artwork}
+                alt={track.title}
+              />
+            {/key}
+            {#if clipInfo?.streamUrl}
+              <video
+                bind:this={clipVideoEl}
+                class="artwork-video"
+                class:media-in={clipMode === 'clip'}
+                src={clipInfo.streamUrl}
+                muted
+                playsinline
+                preload="auto"
+                onloadedmetadata={() => {
+                  if (clipVideoEl && Number.isFinite(positionSec)) {
+                    try {
+                      clipVideoEl.currentTime = positionSec;
+                    } catch {}
+                  }
+                  if (clipVideoEl && isPlaying && clipMode === 'clip') void clipVideoEl.play().catch(() => {});
+                }}
+              ></video>
+            {/if}
+          </div>
+          {#if clipMode === 'clip' && clipInfo?.streamUrl}
+            <div class="clip-switch-bar visible">
+              <button
+                type="button"
+                class="clip-pill-btn"
+                onclick={() => (clipMode = 'cover')}
+                title="Показать обложку"
+              >
+                <ImageIcon size={12} />
+                <span>Обложка</span>
+              </button>
+              <button
+                type="button"
+                class="clip-pill-btn"
+                onclick={() => (clipMode = 'cinema')}
+                title="Развернуть в режим Кинотеатр"
+              >
+                <Maximize2 size={12} />
+                <span>Кинотеатр</span>
+              </button>
+            </div>
+          {:else}
+            <div class="clip-switch-bar" class:visible={clipLoading || !!clipError}>
+              <button
+                type="button"
+                class="clip-pill-btn"
+                disabled={clipLoading}
+                onclick={() => void requestClip('clip', !!clipError)}
+                title={clipError
+                  ? `${clipError} · Нажмите, чтобы повторить`
+                  : 'Найти и включить видеоклип с YouTube (первый запуск может занять ~5–10 сек)'}
+              >
+                <Film size={12} />
+                <span>
+                  {#if clipLoading}
+                    Поиск клипа...
+                  {:else if clipError}
+                    Не найден · Повтор
+                  {:else}
+                    Клип
+                  {/if}
+                </span>
+              </button>
+            </div>
+          {/if}
         </div>
 
         {#key track.id}
@@ -1287,7 +1785,7 @@
           {/if}
           {#if track.genre}
             <span>·</span>
-            <span>{track.genre}</span>
+            <span>{formatGenre(track.genre)}</span>
           {/if}
           {#if track.rating !== null}
             <span>·</span>
@@ -1726,7 +2224,7 @@
                 {:else if artistInfo?.monthlyListeners}
                   {formatListeners(artistInfo.monthlyListeners)}
                 {:else if track.genre}
-                  {track.genre}
+                  {formatGenre(track.genre)}
                 {:else}
                   Исполнитель
                 {/if}
@@ -1807,21 +2305,21 @@
               <span class="dsp-tile-val">{effects.eq_enabled ? effects.preset : 'Выкл'}</span>
             </span>
           </button>
-          <button type="button" class="dsp-tile" class:on={effects.normalize_volume} onclick={onOpenEqTab}>
+          <button type="button" class="dsp-tile" class:on={effects.normalize_volume} onclick={onToggleNormalize}>
             <span class="dsp-tile-ico"><Volume2 size={13} /></span>
             <span class="dsp-tile-meta">
               <span class="dsp-tile-name">Баланс</span>
               <span class="dsp-tile-val">{effects.normalize_volume ? 'Вкл' : 'Выкл'}</span>
             </span>
           </button>
-          <button type="button" class="dsp-tile" class:on={effects.spatial_audio} onclick={onOpenEqTab}>
+          <button type="button" class="dsp-tile" class:on={effects.spatial_audio} onclick={onToggleSpatial}>
             <span class="dsp-tile-ico"><Sparkles size={13} /></span>
             <span class="dsp-tile-meta">
               <span class="dsp-tile-name">3D-сцена</span>
               <span class="dsp-tile-val">{effects.spatial_audio ? 'Вкл' : 'Выкл'}</span>
             </span>
           </button>
-          <button type="button" class="dsp-tile" class:on={mix.enabled} onclick={onOpenEqTab}>
+          <button type="button" class="dsp-tile" class:on={mix.enabled} onclick={onToggleMix}>
             <span class="dsp-tile-ico"><Shuffle size={13} /></span>
             <span class="dsp-tile-meta">
               <span class="dsp-tile-name">Mix</span>
@@ -2624,13 +3122,76 @@
     min-height: 0;
   }
 
+  .np-greeting {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 10px;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    font-size: clamp(20px, 2.1vw, 27px);
+    font-weight: 600;
+    color: rgba(255, 255, 255, 0.92);
+    letter-spacing: -0.02em;
+    margin-bottom: 18px;
+    cursor: pointer;
+    text-shadow: 0 3px 20px rgba(0, 0, 0, 0.85), 0 1px 4px rgba(0, 0, 0, 0.9);
+    animation: greetIn 0.35s ease;
+    transition: transform 0.15s ease, opacity 0.15s ease;
+  }
+
+  .np-greeting:hover {
+    opacity: 0.95;
+    transform: translateY(-1px);
+  }
+
+  .np-greeting-ico {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: color-mix(in srgb, var(--accent) 82%, #ffffff);
+    opacity: 0.85;
+  }
+
+  .np-greeting-ico.live {
+    animation: greetPulse 2.4s ease-in-out infinite;
+  }
+
+  .np-greeting-name {
+    color: color-mix(in srgb, var(--accent) 82%, #ffffff);
+    font-weight: 700;
+  }
+
+  @keyframes greetIn {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes greetPulse {
+    0%, 100% {
+      opacity: 0.72;
+      transform: scale(1);
+    }
+    50% {
+      opacity: 1;
+      transform: scale(1.12);
+    }
+  }
+
   .np-caption {
     font-size: 10.5px;
     font-weight: 700;
-    color: rgba(255, 255, 255, 0.72);
+    color: rgba(255, 255, 255, 0.82);
     text-transform: uppercase;
     letter-spacing: 0.14em;
-    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.65);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.88), 0 1px 3px rgba(0, 0, 0, 0.92);
   }
 
   .np-heading {
@@ -2641,7 +3202,7 @@
     max-width: 520px;
     line-height: 1.12;
     margin-bottom: 6px;
-    text-shadow: 0 2px 16px rgba(0, 0, 0, 0.65);
+    text-shadow: 0 2px 18px rgba(0, 0, 0, 0.88), 0 1px 4px rgba(0, 0, 0, 0.92);
     animation: trackTextIn 220ms cubic-bezier(0.25, 1, 0.5, 1) both;
   }
 
@@ -2677,7 +3238,11 @@
     height: 260px;
     display: grid;
     place-items: center;
-    transition: width 0.2s ease, height 0.2s ease;
+    transition:
+      width 0.46s cubic-bezier(0.22, 1, 0.36, 1),
+      height 0.46s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.32s ease,
+      transform 0.42s cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .artwork-wrap.lyrics-art {
@@ -2765,8 +3330,8 @@
     background: transparent;
     font-size: 14px;
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.88);
-    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.6);
+    color: rgba(255, 255, 255, 0.92);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.88), 0 1px 3px rgba(0, 0, 0, 0.92);
     cursor: pointer;
     padding: 0;
     transition: color 0.14s ease;
@@ -3176,6 +3741,18 @@
     color: var(--text-secondary);
   }
 
+  .wave-set-retry {
+    background: none;
+    border: none;
+    padding: 2px 0;
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .wave-set-retry:hover {
+    color: var(--text-primary);
+  }
+
   .wave-start-btn {
     margin-top: 4px;
     width: 100%;
@@ -3212,8 +3789,8 @@
     flex-wrap: wrap;
     gap: 6px;
     font-size: 11px;
-    color: rgba(255, 255, 255, 0.72);
-    text-shadow: 0 1px 10px rgba(0, 0, 0, 0.65);
+    color: rgba(255, 255, 255, 0.82);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.88), 0 1px 3px rgba(0, 0, 0, 0.92);
     margin-top: -4px;
   }
 
@@ -3920,5 +4497,253 @@
   .inline-meta-link:hover {
     color: var(--accent-text, var(--accent));
     text-decoration: underline;
+  }
+
+  /* ── Клипы YouTube: постер 16:9 и режим «Кинотеатр» ─────────────────────── */
+  .artwork-media-box {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    border-radius: 16px;
+    overflow: hidden;
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 18px 40px rgba(0, 0, 0, 0.58);
+    transition: box-shadow 0.42s ease;
+  }
+
+  .artwork-wrap.playing .artwork-media-box {
+    box-shadow:
+      0 24px 54px rgba(0, 0, 0, 0.72),
+      0 8px 28px color-mix(in srgb, var(--accent) 24%, transparent);
+  }
+
+  .artwork-media-box .artwork-img {
+    position: absolute;
+    inset: 0;
+    border: none;
+    box-shadow: none;
+    border-radius: 0;
+    transition:
+      transform 0.44s cubic-bezier(0.22, 1, 0.36, 1),
+      opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .artwork-media-box .artwork-img.media-out {
+    opacity: 0;
+    transform: scale(1.06);
+    pointer-events: none;
+  }
+
+  .artwork-wrap.clip-art {
+    width: min(420px, 88vw);
+    height: min(236px, 49.5vw);
+  }
+
+  .artwork-wrap.cinema-hidden {
+    height: 0;
+    margin: 0;
+    opacity: 0;
+    transform: scale(0.9);
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  .artwork-video {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    background: #000;
+    opacity: 0;
+    transform: scale(0.96);
+    pointer-events: none;
+    transition:
+      opacity 0.38s cubic-bezier(0.22, 1, 0.36, 1),
+      transform 0.44s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .artwork-video.media-in {
+    opacity: 1;
+    transform: scale(1);
+    pointer-events: auto;
+  }
+
+  .clip-switch-bar {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    z-index: 4;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 0.18s ease, transform 0.18s ease;
+  }
+
+  .artwork-wrap:hover .clip-switch-bar,
+  .clip-switch-bar.visible {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .clip-pill-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    background: rgba(12, 12, 18, 0.72);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: #f4f4f7;
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.12s ease;
+  }
+
+  .clip-pill-btn:hover:not(:disabled) {
+    background: rgba(24, 24, 34, 0.88);
+    border-color: color-mix(in srgb, var(--accent) 60%, rgba(255, 255, 255, 0.3));
+  }
+
+  .clip-pill-btn:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+
+  .clip-pill-btn:disabled {
+    opacity: 0.8;
+    cursor: wait;
+  }
+
+  .sc-stage.cinema-stage {
+    position: relative;
+    padding: 0;
+  }
+
+  .sc-stage.cinema-stage.cinema-idle {
+    cursor: none;
+  }
+
+  .sc-stage.cinema-stage .np-greeting {
+    display: none;
+  }
+
+  .sc-stage.cinema-stage .now-center {
+    position: relative;
+    z-index: 2;
+    justify-content: flex-end;
+    padding: 0 20px 18px;
+    transform: none;
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.85);
+    transition: opacity 0.4s ease, transform 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .sc-stage.cinema-stage.cinema-idle .now-center {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(16px);
+  }
+
+  .cinema-bg {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    overflow: hidden;
+    border-radius: inherit;
+    pointer-events: none;
+    background: #07070b;
+  }
+
+  .cinema-ambient {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    filter: blur(56px) saturate(1.55) brightness(0.68);
+    transform: scale(1.18);
+    opacity: 0.92;
+  }
+
+  .cinema-video {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    filter: brightness(0.92) saturate(1.04);
+    transition: mask-image 0.35s ease;
+  }
+
+  .cinema-video.pillarbox {
+    mask-image: linear-gradient(
+      to right,
+      transparent 0%,
+      transparent 14%,
+      black 23%,
+      black 77%,
+      transparent 86%,
+      transparent 100%
+    );
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0%,
+      transparent 14%,
+      black 23%,
+      black 77%,
+      transparent 86%,
+      transparent 100%
+    );
+  }
+
+  .cinema-vignette {
+    position: absolute;
+    inset: 0;
+    z-index: 2;
+    transition: opacity 0.45s ease;
+    background:
+      linear-gradient(to bottom, rgba(7, 7, 11, 0.38) 0%, transparent 22%, rgba(7, 7, 11, 0.42) 66%, rgba(7, 7, 11, 0.92) 100%);
+  }
+
+  .sc-stage.cinema-stage.cinema-idle .cinema-vignette {
+    opacity: 0.25;
+  }
+
+  .cinema-hud {
+    position: absolute;
+    top: 14px;
+    right: 16px;
+    z-index: 5;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    max-width: min(560px, 85vw);
+    transition: opacity 0.35s ease, transform 0.35s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .sc-stage.cinema-stage.cinema-idle .cinema-hud {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(-8px);
+  }
+
+  .cinema-title {
+    font-size: 11px;
+    font-weight: 500;
+    color: rgba(244, 244, 247, 0.78);
+    background: rgba(12, 12, 18, 0.56);
+    backdrop-filter: blur(10px);
+    padding: 5px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

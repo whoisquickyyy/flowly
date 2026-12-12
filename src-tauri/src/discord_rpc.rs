@@ -1,4 +1,5 @@
 use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use discord_rich_presence::{activity, DiscordIpc, DiscordIpcClient};
@@ -7,11 +8,31 @@ use crate::models::{PlayerState, Track};
 
 pub const DEFAULT_DISCORD_CLIENT_ID: &str = "1575481560205885641";
 
+#[derive(Clone, Debug)]
+pub struct DiscordRpcConfig {
+    pub enabled: bool,
+    pub client_id: String,
+    pub mode: String,
+    pub status: String,
+    pub hide_paused: bool,
+    pub show_button: bool,
+}
+
+impl Default for DiscordRpcConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            client_id: String::new(),
+            mode: "track".to_string(),
+            status: "app".to_string(),
+            hide_paused: true,
+            show_button: true,
+        }
+    }
+}
+
 pub enum RpcMessage {
-    Configure {
-        enabled: bool,
-        client_id: String,
-    },
+    Configure(DiscordRpcConfig),
     Update {
         track: Option<Track>,
         is_playing: bool,
@@ -21,20 +42,31 @@ pub enum RpcMessage {
 
 pub struct DiscordRpcHandle {
     tx: Sender<RpcMessage>,
+    conn_status: Arc<Mutex<String>>,
 }
 
 impl DiscordRpcHandle {
-    pub fn spawn(initial_enabled: bool, initial_client_id: String) -> Self {
+    pub fn spawn(initial: DiscordRpcConfig) -> Self {
         let (tx, rx) = mpsc::channel::<RpcMessage>();
+        let conn_status = Arc::new(Mutex::new(if initial.enabled {
+            "idle".to_string()
+        } else {
+            "idle".to_string()
+        }));
+        let conn_status_thread = Arc::clone(&conn_status);
 
         std::thread::spawn(move || {
-            let mut enabled = initial_enabled;
-            let mut client_id = if initial_client_id.trim().is_empty() {
-                DEFAULT_DISCORD_CLIENT_ID.to_string()
-            } else {
-                initial_client_id
-            };
+            let mut cfg = initial;
+            if cfg.client_id.trim().is_empty() {
+                cfg.client_id = DEFAULT_DISCORD_CLIENT_ID.to_string();
+            }
             let mut client: Option<DiscordIpcClient> = None;
+
+            let set_status = |s: &str| {
+                if let Ok(mut guard) = conn_status_thread.lock() {
+                    *guard = s.to_string();
+                }
+            };
 
             let ensure_connected =
                 |cli: &mut Option<DiscordIpcClient>, cid: &str| -> bool {
@@ -44,13 +76,16 @@ impl DiscordRpcHandle {
                         cid.trim()
                     };
                     if cli.is_some() {
+                        set_status("connected");
                         return true;
                     }
                     let mut c = DiscordIpcClient::new(effective);
                     if c.connect().is_ok() {
                         *cli = Some(c);
+                        set_status("connected");
                         true
                     } else {
+                        set_status("unavailable");
                         false
                     }
                 };
@@ -63,22 +98,22 @@ impl DiscordRpcHandle {
 
             while let Ok(msg) = rx.recv() {
                 match msg {
-                    RpcMessage::Configure {
-                        enabled: new_en,
-                        client_id: new_cid,
-                    } => {
-                        let effective_new = if new_cid.trim().is_empty() {
+                    RpcMessage::Configure(mut new_cfg) => {
+                        let effective_new = if new_cfg.client_id.trim().is_empty() {
                             DEFAULT_DISCORD_CLIENT_ID.to_string()
                         } else {
-                            new_cid.trim().to_string()
+                            new_cfg.client_id.trim().to_string()
                         };
-                        let cid_changed = client_id != effective_new;
-                        enabled = new_en;
-                        client_id = effective_new;
-                        if !enabled || cid_changed {
+                        new_cfg.client_id = effective_new;
+                        let cid_changed = cfg.client_id != new_cfg.client_id;
+                        cfg = new_cfg;
+                        if !cfg.enabled || cid_changed {
                             clear_activity(&mut client);
                             if let Some(mut c) = client.take() {
                                 let _ = c.close();
+                            }
+                            if !cfg.enabled {
+                                set_status("idle");
                             }
                         }
                     }
@@ -87,19 +122,20 @@ impl DiscordRpcHandle {
                         is_playing,
                         position_sec,
                     } => {
-                        if !enabled {
+                        if !cfg.enabled {
                             clear_activity(&mut client);
+                            set_status("idle");
                             continue;
                         }
                         let Some(tr) = track else {
                             clear_activity(&mut client);
                             continue;
                         };
-                        if !is_playing {
+                        if !is_playing && cfg.hide_paused {
                             clear_activity(&mut client);
                             continue;
                         }
-                        if !ensure_connected(&mut client, &client_id) {
+                        if !ensure_connected(&mut client, &cfg.client_id) {
                             continue;
                         }
 
@@ -108,7 +144,7 @@ impl DiscordRpcHandle {
                             .map(|d| d.as_secs() as i64)
                             .unwrap_or(0);
                         let start_ts = now_sec - (position_sec as i64);
-                        let end_ts = if tr.duration > 0 {
+                        let end_ts = if is_playing && tr.duration > 0 {
                             Some(start_ts + tr.duration as i64)
                         } else {
                             None
@@ -119,45 +155,92 @@ impl DiscordRpcHandle {
                             ts = ts.end(e);
                         }
 
-                        let details_str = if tr.title.len() < 2 {
-                            format!("{} ", tr.title)
-                        } else {
-                            tr.title.clone()
+                        let (raw_details, raw_state) = match cfg.mode.as_str() {
+                            "artist" => (
+                                tr.artist.clone(),
+                                if tr.album.is_empty() {
+                                    tr.source.display_name().to_string()
+                                } else {
+                                    tr.album.clone()
+                                },
+                            ),
+                            "activity" => (
+                                "Flowly".to_string(),
+                                if is_playing {
+                                    "Слушает музыку".to_string()
+                                } else {
+                                    "На паузе".to_string()
+                                },
+                            ),
+                            _ => (
+                                tr.title.clone(),
+                                if is_playing {
+                                    format!("{} · {}", tr.artist, tr.source.display_name())
+                                } else {
+                                    format!("{} (на паузе)", tr.artist)
+                                },
+                            ),
                         };
-                        let state_str = format!("{} · {}", tr.artist, tr.source.display_name());
-                        let mut assets = activity::Assets::new()
-                            .large_text(if tr.album.is_empty() {
+
+                        let details_str = if raw_details.len() < 2 {
+                            format!("{} ", raw_details)
+                        } else {
+                            raw_details
+                        };
+                        let state_str = if raw_state.len() < 2 {
+                            format!("{} ", raw_state)
+                        } else {
+                            raw_state
+                        };
+
+                        let mut assets = activity::Assets::new().large_text(
+                            if tr.album.is_empty() {
                                 tr.title.as_str()
                             } else {
                                 tr.album.as_str()
-                            });
+                            },
+                        );
                         if tr.artwork.starts_with("http") {
                             assets = assets.large_image(tr.artwork.as_str());
                         }
 
-                        let act = activity::Activity::new()
+                        let mut act = activity::Activity::new()
                             .activity_type(activity::ActivityType::Listening)
                             .details(details_str.as_str())
                             .state(state_str.as_str())
-                            .assets(assets)
-                            .timestamps(ts);
+                            .assets(assets);
+
+                        if is_playing {
+                            act = act.timestamps(ts);
+                        }
+
+                        let btn_url = if cfg.show_button && tr.external_url.starts_with("http") {
+                            Some(tr.external_url.clone())
+                        } else {
+                            None
+                        };
+                        if let Some(ref url) = btn_url {
+                            act = act.buttons(vec![activity::Button::new("Слушать", url.as_str())]);
+                        }
 
                         if let Some(ref mut c) = client {
                             if c.set_activity(act).is_err() {
-                                // Переподключаемся, если Discord перезапустился
                                 let _ = c.close();
                                 client = None;
-                                if ensure_connected(&mut client, &client_id) {
+                                set_status("unavailable");
+                                if ensure_connected(&mut client, &cfg.client_id) {
                                     if let Some(ref mut c2) = client {
-                                        let mut ts2 = activity::Timestamps::new().start(start_ts);
-                                        if let Some(e) = end_ts {
-                                            ts2 = ts2.end(e);
-                                        }
-                                        let act2 = activity::Activity::new()
+                                        let mut act2 = activity::Activity::new()
                                             .activity_type(activity::ActivityType::Listening)
                                             .details(details_str.as_str())
-                                            .state(state_str.as_str())
-                                            .timestamps(ts2);
+                                            .state(state_str.as_str());
+                                        if is_playing {
+                                            let mut ts2 = activity::Timestamps::new().start(start_ts);
+                                            if let Some(e) = end_ts {
+                                                ts2 = ts2.end(e);
+                                            }
+                                            act2 = act2.timestamps(ts2);
+                                        }
                                         let _ = c2.set_activity(act2);
                                     }
                                 }
@@ -168,11 +251,18 @@ impl DiscordRpcHandle {
             }
         });
 
-        Self { tx }
+        Self { tx, conn_status }
     }
 
-    pub fn configure(&self, enabled: bool, client_id: String) {
-        let _ = self.tx.send(RpcMessage::Configure { enabled, client_id });
+    pub fn configure(&self, cfg: DiscordRpcConfig) {
+        let _ = self.tx.send(RpcMessage::Configure(cfg));
+    }
+
+    pub fn connection_status(&self) -> String {
+        self.conn_status
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "idle".to_string())
     }
 
     pub fn update_from_player(&self, player: &PlayerState) {

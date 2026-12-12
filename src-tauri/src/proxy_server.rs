@@ -20,6 +20,7 @@ pub async fn run_proxy_server(
     std_listener: std::net::TcpListener,
     registry: Arc<RwLock<ProviderRegistry>>,
     cache: crate::track_cache::TrackCache,
+    player: Arc<RwLock<crate::models::PlayerState>>,
 ) {
     let listener = match TcpListener::from_std(std_listener) {
         Ok(l) => l,
@@ -42,6 +43,7 @@ pub async fn run_proxy_server(
         let reg = Arc::clone(&registry);
         let fb = fallback_client.clone();
         let cache = cache.clone();
+        let player = Arc::clone(&player);
 
         tokio::spawn(async move {
             let (reader, mut writer) = socket.split();
@@ -89,6 +91,58 @@ pub async fn run_proxy_server(
                     .await;
                 return;
             };
+
+            if parsed.path() == "/obs/state" {
+                let p = player.read().await;
+                let json = if let Some(ref tr) = p.current_track {
+                    serde_json::json!({
+                        "playing": p.is_playing,
+                        "title": tr.title,
+                        "artist": tr.artist,
+                        "album": tr.album,
+                        "artwork": tr.artwork,
+                        "positionSec": p.position_sec,
+                        "durationSec": tr.duration,
+                        "accentColor": tr.accent_color,
+                    })
+                } else {
+                    serde_json::json!({
+                        "playing": false,
+                        "title": "",
+                        "artist": "",
+                        "album": "",
+                        "artwork": "",
+                        "positionSec": 0,
+                        "durationSec": 0,
+                        "accentColor": "#ff3b5c",
+                    })
+                };
+                let body = json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = writer.write_all(resp.as_bytes()).await;
+                return;
+            }
+
+            if parsed.path() == "/obs" {
+                let mut theme = "dark".to_string();
+                for (k, v) in parsed.query_pairs() {
+                    if k == "theme" {
+                        theme = v.to_string();
+                    }
+                }
+                let html = obs_overlay_html(&theme);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = writer.write_all(resp.as_bytes()).await;
+                return;
+            }
 
             if parsed.path() == "/local" {
                 let mut local_path: Option<String> = None;
@@ -160,7 +214,7 @@ pub async fn run_proxy_server(
                     Some("soundcloud") => r.soundcloud.client().clone(),
                     // Обложки SoundCloud приходят с source=image на URL sndcdn.com
                     _ if is_sc_host => r.soundcloud.client().clone(),
-                    _ => fb,
+                    _ => fb.clone(),
                 }
             };
 
@@ -187,23 +241,36 @@ pub async fn run_proxy_server(
                 // Плейлист не разобрался — падаем в обычную стриминговую ветку ниже.
             }
 
-            // Первичный GET: до 3 попыток (нестабильный CDN/прокси не роняют трек сразу)
+            // Первичный GET: до 3 попыток (при ошибке DoH-клиента для Яндекса пробуем системный fallback_client)
             let mut upstream = None;
             for attempt in 0..3u32 {
                 if attempt > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(500 * attempt as u64)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(300 * attempt as u64)).await;
                 }
-                let mut req = client.get(&fetch_url);
+                let use_client = if attempt == 1 && source_str.as_deref() == Some("yandex") {
+                    &fb
+                } else {
+                    &client
+                };
+                let mut req = use_client.get(&fetch_url).timeout(std::time::Duration::from_secs(8));
                 if let Some(ref rng) = range_header {
                     req = req.header("Range", rng);
                 }
                 match req.send().await {
                     Ok(r) => {
+                        if r.status().is_server_error() && attempt < 2 {
+                            eprintln!("[proxy] upstream {} for {}", r.status(), fetch_url);
+                            continue;
+                        }
                         upstream = Some(r);
                         break;
                     }
-                    Err(_) if attempt < 2 => continue,
-                    Err(_) => {}
+                    Err(e) => {
+                        eprintln!("[proxy] attempt {} error for {}: {}", attempt + 1, fetch_url, e);
+                        if attempt < 2 {
+                            continue;
+                        }
+                    }
                 }
             }
             let Some(mut upstream) = upstream else {
@@ -244,7 +311,10 @@ pub async fn run_proxy_server(
                 return;
             }
 
-            let should_cache = status.as_u16() == 200 && range_header.is_none() && cache.is_enabled();
+            let should_cache = status.as_u16() == 200
+                && range_header.is_none()
+                && cache.is_enabled()
+                && source_str.as_deref() != Some("video");
             let mut cache_buf: Vec<u8> = Vec::new();
             let mut cache_ok = should_cache;
 
@@ -563,4 +633,101 @@ async fn serve_local_file(
             }
         }
     }
+}
+
+fn obs_overlay_html(theme: &str) -> String {
+    let theme_class = match theme {
+        "glass" => "theme-glass",
+        "minimal" => "theme-minimal",
+        _ => "theme-dark",
+    };
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Flowly OBS Overlay</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  html, body {{ width: 100%; height: 100%; background: transparent; overflow: hidden; font-family: 'Inter', 'Segoe UI', system-ui, sans-serif; color: #f5f5f7; }}
+  .wrap {{ padding: 12px; }}
+  .card {{
+    display: flex; align-items: center; gap: 14px;
+    width: 420px; max-width: 100%; padding: 12px 14px;
+    border-radius: 16px; transition: opacity .35s ease, transform .35s ease;
+    opacity: 0; transform: translateY(6px);
+    --ac: #ff3b5c;
+  }}
+  .card.visible {{ opacity: 1; transform: translateY(0); }}
+  .theme-dark .card {{
+    background: rgba(16, 16, 22, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+  }}
+  .theme-glass .card {{
+    background: rgba(20, 20, 28, 0.56);
+    backdrop-filter: blur(18px) saturate(150%);
+    -webkit-backdrop-filter: blur(18px) saturate(150%);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  }}
+  .theme-minimal .card {{
+    background: transparent;
+    border: none;
+    text-shadow: 0 2px 10px rgba(0, 0, 0, 0.85);
+  }}
+  .art {{
+    width: 58px; height: 58px; border-radius: 10px; object-fit: cover; flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.06);
+  }}
+  .meta {{ min-width: 0; flex: 1; display: flex; flex-direction: column; gap: 4px; }}
+  .title {{ font-size: 15px; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .artist {{ font-size: 12.5px; color: rgba(245, 245, 247, 0.72); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+  .bar {{ height: 4px; border-radius: 999px; background: rgba(255, 255, 255, 0.14); overflow: hidden; margin-top: 4px; }}
+  .fill {{ height: 100%; width: 0%; background: var(--ac); border-radius: 999px; transition: width .35s linear; }}
+</style>
+</head>
+<body class="{theme_class}">
+  <div class="wrap">
+    <div id="card" class="card">
+      <img id="art" class="art" alt="" />
+      <div class="meta">
+        <div id="title" class="title">Flowly</div>
+        <div id="artist" class="artist"></div>
+        <div class="bar"><div id="fill" class="fill"></div></div>
+      </div>
+    </div>
+  </div>
+  <script>
+    const card = document.getElementById('card');
+    const art = document.getElementById('art');
+    const title = document.getElementById('title');
+    const artist = document.getElementById('artist');
+    const fill = document.getElementById('fill');
+    async function poll() {{
+      try {{
+        const res = await fetch('/obs/state', {{ cache: 'no-store' }});
+        const d = await res.json();
+        if (!d.title) {{ card.classList.remove('visible'); return; }}
+        card.classList.add('visible');
+        card.style.setProperty('--ac', d.accentColor || '#ff3b5c');
+        title.textContent = d.title;
+        artist.textContent = d.artist || '';
+        if (d.artwork) {{
+          if (art.src !== d.artwork) art.src = d.artwork;
+          art.style.display = 'block';
+        }} else {{
+          art.style.display = 'none';
+        }}
+        const pct = d.durationSec > 0 ? Math.min(100, Math.max(0, (d.positionSec / d.durationSec) * 100)) : 0;
+        fill.style.width = pct.toFixed(1) + '%';
+      }} catch {{}}
+    }}
+    poll();
+    setInterval(poll, 800);
+  </script>
+</body>
+</html>"##
+    )
 }

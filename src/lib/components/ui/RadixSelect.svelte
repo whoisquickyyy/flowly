@@ -41,20 +41,18 @@
     <span class="rx-select-val">{selectedLabel}</span>
     <ChevronDown size={14} class="rx-select-chev" />
   </Select.Trigger>
-  <Select.Portal>
-    <Select.Content class="rx-select-content" sideOffset={6}>
-      <Select.Viewport class="rx-select-viewport">
-        {#each options as opt (opt.value)}
-          <Select.Item value={opt.value} label={opt.label} class="rx-select-item">
-            {#snippet children({ selected })}
-              <span>{opt.label}</span>
-              {#if selected}
-                <Check size={13} />
-              {/if}
-            {/snippet}
-          </Select.Item>
-        {/each}
-      </Select.Viewport>
-    </Select.Content>
-  </Select.Portal>
+  <Select.Content class="rx-select-content" sideOffset={6}>
+    <Select.Viewport class="rx-select-viewport">
+      {#each options as opt (opt.value)}
+        <Select.Item value={opt.value} label={opt.label} class="rx-select-item">
+          {#snippet children({ selected })}
+            <span>{opt.label}</span>
+            {#if selected}
+              <Check size={13} />
+            {/if}
+          {/snippet}
+        </Select.Item>
+      {/each}
+    </Select.Viewport>
+  </Select.Content>
 </Select.Root>

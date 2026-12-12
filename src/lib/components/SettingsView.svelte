@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon } from 'lucide-svelte';
+  import QRCode from 'qrcode';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
@@ -24,7 +25,9 @@
     SourceStatus,
   } from '../types';
 
-  type SettingsTabId = 'services' | 'appearance' | 'sound' | 'network' | 'integrations' | 'account' | 'general' | 'about';
+  type SettingsTabId = 'general' | 'appearance' | 'sound' | 'account' | 'advanced' | 'about';
+  type LegacyInitialTab = SettingsTabId | 'services' | 'network' | 'integrations';
+  type AdvancedSubTab = 'network' | 'integrations' | 'data';
 
   interface Props {
     sources: SourceStatus[];
@@ -42,7 +45,7 @@
     onApplyCssTheme?: (id: string, css: string) => void;
     ramSaverEnabled?: boolean;
     onRamSaverChange?: (next: boolean) => void;
-    initialTab?: SettingsTabId;
+    initialTab?: LegacyInitialTab;
     effects?: AudioEffectsConfig;
     onEffectsChange?: (next: AudioEffectsConfig) => Promise<void> | void;
     mix?: MixConfig;
@@ -365,21 +368,30 @@
     }
   }
 
-  let settingsTab = $state<SettingsTabId>('services');
+  let settingsTab = $state<SettingsTabId>('general');
+  let advancedTab = $state<AdvancedSubTab>('network');
   $effect(() => {
-    settingsTab = initialTab;
+    if (initialTab === 'services') {
+      settingsTab = 'account';
+    } else if (initialTab === 'network') {
+      settingsTab = 'advanced';
+      advancedTab = 'network';
+    } else if (initialTab === 'integrations') {
+      settingsTab = 'advanced';
+      advancedTab = 'integrations';
+    } else {
+      settingsTab = initialTab;
+    }
   });
   let settingsQuery = $state('');
 
-  const settingsTabs: { id: SettingsTabId; label: string; keywords: string }[] = [
-    { id: 'services', label: 'Сервисы', keywords: 'яндекс soundcloud токен вход авторизация прокси' },
-    { id: 'appearance', label: 'Оформление', keywords: 'тема css стиль цвета шрифт погода динамическая тема' },
-    { id: 'sound', label: 'Звук', keywords: 'кроссфейд микс dj переход радио ведущий голос озвучка' },
-    { id: 'network', label: 'Сеть и DoH', keywords: 'doh dns cloudflare google прокси сеть' },
-    { id: 'integrations', label: 'Интеграции', keywords: 'активность кодинг игры discord rpc' },
-    { id: 'account', label: 'Профиль', keywords: 'аккаунт профиль flowly аватар облако вход' },
-    { id: 'general', label: 'Система', keywords: 'закрытие трей озу память обновления ota обучение' },
-    { id: 'about', label: 'О программе', keywords: 'о программе версия создатель telegram правовая информация' },
+  const settingsTabs: { id: SettingsTabId; label: string; keywords: string; rare?: boolean }[] = [
+    { id: 'general', label: 'Общие', keywords: 'закрытие трей озу память автозапуск windows сессия восстановление горячие клавиши шорткаты' },
+    { id: 'appearance', label: 'Оформление', keywords: 'тема css стиль цвета масштаб шрифт погода динамическая тема фон обложка макет' },
+    { id: 'sound', label: 'Звук', keywords: 'flac качество ynison устройство вывод наушники нормализация lufs кроссфейд automix микс dj переход' },
+    { id: 'account', label: 'Аккаунты', keywords: 'аккаунт профиль flowly яндекс токен вход авторизация сервисы площадки' },
+    { id: 'advanced', label: 'Дополнительно', keywords: 'сеть doh dns диагностика discord rpc obs пульт телефон remote qr оверлей виджет стрим цензура fckcensordata ии slopless интеграции кэш лимит папка резервная копия бэкап json', rare: true },
+    { id: 'about', label: 'О программе', keywords: 'о программе версия создатель telegram обновления ota помощь справка ошибки лог', rare: true },
   ];
 
   const filteredSettingsTabs = $derived.by(() => {
@@ -389,6 +401,47 @@
       (t) => t.label.toLowerCase().includes(q) || t.keywords.includes(q),
     );
   });
+
+  const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; sub?: AdvancedSubTab; kw: string }[] = [
+    { title: 'Закрытие окна и трей', path: 'Общие', tab: 'general', kw: 'закрытие крестик трей сворачивать' },
+    { title: 'Автозапуск с Windows', path: 'Общие', tab: 'general', kw: 'автозапуск windows старт система' },
+    { title: 'Режим экономии ОЗУ', path: 'Общие', tab: 'general', kw: 'озу память ресурсы экономия' },
+    { title: 'Восстановление сессии', path: 'Общие', tab: 'general', kw: 'перезапуск сессия очередь автозапуск' },
+    { title: 'Горячие клавиши', path: 'Общие', tab: 'general', kw: 'горячие клавиши шорткаты бинды' },
+    { title: 'Масштаб и шрифт интерфейса', path: 'Оформление', tab: 'appearance', kw: 'масштаб zoom размер шрифт inter manrope jetbrains' },
+    { title: 'Акцентный цвет по обложке', path: 'Оформление', tab: 'appearance', kw: 'цвет акцент обложка адаптивный' },
+    { title: 'Свой фон приложения', path: 'Оформление', tab: 'appearance', kw: 'фон обои картинка gif размытие' },
+    { title: 'Макет и темы CSS', path: 'Оформление', tab: 'appearance', kw: 'макет студия кинозал тема css стиль' },
+    { title: 'Качество звука и Ynison', path: 'Звук', tab: 'sound', kw: 'flac качество 320 192 ynison синхронизация' },
+    { title: 'Устройство вывода звука', path: 'Звук', tab: 'sound', kw: 'устройство вывод наушники колонки звук' },
+    { title: 'Нормализация (EBU R128)', path: 'Звук', tab: 'sound', kw: 'баланс громкость lufs нормализация' },
+    { title: 'Кроссфейд и Automix', path: 'Звук', tab: 'sound', kw: 'кроссфейд automix микс переход' },
+    { title: 'Аккаунты и Яндекс Музыка', path: 'Аккаунты', tab: 'account', kw: 'аккаунт профиль яндекс вход токен' },
+    { title: 'DNS-over-HTTPS и диагностика', path: 'Дополнительно · Сеть', tab: 'advanced', sub: 'network', kw: 'сеть doh dns диагностика пинг серверы' },
+    { title: 'Discord Rich Presence', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'discord rpc статус профиль кнопка' },
+    { title: 'OBS-виджет для стримов', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'obs оверлей виджет стрим браузер' },
+    { title: 'Пульт с телефона (Web Remote)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'пульт телефон remote qr wi-fi управление' },
+    { title: 'Обход цензуры (FckCensorData)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'цензура fckcensordata мат оригинал' },
+    { title: 'ИИ-музыка (Slopless)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'ии ai slopless автопропуск' },
+    { title: 'Кэш и офлайн-лайки', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'кэш очистка лайки офлайн скачать предзагрузка наведение hover' },
+    { title: 'Лимиты и папка кэша', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'лимит папка хранилище диск' },
+    { title: 'Резервная копия JSON', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'бэкап экспорт импорт json плейлисты' },
+    { title: 'Обновления и помощь', path: 'О программе', tab: 'about', kw: 'версия обновления ota логи справка telegram' },
+  ];
+
+  const searchMatches = $derived.by(() => {
+    const q = settingsQuery.trim().toLowerCase();
+    if (!q) return [];
+    return SETTINGS_SEARCH_INDEX.filter(
+      (item) => item.title.toLowerCase().includes(q) || item.kw.includes(q),
+    );
+  });
+
+  function jumpToSetting(item: (typeof SETTINGS_SEARCH_INDEX)[number]) {
+    settingsTab = item.tab;
+    if (item.sub) advancedTab = item.sub;
+    settingsQuery = '';
+  }
 
   $effect(() => {
     const q = settingsQuery.trim();
@@ -548,10 +601,15 @@
     doh_provider: 'cloudflare',
     discord_rpc_enabled: true,
     discord_client_id: '',
+    discord_rpc_mode: 'track',
+    discord_rpc_status: 'app',
+    discord_rpc_hide_paused: true,
+    discord_rpc_show_button: true,
     close_to_tray: false,
     dynamic_theme_enabled: false,
     weather_city: '',
   });
+  let discordConnStatus = $state<'idle' | 'connected' | 'unavailable'>('idle');
   let netLyricsFeedback = $state('');
   let dohLatencies = $state<Record<string, { ms?: number; err?: boolean }>>({});
   let checkingAllDoh = $state(false);
@@ -565,26 +623,9 @@
     { id: 'yandex', name: 'Яндекс', url: 'common.dot.dns.yandex.net/dns-query' },
   ];
 
-  const dohGeoServers: { id: string; name: string; url: string }[] = [
-    { id: 'xbox', name: 'XBOX', url: 'xbox-dns.ru/dns-query' },
-    { id: 'comss', name: 'Comss', url: 'dns.comss.one/dns-query' },
-    { id: 'dns-ai', name: 'DNS-AI', url: 'dns.dns-ai.ru/dns-query' },
-    { id: 'bezmezhau', name: 'Bezmezhau', url: 'sync.bezmezhau.com/dns-query' },
-    { id: 'geohide', name: 'GeoHide', url: 'geohide.cc/dns-query' },
-    { id: 'malw', name: 'MALW', url: 'dns.malw.link/dns-query' },
-    { id: 'webshift', name: 'WebShift', url: 'd.webshiftvpn.ru/dns-query' },
-    { id: 'dagami', name: 'Dagami', url: 'dns.dagami.ru/dns-query' },
-    { id: 'magicdns', name: 'MagicDNS', url: 'dns.magicdns.ru/dns-query' },
-    { id: 'tamaev', name: 'tamaev-gifts.xyz', url: 'tamaev-gifts.xyz/dns-query' },
-    { id: 'zombiez', name: 'zombiez.ru', url: 'dns.zombiez.ru/dns-query' },
-    { id: 'wlrus', name: 'wlrus.cfd', url: 'dns.wlrus.cfd/dns-query' },
-    { id: 'magicinfo', name: 'magicinfo.art', url: 'api.magicinfo.art/dns-query' },
-    { id: 'quicbest', name: 'quic.best', url: 'w.quic.best/dns-query' },
-  ];
-
   async function checkAllDohServers() {
     checkingAllDoh = true;
-    const all = [...dohPlainServers, ...dohGeoServers];
+    const all = dohPlainServers;
     await Promise.all(
       all.map(async (srv) => {
         try {
@@ -601,6 +642,12 @@
   onMount(async () => {
     try {
       netLyrics = await api.getNetworkLyricsSettings();
+      discordConnStatus = await api.getDiscordRpcStatus();
+      obsPort = await api.getAudioProxyPort();
+      webRemote = await api.getWebRemoteStatus();
+      if (webRemote.enabled && webRemote.url) {
+        webRemoteQr = await QRCode.toDataURL(webRemote.url, { width: 168, margin: 1 });
+      }
     } catch {
       // ignore
     }
@@ -614,6 +661,7 @@
     netLyricsFeedback = '';
     try {
       netLyrics = await api.updateNetworkLyricsSettings(netLyrics);
+      discordConnStatus = await api.getDiscordRpcStatus();
       netLyricsFeedback = 'Настройки сохранены';
     } catch (e) {
       netLyricsFeedback = String(e);
@@ -662,6 +710,267 @@
       onSourcesChanged(sources.map((s) => (s.source === source ? updated : s)));
     } finally {
       busy[`test-${source}`] = false;
+    }
+  }
+
+  let ymDeviceCode = $state<string | null>(null);
+  let ymUserCode = $state<string | null>(null);
+  let ymPollTimer: ReturnType<typeof setInterval> | null = null;
+  let ymQuality = $state<number>(0);
+  let ynisonBusy = $state(false);
+  let ynisonStatus = $state('');
+
+  let cacheStats = $state<api.CacheStats>({
+    audioBytes: 0,
+    audioFiles: 0,
+    loudnessBytes: 0,
+    limitMb: 1024,
+    enabled: true,
+  });
+  const CACHE_LIMIT_STEPS = [0, 250, 500, 1024, 2048, 4096, 999999];
+  const cacheStepIdx = $derived.by(() => {
+    const idx = CACHE_LIMIT_STEPS.findIndex((v) => v >= cacheStats.limitMb);
+    return idx >= 0 ? idx : CACHE_LIMIT_STEPS.length - 1;
+  });
+
+  function formatBytes(bytes: number): string {
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+  }
+
+  function formatLimitMb(mb: number): string {
+    if (mb === 0) return 'Выкл';
+    if (mb >= 999999) return 'Без лимита';
+    if (mb >= 1024) return `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GB`;
+    return `${mb} MB`;
+  }
+
+  async function refreshCacheStats() {
+    cacheStats = await api.getCacheStats();
+  }
+
+  async function handleClearAudioCache() {
+    cacheStats = await api.clearAudioCache();
+  }
+
+  async function handleCacheLimitStep(step: number) {
+    const mb = CACHE_LIMIT_STEPS[Math.max(0, Math.min(CACHE_LIMIT_STEPS.length - 1, step))];
+    cacheStats = await api.setAudioCacheLimit(mb);
+  }
+
+  let autostartEnabled = $state(false);
+  let cacheDirPath = $state('');
+  let cacheDirHint = $state('');
+  let netCheckItems = $state<api.NetCheckItem[]>([]);
+  let netChecking = $state(false);
+  let uiScale = $state<number>(
+    typeof localStorage !== 'undefined' ? Number(localStorage.getItem('flowly_ui_scale') || '1') || 1 : 1,
+  );
+  const UI_FONTS = [
+    { id: 'inter', label: 'Inter (по умолчанию)', css: "'Inter', 'Segoe UI', system-ui, sans-serif" },
+    { id: 'manrope', label: 'Manrope', css: "'Manrope', 'Segoe UI', system-ui, sans-serif" },
+    { id: 'ibm', label: 'IBM Plex Sans', css: "'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif" },
+    { id: 'roboto', label: 'Roboto', css: "'Roboto', 'Segoe UI', system-ui, sans-serif" },
+    { id: 'segoe', label: 'Segoe UI (Системный)', css: "'Segoe UI', system-ui, sans-serif" },
+    { id: 'mono', label: 'JetBrains Mono', css: "'JetBrains Mono', Consolas, monospace" },
+  ];
+  let uiFontCss = $state<string>(
+    (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_ui_font')) || UI_FONTS[0].css,
+  );
+
+  function applyUiScale(val: number) {
+    uiScale = val;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_ui_scale', String(val));
+    if (typeof document !== 'undefined') document.documentElement.style.zoom = String(val);
+  }
+
+  function applyUiFont(css: string) {
+    uiFontCss = css;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_ui_font', css);
+    if (typeof document !== 'undefined') document.documentElement.style.setProperty('--ui-font', css);
+  }
+
+  let webRemote = $state<api.WebRemoteStatus>({ enabled: false, url: '', pin: '' });
+  let webRemoteQr = $state('');
+  let webRemoteBusy = $state(false);
+  let webRemoteCopied = $state(false);
+
+  async function toggleWebRemote(next: boolean) {
+    webRemoteBusy = true;
+    try {
+      webRemote = await api.setWebRemoteEnabled(next);
+      if (webRemote.enabled && webRemote.url) {
+        webRemoteQr = await QRCode.toDataURL(webRemote.url, { width: 168, margin: 1 });
+      } else {
+        webRemoteQr = '';
+      }
+    } catch {
+      // ignore
+    } finally {
+      webRemoteBusy = false;
+    }
+  }
+
+  async function copyWebRemoteUrl() {
+    if (!webRemote.url) return;
+    try {
+      await navigator.clipboard.writeText(webRemote.url);
+      webRemoteCopied = true;
+      setTimeout(() => (webRemoteCopied = false), 1800);
+    } catch {
+      // ignore
+    }
+  }
+
+  let obsPort = $state(0);
+  let obsTheme = $state<'dark' | 'glass' | 'minimal'>(
+    (typeof localStorage !== 'undefined' && (localStorage.getItem('flowly_obs_theme') as 'dark' | 'glass' | 'minimal')) || 'dark',
+  );
+  let obsCopied = $state(false);
+  const obsOverlayUrl = $derived(obsPort > 0 ? `http://127.0.0.1:${obsPort}/obs?theme=${obsTheme}` : '');
+
+  function setObsTheme(t: 'dark' | 'glass' | 'minimal') {
+    obsTheme = t;
+    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_obs_theme', t);
+  }
+
+  async function copyObsUrl() {
+    if (!obsOverlayUrl) return;
+    try {
+      await navigator.clipboard.writeText(obsOverlayUrl);
+      obsCopied = true;
+      setTimeout(() => (obsCopied = false), 1800);
+    } catch {
+      // ignore
+    }
+  }
+
+  let cachingLikes = $state(false);
+  let cacheLikesMsg = $state('');
+
+  async function handleCacheLikedTracks() {
+    if (cachingLikes) return;
+    cachingLikes = true;
+    cacheLikesMsg = 'Скачиваем лайки в кэш...';
+    try {
+      const [added, total] = await api.cacheLikedTracks();
+      await refreshCacheStats();
+      cacheLikesMsg = added > 0
+        ? `Закэшировано ${added} новых треков (всего лайков: ${total})`
+        : `Все доступные лайки уже в кэше (${total})`;
+    } catch (e) {
+      cacheLikesMsg = String(e);
+    } finally {
+      cachingLikes = false;
+    }
+  }
+
+  async function toggleAutostart(next: boolean) {
+    try {
+      autostartEnabled = await api.setAutostartEnabled(next);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handlePickCacheDir() {
+    const picked = await api.pickCacheDir();
+    if (picked) {
+      cacheDirPath = `${picked}\\track_cache`;
+      cacheDirHint = 'Путь сохранён. Перезапустите Flowly, чтобы использовать новую папку.';
+    }
+  }
+
+  async function handleResetCacheDir() {
+    cacheDirPath = await api.resetCacheDir();
+    cacheDirHint = 'Сброшено на папку по умолчанию. Перезапустите Flowly.';
+  }
+
+  async function handleRunNetCheck() {
+    netChecking = true;
+    try {
+      netCheckItems = await api.runNetworkDiagnostics();
+    } finally {
+      netChecking = false;
+    }
+  }
+
+  $effect(() => {
+    void api.getYandexQuality().then((q) => {
+      ymQuality = q;
+    });
+    void refreshCacheStats();
+    void api.getAutostartEnabled().then((v) => {
+      autostartEnabled = v;
+    });
+    void api.getCacheDir().then((d) => {
+      cacheDirPath = d;
+    });
+    return () => {
+      if (ymPollTimer) clearInterval(ymPollTimer);
+    };
+  });
+
+  async function handleStartYandexDeviceAuth() {
+    busy.yandex = true;
+    feedback.yandex = '';
+    if (ymPollTimer) {
+      clearInterval(ymPollTimer);
+      ymPollTimer = null;
+    }
+    try {
+      const info = await api.startYandexDeviceAuth();
+      ymDeviceCode = info.deviceCode;
+      ymUserCode = info.userCode;
+      void api.openExternalUrl(info.verificationUrl);
+      ymPollTimer = setInterval(async () => {
+        if (!ymDeviceCode) return;
+        try {
+          const res = await api.pollYandexDeviceAuth(ymDeviceCode);
+          if (res.done && res.statuses) {
+            if (ymPollTimer) clearInterval(ymPollTimer);
+            ymPollTimer = null;
+            ymDeviceCode = null;
+            ymUserCode = null;
+            onSourcesChanged(res.statuses);
+            feedback.yandex = 'Аккаунт Яндекс Музыки подключён по коду!';
+          }
+        } catch (e) {
+          if (ymPollTimer) clearInterval(ymPollTimer);
+          ymPollTimer = null;
+          ymDeviceCode = null;
+          ymUserCode = null;
+          feedback.yandex = String(e);
+        }
+      }, Math.max(2500, (info.interval || 5) * 1000));
+    } catch (e) {
+      feedback.yandex = String(e);
+    } finally {
+      busy.yandex = false;
+    }
+  }
+
+  async function handleQualityChange(q: number) {
+    ymQuality = q;
+    try {
+      ymQuality = await api.setYandexQuality(q);
+    } catch {
+      // ignore
+    }
+  }
+
+  async function handleSyncYnison() {
+    ynisonBusy = true;
+    ynisonStatus = '';
+    try {
+      await api.syncFromYnison();
+      ynisonStatus = 'Трек подхвачен с другого устройства!';
+    } catch (e) {
+      ynisonStatus = String(e);
+    } finally {
+      ynisonBusy = false;
     }
   }
 
@@ -796,27 +1105,41 @@
       {/if}
     </div>
 
+    {#if searchMatches.length > 0}
+      <div class="search-results-list" role="listbox" aria-label="Результаты поиска по настройкам">
+        {#each searchMatches as item (item.title)}
+          <button
+            type="button"
+            class="search-result-btn"
+            onclick={() => jumpToSetting(item)}
+          >
+            <span class="sr-title">{item.title}</span>
+            <span class="sr-path">{item.path}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
     <nav class="settings-nav">
-      {#each filteredSettingsTabs as st (st.id)}
+      {#each filteredSettingsTabs as st, idx (st.id)}
+        {#if st.rare && idx > 0 && !filteredSettingsTabs[idx - 1]?.rare}
+          <div class="s-nav-gap" aria-hidden="true"></div>
+        {/if}
         <button
           type="button"
           class="s-nav-btn"
           class:active={settingsTab === st.id}
           onclick={() => (settingsTab = st.id)}
         >
-          {#if st.id === 'services'}
-            <Layers size={15} />
+          {#if st.id === 'general'}
+            <Globe size={15} />
           {:else if st.id === 'appearance'}
-            <Palette size={15} />
+            <Sparkles size={15} />
           {:else if st.id === 'sound'}
             <Headphones size={15} />
-          {:else if st.id === 'network'}
-            <Globe size={15} />
-          {:else if st.id === 'integrations'}
-            <Sparkles size={15} />
           {:else if st.id === 'account'}
             <User size={15} />
-          {:else if st.id === 'general'}
+          {:else if st.id === 'advanced'}
             <Cpu size={15} />
           {:else}
             <Info size={15} />
@@ -837,29 +1160,81 @@
 
   <div class="settings-content">
     <div class="settings-content-head">
-      <h2>{settingsTabs.find((t) => t.id === settingsTab)?.label ?? 'Настройки'}</h2>
-      <p class="settings-content-sub">
-        {#if settingsTab === 'services'}
-          Подключение площадок, активные источники и синхронизация библиотек.
+      <div class="settings-head-icon" aria-hidden="true">
+        {#if settingsTab === 'general'}
+          <Globe size={19} />
         {:else if settingsTab === 'appearance'}
-          Темы оформления, свой фон окна, динамический акцент и поведение навигации.
+          <Sparkles size={19} />
         {:else if settingsTab === 'sound'}
-          Эквалайзер, кроссфейд, нормализация громкости и параметры вывода звука.
-        {:else if settingsTab === 'network'}
-          Ускорение соединения, прокси, DNS и диагностика сети.
-        {:else if settingsTab === 'integrations'}
-          Discord Rich Presence, горячие клавиши и внешние интеграции.
+          <Headphones size={19} />
         {:else if settingsTab === 'account'}
-          Профиль Flowly, облачная синхронизация и управление сессией.
-        {:else if settingsTab === 'general'}
-          Запуск, трей, обновления, кэш и системные параметры приложения.
+          <User size={19} />
+        {:else if settingsTab === 'advanced'}
+          <Cpu size={19} />
         {:else}
-          Версия сборки, лицензии и сведения о приложении.
+          <Info size={19} />
         {/if}
-      </p>
+      </div>
+      <div>
+        <h2>{settingsTabs.find((t) => t.id === settingsTab)?.label ?? 'Настройки'}</h2>
+        <p class="settings-content-sub">
+          {#if settingsTab === 'general'}
+            Закрытие окна, автозапуск, горячие клавиши и экономия ОЗУ.
+          {:else if settingsTab === 'appearance'}
+            Масштаб, шрифт, темы оформления, фон окна и CSS.
+          {:else if settingsTab === 'sound'}
+            Качество звука (FLAC), Ynison, кроссфейд и озвучка треков.
+          {:else if settingsTab === 'account'}
+            Профиль Flowly и подключение музыкальных площадок.
+          {:else if settingsTab === 'advanced'}
+            Сеть (DoH), интеграции (Discord RPC, игры) и хранилище данных.
+          {:else}
+            Версия, обновления, диагностика и сведения о приложении.
+          {/if}
+        </p>
+      </div>
     </div>
 
-  {#if settingsTab === 'services'}
+    {#if settingsTab === 'advanced'}
+      <div class="adv-subtabs" role="tablist" aria-label="Дополнительные настройки">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={advancedTab === 'network'}
+          class="adv-subtab"
+          class:active={advancedTab === 'network'}
+          onclick={() => (advancedTab = 'network')}
+        >
+          <Globe size={14} />
+          <span>Сеть</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={advancedTab === 'integrations'}
+          class="adv-subtab"
+          class:active={advancedTab === 'integrations'}
+          onclick={() => (advancedTab = 'integrations')}
+        >
+          <Sparkles size={14} />
+          <span>Интеграции</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={advancedTab === 'data'}
+          class="adv-subtab"
+          class:active={advancedTab === 'data'}
+          onclick={() => (advancedTab = 'data')}
+        >
+          <History size={14} />
+          <span>Данные</span>
+        </button>
+      </div>
+    {/if}
+
+  {#if settingsTab === 'account'}
+  {#if sources.length > 1}
   <!-- Выбор активных источников музыки -->
   <div class="service-card">
     <div class="card-top">
@@ -867,20 +1242,22 @@
         <Sparkles size={16} />
         <span class="net-title">Активные источники музыки</span>
       </div>
-      <button
-        type="button"
-        class="btn-sm"
-        class:active-pill={enabledSources.length === 2}
-        onclick={() => onEnabledSourcesChange(['yandex', 'soundcloud'])}
-      >
-        Все сервисы
-      </button>
+      {#if sources.length > 1}
+        <button
+          type="button"
+          class="btn-sm"
+          class:active-pill={enabledSources.length === 2}
+          onclick={() => onEnabledSourcesChange(['yandex', 'soundcloud'])}
+        >
+          Все сервисы
+        </button>
+      {/if}
     </div>
     <p class="active-src-desc">
       Выберите, какие площадки отображать в Волне, Библиотеке, Поиске и Плейлистах. Можно комбинировать или оставить только один сервис.
     </p>
     <div class="active-src-row">
-      {#each sourceLabels as sl (sl.id)}
+      {#each sourceLabels.filter((sl) => sources.length === 0 || sources.some((s) => s.source === sl.id)) as sl (sl.id)}
         {@const on = enabledSources.includes(sl.id)}
         <button
           type="button"
@@ -904,134 +1281,183 @@
     </div>
   </div>
   {/if}
+  {/if}
 
   {#if settingsTab === 'general'}
-  <!-- Режим закрытия окна -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Shield size={16} />
-        <span class="net-title">Поведение при закрытии окна</span>
+  <!-- Поведение при закрытии окна и автозапуск -->
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Shield size={15} /></span>
+        <div>
+          <div class="net-title">Система и запуск</div>
+          <div class="sc-sub-desc">Закрытие окна, автозапуск и режим работы</div>
+        </div>
       </div>
-      <button type="button" class="btn-sm" onclick={onOpenGuide}>
-        <Sparkles size={12} />
-        <span>Пройти обучение заново</span>
-      </button>
     </div>
-    <p class="active-src-desc">
-      Выберите, что делать при нажатии на крестик: полностью завершать работу Flowly или сворачивать плеер в системный трей.
-    </p>
-    <div class="active-src-row">
-      <button
-        type="button"
-        class="src-toggle-pill"
-        class:on={!netLyrics.close_to_tray}
-        onclick={() => saveNetLyrics({ close_to_tray: false })}
-      >
-        <span>Закрывать полностью</span>
-      </button>
-      <button
-        type="button"
-        class="src-toggle-pill"
-        class:on={netLyrics.close_to_tray}
-        onclick={() => saveNetLyrics({ close_to_tray: true })}
-      >
-        <span>Сворачивать в трей</span>
-      </button>
+    <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">При нажатии на крестик</div>
+          <div class="sc-row-desc">Полностью завершать работу Flowly или сворачивать в трей</div>
+        </div>
+        <div class="sc-seg" role="radiogroup" aria-label="Поведение при закрытии окна">
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={!netLyrics.close_to_tray ? 'true' : 'false'}
+            onclick={() => saveNetLyrics({ close_to_tray: false })}
+          >
+            Закрывать
+          </button>
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={netLyrics.close_to_tray ? 'true' : 'false'}
+            onclick={() => saveNetLyrics({ close_to_tray: true })}
+          >
+            В трей
+          </button>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Запускать вместе с Windows</div>
+          <div class="sc-row-desc">Автоматически запускать Flowly при входе в систему</div>
+        </div>
+        <RadixSwitch
+          checked={autostartEnabled}
+          ariaLabel="Запускать вместе с Windows"
+          onCheckedChange={toggleAutostart}
+        />
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Режим экономии ОЗУ и ресурсов</div>
+          <div class="sc-row-desc">Отключает предзагрузку второго трека, выгружает скрытые вкладки и убирает фоновые анимации</div>
+        </div>
+        <RadixSwitch
+          checked={ramSaverEnabled}
+          ariaLabel="Режим экономии ОЗУ"
+          onCheckedChange={(v) => onRamSaverChange(v)}
+        />
+      </div>
     </div>
   </div>
 
-  <!-- Резервная копия -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <History size={16} />
-        <span class="net-title">Резервная копия данных</span>
+  <!-- Восстановление после перезапуска -->
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><History size={15} /></span>
+        <div>
+          <div class="net-title">Восстановление после перезапуска</div>
+          <div class="sc-sub-desc">Сохраняет очередь, трек и позицию воспроизведения</div>
+        </div>
       </div>
     </div>
-    <p class="active-src-desc">
-      Экспортируйте или восстановите локальные плейлисты и историю прослушиваний в один JSON-файл. При импорте существующие данные сохраняются и дополняются без дубликатов.
-    </p>
-    <div class="active-src-row">
-      <button type="button" class="btn-sm" disabled={backupBusy} onclick={handleExportBackup}>
-        <Download size={12} />
-        <span>Экспортировать JSON</span>
-      </button>
-      <button
-        type="button"
-        class="btn-sm"
-        disabled={backupBusy}
-        onclick={() => backupInputEl?.click()}
-      >
-        <Upload size={12} />
-        <span>Импортировать JSON</span>
-      </button>
-      <input
-        bind:this={backupInputEl}
-        type="file"
-        accept=".json,application/json"
-        style="display:none"
-        onchange={handleImportBackupFile}
-      />
+    <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Восстанавливать очередь и трек</div>
+          <div class="sc-row-desc">Возвращает сессию в том виде, в каком она была при закрытии</div>
+        </div>
+        <RadixSwitch
+          checked={behavior.resumeSession}
+          ariaLabel="Восстанавливать сессию"
+          onCheckedChange={(v) => updateBehavior({ resumeSession: v })}
+        />
+      </div>
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Автозапуск восстановленного трека</div>
+          <div class="sc-row-desc">Сразу продолжить воспроизведение после открытия приложения</div>
+        </div>
+        <RadixSwitch
+          checked={behavior.resumeAutoplay}
+          ariaLabel="Автозапуск восстановленного трека"
+          onCheckedChange={(v) => updateBehavior({ resumeAutoplay: v })}
+        />
+      </div>
     </div>
-    {#if backupStatus}
-      <p class="active-src-desc" style="margin-top:8px;color:var(--accent)">{backupStatus}</p>
-    {/if}
   </div>
 
   <!-- Горячие клавиши -->
-  <div class="service-card" role="group" aria-label="Настройка горячих клавиш" onkeydown={handleHotkeyRecord}>
-    <div class="card-top">
-      <div class="card-title">
-        <Headphones size={16} />
-        <span class="net-title">Горячие клавиши</span>
+  <div class="service-card sc-card" role="group" aria-label="Настройка горячих клавиш" onkeydown={handleHotkeyRecord}>
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Headphones size={15} /></span>
+        <div>
+          <div class="net-title">Горячие клавиши</div>
+          <div class="sc-sub-desc">Нажмите на кнопку клавиши и выберите новое сочетание (Esc — отмена)</div>
+        </div>
       </div>
-      <button
-        type="button"
-        class="btn-sm"
-        onclick={() => {
-          recordingHotkey = null;
-          updateBehavior({
-            hotkeys: {
-              togglePlay: 'Space',
-              nextTrack: 'KeyN',
-              prevTrack: 'KeyP',
-              toggleLike: 'KeyL',
-              toggleMute: 'KeyM',
-              miniPlayer: 'KeyI',
-            },
-          });
-        }}
-      >
-        <span>Сбросить</span>
-      </button>
-    </div>
-    <p class="active-src-desc">
-      Нажмите на кнопку клавиши и выберите новое сочетание (Esc — отмена).
-    </p>
-    <div class="hotkey-grid">
-      {#each HOTKEY_ITEMS as item (item.key)}
-        <div class="hotkey-row">
-          <span class="hotkey-lbl">{item.label}</span>
+      <div class="card-actions">
+        {#if behavior.hotkeysEnabled}
           <button
             type="button"
-            class="src-toggle-pill"
-            class:on={recordingHotkey === item.key}
-            onclick={() => (recordingHotkey = recordingHotkey === item.key ? null : item.key)}
+            class="btn-sm"
+            onclick={() => {
+              recordingHotkey = null;
+              updateBehavior({
+                hotkeys: {
+                  togglePlay: 'Space',
+                  nextTrack: 'KeyN',
+                  prevTrack: 'KeyP',
+                  toggleLike: 'KeyL',
+                  toggleMute: 'KeyM',
+                  miniPlayer: 'KeyI',
+                },
+              });
+            }}
           >
-            <span>{recordingHotkey === item.key ? 'Нажмите клавишу…' : formatHotkeyCode(behavior.hotkeys[item.key])}</span>
+            <span>Сбросить</span>
           </button>
-        </div>
-      {/each}
+        {/if}
+        <RadixSwitch
+          checked={behavior.hotkeysEnabled}
+          ariaLabel="Включить горячие клавиши"
+          onCheckedChange={(v) => {
+            recordingHotkey = null;
+            updateBehavior({ hotkeysEnabled: v });
+          }}
+        />
+      </div>
     </div>
+    {#if behavior.hotkeysEnabled}
+      <div class="sc-card-body">
+        {#each HOTKEY_ITEMS as item (item.key)}
+          <div class="sc-row">
+            <div class="sc-row-info">
+              <div class="sc-row-title">{item.label}</div>
+            </div>
+            <button
+              type="button"
+              class="src-toggle-pill"
+              class:on={recordingHotkey === item.key}
+              onclick={() => (recordingHotkey = recordingHotkey === item.key ? null : item.key)}
+            >
+              <span>{recordingHotkey === item.key ? 'Нажмите клавишу…' : formatHotkeyCode(behavior.hotkeys[item.key])}</span>
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
   </div>
+  {/if}
 
+  {#if settingsTab === 'advanced' && advancedTab === 'integrations'}
   <!-- Обход цензуры (FckCensorData) -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Ban size={16} />
-        <span class="net-title">Обход цензуры (FckCensorData)</span>
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Ban size={15} /></span>
+        <div>
+          <div class="net-title">Обход цензуры (FckCensorData)</div>
+          <div class="sc-sub-desc">Автозамена цензурных треков Яндекса на версии без цензуры (обновление раз в сутки)</div>
+        </div>
       </div>
       <RadixSwitch
         checked={behavior.censorBypass}
@@ -1039,25 +1465,30 @@
         onCheckedChange={(v) => updateBehavior({ censorBypass: v })}
       />
     </div>
-    <p class="active-src-desc">
-      Цензурные версии треков Яндекса автоматически заменяются на версии без цензуры из базы FckCensorData (обновляется раз в сутки). Работает для воспроизведения и предзагрузки; собственные замены звука имеют приоритет над базой.
-    </p>
-    <div class="card-top" style="margin-top: 10px">
-      <span class="active-src-desc" style="margin: 0">Показывать плашку «без цензуры» / «с цензурой» в плеере</span>
-      <RadixSwitch
-        checked={behavior.censorBadge}
-        ariaLabel="Метка цензуры"
-        onCheckedChange={(v) => updateBehavior({ censorBadge: v })}
-      />
+    <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Метка в плеере</div>
+          <div class="sc-row-desc">Показывать плашку «без цензуры» / «с цензурой»</div>
+        </div>
+        <RadixSwitch
+          checked={behavior.censorBadge}
+          ariaLabel="Метка цензуры"
+          onCheckedChange={(v) => updateBehavior({ censorBadge: v })}
+        />
+      </div>
     </div>
   </div>
 
   <!-- ИИ-музыка (Slopless) -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Bot size={16} />
-        <span class="net-title">ИИ-музыка (Slopless)</span>
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Bot size={15} /></span>
+        <div>
+          <div class="net-title">ИИ-музыка (Slopless)</div>
+          <div class="sc-sub-desc">Помечает ИИ-артистов красной меткой AI (slopless.art)</div>
+        </div>
       </div>
       <RadixSwitch
         checked={behavior.aiLabels}
@@ -1065,228 +1496,23 @@
         onCheckedChange={(v) => updateBehavior({ aiLabels: v })}
       />
     </div>
-    <p class="active-src-desc">
-      Помечает треки ИИ-артистов красной меткой AI в списках, плеере и на странице артиста (проверка через slopless.art, результаты кэшируются).
-    </p>
-    <div class="card-top" style="margin-top: 10px">
-      <span class="active-src-desc" style="margin: 0">Автоматически дизлайкать и пропускать ИИ-треки</span>
-      <RadixSwitch
-        checked={behavior.aiAutoSkip}
-        ariaLabel="Автоскип ИИ-треков"
-        onCheckedChange={(v) => updateBehavior({ aiAutoSkip: v })}
-      />
-    </div>
-  </div>
-
-  <!-- Восстановление после перезапуска -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <History size={16} />
-        <span class="net-title">Восстановление после перезапуска</span>
-      </div>
-    </div>
-    <p class="active-src-desc">
-      Сохраняет очередь, текущий трек и позицию воспроизведения — после перезапуска Flowly восстанавливает сессию один в один, как в момент закрытия.
-    </p>
-    <div class="card-top" style="margin-top: 10px">
-      <span class="active-src-desc" style="margin: 0">Восстанавливать очередь и трек</span>
-      <RadixSwitch
-        checked={behavior.resumeSession}
-        ariaLabel="Восстанавливать сессию"
-        onCheckedChange={(v) => updateBehavior({ resumeSession: v })}
-      />
-    </div>
-    <div class="card-top" style="margin-top: 10px">
-      <span class="active-src-desc" style="margin: 0">Автозапуск восстановленного трека</span>
-      <RadixSwitch
-        checked={behavior.resumeAutoplay}
-        ariaLabel="Автозапуск восстановленного трека"
-        onCheckedChange={(v) => updateBehavior({ resumeAutoplay: v })}
-      />
-    </div>
-  </div>
-
-  <!-- Режим экономии ОЗУ -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Cpu size={16} />
-        <span class="net-title">Режим экономии ОЗУ и ресурсов</span>
-      </div>
-      <RadixSwitch
-        checked={ramSaverEnabled}
-        ariaLabel="Режим экономии ОЗУ"
-        onCheckedChange={(v) => onRamSaverChange(v)}
-      />
-    </div>
-    <p class="active-src-desc">
-      Отключает предзагрузку второго трека в память, немедленно очищает буфер неактивной аудио-деки, выгружает скрытые вкладки (библиотека и поиск монтируются только при открытии) и убирает фоновые анимации и погодные эффекты.
-    </p>
-  </div>
-
-  <!-- OTA Обновления -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Download size={16} />
-        <span class="net-title">Обновления Flowly (OTA)</span>
-      </div>
-      <div class="card-actions">
-        {#if updateStatus === 'available'}
-          <button type="button" class="btn-accent" onclick={installOtaUpdate}>
-            <Download size={12} />
-            <span>Установить v{updateVersion} и перезапустить</span>
-          </button>
-        {:else}
-          <button
-            type="button"
-            class="btn-sm"
-            disabled={updateStatus === 'checking' || updateStatus === 'installing'}
-            onclick={checkForOtaUpdate}
-          >
-            <RefreshCw size={12} class={updateStatus === 'checking' ? 'spin' : ''} />
-            <span>
-              {updateStatus === 'checking'
-                ? 'Проверка...'
-                : updateStatus === 'installing'
-                  ? 'Установка...'
-                  : 'Проверить обновления'}
-            </span>
-          </button>
-        {/if}
-      </div>
-    </div>
-    <p class="active-src-desc">
-      Автоматически загружает подписанные обновления из GitHub Releases (`whoisquickyyy/flowly`).
-    </p>
-    {#if updateStatus === 'latest'}
-      <div class="feedback">У вас установлена последняя версия.</div>
-    {:else if updateStatus === 'available'}
-      <div class="feedback">Доступна новая версия v{updateVersion}{updateNotes ? `: ${updateNotes}` : ''}</div>
-    {:else if updateStatus === 'error' && updateError}
-      <div class="feedback err">{updateError}</div>
-    {/if}
-  </div>
-  {/if}
-
-  {#if settingsTab === 'integrations'}
-  <!-- Детектор активности -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Shield size={16} />
-        <span class="net-title">Детектор активности (Умные режимы)</span>
-      </div>
-      <button
-        type="button"
-        class="btn-sm"
-        class:active-pill={activityConfig.enabled}
-        onclick={() => onActivityConfigChange({ ...activityConfig, enabled: !activityConfig.enabled })}
-      >
-        {activityConfig.enabled ? 'Детектор: Включён' : 'Детектор: Выключен'}
-      </button>
-    </div>
-    <p class="active-src-desc">
-      Отслеживает активное окно (с задержкой 4 сек от случайных Alt-Tab): при кодинге включает
-      плейлист и экономит GPU, в играх ставит Gaming EQ, а на YouTube/Twitch ставит паузу.
-    </p>
-
-    {#if activityConfig.enabled && currentActivityLabel}
-      <div class="feedback">Сейчас активно: {currentActivityLabel}</div>
-    {/if}
-
-    <div class="act-rules">
-      <div class="act-rule-row">
-        <span class="act-lbl">Кодинг (VS Code, Cursor, JetBrains):</span>
-        <RadixSelect
-          value={activityConfig.codingPlaylistId}
-          options={[
-            { value: '', label: 'Плейлист: не менять' },
-            ...playlists.map((pl) => ({ value: pl.id, label: pl.title })),
-          ]}
-          onValueChange={(v) => onActivityConfigChange({ ...activityConfig, codingPlaylistId: v })}
+    <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Автопропуск ИИ-треков</div>
+          <div class="sc-row-desc">Автоматически дизлайкать и пропускать треки ИИ-артистов</div>
+        </div>
+        <RadixSwitch
+          checked={behavior.aiAutoSkip}
+          ariaLabel="Автоскип ИИ-треков"
+          onCheckedChange={(v) => updateBehavior({ aiAutoSkip: v })}
         />
-        <RadixSelect
-          value={activityConfig.codingEqPreset}
-          options={[
-            { value: '', label: 'EQ: не менять' },
-            { value: 'Lo-Fi', label: 'EQ: Lo-Fi' },
-            { value: 'Flat', label: 'EQ: Flat' },
-            { value: 'Late Night', label: 'EQ: Late Night' },
-          ]}
-          onValueChange={(v) => onActivityConfigChange({ ...activityConfig, codingEqPreset: v })}
-        />
-        <button
-          type="button"
-          class="btn-sm"
-          class:active-pill={activityConfig.codingEco}
-          onclick={() => onActivityConfigChange({ ...activityConfig, codingEco: !activityConfig.codingEco })}
-        >
-          Eco GPU: {activityConfig.codingEco ? 'Вкл' : 'Выкл'}
-        </button>
-      </div>
-
-      <div class="act-rule-row">
-        <span class="act-lbl">Игры (Steam, Epic, Riot + свои):</span>
-        <RadixSelect
-          value={activityConfig.gamingEqPreset}
-          options={[
-            { value: '', label: 'EQ: не менять' },
-            { value: 'Gaming', label: 'EQ: Gaming' },
-            { value: 'Bass Boost', label: 'EQ: Bass Boost' },
-            { value: 'Electronic', label: 'EQ: Electronic' },
-          ]}
-          onValueChange={(v) => onActivityConfigChange({ ...activityConfig, gamingEqPreset: v })}
-        />
-        <button
-          type="button"
-          class="btn-sm"
-          class:active-pill={activityConfig.gamingEco}
-          onclick={() => onActivityConfigChange({ ...activityConfig, gamingEco: !activityConfig.gamingEco })}
-        >
-          Eco GPU: {activityConfig.gamingEco ? 'Вкл' : 'Выкл'}
-        </button>
-      </div>
-
-      <div class="act-rule-row">
-        <span class="act-lbl">Свои процессы игр (через запятую):</span>
-        <input
-          class="act-input"
-          type="text"
-          value={activityConfig.customGames}
-          placeholder="cs2, minecraft, gta5..."
-          oninput={(e) =>
-            onActivityConfigChange({ ...activityConfig, customGames: (e.target as HTMLInputElement).value })}
-        />
-      </div>
-
-      <div class="act-rule-row">
-        <span class="act-lbl">Видео (YouTube, Twitch, Кинопоиск):</span>
-        <button
-          type="button"
-          class="btn-sm"
-          class:active-pill={activityConfig.videoAutoPause}
-          onclick={() =>
-            onActivityConfigChange({ ...activityConfig, videoAutoPause: !activityConfig.videoAutoPause })}
-        >
-          Авто-пауза: {activityConfig.videoAutoPause ? 'Вкл' : 'Выкл'}
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          class:active-pill={activityConfig.videoAutoResume}
-          onclick={() =>
-            onActivityConfigChange({ ...activityConfig, videoAutoResume: !activityConfig.videoAutoResume })}
-        >
-          Авто-возобновление: {activityConfig.videoAutoResume ? 'Вкл' : 'Выкл'}
-        </button>
       </div>
     </div>
   </div>
   {/if}
 
-  {#if settingsTab === 'services'}
+  {#if settingsTab === 'account'}
   <div class="services-list">
     {#each sources as src (src.source)}
       <div class="service-card">
@@ -1334,6 +1560,27 @@
         <!-- Авторизация -->
         <div class="auth-block">
           {#if src.source === 'yandex'}
+            <div class="auth-row" style="margin-bottom: 10px;">
+              <button
+                type="button"
+                class="btn-accent"
+                disabled={busy.yandex}
+                onclick={handleStartYandexDeviceAuth}
+              >
+                <KeyRound size={13} />
+                <span>{ymUserCode ? `Код: ${ymUserCode} (ожидание...)` : 'Войти по коду (ya.ru/device)'}</span>
+              </button>
+              {#if ymUserCode}
+                <button
+                  type="button"
+                  class="btn-sm"
+                  onclick={() => api.openExternalUrl('https://ya.ru/device')}
+                >
+                  <ExternalLink size={12} />
+                  <span>Открыть ya.ru/device</span>
+                </button>
+              {/if}
+            </div>
             <div class="guide-box">
               <strong>Как подключить Яндекс Музыку:</strong>
               <ol>
@@ -1469,46 +1716,16 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'network'}
-  {@const scSource = sources.find((s) => s.source === 'soundcloud')}
-  {@const scDraft = proxyDrafts['soundcloud'] ?? scSource?.proxy ?? { mode: 'direct', host: '127.0.0.1', port: 1080 }}
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Shield size={16} />
-        <span class="net-title">Прокси для SoundCloud</span>
-      </div>
-    </div>
-    <p class="active-src-desc">
-      Раздельное туннелирование (Split-Tunneling): прокси применяется только для SoundCloud, Яндекс Музыка всегда работает напрямую.
-    </p>
-    <div class="proxy-row">
-      <span class="row-lbl">
-        <Shield size={13} />
-        <span>Режим:</span>
-      </span>
-      <div class="mode-pills">
-        <button class:active={scDraft.mode === 'direct'} onclick={() => setProxyMode('soundcloud', 'direct')}>Direct</button>
-        <button class:active={scDraft.mode === 'socks5'} onclick={() => setProxyMode('soundcloud', 'socks5')}>SOCKS5</button>
-        <button class:active={scDraft.mode === 'http'} onclick={() => setProxyMode('soundcloud', 'http')}>HTTP</button>
-      </div>
-      {#if scDraft.mode !== 'direct'}
-        <input class="p-host" type="text" bind:value={scDraft.host} placeholder="127.0.0.1" />
-        <input class="p-port" type="number" bind:value={scDraft.port} placeholder="1080" />
-      {/if}
-      <button class="btn-sm" onclick={() => saveProxy('soundcloud')}>Применить прокси</button>
-    </div>
-    {#if feedback.soundcloud}
-      <div class="feedback">{feedback.soundcloud}</div>
-    {/if}
-  </div>
-
+  {#if settingsTab === 'advanced' && advancedTab === 'network'}
   <!-- Настройки DoH и Spicy Lyrics -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Globe size={16} />
-        <span class="net-title">DNS-over-HTTPS (DoH)</span>
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Globe size={15} /></span>
+        <div>
+          <div class="net-title">DNS-over-HTTPS (DoH)</div>
+          <div class="sc-sub-desc">Шифрование DNS-запросов для стабильной работы серверов</div>
+        </div>
       </div>
       <div class="card-actions">
         <button
@@ -1520,78 +1737,97 @@
           <RefreshCw size={12} class={checkingAllDoh ? 'spin' : ''} />
           <span>{checkingAllDoh ? 'Проверка...' : 'Проверить все'}</span>
         </button>
-        <button
-          type="button"
-          class="btn-sm"
-          class:active-pill={netLyrics.doh_enabled}
-          onclick={() => saveNetLyrics({ doh_enabled: !netLyrics.doh_enabled })}
-        >
-          {netLyrics.doh_enabled ? 'DoH: Включён' : 'DoH: Выключен'}
-        </button>
+        <RadixSwitch
+          checked={netLyrics.doh_enabled}
+          ariaLabel="DNS-over-HTTPS"
+          onCheckedChange={(v) => saveNetLyrics({ doh_enabled: v })}
+        />
       </div>
     </div>
+    <div class="sc-card-body" class:doh-body-off={!netLyrics.doh_enabled}>
+      <div class="sc-row sc-row-stacked">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Без подмены</div>
+          <div class="sc-row-desc">Только шифрование DNS-запросов</div>
+        </div>
+        <div class="doh-grid">
+          {#each dohPlainServers as srv (srv.id)}
+            {@const lat = dohLatencies[srv.id]}
+            <button
+              type="button"
+              class="doh-card"
+              class:selected={netLyrics.doh_enabled && netLyrics.doh_provider === srv.id}
+              onclick={() => saveNetLyrics({ doh_provider: srv.id, doh_enabled: true })}
+            >
+              <div class="doh-card-top">
+                <span class="doh-name">{srv.name}</span>
+                {#if lat?.ms !== undefined}
+                  <span class="doh-ms">{lat.ms} мс</span>
+                {:else if lat?.err}
+                  <span class="doh-err">таймаут</span>
+                {/if}
+              </div>
+              <span class="doh-url">{srv.url}</span>
+            </button>
+          {/each}
+        </div>
+      </div>
 
-    <div class="doh-group-lbl">Без подмены (только шифрование)</div>
-    <div class="doh-grid">
-      {#each dohPlainServers as srv (srv.id)}
-        {@const lat = dohLatencies[srv.id]}
-        <button
-          type="button"
-          class="doh-card"
-          class:selected={netLyrics.doh_enabled && netLyrics.doh_provider === srv.id}
-          onclick={() => saveNetLyrics({ doh_provider: srv.id, doh_enabled: true })}
-        >
-          <div class="doh-card-top">
-            <span class="doh-name">{srv.name}</span>
-            {#if lat?.ms !== undefined}
-              <span class="doh-ms">{lat.ms} мс</span>
-            {:else if lat?.err}
-              <span class="doh-err">таймаут</span>
-            {/if}
-          </div>
-          <span class="doh-url">{srv.url}</span>
-        </button>
-      {/each}
-    </div>
-
-    <div class="doh-group-lbl">С обходом геоблокировок</div>
-    <div class="doh-grid">
-      {#each dohGeoServers as srv (srv.id)}
-        {@const lat = dohLatencies[srv.id]}
-        <button
-          type="button"
-          class="doh-card"
-          class:selected={netLyrics.doh_enabled && netLyrics.doh_provider === srv.id}
-          onclick={() => saveNetLyrics({ doh_provider: srv.id, doh_enabled: true })}
-        >
-          <div class="doh-card-top">
-            <span class="doh-name">{srv.name}</span>
-            {#if lat?.ms !== undefined}
-              <span class="doh-ms">{lat.ms} мс</span>
-            {:else if lat?.err}
-              <span class="doh-err">таймаут</span>
-            {/if}
-          </div>
-          <span class="doh-url">{srv.url}</span>
-        </button>
-      {/each}
-    </div>
-
-    <div class="auth-box">
       {#if netLyricsFeedback}
-        <div class="feedback">{netLyricsFeedback}</div>
+        <div class="sc-row sc-row-compact">
+          <span class="sc-row-desc" style="color: var(--accent)">{netLyricsFeedback}</span>
+        </div>
       {/if}
     </div>
   </div>
-  {/if}
 
-  {#if settingsTab === 'integrations'}
-  <!-- Discord Rich Presence -->
+  <!-- Диагностика сети -->
   <div class="service-card">
     <div class="card-top">
       <div class="card-title">
-        <Sparkles size={16} />
-        <span class="net-title">Discord Rich Presence (RPC)</span>
+        <Globe size={16} />
+        <span class="net-title">Диагностика сети</span>
+      </div>
+      <button type="button" class="btn-sm" disabled={netChecking} onclick={handleRunNetCheck}>
+        <RefreshCw size={12} class={netChecking ? 'spin' : ''} />
+        <span>{netChecking ? 'Проверка...' : 'Проверить соединение'}</span>
+      </button>
+    </div>
+    <p class="active-src-desc">
+      Проверяет доступность серверов Яндекс Музыки, CDN обложек и DoH-резолверов с текущими настройками.
+    </p>
+    {#if netCheckItems.length > 0}
+      <div class="cache-rows">
+        {#each netCheckItems as item (item.host)}
+          <div class="cache-row">
+            <div class="cache-row-left">
+              <span class="cache-dot" style="background: {item.ok ? '#34d399' : '#fb7185'}"></span>
+              <span>{item.name}</span>
+            </div>
+            <div class="cache-row-right">
+              <span class="cache-size">{item.ms !== null ? `${item.ms} мс · ` : ''}{item.detail}</span>
+            </div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  </div>
+  {/if}
+
+  {#if settingsTab === 'advanced' && advancedTab === 'integrations'}
+  <!-- Discord Rich Presence (в стиле SoundCloud Desktop) -->
+  {@const dcMode = netLyrics.discord_rpc_mode ?? 'track'}
+  {@const dcStatus = dcMode === 'activity' ? 'app' : (dcMode === 'artist' && netLyrics.discord_rpc_status === 'track' ? 'artist' : (netLyrics.discord_rpc_status ?? 'app'))}
+  {@const dcHidePaused = netLyrics.discord_rpc_hide_paused ?? true}
+  {@const dcShowButton = netLyrics.discord_rpc_show_button ?? true}
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><MessageCircle size={15} /></span>
+        <div>
+          <div class="net-title">Discord Rich Presence</div>
+          <div class="sc-sub-desc">Показывать текущий трек, обложку и таймер в профиле Discord</div>
+        </div>
       </div>
       <RadixSwitch
         checked={netLyrics.discord_rpc_enabled}
@@ -1600,50 +1836,290 @@
       />
     </div>
 
-    <p class="active-src-desc">
-      Работает из коробки и показывает в профиле Discord текущий трек, исполнителя, обложку и таймер прослушивания. При желании можно указать свой Application ID.
-    </p>
+    {#if netLyrics.discord_rpc_enabled}
+      <div class="sc-card-body">
+        <div class="sc-row sc-row-compact">
+          <div class="sc-conn-row">
+            {#if discordConnStatus === 'idle'}
+              <span class="sc-row-desc">Требуется запущенный клиент Discord на этом ПК</span>
+            {:else}
+              <span
+                class="sc-status-dot"
+                style="background: {discordConnStatus === 'connected' ? '#23a55a' : '#fbbf24'}"
+              ></span>
+              <span class="sc-conn-text">
+                {discordConnStatus === 'connected'
+                  ? 'Подключено к Discord'
+                  : 'Discord не найден — откройте приложение Discord'}
+              </span>
+            {/if}
+          </div>
+        </div>
 
-    <div class="auth-box">
-      <div class="auth-row">
-        <input
-          type="text"
-          bind:value={netLyrics.discord_client_id}
-          placeholder="Свой Application ID (опционально, по умолчанию встроенный Flowly)"
-        />
-        <button class="btn-accent" disabled={busy.netLyrics} onclick={() => saveNetLyrics()}>
-          <KeyRound size={13} />
-          <span>Сохранить</span>
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          onclick={() => api.openExternalUrl('https://discord.com/developers/applications')}
-        >
+        <div class="sc-row">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Формат отображения</div>
+          </div>
+          <div class="sc-seg" role="radiogroup" aria-label="Формат отображения Discord">
+            {#each [{ id: 'track', label: 'Трек' }, { id: 'artist', label: 'Исполнитель' }, { id: 'activity', label: 'Активность' }] as m (m.id)}
+              <button
+                type="button"
+                class="sc-seg-item"
+                data-active={dcMode === m.id ? 'true' : 'false'}
+                onclick={() => saveNetLyrics({ discord_rpc_mode: m.id as 'track' | 'artist' | 'activity' })}
+              >
+                {m.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="sc-row sc-row-stacked">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Статус в профиле</div>
+            {#if dcMode === 'activity'}
+              <div class="sc-row-desc">В режиме «Активность» отображается название приложения</div>
+            {/if}
+          </div>
+          <div class="sc-stack-content">
+            {#if dcMode !== 'activity'}
+              <div class="sc-seg sc-seg-full" role="radiogroup" aria-label="Статус в профиле Discord">
+                {#each (dcMode === 'track' ? [{ id: 'app', label: 'Приложение' }, { id: 'track', label: 'Трек' }, { id: 'artist', label: 'Исполнитель' }] : [{ id: 'app', label: 'Приложение' }, { id: 'artist', label: 'Исполнитель' }]) as s (s.id)}
+                  <button
+                    type="button"
+                    class="sc-seg-item"
+                    data-active={dcStatus === s.id ? 'true' : 'false'}
+                    onclick={() => saveNetLyrics({ discord_rpc_status: s.id as 'app' | 'track' | 'artist' })}
+                  >
+                    {s.label}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+            <div class="sc-well">
+              <span class="sc-well-dot"></span>
+              <span class="sc-well-text">
+                Слушает
+                <strong>
+                  {dcStatus === 'app'
+                    ? 'Flowly'
+                    : dcStatus === 'track'
+                      ? 'Название трека'
+                      : 'Исполнитель'}
+                </strong>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="sc-row">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Скрывать на паузе</div>
+            <div class="sc-row-desc">Очищать статус в Discord, когда воспроизведение приостановлено</div>
+          </div>
+          <RadixSwitch
+            checked={dcHidePaused}
+            ariaLabel="Скрывать на паузе"
+            onCheckedChange={(v) => saveNetLyrics({ discord_rpc_hide_paused: v })}
+          />
+        </div>
+
+        <div class="sc-row">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Кнопка «Слушать»</div>
+            <div class="sc-row-desc">Добавлять ссылку на открытый трек в карточку профиля</div>
+          </div>
+          <RadixSwitch
+            checked={dcShowButton}
+            ariaLabel="Кнопка Слушать"
+            onCheckedChange={(v) => saveNetLyrics({ discord_rpc_show_button: v })}
+          />
+        </div>
+
+        <div class="sc-row sc-row-stacked">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Свой Application ID (опционально)</div>
+            <div class="sc-row-desc">По умолчанию используется встроенный ID Flowly</div>
+          </div>
+          <div class="auth-row">
+            <input
+              type="text"
+              bind:value={netLyrics.discord_client_id}
+              placeholder="Свой Application ID..."
+            />
+            <button class="btn-accent" disabled={busy.netLyrics} onclick={() => saveNetLyrics()}>
+              <KeyRound size={13} />
+              <span>Сохранить</span>
+            </button>
+            <button
+              type="button"
+              class="btn-sm"
+              onclick={() => api.openExternalUrl('https://discord.com/developers/applications')}
+            >
+              <ExternalLink size={12} />
+              <span>Создать App</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
+  </div>
+
+  <!-- OBS Оверлей для стримов -->
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Play size={15} /></span>
+        <div>
+          <div class="net-title">OBS-виджет «Сейчас играет»</div>
+          <div class="sc-sub-desc">Локальный Browser Source для OBS Studio / Streamlabs без сторонних сервисов</div>
+        </div>
+      </div>
+      {#if obsOverlayUrl}
+        <button type="button" class="btn-sm" onclick={() => api.openExternalUrl(obsOverlayUrl)}>
           <ExternalLink size={12} />
-          <span>Создать App</span>
+          <span>Открыть</span>
         </button>
+      {/if}
+    </div>
+    <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Тема оверлея</div>
+          <div class="sc-row-desc">Внешний вид карточки в сцене OBS</div>
+        </div>
+        <div class="sc-seg" role="radiogroup" aria-label="Тема OBS-виджета">
+          <button type="button" class="sc-seg-item" data-active={obsTheme === 'dark' ? 'true' : 'false'} onclick={() => setObsTheme('dark')}>Тёмный</button>
+          <button type="button" class="sc-seg-item" data-active={obsTheme === 'glass' ? 'true' : 'false'} onclick={() => setObsTheme('glass')}>Стекло</button>
+          <button type="button" class="sc-seg-item" data-active={obsTheme === 'minimal' ? 'true' : 'false'} onclick={() => setObsTheme('minimal')}>Минимал</button>
+        </div>
+      </div>
+      <div class="sc-row sc-row-stacked">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Ссылка для Browser Source (440×100)</div>
+          <div class="sc-row-desc">Вставьте этот URL в источник «Браузер» в OBS Studio</div>
+        </div>
+        <div class="auth-row">
+          <input type="text" readonly value={obsOverlayUrl || 'Запускается локальный сервер...'} />
+          <button type="button" class="btn-accent" disabled={!obsOverlayUrl} onclick={copyObsUrl}>
+            <span>{obsCopied ? 'Скопировано' : 'Копировать'}</span>
+          </button>
+        </div>
       </div>
     </div>
+  </div>
+
+  <!-- Пульт с телефона (Web Remote) -->
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Globe size={15} /></span>
+        <div>
+          <div class="net-title">Пульт с телефона (Web Remote)</div>
+          <div class="sc-sub-desc">Управление треками, громкостью и волной с телефона в одной Wi-Fi сети</div>
+        </div>
+      </div>
+      <RadixSwitch
+        checked={webRemote.enabled}
+        disabled={webRemoteBusy}
+        ariaLabel="Пульт с телефона"
+        onCheckedChange={toggleWebRemote}
+      />
+    </div>
+    {#if webRemote.enabled && webRemote.url}
+      <div class="sc-card-body">
+        <div class="sc-row">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Отсканируйте QR-код камерой телефона</div>
+            <div class="sc-row-desc">Защищено PIN-кодом: <strong>{webRemote.pin}</strong></div>
+            <div class="auth-row" style="margin-top: 8px;">
+              <input type="text" readonly value={webRemote.url} />
+              <button type="button" class="btn-accent" onclick={copyWebRemoteUrl}>
+                <span>{webRemoteCopied ? 'Скопировано' : 'Копировать'}</span>
+              </button>
+            </div>
+          </div>
+          {#if webRemoteQr}
+            <img
+              src={webRemoteQr}
+              alt="QR-код пульта"
+              style="width: 112px; height: 112px; border-radius: 10px; background: #fff; padding: 4px; flex-shrink: 0;"
+            />
+          {/if}
+        </div>
+      </div>
+    {/if}
   </div>
   {/if}
 
   {#if settingsTab === 'appearance'}
   <div class="themes-section">
-    <div class="service-card">
-      <div class="card-top">
-        <div class="card-title">
-          <Sparkles size={16} />
-          <span class="net-title">Акцентный цвет по обложке трека</span>
+    <!-- Масштаб и шрифт интерфейса -->
+    <div class="service-card sc-card">
+      <div class="sc-card-head">
+        <div class="about-card-head">
+          <span class="sc-icon-box"><Palette size={15} /></span>
+          <div>
+            <div class="net-title">Шрифт и масштаб интерфейса</div>
+            <div class="sc-sub-desc">Настройте размер элементов и гарнитуру текста</div>
+          </div>
+        </div>
+        <span class="cache-total-pill">{Math.round(uiScale * 100)}%</span>
+      </div>
+      <div class="sc-card-body">
+        <div class="sc-row sc-row-stacked">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Масштаб интерфейса</div>
+          </div>
+          <div class="sc-seg sc-seg-full" role="radiogroup" aria-label="Масштаб интерфейса">
+            {#each [0.85, 0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.25] as s (s)}
+              <button
+                type="button"
+                class="sc-seg-item"
+                data-active={Math.abs(uiScale - s) < 0.01 ? 'true' : 'false'}
+                onclick={() => applyUiScale(s)}
+              >
+                {Math.round(s * 100)}%
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <div class="sc-row sc-row-stacked">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Шрифт интерфейса</div>
+          </div>
+          <div class="sc-seg sc-seg-wrap" role="radiogroup" aria-label="Шрифт интерфейса">
+            {#each UI_FONTS as f (f.id)}
+              <button
+                type="button"
+                class="sc-seg-item"
+                data-active={uiFontCss === f.css ? 'true' : 'false'}
+                style="font-family: {f.css}"
+                onclick={() => applyUiFont(f.css)}
+              >
+                {f.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="service-card sc-card">
+      <div class="sc-card-head">
+        <div class="about-card-head">
+          <span class="sc-icon-box"><Sparkles size={15} /></span>
+          <div>
+            <div class="net-title">Акцентный цвет по обложке трека</div>
+            <div class="sc-sub-desc">Автоматически подстраивает акцентный цвет кнопок, прогресс-бара и индикаторов под обложку играющего трека</div>
+          </div>
         </div>
         <RadixSwitch
           checked={behavior.adaptiveCoverAccent}
           onCheckedChange={(v) => updateBehavior({ adaptiveCoverAccent: v })}
         />
       </div>
-      <p class="active-src-desc">
-        Автоматически подстраивает акцентный цвет кнопок, прогресс-бара и индикаторов под обложку играющего трека.
-      </p>
     </div>
 
     <div class="service-card">
@@ -2007,43 +2483,103 @@
   {/if}
 
   {#if settingsTab === 'sound'}
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Headphones size={15} /></span>
+        <div>
+          <div class="net-title">Качество потока и Ynison</div>
+          <div class="sc-sub-desc">Lossless FLAC через get-file-info (при отсутствии берётся MP3 320) и синхронизация устройств</div>
+        </div>
+      </div>
+    </div>
+    <div class="sc-card-body">
+      <div class="sc-row sc-row-stacked">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Качество аудио (Яндекс Музыка)</div>
+        </div>
+        <div class="sc-seg sc-seg-full" role="radiogroup" aria-label="Качество аудио">
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={ymQuality === 0 ? 'true' : 'false'}
+            onclick={() => handleQualityChange(0)}
+          >
+            FLAC / Превосходное
+          </button>
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={ymQuality === 1 ? 'true' : 'false'}
+            onclick={() => handleQualityChange(1)}
+          >
+            Оптимальное (192)
+          </button>
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={ymQuality === 2 ? 'true' : 'false'}
+            onclick={() => handleQualityChange(2)}
+          >
+            Экономичное
+          </button>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Синхронизация через Ynison</div>
+          <div class="sc-row-desc">{ynisonStatus || 'Подхватить текущий трек и очередь с телефона или браузера'}</div>
+        </div>
+        <button type="button" class="btn-sm" disabled={ynisonBusy} onclick={handleSyncYnison}>
+          <RefreshCw size={12} class={ynisonBusy ? 'spin' : ''} />
+          <span>{ynisonBusy ? 'Подключение...' : 'Подхватить трек'}</span>
+        </button>
+      </div>
+    </div>
+  </div>
   <!-- Устройство вывода звука -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Headphones size={16} />
-        <span class="net-title">Устройство вывода звука</span>
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Headphones size={15} /></span>
+        <div>
+          <div class="net-title">Устройство вывода звука</div>
+          <div class="sc-sub-desc">Наушники, колонки или внешняя звуковая карта для воспроизведения</div>
+        </div>
       </div>
       <button type="button" class="btn-sm" onclick={() => refreshAudioOutputs(true)}>
         <RefreshCw size={12} />
-        <span>Обновить список</span>
+        <span>Обновить</span>
       </button>
     </div>
-    <p class="active-src-desc">
-      Выберите наушники, колонки или внешнюю звуковую карту, через которую будет воспроизводиться музыка.
-    </p>
-    <div class="auth-box">
-      <RadixSelect
-        value={selectedOutputId}
-        options={audioOutputs}
-        onValueChange={handleSelectAudioOutput}
-      />
-      {#if outputFeedback}
-        <div class="feedback err">{outputFeedback}</div>
-      {:else if audioOutputs.length <= 1}
+    <div class="sc-card-body">
+      <div class="sc-row sc-row-stacked">
+        <RadixSelect
+          value={selectedOutputId}
+          options={audioOutputs}
+          onValueChange={handleSelectAudioOutput}
+        />
+        {#if outputFeedback}
+          <div class="feedback err">{outputFeedback}</div>
+        {:else if audioOutputs.length <= 1}
         <div class="feedback">
-          Если отображается только «По умолчанию» — нажмите «Обновить список» и разрешите доступ, чтобы WebView показал все ваши наушники и колонки.
+          Если отображается только «По умолчанию» — нажмите «Обновить» и разрешите доступ, чтобы WebView показал все ваши наушники и колонки.
         </div>
       {/if}
+      </div>
     </div>
   </div>
 
   <!-- Выравнивание громкости (EBU R128) -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Headphones size={16} />
-        <span class="net-title">Выравнивание громкости (EBU R128)</span>
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Headphones size={15} /></span>
+        <div>
+          <div class="net-title">Выравнивание громкости (EBU R128)</div>
+          <div class="sc-sub-desc">Сквозная нормализация громкости между Яндекс Музыкой и локальными файлами</div>
+        </div>
       </div>
       <RadixSwitch
         checked={effects.normalize_volume}
@@ -2051,37 +2587,38 @@
         onCheckedChange={(v) => onEffectsChange({ ...effects, normalize_volume: v })}
       />
     </div>
-    <p class="active-src-desc">
-      Сквозная нормализация громкости между Яндекс Музыкой, SoundCloud и локальными файлами без компрессии внутри трека.
-    </p>
-
-    <div class="radio-grid">
-      <div class="radio-group">
-        <span class="rg-lbl">Целевой уровень громкости</span>
-        <div class="mode-pills">
+    <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Целевой уровень громкости</div>
+        </div>
+        <div class="sc-seg" role="radiogroup" aria-label="Целевой уровень громкости">
           <button
             type="button"
-            class:active={(effects.loudness_target_lufs ?? -14) === -18}
+            class="sc-seg-item"
+            data-active={(effects.loudness_target_lufs ?? -14) === -18 ? 'true' : 'false'}
             disabled={!effects.normalize_volume}
             onclick={() => onEffectsChange({ ...effects, loudness_target_lufs: -18 })}
           >
-            Тихо (-18 LUFS)
+            Тихо (-18)
           </button>
           <button
             type="button"
-            class:active={(effects.loudness_target_lufs ?? -14) === -14}
+            class="sc-seg-item"
+            data-active={(effects.loudness_target_lufs ?? -14) === -14 ? 'true' : 'false'}
             disabled={!effects.normalize_volume}
             onclick={() => onEffectsChange({ ...effects, loudness_target_lufs: -14 })}
           >
-            Стандарт (-14 LUFS)
+            Стандарт (-14)
           </button>
           <button
             type="button"
-            class:active={(effects.loudness_target_lufs ?? -14) === -11}
+            class="sc-seg-item"
+            data-active={(effects.loudness_target_lufs ?? -14) === -11 ? 'true' : 'false'}
             disabled={!effects.normalize_volume}
             onclick={() => onEffectsChange({ ...effects, loudness_target_lufs: -11 })}
           >
-            Громко (-11 LUFS)
+            Громко (-11)
           </button>
         </div>
       </div>
@@ -2089,11 +2626,14 @@
   </div>
 
   <!-- Плавные переходы и кроссфейд (Web Audio) -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Headphones size={16} />
-        <span class="net-title">Плавные переходы и Automix</span>
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Headphones size={15} /></span>
+        <div>
+          <div class="net-title">Плавные переходы и Automix</div>
+          <div class="sc-sub-desc">Бесшовный кроссфейд между двумя деками или умный Automix с подгонкой темпа</div>
+        </div>
       </div>
       <RadixSwitch
         checked={mix.enabled}
@@ -2101,40 +2641,48 @@
         onCheckedChange={(v) => onMixChange({ ...mix, enabled: v })}
       />
     </div>
-    <p class="active-src-desc">
-      Бесшовный кроссфейд между двумя деками (Equal Power, S-Curve, Linear) или умный Automix с подгонкой темпа и Rise-фильтром.
-    </p>
-
-    <div class="radio-grid">
-      <div class="radio-group">
-        <span class="rg-lbl">Режим перехода</span>
-        <div class="mode-pills">
-          <button type="button" class:active={mix.preset === 'auto'} onclick={() => onMixChange({ ...mix, preset: 'auto' })}>Auto</button>
-          <button type="button" class:active={mix.preset === 'fade'} onclick={() => onMixChange({ ...mix, preset: 'fade' })}>Fade</button>
-          <button type="button" class:active={mix.preset === 'rise'} onclick={() => onMixChange({ ...mix, preset: 'rise' })}>Rise</button>
+    <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Режим перехода</div>
+        </div>
+        <div class="sc-seg" role="radiogroup" aria-label="Режим перехода">
+          <button type="button" class="sc-seg-item" data-active={mix.preset === 'auto' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'auto' })}>Auto</button>
+          <button type="button" class="sc-seg-item" data-active={mix.preset === 'fade' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'fade' })}>Fade</button>
+          <button type="button" class="sc-seg-item" data-active={mix.preset === 'rise' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'rise' })}>Rise</button>
         </div>
       </div>
-
-      <div class="radio-group">
-        <span class="rg-lbl">Кривая кроссфейда</span>
-        <RadixSelect
-          value={mix.curve}
-          options={[
-            { value: 'equal-power', label: 'Плавный (Equal Power)' },
-            { value: 's-curve', label: 'Естественный (S-Curve)' },
-            { value: 'linear', label: 'Резкий (Linear)' },
-          ]}
-          onValueChange={(v) => onMixChange({ ...mix, curve: v as 'equal-power' | 's-curve' | 'linear' })}
-        />
+      <div class="sc-row" class:sc-row-disabled={!mix.enabled || mix.preset === 'auto'}>
+        <div class="sc-row-info">
+          <div class="sc-row-title">Кривая кроссфейда</div>
+          {#if mix.preset === 'auto'}
+            <div class="sc-row-desc">В режиме Auto подбирается автоматически</div>
+          {/if}
+        </div>
+        <div style="min-width: 210px;">
+          <RadixSelect
+            value={mix.curve}
+            disabled={!mix.enabled || mix.preset === 'auto'}
+            options={[
+              { value: 'equal-power', label: 'Плавный (Equal Power)' },
+              { value: 's-curve', label: 'Естественный (S-Curve)' },
+              { value: 'linear', label: 'Резкий (Linear)' },
+            ]}
+            onValueChange={(v) => onMixChange({ ...mix, curve: v as 'equal-power' | 's-curve' | 'linear' })}
+          />
+        </div>
       </div>
-
-      <div class="radio-group">
-        <span class="rg-lbl">Длительность кроссфейда: {mix.durationSec} сек</span>
+      <div class="sc-row sc-row-stacked" class:sc-row-disabled={!mix.enabled || mix.preset === 'auto'}>
+        <div class="sc-row-info" style="display:flex;justify-content:space-between;align-items:center;">
+          <div class="sc-row-title">Длительность кроссфейда</div>
+          <span class="cache-total-pill">{mix.preset === 'auto' ? 'Auto' : `${mix.durationSec} сек`}</span>
+        </div>
         <RadixSlider
           value={mix.durationSec}
           min={1}
           max={12}
           step={1}
+          disabled={!mix.enabled || mix.preset === 'auto'}
           ariaLabel="Длительность кроссфейда"
           onValueChange={(v) => onMixChange({ ...mix, durationSec: v })}
         />
@@ -2156,54 +2704,304 @@
   />
   {/if}
 
-  {#if settingsTab === 'about'}
-  <div class="service-card about-settings-card">
-    <div class="card-top">
-      <div class="about-settings-brand">
-        <FlowlyLogo size={38} />
+  {#if settingsTab === 'advanced' && advancedTab === 'data'}
+  {@const totalCacheBytes = cacheStats.audioBytes + cacheStats.loudnessBytes}
+  {@const limitBytes = cacheStats.limitMb > 0 && cacheStats.limitMb < 999999 ? cacheStats.limitMb * 1024 * 1024 : 0}
+  {@const fillPct = limitBytes > 0 ? Math.min(100, Math.round((cacheStats.audioBytes / limitBytes) * 100)) : (cacheStats.audioBytes > 0 ? 18 : 0)}
+  <!-- Кэш -->
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Layers size={15} /></span>
         <div>
-          <h3>Flowly</h3>
-          <span class="about-settings-ver">Версия {__APP_VERSION__} · Desktop Music Client</span>
+          <div class="net-title">Кэш</div>
+          <div class="sc-sub-desc">Локальное хранилище треков и анализа громкости</div>
         </div>
       </div>
-      <button type="button" class="btn-sm" onclick={onOpenWhatsNew}>
-        <Sparkles size={12} />
-        <span>Что нового</span>
-      </button>
+      <span class="cache-total-pill">Всего: {formatBytes(totalCacheBytes)}</span>
     </div>
 
-    <p class="active-src-desc">
-      Современный мультистриминговый музыкальный плеер, объединяющий Яндекс Музыку, SoundCloud и локальную библиотеку с «Моей волной», Jam-комнатами, 10-полосным эквалайзером и настраиваемыми сценами.
-    </p>
-
-    <div class="about-settings-creator">
-      <div>
-        <span class="about-settings-lbl">Создатель проекта</span>
-        <strong>whoisquinckyyy</strong>
+    <div class="sc-card-body">
+      <div style="padding: 10px 0 6px;">
+        <div class="cache-bar-track" aria-hidden="true">
+          <div class="cache-bar-fill" style="width: {fillPct}%"></div>
+        </div>
       </div>
-      <button
-        type="button"
-        class="btn-accent"
-        onclick={() => api.openExternalUrl('https://t.me/whoisquicky')}
-      >
-        <span>Telegram-канал</span>
-        <ExternalLink size={13} />
+
+      <div class="sc-row sc-row-compact">
+        <div class="cache-row-left">
+          <span class="cache-dot audio"></span>
+          <span>Аудио ({cacheStats.audioFiles} тр.)</span>
+        </div>
+        <div class="cache-row-right">
+          <span class="cache-size">{formatBytes(cacheStats.audioBytes)}</span>
+          <button
+            type="button"
+            class="cache-trash-btn"
+            disabled={cacheStats.audioBytes === 0}
+            onclick={handleClearAudioCache}
+            title="Очистить аудиокэш"
+            aria-label="Очистить аудиокэш"
+          >
+            <Trash2 size={14} />
+          </button>
+        </div>
+      </div>
+
+      <div class="sc-row sc-row-compact">
+        <div class="cache-row-left">
+          <span class="cache-dot meta"></span>
+          <span>Анализ громкости (LUFS)</span>
+        </div>
+        <div class="cache-row-right">
+          <span class="cache-size">{formatBytes(cacheStats.loudnessBytes)}</span>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Закэшировать лайки</div>
+          <div class="sc-row-desc">
+            {cacheLikesMsg || 'Скачивает лайкнутые треки в локальный кэш для мгновенного запуска и офлайна'}
+          </div>
+        </div>
+        <button type="button" class="btn-sm" disabled={cachingLikes} onclick={handleCacheLikedTracks}>
+          <Download size={12} class={cachingLikes ? 'spin' : ''} />
+          <span>{cachingLikes ? 'Загрузка...' : 'Скачать'}</span>
+        </button>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Предзагрузка при наведении</div>
+          <div class="sc-row-desc">
+            Прогревать ссылку и начало трека, когда курсор задерживается на нём, чтобы он включался сразу
+          </div>
+        </div>
+        <RadixSwitch
+          checked={behavior.hoverPreload}
+          ariaLabel="Предзагрузка при наведении"
+          onCheckedChange={(v) => updateBehavior({ hoverPreload: v })}
+        />
+      </div>
+    </div>
+  </div>
+
+  <!-- Лимиты кэша и папка хранения -->
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Cpu size={15} /></span>
+        <div>
+          <div class="net-title">Лимиты и расположение кэша</div>
+          <div class="sc-sub-desc">LRU-очистка при превышении лимита и папка хранения треков</div>
+        </div>
+      </div>
+      <span class="cache-total-pill">{formatLimitMb(cacheStats.limitMb)}</span>
+    </div>
+    <div class="sc-card-body">
+      <div class="sc-row sc-row-stacked">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Лимит аудиокэша</div>
+          <div class="sc-row-desc">Первыми удаляются треки, которые вы дольше всего не слушали</div>
+        </div>
+        <div class="cache-slider-wrap">
+          <input
+            type="range"
+            min="0"
+            max={CACHE_LIMIT_STEPS.length - 1}
+            step="1"
+            value={cacheStepIdx}
+            aria-label="Лимит аудиокэша"
+            oninput={(e) => handleCacheLimitStep(Number((e.target as HTMLInputElement).value))}
+          />
+          <div class="cache-slider-labels">
+            <span>Выкл</span>
+            <span>1 GB</span>
+            <span>Без лимита</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Папка хранения кэша</div>
+          <div class="sc-row-desc"><code>{cacheDirPath || '...'}</code></div>
+        </div>
+        <div class="card-actions">
+          <button type="button" class="btn-sm" onclick={handlePickCacheDir}>
+            <span>Выбрать папку</span>
+          </button>
+          <button type="button" class="btn-sm" onclick={handleResetCacheDir}>
+            <span>По умолчанию</span>
+          </button>
+        </div>
+      </div>
+      {#if cacheDirHint}
+        <div class="feedback" style="margin-bottom: 10px;">{cacheDirHint}</div>
+      {/if}
+    </div>
+  </div>
+
+  <!-- Резервная копия -->
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><History size={15} /></span>
+        <div>
+          <div class="net-title">Резервная копия данных</div>
+          <div class="sc-sub-desc">Экспорт и импорт локальных плейлистов и истории в JSON-файл</div>
+        </div>
+      </div>
+      <div class="card-actions">
+        <button type="button" class="btn-sm" disabled={backupBusy} onclick={handleExportBackup}>
+          <Download size={12} />
+          <span>Экспорт</span>
+        </button>
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={backupBusy}
+          onclick={() => backupInputEl?.click()}
+        >
+          <Upload size={12} />
+          <span>Импорт</span>
+        </button>
+        <input
+          bind:this={backupInputEl}
+          type="file"
+          accept=".json,application/json"
+          style="display:none"
+          onchange={handleImportBackupFile}
+        />
+      </div>
+    </div>
+    {#if backupStatus}
+      <div class="sc-card-body">
+        <div class="sc-row sc-row-compact">
+          <span class="sc-row-desc" style="color:var(--accent)">{backupStatus}</span>
+        </div>
+      </div>
+    {/if}
+  </div>
+  {/if}
+
+  {#if settingsTab === 'about'}
+  <!-- Обновления -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><RefreshCw size={15} /></span>
+        <div>
+          <div class="net-title">Обновления</div>
+          <div class="sc-sub-desc">Ваша версия и способ обновления</div>
+        </div>
+      </div>
+      <button type="button" class="btn-sm" disabled={updateStatus === 'checking'} onclick={checkForOtaUpdate}>
+        <RefreshCw size={12} class={updateStatus === 'checking' ? 'spin' : ''} />
+        <span>{updateStatus === 'checking' ? 'Проверка...' : 'Проверить обновления'}</span>
       </button>
     </div>
 
+    <div class="about-ver-row">
+      <div>
+        <div class="sc-sub-desc">Flowly Desktop</div>
+        <div class="about-ver-num">v{__APP_VERSION__}</div>
+      </div>
+      <div class="about-ver-right">
+        <span class="cache-total-pill">Desktop</span>
+        <span class="sc-sub-desc">Автор: whoisquinckyyy</span>
+      </div>
+    </div>
+
+    {#if updateStatus === 'latest'}
+      <div class="about-status-ok">✓ У вас последняя версия</div>
+    {:else if updateStatus === 'available'}
+      <div class="feedback">Доступна новая версия v{updateVersion}{updateNotes ? `: ${updateNotes}` : ''}</div>
+    {:else if updateStatus === 'error' && updateError}
+      <div class="feedback err">{updateError}</div>
+    {/if}
+  </div>
+
+  <!-- Помощь -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Info size={15} /></span>
+        <div>
+          <div class="net-title">Помощь</div>
+          <div class="sc-sub-desc">Возможности, диагностика сети и ссылки</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="sc-help-list">
+      <div class="sc-help-row">
+        <div>
+          <div class="sc-help-title">Что нового</div>
+          <div class="sc-sub-desc">Список изменений и новых функций текущей версии</div>
+        </div>
+        <button type="button" class="btn-sm" onclick={onOpenWhatsNew}>
+          <Sparkles size={12} />
+          <span>Открыть</span>
+        </button>
+      </div>
+
+      <div class="sc-help-row">
+        <div>
+          <div class="sc-help-title">Проверка сети</div>
+          <div class="sc-sub-desc">Покажет пинг до серверов Яндекс Музыки и DoH</div>
+        </div>
+        <button
+          type="button"
+          class="btn-sm"
+          onclick={() => {
+            settingsTab = 'advanced';
+            advancedTab = 'network';
+            void handleRunNetCheck();
+          }}
+        >
+          <Globe size={12} />
+          <span>Открыть</span>
+        </button>
+      </div>
+
+      <div class="sc-help-row">
+        <div>
+          <div class="sc-help-title">Обучение приложению</div>
+          <div class="sc-sub-desc">Краткий гид по интерфейсу и основным фичам Flowly</div>
+        </div>
+        <button type="button" class="btn-sm" onclick={onOpenGuide}>
+          <Info size={12} />
+          <span>Открыть</span>
+        </button>
+      </div>
+
+      <div class="sc-help-row">
+        <div>
+          <div class="sc-help-title">Telegram-канал</div>
+          <div class="sc-sub-desc">Новости приложения, обновления и посты о разработке</div>
+        </div>
+        <button type="button" class="btn-sm" onclick={() => api.openExternalUrl('https://t.me/whoisquicky')}>
+          <ExternalLink size={12} />
+          <span>Перейти</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Правовая информация -->
+  <div class="service-card">
     <div class="about-settings-legal">
       <div class="about-settings-legal-head">
         <Shield size={14} />
         <span>Правовая информация и отказ от ответственности</span>
       </div>
       <p>
-        Flowly является независимым неофициальным клиентским интерфейсом (wrapper/player) и не связан с ООО «Яндекс» или SoundCloud Global Limited &amp; Co. KG.
+        Flowly является независимым неофициальным клиентским интерфейсом (wrapper/player) и не связан с ООО «Яндекс».
       </p>
       <p>
-        Приложение не размещает, не хранит на сторонних серверах и не распространяет защищённые авторским правом аудиофайлы. Воспроизведение осуществляется исключительно через авторизованные пользовательские сессии выбранных сервисов или из локальных файлов пользователя.
-      </p>
-      <p>
-        Все товарные знаки, логотипы, обложки и музыкальные произведения принадлежат их законным правообладателям. Предоставляется «как есть» (AS IS) исключительно для личного некоммерческого использования.
+        Приложение не размещает и не распространяет защищённые авторским правом аудиофайлы. Воспроизведение осуществляется исключительно через авторизованные сессии или из локальных файлов пользователя.
       </p>
     </div>
   </div>
@@ -2212,25 +3010,6 @@
 </section>
 
 <style>
-  .hotkey-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-    gap: 8px 16px;
-  }
-
-  .hotkey-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 4px 0;
-  }
-
-  .hotkey-lbl {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-
   .custom-bg-studio {
     display: grid;
     grid-template-columns: minmax(250px, 1.05fr) minmax(260px, 1fr);
@@ -2650,8 +3429,112 @@
   }
 
   .s-nav-btn.active {
-    background: color-mix(in srgb, var(--accent) 14%, var(--bg-surface));
-    border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.06);
+    color: var(--text-primary);
+  }
+
+  .s-nav-btn.active :global(svg) {
+    color: var(--accent);
+  }
+
+  .settings-content-head {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    margin-bottom: 4px;
+  }
+
+  .settings-head-icon {
+    width: 40px;
+    height: 40px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.045);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: var(--accent);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .about-card-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .sc-icon-box {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .sc-sub-desc {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-top: 2px;
+  }
+
+  .about-ver-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 0;
+  }
+
+  .about-ver-num {
+    font-size: 20px;
+    font-weight: 800;
+    color: var(--text-primary);
+    letter-spacing: -0.02em;
+    margin-top: 2px;
+  }
+
+  .about-ver-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 4px;
+  }
+
+  .about-status-ok {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .sc-help-list {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .sc-help-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 12px 0;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.055);
+  }
+
+  .sc-help-row:first-child {
+    padding-top: 4px;
+  }
+
+  .sc-help-row:last-child {
+    border-bottom: none;
+    padding-bottom: 2px;
+  }
+
+  .sc-help-title {
+    font-size: 13px;
+    font-weight: 600;
     color: var(--text-primary);
   }
 
@@ -2659,6 +3542,166 @@
     padding: 10px 12px;
     font-size: 12px;
     color: var(--text-muted);
+  }
+
+  .cache-total-pill {
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.06);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 11.5px;
+    font-weight: 700;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .cache-bar-track {
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.08);
+    overflow: hidden;
+  }
+
+  .cache-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: var(--accent);
+    transition: width 220ms ease;
+  }
+
+  .cache-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .cache-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 2px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+    font-size: 12.5px;
+    color: var(--text-secondary);
+  }
+
+  .cache-row:last-child {
+    border-bottom: none;
+  }
+
+  .cache-row-left {
+    display: inline-flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .cache-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+
+  .cache-dot.audio {
+    background: var(--accent);
+  }
+
+  .cache-dot.meta {
+    background: color-mix(in srgb, var(--accent) 45%, #fff);
+  }
+
+  .cache-row-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .cache-size {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .cache-trash-btn {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 4px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+  }
+
+  .cache-trash-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+    color: #fb7185;
+  }
+
+  .cache-trash-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+  }
+
+  .cache-slider-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .cache-slider-wrap input[type='range'] {
+    width: 100%;
+    cursor: pointer;
+  }
+
+  .cache-slider-labels {
+    display: flex;
+    justify-content: space-between;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .s-nav-gap {
+    height: 1px;
+    margin: 6px 8px;
+    background: var(--border-subtle);
+  }
+
+  .adv-subtabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 4px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    margin-bottom: 12px;
+    width: fit-content;
+  }
+
+  .adv-subtab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 14px;
+    border: none;
+    border-radius: 9px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .adv-subtab:hover:not(.active) {
+    color: var(--text-primary);
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .adv-subtab.active {
+    background: rgba(255, 255, 255, 0.11);
+    color: var(--text-primary);
   }
 
   .settings-sec-note {
@@ -2672,6 +3715,11 @@
     font-size: 11px;
     line-height: 1.4;
     color: var(--text-muted);
+  }
+
+  .sc-card,
+  .service-card {
+    animation: cardIn 210ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .settings-content {
@@ -2707,13 +3755,10 @@
   }
 
   .service-card {
-    background: var(--glass-bg);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    border: 1px solid var(--glass-border);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22), var(--glass-highlight);
-    border-radius: var(--radius-md);
-    padding: 16px 18px;
+    background: rgba(255, 255, 255, 0.024);
+    border: 1px solid rgba(255, 255, 255, 0.075);
+    border-radius: 16px;
+    padding: 18px 20px;
     display: flex;
     flex-direction: column;
     gap: 12px;
@@ -2987,11 +4032,9 @@
     color: var(--text-primary);
   }
 
-  .doh-group-lbl {
-    font-size: 11px;
-    font-weight: 600;
-    color: var(--text-secondary);
-    margin-top: 2px;
+  .doh-body-off {
+    opacity: 0.48;
+    transition: opacity 0.18s ease;
   }
 
   .doh-grid {
@@ -3019,9 +4062,8 @@
   }
 
   .doh-card.selected {
-    border-color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.08);
-    box-shadow: 0 0 18px rgba(255, 255, 255, 0.06);
+    border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+    background: color-mix(in srgb, var(--accent) 12%, rgba(255, 255, 255, 0.03));
   }
 
   .doh-card-top {
@@ -3066,40 +4108,6 @@
     font-size: 11px;
     color: var(--text-secondary);
     line-height: 1.4;
-  }
-
-  .act-rules {
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-
-  .act-rule-row {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-
-  .act-lbl {
-    font-size: 12px;
-    color: var(--text-secondary);
-    min-width: 220px;
-  }
-
-  .act-input {
-    padding: 6px 10px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(10, 10, 14, 0.7);
-    color: var(--text-primary);
-    font-size: 12px;
-    outline: none;
-  }
-
-  .act-input {
-    flex: 1;
-    min-width: 180px;
   }
 
   .active-src-row {
@@ -3334,54 +4342,6 @@
     flex-shrink: 0;
   }
 
-  .about-settings-card {
-    gap: 14px;
-  }
-
-  .about-settings-brand {
-    display: flex;
-    align-items: center;
-    gap: 14px;
-  }
-
-  .about-settings-brand h3 {
-    margin: 0;
-    font-size: 20px;
-    color: var(--text-primary);
-  }
-
-  .about-settings-ver {
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .about-settings-creator {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 12px 14px;
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.035);
-    border: 1px solid var(--border-subtle);
-  }
-
-  .about-settings-creator > div {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .about-settings-lbl {
-    font-size: 11px;
-    color: var(--text-muted);
-  }
-
-  .about-settings-creator strong {
-    font-size: 14px;
-    color: var(--text-primary);
-  }
-
   .about-settings-legal {
     padding: 12px 14px;
     border-radius: 12px;
@@ -3476,20 +4436,206 @@
     gap: 8px;
   }
 
-  .radio-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
-    gap: 12px;
-  }
-
-  .radio-group {
+  /* SoundCloud-Desktop Card / Row / Segmented Primitives */
+  .search-results-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 2px;
+    padding: 6px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.03);
+    max-height: 220px;
+    overflow-y: auto;
+    animation: fadeDown 160ms ease-out;
   }
 
-  .rg-lbl {
-    font-size: 11px;
+  .search-result-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 1px;
+    width: 100%;
+    padding: 7px 9px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    cursor: pointer;
+    transition: background-color 0.14s;
+  }
+
+  .search-result-btn:hover {
+    background: rgba(255, 255, 255, 0.07);
+  }
+
+  .sr-title {
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .sr-path {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+  .sc-card {
+    padding: 0 !important;
+    gap: 0 !important;
+  }
+
+  .sc-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    min-height: 60px;
+    padding: 12px 16px;
+  }
+
+  .sc-card-body {
+    border-top: 1px solid rgba(255, 255, 255, 0.065);
+    padding: 2px 16px;
+  }
+
+  .sc-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    min-height: 54px;
+    padding: 11px 0;
+  }
+
+  .sc-row + .sc-row {
+    border-top: 1px solid rgba(255, 255, 255, 0.065);
+  }
+
+  .sc-row-compact {
+    min-height: 42px;
+    padding: 8px 0;
+  }
+
+  .sc-row-stacked {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 10px;
+  }
+
+  .sc-row-disabled {
+    opacity: 0.42;
+    pointer-events: none;
+  }
+
+  .sc-row-info {
+    min-width: 0;
+    flex: 1;
+  }
+
+  .sc-row-title {
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--text-primary);
+  }
+
+  .sc-row-desc {
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 1.38;
+    color: var(--text-muted);
+  }
+
+  .sc-stack-content {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .sc-seg {
+    display: inline-grid;
+    grid-auto-columns: minmax(0, 1fr);
+    grid-auto-flow: column;
+    gap: 2px;
+    padding: 2px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.05);
+    flex-shrink: 0;
+  }
+
+  .sc-seg-full {
+    width: 100%;
+  }
+
+  .sc-seg-wrap {
+    display: flex;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
+  .sc-seg-item {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    height: 28px;
+    padding: 0 12px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 12.5px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: color 0.15s, background-color 0.15s;
+  }
+
+  .sc-seg-item:hover {
+    color: var(--text-primary);
+  }
+
+  .sc-seg-item[data-active='true'] {
+    background: rgba(255, 255, 255, 0.13);
+    color: var(--text-primary);
+  }
+
+  .sc-well {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.045);
+  }
+
+  .sc-well-dot,
+  .sc-status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #23a55a;
+    flex-shrink: 0;
+  }
+
+  .sc-well-text {
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
+  .sc-well-text strong {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .sc-conn-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .sc-conn-text {
+    font-size: 12.5px;
     color: var(--text-secondary);
   }
 </style>

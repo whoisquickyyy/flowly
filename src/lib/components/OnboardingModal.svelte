@@ -122,7 +122,7 @@
             </div>
             <div class="mock-pills">
               <span class="mp ok">Beat + Vocal</span>
-              <span class="mp">Вайб Яндекса</span>
+              <span class="mp">Живой Вайб</span>
               <span class="mp">Живая типографика</span>
             </div>
           </div>

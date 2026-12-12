@@ -20,7 +20,7 @@
   --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.13);
   --glass-blur: blur(12px) saturate(140%);
   --glass-blur-heavy: blur(20px) saturate(150%);
-  font-family: 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  font-family: var(--ui-font, 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif);
   color-scheme: dark;
 }
 
@@ -38,8 +38,16 @@ body,
   overflow: hidden;
   background: var(--bg-graphite);
   color: var(--text-primary);
+  font-family: var(--ui-font, 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif);
   user-select: none;
   -webkit-font-smoothing: antialiased;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 ::selection {
@@ -95,9 +103,53 @@ input[type='range']:focus-visible {
   animation: tabIn 200ms ease-out;
 }
 
+@keyframes cardIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes modalPop {
+  from {
+    opacity: 0;
+    transform: scale(0.97) translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+}
+
+@keyframes fadeDown {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+button {
+  transition: transform 0.1s ease, background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+button:not(:disabled):active {
+  transform: scale(0.97);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .tab-enter {
     animation: none;
+  }
+  button:not(:disabled):active {
+    transform: none;
   }
 }
 
@@ -112,8 +164,7 @@ html.power-save {
 html.power-save *,
 html.power-save *::before,
 html.power-save *::after {
-  animation-play-state: paused !important;
-  animation-duration: 0s !important;
+  animation: none !important;
   transition: none !important;
   -webkit-backdrop-filter: none !important;
   backdrop-filter: none !important;

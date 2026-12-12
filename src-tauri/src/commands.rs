@@ -12,10 +12,42 @@ use crate::providers::MusicProvider;
 
 /// Запас до истечения access_token, за который начинаем обновлять (3 мин)
 const SC_TOKEN_REFRESH_MARGIN_SECS: u64 = 180;
+/// Кулдаун после неудачной попытки обновления токена SoundCloud, чтобы не вешать UI/запросы
+const SC_REFRESH_FAIL_COOLDOWN_SECS: u64 = 120;
+
+static LAST_SC_REFRESH_FAIL: std::sync::OnceLock<std::sync::Mutex<Option<std::time::Instant>>> =
+    std::sync::OnceLock::new();
+
+fn sc_refresh_in_cooldown() -> bool {
+    let lock = LAST_SC_REFRESH_FAIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(guard) = lock.lock() {
+        if let Some(ts) = *guard {
+            return ts.elapsed().as_secs() < SC_REFRESH_FAIL_COOLDOWN_SECS;
+        }
+    }
+    false
+}
+
+fn mark_sc_refresh_fail() {
+    let lock = LAST_SC_REFRESH_FAIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(std::time::Instant::now());
+    }
+}
+
+fn clear_sc_refresh_fail() {
+    let lock = LAST_SC_REFRESH_FAIL.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        *guard = None;
+    }
+}
 
 /// Access_token SoundCloud живёт ~1 час. Перед обращениями к API проверяем срок
 /// и обновляем токен через Worker (/refresh), пока он ещё действует.
 async fn ensure_sc_token_fresh(state: &AppState) {
+    if !crate::providers::ENABLE_SOUNDCLOUD || sc_refresh_in_cooldown() {
+        return;
+    }
     let (tok, refresh, expires_at, relay, cid, account) = {
         let v = state.vault.read().await;
         (
@@ -56,8 +88,13 @@ async fn ensure_sc_token_fresh(state: &AppState) {
         return;
     }
 
+    if sc_refresh_in_cooldown() {
+        return;
+    }
+
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(10))
+        .connect_timeout(std::time::Duration::from_secs(3))
+        .timeout(std::time::Duration::from_secs(4))
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
     let poll_url = {
@@ -68,10 +105,17 @@ async fn ensure_sc_token_fresh(state: &AppState) {
 
     let refreshed = match client.get(&poll_url).send().await {
         Ok(resp) => resp.json::<serde_json::Value>().await.ok(),
-        Err(_) => None,
+        Err(_) => {
+            mark_sc_refresh_fail();
+            None
+        }
     };
-    let Some(j) = refreshed else { return };
+    let Some(j) = refreshed else {
+        mark_sc_refresh_fail();
+        return;
+    };
     if j["status"].as_str() != Some("ok") {
+        mark_sc_refresh_fail();
         return;
     }
     let Some(new_tok) = j["access_token"]
@@ -88,6 +132,7 @@ async fn ensure_sc_token_fresh(state: &AppState) {
         .filter(|s| !s.is_empty())
         .map(String::from);
     let expires_in = j["expires_in"].as_u64().unwrap_or(3600);
+    clear_sc_refresh_fail();
 
     {
         let mut v = state.vault.write().await;
@@ -506,8 +551,14 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
                 relaxed.insert(curr.id.clone());
             }
         }
-        for h in state.play_history.read().await.iter().rev().take(30) {
+        for h in state.play_history.read().await.iter().rev().take(150) {
             relaxed.insert(h.id.clone());
+        }
+        {
+            let player = state.player.read().await;
+            for t in &player.queue {
+                relaxed.insert(t.id.clone());
+            }
         }
         let mut registry = state.registry.write().await;
         more = registry
@@ -817,16 +868,7 @@ pub async fn next_track(
                         .generate_wave_queue_excluding(wave_src, &relaxed, ym_seed.as_deref(), &weights_snap)
                         .await;
                 }
-                {
-                    let weights = state.wave_weights.read().await;
-                    if !weights.is_empty() {
-                        more.sort_by(|a, b| {
-                            wave_track_score(b, &weights)
-                                .partial_cmp(&wave_track_score(a, &weights))
-                                .unwrap_or(std::cmp::Ordering::Equal)
-                        });
-                    }
-                }
+                // generate_wave_queue_excluding уже применил штрафы за скипы и разнёс одинаковых артистов
                 let mut player = state.player.write().await;
                 let mut added: Vec<Track> = Vec::new();
                 for t in more {
@@ -1014,7 +1056,6 @@ pub async fn cycle_repeat(state: State<'_, AppState>) -> Result<PlayerState, Str
 
 #[tauri::command]
 pub async fn get_sources_status(state: State<'_, AppState>) -> Result<Vec<SourceStatus>, String> {
-    ensure_sc_token_fresh(&state).await;
     let registry = state.registry.read().await;
     Ok(registry.all_statuses())
 }
@@ -1668,13 +1709,18 @@ pub async fn start_my_wave(
     let exclude_ids = {
         let vault = state.vault.read().await;
         let mut ex = vault.data.disliked_ids.clone();
-        for h in state.play_history.read().await.iter().rev().take(25) {
+        for h in state.play_history.read().await.iter().rev().take(200) {
             ex.insert(h.id.clone());
+        }
+        let player = state.player.read().await;
+        for t in &player.queue {
+            ex.insert(t.id.clone());
         }
         ex
     };
     let saved_seeds = seeds.clone().unwrap_or_default();
     let weights_snap = state.wave_weights.read().await.clone();
+    let already_active = *state.wave_active.read().await;
     let wave_tracks = {
         let mut registry = state.registry.write().await;
         // Разделяем seeds для Яндекса (rotor) и SoundCloud (sc:*)
@@ -1682,13 +1728,18 @@ pub async fn start_my_wave(
             let ym_seeds: Vec<String> = seeds.iter().filter(|s| !s.starts_with("sc:")).cloned().collect();
             let sc_seeds: Vec<String> = seeds.iter().filter(|s| s.starts_with("sc:")).cloned().collect();
             if ym_seeds.is_empty() {
-                registry.yandex.reset_rotor();
+                if !already_active {
+                    registry.yandex.reset_rotor();
+                }
             } else {
                 registry.yandex.set_wave_tuned_seeds(ym_seeds);
             }
             registry.soundcloud.set_wave_seeds(sc_seeds);
         } else {
-            registry.yandex.reset_rotor();
+            // При «Применить и обновить» сохраняем живую rotor-сессию, чтобы сервер не выдавал заново стартовые треки
+            if !already_active {
+                registry.yandex.reset_rotor();
+            }
             registry.soundcloud.reset_wave_session();
         }
         registry
@@ -1718,10 +1769,22 @@ pub async fn start_my_wave(
         *ws = source_filter;
     }
     {
+        let (sid, last) = {
+            let reg = state.registry.read().await;
+            reg.yandex.wave_session_snapshot()
+        };
         let mut vault = state.vault.write().await;
         vault.data.wave_active = true;
         vault.data.wave_source = source_filter;
         vault.data.wave_seeds = saved_seeds;
+        vault.data.wave_session_id = sid;
+        vault.data.wave_last_track_id = last;
+        vault.data.wave_saved_at = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        );
         let _ = vault.save();
     }
     Ok(res)
@@ -1826,12 +1889,32 @@ pub struct NetworkLyricsSettings {
     pub discord_rpc_enabled: bool,
     #[serde(default)]
     pub discord_client_id: String,
+    #[serde(default = "default_dc_mode")]
+    pub discord_rpc_mode: String,
+    #[serde(default = "default_dc_status")]
+    pub discord_rpc_status: String,
+    #[serde(default = "default_true")]
+    pub discord_rpc_hide_paused: bool,
+    #[serde(default = "default_true")]
+    pub discord_rpc_show_button: bool,
     #[serde(default)]
     pub close_to_tray: bool,
     #[serde(default)]
     pub dynamic_theme_enabled: bool,
     #[serde(default)]
     pub weather_city: String,
+}
+
+fn default_dc_mode() -> String {
+    "track".to_string()
+}
+
+fn default_dc_status() -> String {
+    "app".to_string()
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[tauri::command]
@@ -1848,6 +1931,18 @@ pub async fn get_network_lyrics_settings(
             .unwrap_or_else(|| "cloudflare".to_string()),
         discord_rpc_enabled: vault.data.discord_rpc_enabled.unwrap_or(true),
         discord_client_id: vault.data.discord_client_id.clone().unwrap_or_default(),
+        discord_rpc_mode: vault
+            .data
+            .discord_rpc_mode
+            .clone()
+            .unwrap_or_else(|| "track".to_string()),
+        discord_rpc_status: vault
+            .data
+            .discord_rpc_status
+            .clone()
+            .unwrap_or_else(|| "app".to_string()),
+        discord_rpc_hide_paused: vault.data.discord_rpc_hide_paused.unwrap_or(true),
+        discord_rpc_show_button: vault.data.discord_rpc_show_button.unwrap_or(true),
         close_to_tray: vault.data.close_to_tray.unwrap_or(false),
         dynamic_theme_enabled: vault.data.dynamic_theme_enabled.unwrap_or(false),
         weather_city: vault.data.weather_city.clone().unwrap_or_default(),
@@ -1863,8 +1958,15 @@ pub async fn update_network_lyrics_settings(
     let clean_dc_id = settings.discord_client_id.trim().to_string();
     state
         .discord_rpc
-        .configure(settings.discord_rpc_enabled, clean_dc_id.clone());
-    if settings.discord_rpc_enabled {
+        .configure(crate::discord_rpc::DiscordRpcConfig {
+            enabled: settings.discord_rpc_enabled,
+            client_id: clean_dc_id.clone(),
+            mode: settings.discord_rpc_mode.clone(),
+            status: settings.discord_rpc_status.clone(),
+            hide_paused: settings.discord_rpc_hide_paused,
+            show_button: settings.discord_rpc_show_button,
+        });
+    {
         let p = state.player.read().await.clone();
         state.discord_rpc.update_from_player(&p);
     }
@@ -1878,6 +1980,10 @@ pub async fn update_network_lyrics_settings(
         } else {
             Some(clean_dc_id)
         };
+        vault.data.discord_rpc_mode = Some(settings.discord_rpc_mode.clone());
+        vault.data.discord_rpc_status = Some(settings.discord_rpc_status.clone());
+        vault.data.discord_rpc_hide_paused = Some(settings.discord_rpc_hide_paused);
+        vault.data.discord_rpc_show_button = Some(settings.discord_rpc_show_button);
         vault.data.close_to_tray = Some(settings.close_to_tray);
         vault.data.dynamic_theme_enabled = Some(settings.dynamic_theme_enabled);
         let clean_city = settings.weather_city.trim().to_string();
@@ -2568,6 +2674,25 @@ pub async fn report_wave_feedback(
                     }
                 }
             }
+        } else if !positive {
+            // Если пользователь скипнул трек в Роторе — убираем из ближайшего хвоста очереди другие треки того же артиста
+            let skipped_artist = track.artist.trim().to_lowercase();
+            let mut player = state.player.write().await;
+            if let Some(curr_id) = player.current_track.as_ref().map(|c| c.id.clone()) {
+                if let Some(pos) = player.queue.iter().position(|t| t.id == curr_id) {
+                    if pos + 2 < player.queue.len() {
+                        let tail = player.queue.split_off(pos + 1);
+                        let (other, same): (Vec<_>, Vec<_>) = tail
+                            .into_iter()
+                            .partition(|t| t.artist.trim().to_lowercase() != skipped_artist);
+                        player.queue.extend(other);
+                        // Если других мало, оставляем в самом конце; иначе не ставим подряд
+                        if player.queue.len() < pos + 6 {
+                            player.queue.extend(same);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -2599,5 +2724,460 @@ pub async fn rotor_track_started(state: State<'_, AppState>, track: Track) -> Re
 #[tauri::command]
 pub fn set_track_cache_enabled(state: State<'_, AppState>, enabled: bool) {
     state.track_cache.set_enabled(enabled);
+}
+
+#[tauri::command]
+pub fn get_cache_stats(state: State<'_, AppState>) -> crate::track_cache::CacheStats {
+    state.track_cache.stats()
+}
+
+#[tauri::command]
+pub async fn set_audio_cache_limit(
+    state: State<'_, AppState>,
+    limit_mb: u64,
+) -> Result<crate::track_cache::CacheStats, String> {
+    state.track_cache.set_limit_mb(limit_mb);
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.audio_cache_limit_mb = Some(limit_mb);
+        let _ = vault.save();
+    }
+    Ok(state.track_cache.stats())
+}
+
+#[tauri::command]
+pub fn clear_audio_cache(state: State<'_, AppState>) -> crate::track_cache::CacheStats {
+    state.track_cache.clear_audio();
+    state.track_cache.stats()
+}
+
+#[tauri::command]
+pub fn get_cache_dir(state: State<'_, AppState>) -> String {
+    state.track_cache.dir_path()
+}
+
+#[tauri::command]
+pub async fn pick_cache_dir(state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let picked = rfd::AsyncFileDialog::new()
+        .set_title("Выберите папку для хранения кэша Flowly")
+        .pick_folder()
+        .await;
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let path_str = folder.path().to_string_lossy().to_string();
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.custom_cache_dir = Some(path_str.clone());
+        let _ = vault.save();
+    }
+    Ok(Some(path_str))
+}
+
+#[tauri::command]
+pub async fn reset_cache_dir(state: State<'_, AppState>) -> Result<String, String> {
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.custom_cache_dir = None;
+        let _ = vault.save();
+    }
+    Ok(state.app_data_dir.join("track_cache").to_string_lossy().to_string())
+}
+
+#[tauri::command]
+pub fn get_autostart_enabled() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if let Ok(out) = Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "Flowly",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            return out.status.success();
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[tauri::command]
+pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        if enabled {
+            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let val = format!("\"{}\"", exe.to_string_lossy());
+            let out = Command::new("reg")
+                .args([
+                    "add",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Flowly",
+                    "/t",
+                    "REG_SZ",
+                    "/d",
+                    &val,
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                return Err("Не удалось записать ключ автозапуска".into());
+            }
+            Ok(true)
+        } else {
+            let _ = Command::new("reg")
+                .args([
+                    "delete",
+                    r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                    "/v",
+                    "Flowly",
+                    "/f",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            Ok(false)
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = enabled;
+        Ok(false)
+    }
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NetCheckItem {
+    pub name: String,
+    pub host: String,
+    pub ok: bool,
+    pub ms: Option<u64>,
+    pub detail: String,
+}
+
+#[tauri::command]
+pub async fn run_network_diagnostics() -> Vec<NetCheckItem> {
+    let client = reqwest::Client::builder()
+        .connect_timeout(std::time::Duration::from_secs(4))
+        .timeout(std::time::Duration::from_secs(5))
+        .dns_resolver(crate::network::proxy::shared_doh())
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+
+    let targets = [
+        ("Яндекс Музыка API", "api.music.yandex.net", "https://api.music.yandex.net/account/status"),
+        ("Яндекс CDN (обложки)", "avatars.yandex.net", "https://avatars.yandex.net"),
+        ("DoH Cloudflare (1.1.1.1)", "1.1.1.1", "https://1.1.1.1/dns-query?name=api.music.yandex.net&type=A"),
+        ("DoH Google (8.8.8.8)", "8.8.8.8", "https://8.8.8.8"),
+    ];
+
+    let mut futs = Vec::new();
+    for (name, host, url) in targets {
+        let c = client.clone();
+        futs.push(async move {
+            let start = std::time::Instant::now();
+            match c.get(url).header("Accept", "application/dns-json").send().await {
+                Ok(resp) => {
+                    let ms = start.elapsed().as_millis() as u64;
+                    let code = resp.status().as_u16();
+                    NetCheckItem {
+                        name: name.to_string(),
+                        host: host.to_string(),
+                        ok: code < 500,
+                        ms: Some(ms),
+                        detail: format!("HTTP {code}"),
+                    }
+                }
+                Err(e) => NetCheckItem {
+                    name: name.to_string(),
+                    host: host.to_string(),
+                    ok: false,
+                    ms: None,
+                    detail: e.to_string(),
+                },
+            }
+        });
+    }
+    futures_util::future::join_all(futs).await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YandexDeviceCodeInfo {
+    pub device_code: String,
+    pub user_code: String,
+    pub interval: u64,
+    pub verification_url: String,
+}
+
+#[tauri::command]
+pub async fn start_yandex_device_auth(
+    state: State<'_, AppState>,
+) -> Result<YandexDeviceCodeInfo, String> {
+    let (device_code, user_code, interval) = {
+        let reg = state.registry.read().await;
+        reg.yandex.start_device_auth().await.map_err(|e| e.to_string())?
+    };
+    Ok(YandexDeviceCodeInfo {
+        device_code,
+        user_code,
+        interval,
+        verification_url: "https://ya.ru/device".to_string(),
+    })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct YandexDevicePollResult {
+    pub done: bool,
+    pub statuses: Option<Vec<SourceStatus>>,
+}
+
+#[tauri::command]
+pub async fn poll_yandex_device_auth(
+    state: State<'_, AppState>,
+    device_code: String,
+) -> Result<YandexDevicePollResult, String> {
+    let maybe_token = {
+        let reg = state.registry.read().await;
+        reg.yandex
+            .poll_device_auth(&device_code)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+    let Some(token) = maybe_token else {
+        return Ok(YandexDevicePollResult {
+            done: false,
+            statuses: None,
+        });
+    };
+
+    let (account, device_id) = {
+        let mut reg = state.registry.write().await;
+        let (name, _uid) = reg
+            .yandex
+            .verify_and_fetch_account(&token)
+            .await
+            .map_err(|e| e.to_string())?;
+        (name, reg.yandex.device_id().to_string())
+    };
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.yandex_token = Some(token);
+        vault.data.yandex_account = Some(account);
+        vault.data.yandex_device_id = Some(device_id);
+        let _ = vault.save();
+    }
+    let reg = state.registry.read().await;
+    Ok(YandexDevicePollResult {
+        done: true,
+        statuses: Some(reg.all_statuses()),
+    })
+}
+
+#[tauri::command]
+pub async fn get_yandex_quality(state: State<'_, AppState>) -> Result<u8, String> {
+    let reg = state.registry.read().await;
+    Ok(reg.yandex.quality())
+}
+
+#[tauri::command]
+pub async fn set_yandex_quality(state: State<'_, AppState>, quality: u8) -> Result<u8, String> {
+    let q = quality.min(2);
+    {
+        let mut reg = state.registry.write().await;
+        reg.yandex.set_quality(q);
+    }
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.yandex_quality = Some(q);
+        let _ = vault.save();
+    }
+    Ok(q)
+}
+
+#[tauri::command]
+pub async fn sync_from_ynison(state: State<'_, AppState>) -> Result<PlayerState, String> {
+    let (token, device_id) = {
+        let vault = state.vault.read().await;
+        let tok = vault
+            .data
+            .yandex_token
+            .clone()
+            .ok_or("Сначала войдите в Яндекс Музыку")?;
+        let did = {
+            let reg = state.registry.read().await;
+            reg.yandex.device_id().to_string()
+        };
+        (tok, did)
+    };
+    let yn = crate::ynison::fetch_ynison_playing(&token, &device_id).await?;
+    let raw_ids: Vec<String> = yn
+        .track_ids
+        .iter()
+        .take(30)
+        .map(|s| s.trim_start_matches("ym:").to_string())
+        .collect();
+    if raw_ids.is_empty() {
+        return Err("В Ynison нет треков".into());
+    }
+    let tracks = {
+        let reg = state.registry.read().await;
+        let ids_param = raw_ids.join(",");
+        let v = reg
+            .yandex
+            .yandex_get(&format!("/tracks?track-ids={ids_param}"))
+            .await
+            .map_err(|e| e.to_string())?;
+        v["result"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(crate::providers::yandex::YandexMusicProvider::parse_track)
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    if tracks.is_empty() {
+        return Err("Не удалось загрузить треки из Ynison".into());
+    }
+    let target = tracks
+        .get(yn.index)
+        .or_else(|| tracks.first())
+        .cloned()
+        .unwrap();
+    let mut res = play_track_inner(&state, target, Some(tracks), true).await?;
+    {
+        let mut pl = state.player.write().await;
+        pl.position_sec = yn.progress_sec.min(pl.current_track.as_ref().map(|t| t.duration).unwrap_or(0));
+        res.position_sec = pl.position_sec;
+    }
+    Ok(res)
+}
+
+#[tauri::command]
+pub async fn get_discord_rpc_status(state: State<'_, AppState>) -> Result<String, String> {
+    Ok(state.discord_rpc.connection_status())
+}
+
+#[tauri::command]
+pub async fn cache_liked_tracks(state: State<'_, AppState>) -> Result<(usize, usize), String> {
+    let mut tracks = {
+        let vault = state.vault.read().await;
+        vault.data.liked_tracks.clone()
+    };
+    let remote = {
+        let mut reg = state.registry.write().await;
+        reg.fetch_library(LibrarySection::LikedSongs, None).await
+    };
+    {
+        let mut seen: std::collections::HashSet<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        for t in remote {
+            if seen.insert(t.id.clone()) {
+                tracks.push(t);
+            }
+        }
+    }
+
+    let total = tracks.len();
+    let cache = state.track_cache.clone();
+    if !cache.is_enabled() {
+        return Err("Аудиокэш выключен (лимит 0 MB)".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .user_agent("Mozilla/5.0")
+        .build()
+        .map_err(|e| e.to_string())?;
+
+    let mut newly_cached = 0usize;
+    for tr in tracks.into_iter().take(150) {
+        if tr.source == SourceKind::Local {
+            continue;
+        }
+        let url_opt = {
+            let reg = state.registry.read().await;
+            reg.resolve_playback_url(tr.source, &tr.id).await.ok().flatten()
+        };
+        let Some(url) = url_opt else { continue };
+        if !url.starts_with("http") {
+            continue;
+        }
+        if cache.get_cached(&url).is_some() {
+            continue;
+        }
+        if let Ok(resp) = client.get(&url).send().await {
+            if resp.status().is_success() {
+                let mime = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("audio/mpeg")
+                    .to_string();
+                if let Ok(bytes) = resp.bytes().await {
+                    if !bytes.is_empty() {
+                        cache.store_bytes(&url, &mime, &bytes).await;
+                        newly_cached += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok((newly_cached, total))
+}
+
+#[tauri::command]
+pub async fn get_web_remote_status(
+    remote: State<'_, crate::web_remote::WebRemoteHandle>,
+) -> Result<crate::web_remote::WebRemoteStatus, String> {
+    Ok(remote.status().await)
+}
+
+#[tauri::command]
+pub async fn set_web_remote_enabled(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    remote: State<'_, crate::web_remote::WebRemoteHandle>,
+    enabled: bool,
+) -> Result<crate::web_remote::WebRemoteStatus, String> {
+    remote
+        .set_enabled(enabled, app, std::sync::Arc::clone(&state.player))
+        .await
+}
+
+#[tauri::command]
+pub async fn find_track_clip(
+    state: State<'_, AppState>,
+    track_id: String,
+    artist: String,
+    title: String,
+    duration_sec: u64,
+    force: Option<bool>,
+) -> Result<Option<crate::youtube_clip::ClipInfo>, String> {
+    crate::youtube_clip::find_and_resolve_clip(
+        &state.app_data_dir,
+        state.audio_proxy_port,
+        &track_id,
+        &artist,
+        &title,
+        duration_sec,
+        force.unwrap_or(false),
+    )
+    .await
 }
 

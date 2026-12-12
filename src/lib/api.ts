@@ -277,6 +277,30 @@ export async function analyzeTrackLoudness(
   });
 }
 
+export async function getDiscordRpcStatus(): Promise<'idle' | 'connected' | 'unavailable'> {
+  if (!isTauri()) return 'idle';
+  return invoke<'idle' | 'connected' | 'unavailable'>('get_discord_rpc_status');
+}
+
+export async function cacheLikedTracks(): Promise<[number, number]> {
+  return invoke<[number, number]>('cache_liked_tracks');
+}
+
+export interface WebRemoteStatus {
+  enabled: boolean;
+  url: string;
+  pin: string;
+}
+
+export async function getWebRemoteStatus(): Promise<WebRemoteStatus> {
+  if (!isTauri()) return { enabled: false, url: '', pin: '' };
+  return invoke<WebRemoteStatus>('get_web_remote_status');
+}
+
+export async function setWebRemoteEnabled(enabled: boolean): Promise<WebRemoteStatus> {
+  return invoke<WebRemoteStatus>('set_web_remote_enabled', { enabled });
+}
+
 export async function getNetworkLyricsSettings(): Promise<NetworkLyricsSettings> {
   return invoke<NetworkLyricsSettings>('get_network_lyrics_settings');
 }
@@ -542,5 +566,125 @@ export async function getLocalRelayRunning(): Promise<number | null> {
 export async function getLocalRelayIp(): Promise<string | null> {
   if (!isTauri()) return null;
   return invoke<string | null>('relay_server_local_ip').catch(() => null);
+}
+
+export interface YandexDeviceCodeInfo {
+  deviceCode: string;
+  userCode: string;
+  interval: number;
+  verificationUrl: string;
+}
+
+export interface YandexDevicePollResult {
+  done: boolean;
+  statuses: SourceStatus[] | null;
+}
+
+export async function startYandexDeviceAuth(): Promise<YandexDeviceCodeInfo> {
+  return invoke<YandexDeviceCodeInfo>('start_yandex_device_auth');
+}
+
+export async function pollYandexDeviceAuth(deviceCode: string): Promise<YandexDevicePollResult> {
+  return invoke<YandexDevicePollResult>('poll_yandex_device_auth', { deviceCode });
+}
+
+export async function getYandexQuality(): Promise<number> {
+  if (!isTauri()) return 0;
+  return invoke<number>('get_yandex_quality').catch(() => 0);
+}
+
+export async function setYandexQuality(quality: number): Promise<number> {
+  return invoke<number>('set_yandex_quality', { quality });
+}
+
+export async function syncFromYnison(): Promise<PlayerState> {
+  return invoke<PlayerState>('sync_from_ynison');
+}
+
+export interface CacheStats {
+  audioBytes: number;
+  audioFiles: number;
+  loudnessBytes: number;
+  limitMb: number;
+  enabled: boolean;
+}
+
+export async function getCacheStats(): Promise<CacheStats> {
+  if (!isTauri()) {
+    return { audioBytes: 0, audioFiles: 0, loudnessBytes: 0, limitMb: 1024, enabled: true };
+  }
+  return invoke<CacheStats>('get_cache_stats');
+}
+
+export async function setAudioCacheLimit(limitMb: number): Promise<CacheStats> {
+  return invoke<CacheStats>('set_audio_cache_limit', { limitMb });
+}
+
+export async function clearAudioCache(): Promise<CacheStats> {
+  return invoke<CacheStats>('clear_audio_cache');
+}
+
+export async function getCacheDir(): Promise<string> {
+  if (!isTauri()) return '';
+  return invoke<string>('get_cache_dir').catch(() => '');
+}
+
+export async function pickCacheDir(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string | null>('pick_cache_dir');
+}
+
+export async function resetCacheDir(): Promise<string> {
+  if (!isTauri()) return '';
+  return invoke<string>('reset_cache_dir');
+}
+
+export async function getAutostartEnabled(): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('get_autostart_enabled').catch(() => false);
+}
+
+export async function setAutostartEnabled(enabled: boolean): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('set_autostart_enabled', { enabled });
+}
+
+export interface NetCheckItem {
+  name: string;
+  host: string;
+  ok: boolean;
+  ms: number | null;
+  detail: string;
+}
+
+export async function runNetworkDiagnostics(): Promise<NetCheckItem[]> {
+  if (!isTauri()) return [];
+  return invoke<NetCheckItem[]>('run_network_diagnostics');
+}
+
+export interface ClipInfo {
+  videoId: string;
+  title: string;
+  channel: string;
+  durationSec: number;
+  streamUrl: string;
+  youtubeUrl: string;
+}
+
+export async function findTrackClip(
+  trackId: string,
+  artist: string,
+  title: string,
+  durationSec: number,
+  force = false,
+): Promise<ClipInfo | null> {
+  if (!isTauri()) return null;
+  return invoke<ClipInfo | null>('find_track_clip', {
+    trackId,
+    artist,
+    title,
+    durationSec,
+    force,
+  });
 }
 

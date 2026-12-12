@@ -18,6 +18,9 @@ mod recap;
 mod samples;
 mod taskbar_controls;
 mod track_cache;
+mod web_remote;
+mod ynison;
+mod youtube_clip;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -154,12 +157,14 @@ pub fn run() {
             let state = AppState::new(data_dir, proxy_port);
             let registry = Arc::clone(&state.registry);
             let track_cache = state.track_cache.clone();
-            tauri::async_runtime::spawn(proxy_server::run_proxy_server(listener, Arc::clone(&registry), track_cache));
+            let player_arc = Arc::clone(&state.player);
+            tauri::async_runtime::spawn(proxy_server::run_proxy_server(listener, Arc::clone(&registry), track_cache, player_arc));
             app.manage(media_controls::SmtcHandle::spawn(app.handle()));
             taskbar_controls::init(app.handle());
             app.manage(together::state::TogetherState::default());
             app.manage(together::relay::RelayState::default());
             app.manage(together::server_embed::RelayServerState::default());
+            app.manage(web_remote::WebRemoteHandle::new());
             app.manage(state);
 
             if let Some(win) = app.get_webview_window("main") {
@@ -170,12 +175,19 @@ pub fn run() {
             // Прогреваем playback_url последнего трека в фоне после холодного старта
             let warm_handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
                 let st = warm_handle.state::<AppState>();
                 let target = { st.player.read().await.current_track.clone() };
                 if let Some(tr) = target {
                     if tr.source != models::SourceKind::Local && tr.playback_url.is_none() {
                         let reg = st.registry.read().await;
-                        if let Ok(Some(url)) = reg.resolve_playback_url(tr.source, &tr.id).await {
+                        if let Ok(Ok(Some(url))) = tokio::time::timeout(
+                            std::time::Duration::from_secs(6),
+                            reg.resolve_playback_url(tr.source, &tr.id),
+                        )
+                        .await
+                        {
+                            drop(reg);
                             let mut pl = st.player.write().await;
                             if let Some(ref mut cur) = pl.current_track {
                                 if cur.id == tr.id && cur.playback_url.is_none() {
@@ -341,6 +353,25 @@ pub fn run() {
             commands::scan_local_tracks,
             commands::update_smtc_state,
             commands::set_track_cache_enabled,
+            commands::get_cache_stats,
+            commands::set_audio_cache_limit,
+            commands::clear_audio_cache,
+            commands::get_cache_dir,
+            commands::pick_cache_dir,
+            commands::reset_cache_dir,
+            commands::get_autostart_enabled,
+            commands::set_autostart_enabled,
+            commands::run_network_diagnostics,
+            commands::get_discord_rpc_status,
+            commands::cache_liked_tracks,
+            commands::get_web_remote_status,
+            commands::set_web_remote_enabled,
+            commands::find_track_clip,
+            commands::start_yandex_device_auth,
+            commands::poll_yandex_device_auth,
+            commands::get_yandex_quality,
+            commands::set_yandex_quality,
+            commands::sync_from_ynison,
             commands::report_wave_feedback,
             commands::open_external_url,
             together::commands::together_host,

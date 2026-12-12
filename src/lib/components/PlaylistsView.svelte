@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { Clock, Heart, Link2, ListMusic, Play, Plus, Search, Shuffle, Trash2, X } from 'lucide-svelte';
-  import SourceBadge from './SourceBadge.svelte';
+  import { ChevronDown, ChevronRight, Clock, Folder, Heart, LayoutGrid, Link2, List, ListMusic, Play, Plus, Search, Shuffle, Trash2, X } from 'lucide-svelte';
+  import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
   import * as api from '../api';
   import type { Playlist, SourceKind, Track } from '../types';
 
@@ -121,6 +121,62 @@
     return rem > 0 ? `${hrs} ч ${rem} мин` : `${hrs} ч`;
   });
 
+  let sidebarMode = $state<'list' | 'grid'>('list');
+  let showStickyBar = $state(false);
+
+  function handleContentScroll(e: Event) {
+    const el = e.currentTarget as HTMLElement;
+    showStickyBar = el.scrollTop > 190;
+  }
+
+  let collapsedFolders = $state<Record<string, boolean>>((() => {
+    try {
+      const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('flowly_pl_collapsed_folders') : null;
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  })());
+
+  function toggleFolder(name: string) {
+    collapsedFolders = { ...collapsedFolders, [name]: !collapsedFolders[name] };
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem('flowly_pl_collapsed_folders', JSON.stringify(collapsedFolders));
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function splitFolderTitle(title: string): { folder: string | null; shortTitle: string } {
+    const idx = title.indexOf(' / ');
+    if (idx <= 0) return { folder: null, shortTitle: title };
+    const folder = title.slice(0, idx).trim();
+    const rest = title.slice(idx + 3).trim();
+    if (!folder || !rest) return { folder: null, shortTitle: title };
+    return { folder, shortTitle: rest };
+  }
+
+  const groupedPlaylists = $derived.by(() => {
+    const folders = new Map<string, { pl: Playlist; shortTitle: string }[]>();
+    const root: Playlist[] = [];
+    for (const pl of filteredPlaylists) {
+      const { folder, shortTitle } = splitFolderTitle(pl.title);
+      if (folder) {
+        const list = folders.get(folder) ?? [];
+        list.push({ pl, shortTitle });
+        folders.set(folder, list);
+      } else {
+        root.push(pl);
+      }
+    }
+    return {
+      folders: Array.from(folders.entries()).map(([name, items]) => ({ name, items })),
+      root,
+    };
+  });
+
   function formatDuration(sec: number): string {
     if (!sec || sec <= 0) return '0:00';
     const s = Math.floor(sec);
@@ -195,6 +251,20 @@
           <button
             type="button"
             class="pl-add-toggle"
+            class:active={sidebarMode === 'grid'}
+            onclick={() => (sidebarMode = sidebarMode === 'list' ? 'grid' : 'list')}
+            title={sidebarMode === 'list' ? 'Сетка обложек' : 'Список'}
+            aria-label="Переключить вид списка"
+          >
+            {#if sidebarMode === 'list'}
+              <LayoutGrid size={14} />
+            {:else}
+              <List size={14} />
+            {/if}
+          </button>
+          <button
+            type="button"
+            class="pl-add-toggle"
             class:active={showImport}
             onclick={() => {
               showImport = !showImport;
@@ -252,12 +322,69 @@
         <button type="button" class:active={playlistFilter === 'all'} onclick={() => (playlistFilter = 'all')}>Все</button>
         <button type="button" class:active={playlistFilter === 'local'} onclick={() => (playlistFilter = 'local')}>Мои</button>
         <button type="button" class:active={playlistFilter === 'yandex'} onclick={() => (playlistFilter = 'yandex')}>Яндекс</button>
-        <button type="button" class:active={playlistFilter === 'soundcloud'} onclick={() => (playlistFilter = 'soundcloud')}>SC</button>
       </div>
     </div>
 
-    <div class="pl-list">
-      {#each filteredPlaylists as pl, pIdx (`${pl.id}-${pIdx}`)}
+    <div class="pl-list" class:grid-view={sidebarMode === 'grid'}>
+      {#each groupedPlaylists.folders as grp (grp.name)}
+        {@const isCollapsed = Boolean(collapsedFolders[grp.name])}
+        <div class="pl-folder-group">
+          <button
+            type="button"
+            class="pl-folder-head"
+            onclick={() => toggleFolder(grp.name)}
+          >
+            {#if isCollapsed}
+              <ChevronRight size={14} />
+            {:else}
+              <ChevronDown size={14} />
+            {/if}
+            <Folder size={14} />
+            <span class="pl-folder-name">{grp.name}</span>
+            <span class="pl-folder-count">{grp.items.length}</span>
+          </button>
+          {#if !isCollapsed}
+            <div class="pl-folder-items">
+              {#each grp.items as item, pIdx (`${item.pl.id}-${pIdx}`)}
+                {@const pl = item.pl}
+                {@const covers = getCollageCovers(pl)}
+                <button
+                  type="button"
+                  class="pl-item in-folder"
+                  class:active={activePlaylist?.id === pl.id}
+                  onclick={() => {
+                    selectedId = pl.id;
+                    trackQuery = '';
+                  }}
+                >
+                  <div class="pl-thumb" class:quad={covers.length === 4}>
+                    {#if covers.length === 4}
+                      {#each covers as c}
+                        <img src={c} alt="" />
+                      {/each}
+                    {:else if covers.length > 0}
+                      <img src={covers[0]} alt="" />
+                    {:else}
+                      <div class="pl-thumb-empty">
+                        <ListMusic size={16} />
+                      </div>
+                    {/if}
+                  </div>
+                  <div class="pl-item-meta">
+                    <span class="pl-name">{item.shortTitle}</span>
+                    <span class="pl-sub">
+                      <i class="pl-dot" style="background: {sourceDotColor(pl.source, pl.isLocal)}"></i>
+                      <span>{pluralTracks(pl.tracks.length)}</span>
+                    </span>
+                  </div>
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/each}
+
+      {#each groupedPlaylists.root as pl, pIdx (`${pl.id}-${pIdx}`)}
         {@const covers = getCollageCovers(pl)}
         <button
           type="button"
@@ -296,8 +423,27 @@
     </div>
   </aside>
 
-  <div class="pl-content">
+  <div class="pl-content" onscroll={handleContentScroll}>
     {#if activePlaylist}
+      {#if showStickyBar}
+        <div class="pl-sticky-bar">
+          <span class="pl-sticky-title">{activePlaylist.title}</span>
+          {#if activePlaylist.tracks.length > 0}
+            <button
+              type="button"
+              class="btn-hero-play btn-sticky-play"
+              onclick={() => onPlayTrack(activePlaylist.tracks[0], activePlaylist.tracks, 'Из плейлиста')}
+            >
+              <Play size={13} fill="currentColor" />
+              <span>Слушать</span>
+            </button>
+          {/if}
+          <div class="pl-track-search pl-sticky-search">
+            <Search size={12} />
+            <input type="text" bind:value={trackQuery} placeholder="Поиск..." />
+          </div>
+        </div>
+      {/if}
       {@const heroCovers = getCollageCovers(activePlaylist)}
       <div class="pl-hero">
         {#if heroCovers.length > 0}
@@ -327,7 +473,7 @@
           <p class="pl-hero-desc">
             {activePlaylist.description ||
               (activePlaylist.isLocal
-                ? 'Локальная мульти-сервисная подборка (Яндекс + SoundCloud)'
+                ? 'Локальная подборка треков'
                 : 'Плейлист подключённого стримингового сервиса')}
           </p>
           <div class="pl-hero-stats">
@@ -382,7 +528,7 @@
         <div class="pl-table-head">
           <span class="col-num">#</span>
           <span class="col-title">Трек</span>
-          <span class="col-src">Источник</span>
+          <span class="col-alb-head">Альбом</span>
           <span class="col-dur" title="Длительность"><Clock size={13} /></span>
           <span class="col-act"></span>
         </div>
@@ -391,7 +537,12 @@
           {#each visibleTracks as track, tIdx (`${track.id}-${tIdx}`)}
             {@const isCurrent = currentTrackId === track.id}
             {@const isLiked = likedIds.has(track.id)}
-            <div class="pl-row" class:current={isCurrent}>
+            <div
+              class="pl-row"
+              class:current={isCurrent}
+              onmouseenter={() => scheduleHoverPreload(track)}
+              onmouseleave={cancelHoverPreload}
+            >
               <button
                 type="button"
                 class="col-num-btn"
@@ -448,8 +599,19 @@
                 </div>
               </div>
 
-              <div class="col-src">
-                <SourceBadge source={track.source} />
+              <div class="col-alb">
+                {#if track.album && onOpenAlbum}
+                  <button
+                    type="button"
+                    class="pl-alb-btn"
+                    onclick={() => onOpenAlbum(track.artist, track.album!)}
+                    title={`Открыть альбом «${track.album}»`}
+                  >
+                    {track.album}
+                  </button>
+                {:else}
+                  <span class="pl-alb-empty">{track.album || (track.releaseYear ? String(track.releaseYear) : '—')}</span>
+                {/if}
               </div>
 
               <div class="col-dur">{formatDuration(track.duration)}</div>
@@ -922,7 +1084,7 @@
 
   .pl-table-head {
     display: grid;
-    grid-template-columns: 36px 1fr 140px 56px 64px;
+    grid-template-columns: 36px 1fr minmax(120px, 200px) 56px 64px;
     align-items: center;
     gap: 10px;
     padding: 4px 12px 6px;
@@ -950,7 +1112,7 @@
 
   .pl-row {
     display: grid;
-    grid-template-columns: 36px 1fr 140px 56px 64px;
+    grid-template-columns: 36px 1fr minmax(120px, 200px) 56px 64px;
     align-items: center;
     gap: 10px;
     padding: 6px 12px;
@@ -1174,5 +1336,158 @@
     color: var(--text-secondary);
     text-align: center;
     font-size: 13px;
+  }
+
+  .pl-folder-group {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 4px;
+  }
+
+  .pl-folder-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    padding: 7px 10px;
+    border: none;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.035);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-align: left;
+    transition: background-color 0.14s, color 0.14s;
+  }
+
+  .pl-folder-head:hover {
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text-primary);
+  }
+
+  .pl-folder-name {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pl-folder-count {
+    font-size: 10.5px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.07);
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .pl-folder-items {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-left: 10px;
+    border-left: 1px solid rgba(255, 255, 255, 0.08);
+    margin-left: 10px;
+    animation: fadeDown 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .pl-item.in-folder {
+    padding-left: 8px;
+  }
+
+  .pl-list.grid-view {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    align-content: start;
+  }
+
+  .pl-list.grid-view .pl-folder-group {
+    grid-column: 1 / -1;
+  }
+
+  .pl-list.grid-view .pl-item {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 8px;
+    gap: 7px;
+  }
+
+  .pl-list.grid-view .pl-thumb {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1;
+    border-radius: 10px;
+  }
+
+  .pl-sticky-bar {
+    position: sticky;
+    top: -16px;
+    z-index: 15;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 14px;
+    margin: -16px -16px 10px;
+    background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    animation: fadeDown 160ms ease-out;
+  }
+
+  .pl-sticky-title {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--text-primary);
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .btn-sticky-play {
+    height: 28px;
+    padding: 0 12px;
+    font-size: 11.5px;
+  }
+
+  .pl-sticky-search {
+    width: 160px;
+    height: 28px;
+    margin-left: 0;
+  }
+
+  .col-alb {
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .pl-alb-btn,
+  .pl-alb-empty {
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+    display: block;
+    text-align: left;
+  }
+
+  .pl-alb-btn {
+    background: none;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .pl-alb-btn:hover {
+    color: var(--text-primary);
+    text-decoration: underline;
   }
 </style>

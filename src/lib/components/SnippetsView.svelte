@@ -16,6 +16,7 @@
     Flame,
   } from 'lucide-svelte';
   import * as api from '../api';
+  import { formatGenre } from '../genres';
   import { audioEngine } from '../audioEngine';
   import type { Playlist, SourceKind, Track } from '../types';
 
@@ -162,10 +163,48 @@
     }
   }
 
+  function toAudioVolume(pct: number): number {
+    const norm = Math.max(0, Math.min(1, pct / 100));
+    return Math.pow(norm, 2.0);
+  }
+
+  function computeSnippetGain(rel: number): number {
+    if (rel < 1.2) return Math.max(0.08, rel / 1.2);
+    if (rel > SNIPPET_LEN - 1.4) return Math.max(0.05, (SNIPPET_LEN - rel) / 1.4);
+    return 1;
+  }
+
+  function syncSnippetVolume() {
+    if (!audioEl) return;
+    const base = toAudioVolume(volume);
+    if (base <= 0) {
+      audioEl.volume = 0;
+      return;
+    }
+    const rel = Math.max(0, audioEl.currentTime - snippetStartSec);
+    audioEl.volume = Math.max(0, Math.min(1, base * computeSnippetGain(rel)));
+  }
+
+  $effect(() => {
+    void volume;
+    syncSnippetVolume();
+  });
+
+  $effect(() => {
+    if (mainIsPlaying && isSnippetPlaying && audioEl && !audioEl.paused) {
+      audioEl.pause();
+      isSnippetPlaying = false;
+    }
+  });
+
   function stopAudio() {
     if (!audioEl) return;
+    audioEl.onloadedmetadata = null;
+    audioEl.oncanplay = null;
+    audioEl.onseeked = null;
     audioEl.pause();
     audioEl.removeAttribute('src');
+    audioEl.load();
     isSnippetPlaying = false;
     isBuffering = false;
     snippetElapsed = 0;
@@ -200,25 +239,26 @@
     snippetStartSec = startInfo.start;
     isDropDetected = startInfo.detected;
     audioEngine.attachExtraAudio(audioEl);
+    audioEl.onloadedmetadata = null;
+    audioEl.oncanplay = null;
+    audioEl.onseeked = null;
     const src = toProxyUrl(track, rawUrl);
     audioEl.src = src;
     audioEl.volume = 0;
 
-    const beginPlay = () => {
-      if (!audioEl || token !== playToken) return;
-      if (
-        startInfo.start > 0 &&
-        Number.isFinite(audioEl.duration) &&
-        audioEl.duration > startInfo.start + 6
-      ) {
-        audioEl.currentTime = startInfo.start;
-      }
+    let started = false;
+    const doPlay = () => {
+      if (!audioEl || token !== playToken || started) return;
+      started = true;
+      audioEngine.attachExtraAudio(audioEl);
+      syncSnippetVolume();
       audioEl
         .play()
         .then(() => {
           if (token === playToken) {
             isSnippetPlaying = true;
             isBuffering = false;
+            syncSnippetVolume();
             prefetchNext(idx);
             void loadMoreIfNeeded(idx);
           }
@@ -231,30 +271,71 @@
         });
     };
 
+    const prepareSeekAndPlay = () => {
+      if (!audioEl || token !== playToken || started) return;
+      const canSeek =
+        startInfo.start > 0 &&
+        Number.isFinite(audioEl.duration) &&
+        audioEl.duration > startInfo.start + 6;
+      if (!canSeek) {
+        snippetStartSec = 0;
+        doPlay();
+        return;
+      }
+      let seekFallback: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        seekFallback = null;
+        if (audioEl) audioEl.onseeked = null;
+        doPlay();
+      }, 900);
+      audioEl.onseeked = () => {
+        if (seekFallback) {
+          clearTimeout(seekFallback);
+          seekFallback = null;
+        }
+        if (audioEl) audioEl.onseeked = null;
+        doPlay();
+      };
+      try {
+        audioEl.currentTime = startInfo.start;
+      } catch {
+        if (seekFallback) clearTimeout(seekFallback);
+        snippetStartSec = 0;
+        doPlay();
+      }
+    };
+
     if (audioEl.readyState >= 1) {
-      beginPlay();
+      prepareSeekAndPlay();
     } else {
       audioEl.onloadedmetadata = () => {
-        audioEl && (audioEl.onloadedmetadata = null);
-        beginPlay();
+        if (audioEl) audioEl.onloadedmetadata = null;
+        prepareSeekAndPlay();
       };
     }
   }
 
+  let stallTimer: ReturnType<typeof setTimeout> | null = null;
+  function handleAudioStalled() {
+    if (!audioEl || !isSnippetPlaying) return;
+    if (stallTimer) clearTimeout(stallTimer);
+    stallTimer = setTimeout(() => {
+      stallTimer = null;
+      if (!audioEl || !isSnippetPlaying) return;
+      if (audioEl.paused || audioEl.readyState < 3) {
+        void audioEl.play().catch(() => {});
+      }
+    }, 1200);
+  }
+
   function handleAudioTimeUpdate() {
     if (!audioEl || !isSnippetPlaying) return;
+    if (stallTimer) {
+      clearTimeout(stallTimer);
+      stallTimer = null;
+    }
     const rel = Math.max(0, audioEl.currentTime - snippetStartSec);
     snippetElapsed = rel;
-
-    // Плавный fade-in и fade-out по 1.2s
-    const maxVol = Math.max(0.05, Math.min(1, volume / 100));
-    let gain = 1;
-    if (rel < 1.2) {
-      gain = Math.max(0.08, rel / 1.2);
-    } else if (rel > SNIPPET_LEN - 1.4) {
-      gain = Math.max(0.05, (SNIPPET_LEN - rel) / 1.4);
-    }
-    audioEl.volume = maxVol * gain;
+    syncSnippetVolume();
 
     if (rel >= SNIPPET_LEN) {
       if (currentTrack) {
@@ -384,6 +465,18 @@
   crossorigin="anonymous"
   preload="auto"
   ontimeupdate={handleAudioTimeUpdate}
+  onstalled={handleAudioStalled}
+  onwaiting={handleAudioStalled}
+  onpause={() => {
+    if (audioEl && !audioEl.ended && audioEl.src) {
+      isSnippetPlaying = false;
+    }
+  }}
+  onplay={() => {
+    isSnippetPlaying = true;
+    isBuffering = false;
+    syncSnippetVolume();
+  }}
   onended={() => {
     if (autoSwipe && activeIdx + 1 < feed.length) scrollToIdx(activeIdx + 1);
   }}
@@ -517,7 +610,7 @@
                     </span>
                   {/if}
                   {#if track.genre}
-                    <span class="snip-genre-badge">{track.genre}</span>
+                    <span class="snip-genre-badge">{formatGenre(track.genre)}</span>
                   {/if}
                   {#if isCurrent}
                     <span class="snip-drop-badge">

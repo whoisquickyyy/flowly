@@ -625,7 +625,7 @@ void main() {
 
       const fade = Math.min(1, (now - shownAt) / 1000);
       gl.uniform1f(u.time, state.time);
-      gl.uniform1f(u.opacity, 0.8 * cubicBezier(0.42, 0.0, 0.58, 1.0, fade));
+      gl.uniform1f(u.opacity, 0.68 * cubicBezier(0.42, 0.0, 0.58, 1.0, fade));
       gl.uniform1f(u.circles, 3);
       // Центр пятна — за обложкой «Сейчас играет»; fallback — центр экрана
       // Якорь — обложка текущего макета: обычная сцена или ТВ-режим (кинозал)
@@ -665,6 +665,7 @@ void main() {
 </script>
 
 <canvas bind:this={canvasEl} class="vibe-canvas"></canvas>
+<div class="vibe-scrim" aria-hidden="true"></div>
 
 <style>
   .vibe-canvas {
@@ -674,5 +675,18 @@ void main() {
     pointer-events: none;
     width: 100%;
     height: 100%;
+  }
+
+  .vibe-scrim {
+    position: absolute;
+    inset: 0;
+    z-index: 0;
+    pointer-events: none;
+    background: radial-gradient(
+      ellipse 46% 58% at 50% 48%,
+      rgba(9, 9, 13, 0.56) 0%,
+      rgba(9, 9, 13, 0.34) 52%,
+      rgba(9, 9, 13, 0.14) 100%
+    );
   }
 </style>

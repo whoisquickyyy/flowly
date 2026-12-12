@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy } from 'svelte';
+  import { formatGenre } from '../genres';
   import {
     ChevronLeft,
     ChevronRight,
@@ -408,7 +409,7 @@
                 {#each recap.genres.slice(0, 4) as g, idx (g.genre)}
                   <div class="ws-genre-row" style={`--d: ${idx * 90}ms`}>
                     <div class="ws-genre-head">
-                      <span>{g.genre}</span>
+                      <span>{formatGenre(g.genre)}</span>
                       <span>{Math.round(g.percent)}%</span>
                     </div>
                     <div class="ws-genre-track">

@@ -56,6 +56,14 @@ pub struct StoredSecrets {
     #[serde(default)]
     pub discord_client_id: Option<String>,
     #[serde(default)]
+    pub discord_rpc_mode: Option<String>,
+    #[serde(default)]
+    pub discord_rpc_status: Option<String>,
+    #[serde(default)]
+    pub discord_rpc_hide_paused: Option<bool>,
+    #[serde(default)]
+    pub discord_rpc_show_button: Option<bool>,
+    #[serde(default)]
     pub close_to_tray: Option<bool>,
     #[serde(default)]
     pub dynamic_theme_enabled: Option<bool>,
@@ -69,6 +77,21 @@ pub struct StoredSecrets {
     pub wave_source: Option<SourceKind>,
     #[serde(default)]
     pub wave_seeds: Vec<String>,
+    #[serde(default)]
+    pub yandex_device_id: Option<String>,
+    /// Качество звука ЯМ: 0 = FLAC / Превосходное, 1 = Оптимальное (320), 2 = Экономичное
+    #[serde(default)]
+    pub yandex_quality: Option<u8>,
+    #[serde(default)]
+    pub wave_session_id: Option<String>,
+    #[serde(default)]
+    pub wave_last_track_id: Option<String>,
+    #[serde(default)]
+    pub wave_saved_at: Option<u64>,
+    #[serde(default)]
+    pub audio_cache_limit_mb: Option<u64>,
+    #[serde(default)]
+    pub custom_cache_dir: Option<String>,
 }
 
 /// Состояние OAuth-сессии SoundCloud в Rust (единственный источник правды).

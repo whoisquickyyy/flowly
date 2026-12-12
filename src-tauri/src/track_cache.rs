@@ -1,22 +1,91 @@
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
-const MAX_CACHE_BYTES: u64 = 400 * 1024 * 1024; // 400 MB LRU cache
+const DEFAULT_CACHE_LIMIT_MB: u64 = 1024; // 1 GB по умолчанию
 
 #[derive(Clone)]
 pub struct TrackCache {
     dir: PathBuf,
+    app_data_dir: PathBuf,
     enabled: std::sync::Arc<AtomicBool>,
+    limit_mb: std::sync::Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    pub audio_bytes: u64,
+    pub audio_files: usize,
+    pub loudness_bytes: u64,
+    pub limit_mb: u64,
+    pub enabled: bool,
 }
 
 impl TrackCache {
-    pub fn new(app_data_dir: &Path) -> Self {
-        let dir = app_data_dir.join("track_cache");
+    pub fn new_with_dir(app_data_dir: &Path, custom_dir: Option<&Path>) -> Self {
+        let dir = custom_dir
+            .map(|p| p.join("track_cache"))
+            .unwrap_or_else(|| app_data_dir.join("track_cache"));
         let _ = std::fs::create_dir_all(&dir);
         Self {
             dir,
+            app_data_dir: app_data_dir.to_path_buf(),
             enabled: std::sync::Arc::new(AtomicBool::new(true)),
+            limit_mb: std::sync::Arc::new(AtomicU64::new(DEFAULT_CACHE_LIMIT_MB)),
+        }
+    }
+
+    pub fn new(app_data_dir: &Path) -> Self {
+        Self::new_with_dir(app_data_dir, None)
+    }
+
+    pub fn dir_path(&self) -> String {
+        self.dir.to_string_lossy().to_string()
+    }
+
+    pub fn set_limit_mb(&self, mb: u64) {
+        self.limit_mb.store(mb, Ordering::Relaxed);
+        if mb == 0 {
+            self.enabled.store(false, Ordering::Relaxed);
+        } else {
+            self.enabled.store(true, Ordering::Relaxed);
+            self.enforce_limit();
+        }
+    }
+
+    pub fn stats(&self) -> CacheStats {
+        let mut audio_bytes = 0u64;
+        let mut audio_files = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        audio_bytes += meta.len();
+                        if entry.path().extension().and_then(|e| e.to_str()) == Some("bin") {
+                            audio_files += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let loudness_bytes = std::fs::metadata(self.app_data_dir.join("loudness_cache.json"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        CacheStats {
+            audio_bytes,
+            audio_files,
+            loudness_bytes,
+            limit_mb: self.limit_mb.load(Ordering::Relaxed),
+            enabled: self.is_enabled(),
+        }
+    }
+
+    pub fn clear_audio(&self) {
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 
@@ -94,12 +163,17 @@ impl TrackCache {
                 files.push((path, sz, mtime));
             }
         }
-        if total <= MAX_CACHE_BYTES {
+        let limit_mb = self.limit_mb.load(Ordering::Relaxed);
+        if limit_mb == 0 || limit_mb >= 999_999 {
+            return;
+        }
+        let max_bytes = limit_mb.saturating_mul(1024 * 1024);
+        if total <= max_bytes {
             return;
         }
         files.sort_by_key(|(_, _, t)| *t);
         for (path, sz, _) in files {
-            if total <= MAX_CACHE_BYTES * 85 / 100 {
+            if total <= max_bytes * 85 / 100 {
                 break;
             }
             let mime_path = path.with_extension("mime");

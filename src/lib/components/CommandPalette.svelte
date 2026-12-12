@@ -143,7 +143,7 @@
         id: 'search-all',
         group: 'Поиск',
         title: `Искать «${query.trim()}» во всех источниках`,
-        subtitle: 'Яндекс Музыка и SoundCloud',
+        subtitle: 'Яндекс Музыка и медиатека',
         keywords: '',
         icon: 'search',
         run: () => onSearchQuery(query.trim()),
@@ -262,6 +262,7 @@
     align-items: flex-start;
     justify-content: center;
     padding-top: min(14vh, 110px);
+    animation: tabIn 140ms ease-out;
   }
 
   .cp-modal {
@@ -275,6 +276,7 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
+    animation: modalPop 180ms cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   .cp-input-row {

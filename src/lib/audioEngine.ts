@@ -22,6 +22,7 @@ class AudioEngine {
   private limiter: DynamicsCompressorNode | null = null;
   private dryGain: GainNode | null = null;
   private wetGain: GainNode | null = null;
+  private pan8dDepth: GainNode | null = null;
   private vibeReverbGain: GainNode | null = null;
   private delayL: DelayNode | null = null;
   private delayR: DelayNode | null = null;
@@ -38,17 +39,35 @@ class AudioEngine {
   private pendingSinkId = 'default';
   private beatmatchRaf = new WeakMap<HTMLAudioElement, number>();
   private extraAttached = new WeakSet<HTMLAudioElement>();
+  private extraEls = new Set<HTMLAudioElement>();
 
-  /** Подключает дополнительный <audio> (например, превью Wrapped) к общему тракту EQ и эффектов */
+  hasActiveExtraAudio(): boolean {
+    for (const el of this.extraEls) {
+      if (!el.isConnected) {
+        this.extraEls.delete(el);
+        continue;
+      }
+      if (!el.paused && !el.ended && el.readyState >= 2) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** Подключает дополнительный <audio> (например, превью Wrapped / Сниппеты) к общему тракту EQ и эффектов */
   attachExtraAudio(el: HTMLAudioElement | undefined | null) {
     if (!el || !this.initialized || !this.ctx || !this.preampGain) return;
+    this.extraEls.add(el);
     if (this.extraAttached.has(el)) {
       if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => {});
       return;
     }
     try {
       const src = this.ctx.createMediaElementSource(el);
-      src.connect(this.preampGain);
+      const trim = this.ctx.createGain();
+      trim.gain.value = this.normEnabled ? 0.5 : 0.85;
+      src.connect(trim);
+      trim.connect(this.preampGain);
       this.extraAttached.add(el);
       if (this.ctx.state === 'suspended') void this.ctx.resume().catch(() => {});
     } catch {
@@ -368,7 +387,19 @@ class AudioEngine {
       sideBoost.connect(sideInvert);
       sideInvert.connect(merger, 0, 1);
 
-      merger.connect(this.wetGain);
+      // 8D auto-panning LFO (~8.3 сек на полный круг по ушам)
+      const pan8d = this.ctx.createStereoPanner();
+      const lfo8d = this.ctx.createOscillator();
+      lfo8d.type = 'sine';
+      lfo8d.frequency.value = 0.12;
+      this.pan8dDepth = this.ctx.createGain();
+      this.pan8dDepth.gain.value = 0.0;
+      lfo8d.connect(this.pan8dDepth);
+      this.pan8dDepth.connect(pan8d.pan);
+      lfo8d.start();
+
+      merger.connect(pan8d);
+      pan8d.connect(this.wetGain);
       this.compressor.connect(roomConv);
       roomConv.connect(roomFilter);
       roomFilter.connect(roomGain);
@@ -876,9 +907,11 @@ class AudioEngine {
       if (effects.spatial_audio) {
         this.dryGain.gain.setTargetAtTime(0.0, now, 0.04);
         this.wetGain.gain.setTargetAtTime(1.0, now, 0.04);
+        if (this.pan8dDepth) this.pan8dDepth.gain.setTargetAtTime(0.82, now, 0.12);
       } else {
         this.dryGain.gain.setTargetAtTime(1.0, now, 0.04);
         this.wetGain.gain.setTargetAtTime(0.0, now, 0.04);
+        if (this.pan8dDepth) this.pan8dDepth.gain.setTargetAtTime(0.0, now, 0.08);
       }
     }
   }
