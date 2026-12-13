@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(contains(github.ref_name, '-beta') && '[{"platform":"windows-latest","args":""}]' || '[{"platform":"windows-latest","args":""},{"platform":"macos-latest","args":"--target universal-apple-darwin"}]') }}
+        include: ${{ fromJSON(contains(github.ref_name, '-beta') && '[{"platform":"windows-latest","args":"--bundles nsis"}]' || '[{"platform":"windows-latest","args":""},{"platform":"macos-latest","args":"--target universal-apple-darwin"}]') }}
 
     runs-on: ${{ matrix.platform }}
     steps:
