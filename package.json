@@ -1,7 +1,7 @@
 {
   "name": "aura-music",
   "private": true,
-  "version": "0.1.20-beta.1",
+  "version": "0.1.20",
   "type": "module",
   "scripts": {
     "dev": "vite",
