@@ -210,6 +210,7 @@ pub fn run() {
                 .tooltip("Flowly")
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => {
+                        set_tray_webview_suspended(app, false);
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
@@ -233,6 +234,7 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
+                        set_tray_webview_suspended(app, false);
                         if let Some(win) = app.get_webview_window("main") {
                             let _ = win.unminimize();
                             let _ = win.show();
@@ -266,6 +268,9 @@ pub fn run() {
                     if close_to_tray {
                         api.prevent_close();
                         let _ = window.hide();
+                        if !state.player.blocking_read().is_playing {
+                            set_tray_webview_suspended(window.app_handle(), true);
+                        }
                     }
                 }
                 _ => {}
@@ -363,6 +368,8 @@ pub fn run() {
             commands::set_autostart_enabled,
             commands::run_network_diagnostics,
             commands::get_discord_rpc_status,
+            commands::check_ota_update,
+            commands::install_ota_update,
             commands::cache_liked_tracks,
             commands::get_web_remote_status,
             commands::set_web_remote_enabled,
@@ -403,4 +410,36 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+fn set_tray_webview_suspended(app: &tauri::AppHandle, suspend: bool) {
+    #[cfg(target_os = "windows")]
+    {
+        use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2_3;
+        use webview2_com::TrySuspendCompletedHandler;
+        use windows::core::Interface;
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.with_webview(move |webview| unsafe {
+                let controller = webview.controller();
+                if suspend {
+                    let _ = controller.SetIsVisible(false);
+                    if let Ok(core) = controller.CoreWebView2() {
+                        if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                            let handler = TrySuspendCompletedHandler::create(Box::new(|_, _| Ok(())));
+                            let _ = core3.TrySuspend(&handler);
+                        }
+                    }
+                } else {
+                    if let Ok(core) = controller.CoreWebView2() {
+                        if let Ok(core3) = core.cast::<ICoreWebView2_3>() {
+                            let _ = core3.Resume();
+                        }
+                    }
+                    let _ = controller.SetIsVisible(true);
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = (app, suspend);
 }

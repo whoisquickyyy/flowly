@@ -400,6 +400,30 @@
   let recentTracks = $state<Track[]>([]);
   let localTracks = $state<Track[]>([]);
   let settingsInitialTab = $state<'services' | 'appearance' | 'sound' | 'network' | 'integrations' | 'account' | 'general' | 'about'>('services');
+
+  let lastPresenceTrackId = '';
+  $effect(() => {
+    const sess = sbSession;
+    const tr = player.current_track;
+    if (!sess || !tr || tr.id === lastPresenceTrackId) return;
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_share_listening') === '0') return;
+    lastPresenceTrackId = tr.id;
+    const timer = setTimeout(() => {
+      void sb.updateProfileSocial(sess, {
+        now_playing: {
+          id: tr.id,
+          title: tr.title,
+          artist: tr.artist,
+          artwork: tr.artwork,
+          duration: tr.duration,
+          source: tr.source,
+          external_url: tr.externalUrl,
+        },
+        now_playing_at: new Date().toISOString(),
+      });
+    }, 1500);
+    return () => clearTimeout(timer);
+  });
   let availableUpdateVersion = $state<string | null>(null);
   let availableUpdateNotes = $state<string>('');
   let availableUpdateDate = $state<string | null>(null);
@@ -417,10 +441,12 @@
     installingOta = true;
     updateInstallError = '';
     updateDownloadPct = null;
+    let unlistenProgress: (() => void) | null = null;
     try {
-      const { check } = await import('@tauri-apps/plugin-updater');
       const { relaunch } = await import('@tauri-apps/plugin-process');
-      const upd = await check();
+      const { listen } = await import('@tauri-apps/api/event');
+      const beta = api.isBetaUpdatesEnabled(sbProfile?.is_beta);
+      const upd = await api.checkOtaUpdate(beta);
       if (upd) {
         try {
           localStorage.setItem(
@@ -434,23 +460,18 @@
         } catch {
           // ignore
         }
-        let totalBytes = 0;
-        let downloadedBytes = 0;
-        await upd.downloadAndInstall((event) => {
-          if (event.event === 'Started') {
-            totalBytes = event.data.contentLength ?? 0;
-            downloadedBytes = 0;
-            updateDownloadPct = totalBytes > 0 ? 0 : null;
-          } else if (event.event === 'Progress') {
-            downloadedBytes += event.data.chunkLength;
-            if (totalBytes > 0) {
-              updateDownloadPct = Math.min(100, Math.round((downloadedBytes / totalBytes) * 100));
-            }
-          } else if (event.event === 'Finished') {
-            updateDownloadPct = 100;
-          }
+        updateDownloadPct = 0;
+        unlistenProgress = await listen<number>('ota-progress', (ev) => {
+          updateDownloadPct = ev.payload;
         });
-        await relaunch();
+        const installed = await api.installOtaUpdate(beta);
+        if (installed) {
+          updateDownloadPct = 100;
+          await relaunch();
+        } else {
+          installingOta = false;
+          showUpdateModal = false;
+        }
       } else {
         installingOta = false;
         showUpdateModal = false;
@@ -458,8 +479,11 @@
     } catch (e) {
       updateInstallError = String(e);
       installingOta = false;
+    } finally {
+      unlistenProgress?.();
     }
   }
+  let isOffline = $state(typeof navigator !== 'undefined' ? !navigator.onLine : false);
   let likedIds = $state<Set<string>>(new Set());
   let activeArtist = $state<string | null>(null);
   let activeAlbumTarget = $state<{ artist: string; albumTitle: string } | null>(null);
@@ -1434,8 +1458,8 @@
 
     const otaTimer = setTimeout(async () => {
       try {
-        const { check } = await import('@tauri-apps/plugin-updater');
-        const upd = await check();
+        const beta = api.isBetaUpdatesEnabled(sbProfile?.is_beta);
+        const upd = await api.checkOtaUpdate(beta);
         if (upd) {
           availableUpdateVersion = upd.version;
           availableUpdateNotes = upd.body?.trim() ?? '';
@@ -1447,6 +1471,15 @@
       }
     }, 2000);
     void otaTimer;
+
+    const onOnline = () => {
+      isOffline = false;
+    };
+    const onOffline = () => {
+      isOffline = true;
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
 
     // Детектор активности (опрос раз в 2 сек с debounce 2 тика = ~4 сек)
     const actTimer = setInterval(async () => {
@@ -1821,9 +1854,19 @@
         }
 
         if (player.is_playing) {
-          audioEngine.resume();
+          void audioEngine.resume();
           incoming.play().catch((e) => {
-            console.error('[play] отказ деки', targetDeck, ':', e);
+            console.warn('[play] отказ деки', targetDeck, '— ждём canplay:', e);
+            incoming.addEventListener(
+              'canplay',
+              () => {
+                if (player.is_playing && activeDeck === targetDeck && incoming.paused) {
+                  void audioEngine.resume();
+                  void incoming.play().catch(() => {});
+                }
+              },
+              { once: true },
+            );
           });
         }
 
@@ -1854,8 +1897,19 @@
       if (!cur) return;
       cur.volume = toAudioVolume(player.volume);
       if (player.is_playing && cur.paused) {
-        audioEngine.resume();
-        cur.play().catch(() => {});
+        void audioEngine.resume();
+        cur.play().catch(() => {
+          cur.addEventListener(
+            'canplay',
+            () => {
+              if (player.is_playing && cur.paused) {
+                void audioEngine.resume();
+                void cur.play().catch(() => {});
+              }
+            },
+            { once: true },
+          );
+        });
       } else if (!player.is_playing && !cur.paused) {
         cur.pause();
       }
@@ -1971,6 +2025,7 @@
     }
   }
 
+  let toggleInFlight = false;
   async function handleToggle() {
     if (jamRoom.connected) {
       if (!jamRoom.isHost) {
@@ -1980,8 +2035,14 @@
       void jam.togglePlay();
       return;
     }
-    await audioEngine.resume();
-    applyStatePreservingPosition(await api.togglePlayback());
+    if (toggleInFlight) return;
+    toggleInFlight = true;
+    try {
+      void audioEngine.resume();
+      applyStatePreservingPosition(await api.togglePlayback());
+    } finally {
+      toggleInFlight = false;
+    }
   }
 
   async function handleNext(manual = false) {
@@ -2160,6 +2221,20 @@
       return;
     }
     const attempts = stallAttempts[tr.id] ?? 0;
+    if (isOffline && attempts >= 1) {
+      stallAttempts[tr.id] = attempts + 1;
+      const nextLocal = player.queue.find((q) => q.id !== tr.id && q.source === 'local');
+      if (nextLocal) {
+        player = await api.playTrack(nextLocal, player.queue);
+      } else {
+        try {
+          player = await api.togglePlayback();
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
     if (attempts >= 2) {
       stallAttempts[tr.id] = attempts + 1;
       // Пробуем автоматически подхватить этот же трек с другого источника
@@ -3479,6 +3554,8 @@
             onUseCustomBgMode={() => selectBgMode('custom-image')}
             {sbSession}
             {sbProfile}
+            currentTrack={player.current_track}
+            onPlayTrack={handlePlayTrack}
             onAuthChange={async (s, p) => {
               sbSession = s;
               sbProfile = p;
@@ -3520,6 +3597,9 @@
     open={showAccountModal}
     session={sbSession}
     profile={sbProfile}
+    {playlists}
+    currentTrack={player.current_track}
+    onPlayTrack={handlePlayTrack}
     onClose={() => (showAccountModal = false)}
     onAuthChange={async (s, p) => {
       sbSession = s;

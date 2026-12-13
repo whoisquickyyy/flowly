@@ -4505,7 +4505,7 @@
     z-index: 1;
     width: 100%;
     height: 100%;
-    border-radius: 16px;
+    border-radius: 18px;
     overflow: hidden;
     border: 1px solid var(--border-strong);
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.58);
@@ -4523,10 +4523,18 @@
     inset: 0;
     border: none;
     box-shadow: none;
-    border-radius: 0;
+    border-radius: 11px;
+    transform: scale(0.94);
     transition:
       transform 0.44s cubic-bezier(0.22, 1, 0.36, 1),
+      border-radius 0.44s cubic-bezier(0.22, 1, 0.36, 1),
       opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .artwork-wrap.playing .artwork-media-box .artwork-img {
+    transform: scale(1);
+    border-radius: 18px;
+    box-shadow: none;
   }
 
   .artwork-media-box .artwork-img.media-out {

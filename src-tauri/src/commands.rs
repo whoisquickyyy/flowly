@@ -2408,35 +2408,7 @@ pub fn open_external_url(url: String) -> Result<(), String> {
 }
 
 fn open_in_browser(url: &str) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        let escaped = url.replace('\'', "''");
-        Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                &format!("Start-Process '{}'", escaped),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "macos")]
-    {
-        Command::new("open").arg(url).spawn().map_err(|e| e.to_string())?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        Command::new("xdg-open")
-            .arg(url)
-            .spawn()
-            .map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    tauri_plugin_opener::open_url(url, None::<&str>).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -2592,12 +2564,11 @@ pub async fn update_smtc_state(
     if !due {
         return Ok(());
     }
-    {
-        let mut vault = state.vault.write().await;
-        vault.data.last_position_sec = Some(position_sec);
-        vault.data.last_is_playing = Some(playing);
-        let _ = vault.save();
-    }
+    let _ = crate::auth::SecretStore::save_playback_session(
+        &state.app_data_dir,
+        position_sec,
+        playing,
+    );
     Ok(())
 }
 
@@ -3179,5 +3150,68 @@ pub async fn find_track_clip(
         force.unwrap_or(false),
     )
     .await
+}
+
+const BETA_OTA_ENDPOINT: &str =
+    "https://github.com/whoisquickyyy/flowly/releases/download/beta/latest.json";
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OtaUpdateInfo {
+    pub version: String,
+    pub body: Option<String>,
+    pub date: Option<String>,
+}
+
+fn build_ota_updater(
+    app: &tauri::AppHandle,
+    beta: bool,
+) -> Result<tauri_plugin_updater::Updater, String> {
+    use tauri_plugin_updater::UpdaterExt;
+    let mut builder = app.updater_builder();
+    if beta {
+        let url = url::Url::parse(BETA_OTA_ENDPOINT).map_err(|e| e.to_string())?;
+        builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn check_ota_update(
+    app: tauri::AppHandle,
+    beta: bool,
+) -> Result<Option<OtaUpdateInfo>, String> {
+    let updater = build_ota_updater(&app, beta)?;
+    let update = updater.check().await.map_err(|e| e.to_string())?;
+    Ok(update.map(|u| OtaUpdateInfo {
+        version: u.version,
+        body: u.body,
+        date: u.date.map(|d| d.to_string()),
+    }))
+}
+
+#[tauri::command]
+pub async fn install_ota_update(app: tauri::AppHandle, beta: bool) -> Result<bool, String> {
+    use tauri::Emitter;
+    let updater = build_ota_updater(&app, beta)?;
+    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+        return Ok(false);
+    };
+    let mut downloaded: usize = 0;
+    let app_handle = app.clone();
+    update
+        .download_and_install(
+            move |chunk_length, content_length| {
+                downloaded = downloaded.saturating_add(chunk_length);
+                if let Some(total) = content_length.filter(|&t| t > 0) {
+                    let pct = ((downloaded as f64 / total as f64) * 100.0).round().min(100.0) as u8;
+                    let _ = app_handle.emit("ota-progress", pct);
+                }
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(true)
 }
 

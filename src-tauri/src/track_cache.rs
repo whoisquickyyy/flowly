@@ -183,3 +183,27 @@ impl TrackCache {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cache_store_get_and_evict() {
+        let dir = std::env::temp_dir().join(format!("flowly_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = TrackCache::new(&dir);
+        cache.set_limit_mb(1);
+
+        let payload = vec![7u8; 600 * 1024]; // 600 KB
+        cache.store_bytes("https://example.com/1.mp3", "audio/mpeg", &payload).await;
+        assert!(cache.get_cached("https://example.com/1.mp3").is_some());
+
+        // Second 600 KB pushes total over 1 MB and triggers eviction
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        cache.store_bytes("https://example.com/2.mp3", "audio/mpeg", &payload).await;
+        assert!(cache.stats().audio_bytes <= 1024 * 1024);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

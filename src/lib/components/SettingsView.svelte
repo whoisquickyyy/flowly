@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import QRCode from 'qrcode';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle } from 'lucide-svelte';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle, Heart, Crown, Bug, Copy, Check } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
@@ -11,7 +11,7 @@
   import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
   import { audioEngine } from '../audioEngine';
-  import type { FlowlyProfile, SupabaseSession } from '../supabase';
+  import { fetchHallOfFame, type FlowlyProfile, type HallOfFameEntry, type SupabaseSession } from '../supabase';
   import type {
     ActivityConfig,
     AudioEffectsConfig,
@@ -23,10 +23,11 @@
     ProxyMode,
     SourceKind,
     SourceStatus,
+    Track,
   } from '../types';
 
-  type SettingsTabId = 'general' | 'appearance' | 'sound' | 'account' | 'advanced' | 'about';
-  type LegacyInitialTab = SettingsTabId | 'services' | 'network' | 'integrations';
+  type SettingsTabId = 'general' | 'appearance' | 'sound' | 'account' | 'services' | 'advanced' | 'about';
+  type LegacyInitialTab = SettingsTabId | 'network' | 'integrations';
   type AdvancedSubTab = 'network' | 'integrations' | 'data';
 
   interface Props {
@@ -62,6 +63,8 @@
     onClearCustomBg?: () => Promise<void>;
     onCustomBgConfigChange?: (next: CustomBgConfig) => void;
     onUseCustomBgMode?: () => void;
+    currentTrack?: Track | null;
+    onPlayTrack?: (track: Track, queue?: Track[]) => void;
   }
 
   let {
@@ -116,6 +119,8 @@
     onClearCustomBg = async () => {},
     onCustomBgConfigChange = () => {},
     onUseCustomBgMode = () => {},
+    currentTrack = null,
+    onPlayTrack = () => {},
   }: Props = $props();
 
   let customBgDragOver = $state(false);
@@ -315,14 +320,25 @@
   let updateVersion = $state('');
   let updateNotes = $state('');
   let updateError = $state('');
+  let betaUpdatesEnabled = $state(api.isBetaUpdatesEnabled(sbProfile?.is_beta));
+
+  $effect(() => {
+    betaUpdatesEnabled = api.isBetaUpdatesEnabled(sbProfile?.is_beta);
+  });
+
+  function toggleBetaUpdates(val: boolean) {
+    betaUpdatesEnabled = val;
+    api.setBetaUpdatesEnabled(val);
+    updateStatus = 'idle';
+    updateError = '';
+  }
 
   async function checkForOtaUpdate() {
     if (updateStatus === 'checking' || updateStatus === 'installing') return;
     updateStatus = 'checking';
     updateError = '';
     try {
-      const { check } = await import('@tauri-apps/plugin-updater');
-      const upd = await check();
+      const upd = await api.checkOtaUpdate(betaUpdatesEnabled);
       if (upd) {
         updateVersion = upd.version;
         updateNotes = upd.body ?? '';
@@ -341,9 +357,8 @@
     updateStatus = 'installing';
     updateError = '';
     try {
-      const { check } = await import('@tauri-apps/plugin-updater');
       const { relaunch } = await import('@tauri-apps/plugin-process');
-      const upd = await check();
+      const upd = await api.checkOtaUpdate(betaUpdatesEnabled);
       if (upd) {
         try {
           localStorage.setItem(
@@ -357,8 +372,12 @@
         } catch {
           // ignore
         }
-        await upd.downloadAndInstall();
-        await relaunch();
+        const installed = await api.installOtaUpdate(betaUpdatesEnabled);
+        if (installed) {
+          await relaunch();
+        } else {
+          updateStatus = 'latest';
+        }
       } else {
         updateStatus = 'latest';
       }
@@ -371,9 +390,7 @@
   let settingsTab = $state<SettingsTabId>('general');
   let advancedTab = $state<AdvancedSubTab>('network');
   $effect(() => {
-    if (initialTab === 'services') {
-      settingsTab = 'account';
-    } else if (initialTab === 'network') {
+    if (initialTab === 'network') {
       settingsTab = 'advanced';
       advancedTab = 'network';
     } else if (initialTab === 'integrations') {
@@ -389,7 +406,8 @@
     { id: 'general', label: 'Общие', keywords: 'закрытие трей озу память автозапуск windows сессия восстановление горячие клавиши шорткаты' },
     { id: 'appearance', label: 'Оформление', keywords: 'тема css стиль цвета масштаб шрифт погода динамическая тема фон обложка макет' },
     { id: 'sound', label: 'Звук', keywords: 'flac качество ynison устройство вывод наушники нормализация lufs кроссфейд automix микс dj переход' },
-    { id: 'account', label: 'Аккаунты', keywords: 'аккаунт профиль flowly яндекс токен вход авторизация сервисы площадки' },
+    { id: 'account', label: 'Профиль', keywords: 'аккаунт профиль flowly друзья вход авторизация достижения' },
+    { id: 'services', label: 'Подключения', keywords: 'яндекс токен сервисы площадки подключения музыка' },
     { id: 'advanced', label: 'Дополнительно', keywords: 'сеть doh dns диагностика discord rpc obs пульт телефон remote qr оверлей виджет стрим цензура fckcensordata ии slopless интеграции кэш лимит папка резервная копия бэкап json', rare: true },
     { id: 'about', label: 'О программе', keywords: 'о программе версия создатель telegram обновления ota помощь справка ошибки лог', rare: true },
   ];
@@ -416,7 +434,8 @@
     { title: 'Устройство вывода звука', path: 'Звук', tab: 'sound', kw: 'устройство вывод наушники колонки звук' },
     { title: 'Нормализация (EBU R128)', path: 'Звук', tab: 'sound', kw: 'баланс громкость lufs нормализация' },
     { title: 'Кроссфейд и Automix', path: 'Звук', tab: 'sound', kw: 'кроссфейд automix микс переход' },
-    { title: 'Аккаунты и Яндекс Музыка', path: 'Аккаунты', tab: 'account', kw: 'аккаунт профиль яндекс вход токен' },
+    { title: 'Профиль Flowly и друзья', path: 'Профиль', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
+    { title: 'Подключение Яндекс Музыки', path: 'Подключения', tab: 'services', kw: 'яндекс вход токен площадки сервисы подключения' },
     { title: 'DNS-over-HTTPS и диагностика', path: 'Дополнительно · Сеть', tab: 'advanced', sub: 'network', kw: 'сеть doh dns диагностика пинг серверы' },
     { title: 'Discord Rich Presence', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'discord rpc статус профиль кнопка' },
     { title: 'OBS-виджет для стримов', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'obs оверлей виджет стрим браузер' },
@@ -427,7 +446,67 @@
     { title: 'Лимиты и папка кэша', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'лимит папка хранилище диск' },
     { title: 'Резервная копия JSON', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'бэкап экспорт импорт json плейлисты' },
     { title: 'Обновления и помощь', path: 'О программе', tab: 'about', kw: 'версия обновления ota логи справка telegram' },
+    { title: 'Поддержать Flowly и VIP', path: 'О программе', tab: 'about', kw: 'поддержать донат бусти boosty donationalerts vip подписка' },
+    { title: 'Зал славы и баг-репорт', path: 'О программе', tab: 'about', kw: 'зал славы тестеры благодарности баг репорт ошибка логи диагностика' },
   ];
+
+  // TODO: вставьте свои прямые ссылки на Boosty и DonationAlerts
+  const SUPPORT_LINKS = {
+    boosty: 'https://boosty.to/',
+    donationAlerts: 'https://www.donationalerts.com/',
+    issues: 'https://github.com/whoisquickyyy/flowly/issues/new',
+  };
+
+  // Базовый список (на случай оффлайна); дополняется автоматически из Supabase
+  const HALL_OF_FAME_FALLBACK: HallOfFameEntry[] = [
+    { name: 'whoisquinckyyy', role: 'Создатель' },
+    { name: 'karacurse', role: 'VIP · Тестер' },
+    { name: 'igrokkostej', role: 'VIP · Тестер' },
+    { name: '#признакиапатии', role: 'VIP · Тестер' },
+  ];
+
+  let hallOfFame = $state<HallOfFameEntry[]>(HALL_OF_FAME_FALLBACK);
+
+  $effect(() => {
+    if (settingsTab !== 'about') return;
+    void fetchHallOfFame().then((remote) => {
+      if (!remote.length) return;
+      const byName = new Map<string, HallOfFameEntry>();
+      for (const item of HALL_OF_FAME_FALLBACK) byName.set(item.name.toLowerCase(), item);
+      for (const item of remote) byName.set(item.name.toLowerCase(), item);
+      hallOfFame = Array.from(byName.values());
+    });
+  });
+
+  const isSupporterVip = $derived(
+    sbProfile?.role === 'vip' || sbProfile?.role === 'creator' || sbProfile?.role === 'admin',
+  );
+
+  let bugReportCopied = $state(false);
+
+  async function copyBugReport() {
+    const srcSummary = sources
+      .map((s) => `${s.source}:${s.auth?.connected ? 'on' : 'off'}(${s.proxy?.mode ?? 'direct'})`)
+      .join(', ');
+    const report = [
+      `Flowly v${__APP_VERSION__}`,
+      `Platform: ${typeof navigator !== 'undefined' ? navigator.platform : 'unknown'}`,
+      `Sources: ${srcSummary || 'none'}`,
+      `Active: ${enabledSources.join(', ') || 'none'}`,
+      `Role: ${sbProfile?.role ?? 'guest'}`,
+      '',
+      'Описание проблемы:',
+      '1. Что делали:',
+      '2. Что произошло:',
+    ].join('\n');
+    try {
+      await navigator.clipboard.writeText(report);
+      bugReportCopied = true;
+      setTimeout(() => (bugReportCopied = false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  }
 
   const searchMatches = $derived.by(() => {
     const q = settingsQuery.trim().toLowerCase();
@@ -1139,6 +1218,8 @@
             <Headphones size={15} />
           {:else if st.id === 'account'}
             <User size={15} />
+          {:else if st.id === 'services'}
+            <KeyRound size={15} />
           {:else if st.id === 'advanced'}
             <Cpu size={15} />
           {:else}
@@ -1169,6 +1250,8 @@
           <Headphones size={19} />
         {:else if settingsTab === 'account'}
           <User size={19} />
+        {:else if settingsTab === 'services'}
+          <KeyRound size={19} />
         {:else if settingsTab === 'advanced'}
           <Cpu size={19} />
         {:else}
@@ -1185,7 +1268,9 @@
           {:else if settingsTab === 'sound'}
             Качество звука (FLAC), Ynison, кроссфейд и озвучка треков.
           {:else if settingsTab === 'account'}
-            Профиль Flowly и подключение музыкальных площадок.
+            Профиль Flowly, друзья, значки и закреплённые плейлисты.
+          {:else if settingsTab === 'services'}
+            Подключение Яндекс Музыки и активные источники.
           {:else if settingsTab === 'advanced'}
             Сеть (DoH), интеграции (Discord RPC, игры) и хранилище данных.
           {:else}
@@ -1233,7 +1318,7 @@
       </div>
     {/if}
 
-  {#if settingsTab === 'account'}
+  {#if settingsTab === 'services'}
   {#if sources.length > 1}
   <!-- Выбор активных источников музыки -->
   <div class="service-card">
@@ -1512,7 +1597,7 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'account'}
+  {#if settingsTab === 'services'}
   <div class="services-list">
     {#each sources as src (src.source)}
       <div class="service-card">
@@ -2701,6 +2786,9 @@
     onClose={() => {}}
     {onAuthChange}
     {onSyncCloudSettings}
+    {playlists}
+    {currentTrack}
+    {onPlayTrack}
   />
   {/if}
 
@@ -2909,15 +2997,33 @@
         <div class="about-ver-num">v{__APP_VERSION__}</div>
       </div>
       <div class="about-ver-right">
-        <span class="cache-total-pill">Desktop</span>
+        <span class="cache-total-pill">{betaUpdatesEnabled ? 'Beta' : 'Desktop'}</span>
         <span class="sc-sub-desc">Автор: whoisquinckyyy</span>
       </div>
     </div>
 
+    <div class="sc-row" style="margin-top: 10px;">
+      <div class="sc-row-info">
+        <div class="sc-row-title">Бета-обновления</div>
+        <div class="sc-row-desc">Получать ранние сборки с новыми функциями до стабильного релиза</div>
+      </div>
+      <RadixSwitch
+        checked={betaUpdatesEnabled}
+        ariaLabel="Бета-обновления"
+        onCheckedChange={toggleBetaUpdates}
+      />
+    </div>
+
     {#if updateStatus === 'latest'}
       <div class="about-status-ok">✓ У вас последняя версия</div>
-    {:else if updateStatus === 'available'}
-      <div class="feedback">Доступна новая версия v{updateVersion}{updateNotes ? `: ${updateNotes}` : ''}</div>
+    {:else if updateStatus === 'available' || updateStatus === 'installing'}
+      <div class="feedback" style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+        <span>Доступна новая версия v{updateVersion}{updateNotes ? `: ${updateNotes}` : ''}</span>
+        <button type="button" class="btn-sm" disabled={updateStatus === 'installing'} onclick={installOtaUpdate}>
+          <Download size={12} />
+          <span>{updateStatus === 'installing' ? 'Установка...' : 'Установить'}</span>
+        </button>
+      </div>
     {:else if updateStatus === 'error' && updateError}
       <div class="feedback err">{updateError}</div>
     {/if}
@@ -2987,6 +3093,93 @@
           <span>Перейти</span>
         </button>
       </div>
+
+      <div class="sc-help-row">
+        <div>
+          <div class="sc-help-title">Сообщить об ошибке</div>
+          <div class="sc-sub-desc">Скопирует версию и статус источников без токенов для баг-репорта</div>
+        </div>
+        <div class="bug-report-actions">
+          <button type="button" class="btn-sm" onclick={copyBugReport}>
+            {#if bugReportCopied}
+              <Check size={12} />
+              <span>Скопировано</span>
+            {:else}
+              <Copy size={12} />
+              <span>Отчёт</span>
+            {/if}
+          </button>
+          <button type="button" class="btn-sm" onclick={() => api.openExternalUrl(SUPPORT_LINKS.issues)}>
+            <Bug size={12} />
+            <span>GitHub</span>
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Поддержка разработки и VIP -->
+  <div class="service-card">
+    <div class="support-card-head">
+      <div class="support-title-wrap">
+        <Heart size={15} />
+        <span>Поддержать разработку и VIP</span>
+      </div>
+      {#if isSupporterVip}
+        <span class="support-vip-pill">
+          <Crown size={12} />
+          <span>VIP активен</span>
+        </span>
+      {/if}
+    </div>
+    <p class="sc-sub-desc support-lead">
+      Весь базовый функционал Flowly бесплатный. Подписка на Boosty или разовый донат помогают оплачивать серверы и ускоряют выход обновлений.
+    </p>
+    <ul class="support-perks">
+      <li>Значок <strong>VIP</strong> в профиле и комнатах «Слушать вместе»</li>
+      <li>Ранний доступ к новым фичам и приоритетная поддержка</li>
+      <li>Облачная синхронизация настроек и плейлистов в аккаунте Flowly</li>
+    </ul>
+    <div class="sc-help-list">
+      <div class="sc-help-row">
+        <div>
+          <div class="sc-help-title">Boosty (подписка с VIP-бонусами)</div>
+          <div class="sc-sub-desc">Ежемесячная поддержка и доступ к VIP-возможностям</div>
+        </div>
+        <button type="button" class="btn-sm" onclick={() => api.openExternalUrl(SUPPORT_LINKS.boosty)}>
+          <ExternalLink size={12} />
+          <span>Открыть</span>
+        </button>
+      </div>
+      <div class="sc-help-row">
+        <div>
+          <div class="sc-help-title">DonationAlerts (разовый донат)</div>
+          <div class="sc-sub-desc">Поддержать проект любой суммой без подписки</div>
+        </div>
+        <button type="button" class="btn-sm" onclick={() => api.openExternalUrl(SUPPORT_LINKS.donationAlerts)}>
+          <ExternalLink size={12} />
+          <span>Перейти</span>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Зал славы -->
+  <div class="service-card">
+    <div class="support-card-head">
+      <div class="support-title-wrap">
+        <Crown size={15} />
+        <span>Зал славы</span>
+      </div>
+      <span class="sc-sub-desc">Тестеры и саппортеры</span>
+    </div>
+    <div class="hall-list">
+      {#each hallOfFame as person}
+        <div class="hall-chip">
+          <span class="hall-name">{person.name}</span>
+          <span class="hall-role">{person.role}</span>
+        </div>
+      {/each}
     </div>
   </div>
 
@@ -4637,5 +4830,83 @@
   .sc-conn-text {
     font-size: 12.5px;
     color: var(--text-secondary);
+  }
+
+  .support-card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+
+  .support-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .support-vip-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    color: #2dd4bf;
+    background: rgba(45, 212, 191, 0.16);
+    border: 1px solid rgba(45, 212, 191, 0.35);
+  }
+
+  .support-lead {
+    margin: 0 0 8px;
+    line-height: 1.45;
+  }
+
+  .support-perks {
+    margin: 0 0 12px;
+    padding-left: 18px;
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: var(--text-secondary);
+  }
+
+  .bug-report-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .hall-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 6px;
+  }
+
+  .hall-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: var(--bg-elevated, rgba(255, 255, 255, 0.05));
+    border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.08));
+    font-size: 12px;
+  }
+
+  .hall-name {
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .hall-role {
+    font-size: 11px;
+    color: var(--text-muted);
   }
 </style>

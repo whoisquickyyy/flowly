@@ -6,14 +6,93 @@ export type UserRole = 'creator' | 'admin' | 'vip' | 'beta' | 'listener';
 
 export const ROLE_BADGES: Record<
   UserRole,
-  { label: string; color: string; bg: string } | null
+  { label: string; color: string; bg: string; tooltip: string } | null
 > = {
-  creator: { label: 'Создатель', color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.18)' },
-  admin: { label: 'Админ', color: '#f43f5e', bg: 'rgba(244, 63, 94, 0.18)' },
-  vip: { label: 'VIP', color: '#2dd4bf', bg: 'rgba(45, 212, 191, 0.18)' },
-  beta: { label: 'Тестер', color: '#60a5fa', bg: 'rgba(96, 165, 250, 0.18)' },
+  creator: { label: 'Создатель', color: '#fbbf24', bg: 'rgba(251, 191, 36, 0.18)', tooltip: 'Создатель Flowly' },
+  admin: { label: 'Админ', color: '#f43f5e', bg: 'rgba(244, 63, 94, 0.18)', tooltip: 'Администратор Flowly' },
+  vip: { label: 'VIP', color: '#2dd4bf', bg: 'rgba(45, 212, 191, 0.18)', tooltip: 'Поддержал развитие проекта' },
+  beta: { label: 'Тестер', color: '#60a5fa', bg: 'rgba(96, 165, 250, 0.18)', tooltip: 'Участник раннего тестирования Flowly' },
   listener: null,
 };
+
+export function getRoleBadges(
+  role?: UserRole | null,
+  isBeta?: boolean,
+): Array<{ label: string; color: string; bg: string; tooltip: string }> {
+  const badges: Array<{ label: string; color: string; bg: string; tooltip: string }> = [];
+  if (role && role !== 'listener' && ROLE_BADGES[role]) {
+    badges.push(ROLE_BADGES[role]);
+  }
+  if (isBeta && role !== 'beta' && ROLE_BADGES.beta) {
+    badges.push(ROLE_BADGES.beta);
+  }
+  return badges;
+}
+
+export function getRoleVisual(role?: UserRole | null, isBeta?: boolean): {
+  banner: string;
+  ring: string;
+  glow: string;
+} {
+  if (role === 'creator') {
+    return {
+      banner: 'linear-gradient(135deg, rgba(251, 191, 36, 0.34), rgba(245, 158, 11, 0.12) 55%, rgba(18, 18, 24, 0.9))',
+      ring: 'linear-gradient(135deg, #fbbf24, #f59e0b)',
+      glow: '0 0 14px rgba(251, 191, 36, 0.32)',
+    };
+  }
+  if (role === 'admin') {
+    return {
+      banner: 'linear-gradient(135deg, rgba(244, 63, 94, 0.34), rgba(225, 29, 72, 0.12) 55%, rgba(18, 18, 24, 0.9))',
+      ring: 'linear-gradient(135deg, #f43f5e, #fb7185)',
+      glow: '0 0 14px rgba(244, 63, 94, 0.3)',
+    };
+  }
+  if (role === 'vip' && isBeta) {
+    return {
+      banner: 'linear-gradient(135deg, rgba(45, 212, 191, 0.32), rgba(96, 165, 250, 0.24) 55%, rgba(18, 18, 24, 0.9))',
+      ring: 'linear-gradient(135deg, #2dd4bf, #60a5fa)',
+      glow: '0 0 14px rgba(45, 212, 191, 0.3)',
+    };
+  }
+  if (role === 'vip') {
+    return {
+      banner: 'linear-gradient(135deg, rgba(45, 212, 191, 0.34), rgba(20, 184, 166, 0.12) 55%, rgba(18, 18, 24, 0.9))',
+      ring: 'linear-gradient(135deg, #2dd4bf, #14b8a6)',
+      glow: '0 0 14px rgba(45, 212, 191, 0.28)',
+    };
+  }
+  if (role === 'beta' || isBeta) {
+    return {
+      banner: 'linear-gradient(135deg, rgba(96, 165, 250, 0.34), rgba(59, 130, 246, 0.12) 55%, rgba(18, 18, 24, 0.9))',
+      ring: 'linear-gradient(135deg, #60a5fa, #3b82f6)',
+      glow: '0 0 14px rgba(96, 165, 250, 0.28)',
+    };
+  }
+  return {
+    banner: 'linear-gradient(135deg, rgba(255, 255, 255, 0.09), rgba(255, 255, 255, 0.02) 60%, rgba(18, 18, 24, 0.9))',
+    ring: 'rgba(255, 255, 255, 0.16)',
+    glow: 'none',
+  };
+}
+
+export interface PublicTrackSnapshot {
+  id: string;
+  title: string;
+  artist: string;
+  artwork: string;
+  duration: number;
+  source: string;
+  external_url?: string;
+}
+
+export interface PinnedPlaylistSnapshot {
+  id: string;
+  title: string;
+  cover?: string;
+  totalCount?: number;
+  tracks: PublicTrackSnapshot[];
+}
 
 export interface FlowlyProfile {
   id: string;
@@ -21,6 +100,23 @@ export interface FlowlyProfile {
   tag: string;
   avatar_url: string;
   role?: UserRole;
+  is_beta?: boolean;
+  total_minutes?: number;
+  top_artists?: string[];
+  now_playing?: PublicTrackSnapshot | null;
+  now_playing_at?: string | null;
+  pinned_track?: PublicTrackSnapshot | null;
+  pinned_playlists?: PinnedPlaylistSnapshot[];
+  custom_banner?: string | null;
+  custom_color?: string | null;
+  custom_status?: string | null;
+}
+
+export interface FriendshipEntry {
+  friendshipId: string;
+  status: 'pending' | 'accepted';
+  direction: 'incoming' | 'outgoing' | 'accepted';
+  profile: FlowlyProfile;
 }
 
 export function getSupabaseRealtimeWsUrl(): string {
@@ -109,6 +205,46 @@ export async function fetchProfile(userId: string, accessToken: string): Promise
   if (!resp.ok) return null;
   const rows = (await resp.json()) as FlowlyProfile[];
   return rows[0] ?? null;
+}
+
+export interface HallOfFameEntry {
+  name: string;
+  role: string;
+}
+
+function formatHallRole(role?: UserRole | null, isBeta?: boolean): string {
+  if (role === 'creator') return 'Создатель';
+  if (role === 'admin') return 'Админ';
+  if (role === 'vip' && isBeta) return 'VIP · Тестер';
+  if (role === 'vip') return 'VIP';
+  if (role === 'beta' || isBeta) return 'Тестер';
+  return 'Участник';
+}
+
+export async function fetchHallOfFame(): Promise<HallOfFameEntry[]> {
+  if (!isSupabaseConfigured()) return [];
+  try {
+    let resp = await fetch(
+      `${SUPABASE_URL}/rest/v1/profiles?or=(is_beta.eq.true,role.in.(creator,admin,beta))&select=username,role,is_beta&limit=60`,
+      { headers: baseHeaders() },
+    );
+    if (!resp.ok) {
+      resp = await fetch(
+        `${SUPABASE_URL}/rest/v1/profiles?role=in.(creator,admin,beta)&select=username,role&limit=60`,
+        { headers: baseHeaders() },
+      );
+    }
+    if (!resp.ok) return [];
+    const rows = (await resp.json()) as Array<{ username?: string; role?: UserRole; is_beta?: boolean }>;
+    return rows
+      .filter((r) => Boolean(r.username?.trim()))
+      .map((r) => ({
+        name: r.username!.trim(),
+        role: formatHallRole(r.role, r.is_beta),
+      }));
+  } catch {
+    return [];
+  }
 }
 
 export async function signUp(
@@ -264,22 +400,31 @@ export async function restoreSession(): Promise<{
 
 export async function updateProfile(
   session: SupabaseSession,
-  patch: Partial<Pick<FlowlyProfile, 'username' | 'avatar_url'>>
+  patch: Partial<
+    Pick<FlowlyProfile, 'username' | 'avatar_url' | 'custom_banner' | 'custom_color' | 'custom_status'>
+  >
 ): Promise<FlowlyProfile> {
   if (!isSupabaseConfigured()) {
     throw new Error('Supabase ещё не настроен.');
   }
-  const resp = await fetch(
-    `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(session.user.id)}`,
-    {
+  const sendPatch = async (bodyObj: Record<string, unknown>) =>
+    fetch(`${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(session.user.id)}`, {
       method: 'PATCH',
       headers: {
         ...baseHeaders(session.access_token),
         Prefer: 'return=representation',
       },
-      body: JSON.stringify(patch),
-    }
-  );
+      body: JSON.stringify(bodyObj),
+    });
+
+  let resp = await sendPatch(patch as Record<string, unknown>);
+  // Если колонки VIP-кастомизации ещё не добавлены в Supabase — повторяем с базовыми полями.
+  if (!resp.ok && resp.status === 400 && ('custom_banner' in patch || 'custom_color' in patch || 'custom_status' in patch)) {
+    const fallback: Record<string, unknown> = {};
+    if (patch.username !== undefined) fallback.username = patch.username;
+    if (patch.avatar_url !== undefined) fallback.avatar_url = patch.avatar_url;
+    resp = await sendPatch(fallback);
+  }
   if (!resp.ok) {
     throw new Error('Не удалось обновить профиль');
   }
@@ -343,4 +488,178 @@ export async function loadCloudSettings(
   const data = await resp.json();
   const meta = data?.user_metadata ?? data?.user?.user_metadata;
   return (meta?.flowly_settings as CloudAccountSettings | undefined) ?? null;
+}
+
+export async function updateProfileSocial(
+  session: SupabaseSession,
+  patch: Partial<
+    Pick<
+      FlowlyProfile,
+      'total_minutes' | 'top_artists' | 'now_playing' | 'now_playing_at' | 'pinned_track' | 'pinned_playlists'
+    >
+  >,
+): Promise<FlowlyProfile | null> {
+  if (!isSupabaseConfigured()) return null;
+  try {
+    const resp = await fetch(
+      `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(session.user.id)}`,
+      {
+        method: 'PATCH',
+        headers: {
+          ...baseHeaders(session.access_token),
+          Prefer: 'return=representation',
+        },
+        body: JSON.stringify(patch),
+      },
+    );
+    if (!resp.ok) return null;
+    const rows = (await resp.json()) as FlowlyProfile[];
+    const updated = rows[0] ?? null;
+    if (updated) saveSession(session, updated);
+    return updated;
+  } catch {
+    return null;
+  }
+}
+
+export async function searchProfiles(query: string, accessToken: string): Promise<FlowlyProfile[]> {
+  if (!isSupabaseConfigured()) return [];
+  const raw = query.trim();
+  if (!raw) return [];
+  const [namePart, tagPart] = raw.split('#');
+  const cleanName = namePart.trim();
+  const cleanTag = (tagPart ?? '').trim();
+
+  const params = new URLSearchParams({ select: '*', limit: '10' });
+  if (cleanName && cleanTag) {
+    params.set('username', `ilike.*${cleanName}*`);
+    params.set('tag', `eq.${cleanTag}`);
+  } else if (cleanName) {
+    params.set('username', `ilike.*${cleanName}*`);
+  } else {
+    return [];
+  }
+
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/profiles?${params.toString()}`, {
+      headers: baseHeaders(accessToken),
+    });
+    if (!resp.ok) return [];
+    return (await resp.json()) as FlowlyProfile[];
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchFriendships(
+  userId: string,
+  accessToken: string,
+): Promise<FriendshipEntry[]> {
+  if (!isSupabaseConfigured()) return [];
+  try {
+    const resp = await fetch(
+      `${SUPABASE_URL}/rest/v1/friendships?or=(user_id.eq.${encodeURIComponent(userId)},friend_id.eq.${encodeURIComponent(userId)})&select=id,user_id,friend_id,status`,
+      { headers: baseHeaders(accessToken) },
+    );
+    if (!resp.ok) return [];
+    const rows = (await resp.json()) as Array<{
+      id: string;
+      user_id: string;
+      friend_id: string;
+      status: 'pending' | 'accepted';
+    }>;
+    if (!rows.length) return [];
+
+    const otherIds = Array.from(
+      new Set(rows.map((r) => (r.user_id === userId ? r.friend_id : r.user_id))),
+    );
+    const profResp = await fetch(
+      `${SUPABASE_URL}/rest/v1/profiles?id=in.(${otherIds.map((id) => encodeURIComponent(id)).join(',')})&select=*`,
+      { headers: baseHeaders(accessToken) },
+    );
+    if (!profResp.ok) return [];
+    const profiles = (await profResp.json()) as FlowlyProfile[];
+    const byId = new Map(profiles.map((p) => [p.id, p]));
+
+    const out: FriendshipEntry[] = [];
+    for (const r of rows) {
+      const otherId = r.user_id === userId ? r.friend_id : r.user_id;
+      const prof = byId.get(otherId);
+      if (!prof) continue;
+      const direction =
+        r.status === 'accepted'
+          ? 'accepted'
+          : r.user_id === userId
+            ? 'outgoing'
+            : 'incoming';
+      out.push({
+        friendshipId: r.id,
+        status: r.status,
+        direction,
+        profile: prof,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function sendFriendRequest(
+  userId: string,
+  friendId: string,
+  accessToken: string,
+): Promise<void> {
+  if (!isSupabaseConfigured()) throw new Error('Supabase не настроен');
+  const resp = await fetch(`${SUPABASE_URL}/rest/v1/friendships`, {
+    method: 'POST',
+    headers: baseHeaders(accessToken),
+    body: JSON.stringify({ user_id: userId, friend_id: friendId, status: 'pending' }),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text().catch(() => '');
+    if (resp.status === 409 || errText.includes('23505')) {
+      throw new Error('Заявка уже отправлена или вы уже в друзьях');
+    }
+    if (resp.status === 404 || errText.includes('friendships')) {
+      throw new Error('Таблица friendships не найдена в Supabase — выполните SQL-миграцию');
+    }
+    throw new Error(`Ошибка Supabase (${resp.status}): ${errText || 'не удалось отправить заявку'}`);
+  }
+}
+
+export async function acceptFriendRequest(friendshipId: string, accessToken: string): Promise<void> {
+  const resp = await fetch(
+    `${SUPABASE_URL}/rest/v1/friendships?id=eq.${encodeURIComponent(friendshipId)}`,
+    {
+      method: 'PATCH',
+      headers: baseHeaders(accessToken),
+      body: JSON.stringify({ status: 'accepted' }),
+    },
+  );
+  if (!resp.ok) throw new Error('Не удалось принять заявку');
+}
+
+export async function removeFriendship(friendshipId: string, accessToken: string): Promise<void> {
+  const resp = await fetch(
+    `${SUPABASE_URL}/rest/v1/friendships?id=eq.${encodeURIComponent(friendshipId)}`,
+    {
+      method: 'DELETE',
+      headers: baseHeaders(accessToken),
+    },
+  );
+  if (!resp.ok) throw new Error('Не удалось удалить из друзей');
+}
+
+export function computeTasteMatch(a?: string[], b?: string[]): number | null {
+  if (!a?.length || !b?.length) return null;
+  const setA = new Set(a.map((x) => x.trim().toLowerCase()).filter(Boolean));
+  const setB = new Set(b.map((x) => x.trim().toLowerCase()).filter(Boolean));
+  if (!setA.size || !setB.size) return null;
+  let shared = 0;
+  for (const item of setA) {
+    if (setB.has(item)) shared++;
+  }
+  const union = new Set([...setA, ...setB]).size;
+  return union ? Math.round((shared / union) * 100) : 0;
 }

@@ -20,6 +20,7 @@ jobs:
           - platform: macos-latest
             args: --target universal-apple-darwin
 
+    if: matrix.platform == 'windows-latest' || !contains(github.ref_name, '-beta')
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -54,29 +55,8 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
           args: ${{ matrix.args }}
-          tagName: v__VERSION__
-          releaseName: 'Flowly v__VERSION__'
-          releaseBody: |
-            ## Что нового в Flowly v__VERSION__
-
-            **Клипы с YouTube (`yt-dlp`) и режим «Кинотеатр»**
-            - 🎬 **Переключатель «Обложка ↔ Клип»:** плавный морфинг постера в `16:9` с синхронизацией паузы, перемотки и скорости воспроизведения со звуком `audioEngine`
-            - 🎥 **Режим «Кинотеатр»:** клип на весь экран с автоскрытием панели управления, живым `ambient`-фоном из видео и автоматическим растворением краёв для `4:3` клипов
-            - ⚙️ Автоматическая загрузка `yt-dlp` в папку данных приложения и кэширование найденных клипов
-
-            **Управление, стриминг и плейлисты**
-            - 📱 **Web Remote + QR-код:** встроенный веб-пульт для управления плеером с телефона по Wi-Fi
-            - 📺 **OBS-оверлей:** маршруты `/obs` и `/obs/state` для вывода текущего трека на стрим
-            - 📁 **Плейлисты:** папки (`Папка / Название`), сетка/список в сайдбаре, колонка альбомов, липкий заголовок и пакетное кэширование любимых треков
-            - 🎧 **8D-аудиоэффект:** круговое LFO-панорамирование
-
-            **Исправления**
-            - 🌊 Починена загрузка настроек «Моей волны» (`/rotor/wave/settings`) и добавлен автоповтор при сбое
-            - 🎵 Исправлены ранние остановки и громкость сниппетов (синхронизация с эквалайзером и основным плеером)
-            - 🎛️ Добавлено отключение глобальных хоткеев, читаемые названия жанров, обновлённый Discord RPC и чистка интерфейса
-
-            ---
-            **Скачать:** установщик Windows ниже (`.msi` / `.exe`), для macOS — `.dmg`. Обновление Windows с прошлых версий — через встроенный апдейтер.
-
+          tagName: ${{ contains(github.ref_name, '-beta') && 'beta' || 'v__VERSION__' }}
+          releaseName: ${{ contains(github.ref_name, '-beta') && 'Flowly Beta (v__VERSION__)' || 'Flowly v__VERSION__' }}
+          generateReleaseNotes: true
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-beta') }}

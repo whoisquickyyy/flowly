@@ -9,6 +9,59 @@ use tokio::sync::RwLock;
 use crate::models::{ProxyMode, SourceKind};
 use crate::providers::{sc_worker_endpoint, MusicProvider, ProviderRegistry};
 
+fn is_allowed_origin(origin: &str) -> bool {
+    let o = origin.trim().to_ascii_lowercase();
+    o == "http://tauri.localhost"
+        || o == "https://tauri.localhost"
+        || o == "tauri://localhost"
+        || o == "http://localhost:1420"
+        || o == "http://127.0.0.1:1420"
+        || o.starts_with("http://127.0.0.1:")
+        || o.starts_with("http://localhost:")
+}
+
+fn cors_allow_origin(origin: Option<&str>) -> String {
+    match origin {
+        Some(o) if is_allowed_origin(o) => format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"),
+        _ => String::new(),
+    }
+}
+
+fn is_allowed_local_ext(path: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "mp3" | "flac" | "wav" | "ogg" | "opus" | "m4a" | "aac" | "webm"
+            | "mp4" | "mov" | "m4v"
+            | "png" | "jpg" | "jpeg" | "webp" | "gif" | "avif" | "svg"
+    )
+}
+
+fn parse_range(range_header: Option<&str>, total_len: u64) -> (u64, u64, bool) {
+    if total_len == 0 {
+        return (0, 0, false);
+    }
+    if let Some(rng) = range_header {
+        if let Some(spec) = rng.strip_prefix("bytes=") {
+            let mut parts = spec.split('-');
+            let s = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            let e = parts
+                .next()
+                .and_then(|v| if v.is_empty() { None } else { v.parse::<u64>().ok() })
+                .unwrap_or(total_len - 1)
+                .min(total_len - 1);
+            if s <= e && s < total_len {
+                return (s, e, true);
+            }
+        }
+    }
+    (0, total_len - 1, false)
+}
+
 pub fn bind_proxy_listener() -> std::io::Result<(std::net::TcpListener, u16)> {
     let std_listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     std_listener.set_nonblocking(true)?;
@@ -49,38 +102,65 @@ pub async fn run_proxy_server(
             let (reader, mut writer) = socket.split();
             let mut buf_reader = BufReader::new(reader);
 
-            let mut request_line = String::new();
-            if buf_reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+            let read_hdrs = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut request_line = String::new();
+                if buf_reader.read_line(&mut request_line).await.unwrap_or(0) == 0 || request_line.len() > 8192 {
+                    return None;
+                }
+                let mut range_header: Option<String> = None;
+                let mut origin_header: Option<String> = None;
+                for _ in 0..64 {
+                    let mut line = String::new();
+                    if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.len() > 8192 {
+                        break;
+                    }
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':') {
+                        if k.eq_ignore_ascii_case("range") {
+                            range_header = Some(v.trim().to_string());
+                        } else if k.eq_ignore_ascii_case("origin") {
+                            origin_header = Some(v.trim().to_string());
+                        }
+                    }
+                }
+                Some((request_line, range_header, origin_header))
+            })
+            .await;
+
+            let Ok(Some((request_line, range_header, origin_header))) = read_hdrs else {
                 return;
-            }
+            };
 
             let mut parts = request_line.split_whitespace();
             let method = parts.next().unwrap_or("GET");
             let path = parts.next().unwrap_or("/");
 
-            let mut range_header: Option<String> = None;
-            loop {
-                let mut line = String::new();
-                if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    break;
-                }
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    break;
-                }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    if k.eq_ignore_ascii_case("range") {
-                        range_header = Some(v.trim().to_string());
-                    }
+            if let Some(ref orig) = origin_header {
+                if !is_allowed_origin(orig) && !path.starts_with("/obs") {
+                    let _ = writer
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
                 }
             }
+            let cors_line = cors_allow_origin(origin_header.as_deref());
 
             if method.eq_ignore_ascii_case("OPTIONS") {
-                let resp = "HTTP/1.1 204 No Content\r\n\
-                    Access-Control-Allow-Origin: *\r\n\
+                let allow_origin = if path.starts_with("/obs") {
+                    "Access-Control-Allow-Origin: *\r\n".to_string()
+                } else {
+                    cors_line
+                };
+                let resp = format!(
+                    "HTTP/1.1 204 No Content\r\n\
+                    {allow_origin}\
                     Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n\
                     Access-Control-Allow-Headers: Range\r\n\
-                    Connection: close\r\n\r\n";
+                    Connection: close\r\n\r\n"
+                );
                 let _ = writer.write_all(resp.as_bytes()).await;
                 return;
             }
@@ -153,11 +233,17 @@ pub async fn run_proxy_server(
                 }
                 let Some(file_path) = local_path else {
                     let _ = writer
-                        .write_all(b"HTTP/1.1 400 Bad Request\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n")
+                        .write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                         .await;
                     return;
                 };
-                serve_local_file(&file_path, range_header.as_deref(), &mut writer).await;
+                if !is_allowed_local_ext(&file_path) {
+                    let _ = writer
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                }
+                serve_local_file(&file_path, range_header.as_deref(), &cors_line, &mut writer).await;
                 return;
             }
 
@@ -203,7 +289,7 @@ pub async fn run_proxy_server(
             };
 
             if let Some((cached_path, _mime)) = cache.get_cached(&url) {
-                serve_local_file(&cached_path.to_string_lossy(), range_header.as_deref(), &mut writer).await;
+                serve_local_file(&cached_path.to_string_lossy(), range_header.as_deref(), &cors_line, &mut writer).await;
                 return;
             }
 
@@ -231,6 +317,7 @@ pub async fn run_proxy_server(
                     &url,
                     wrap_via_worker,
                     range_header.as_deref(),
+                    &cors_line,
                     &cache,
                     &mut writer,
                 )
@@ -288,7 +375,7 @@ pub async fn run_proxy_server(
             );
 
             let mut headers = String::from(&status_line);
-            headers.push_str("Access-Control-Allow-Origin: *\r\n");
+            headers.push_str(&cors_line);
             headers.push_str("Access-Control-Allow-Headers: Range\r\n");
             headers.push_str("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n");
             headers.push_str("Accept-Ranges: bytes\r\n");
@@ -299,10 +386,20 @@ pub async fn run_proxy_server(
                 content_type = ct.to_string();
                 headers.push_str(&format!("Content-Type: {}\r\n", ct));
             }
-            if let Some(cl) = upstream.headers().get("content-length").and_then(|v| v.to_str().ok()) {
+            let content_len: Option<u64> = upstream
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse().ok());
+            if let Some(cl) = content_len {
                 headers.push_str(&format!("Content-Length: {}\r\n", cl));
             }
-            if let Some(cr) = upstream.headers().get("content-range").and_then(|v| v.to_str().ok()) {
+            let content_range_hdr = upstream
+                .headers()
+                .get("content-range")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.to_string());
+            if let Some(ref cr) = content_range_hdr {
                 headers.push_str(&format!("Content-Range: {}\r\n", cr));
             }
             headers.push_str("\r\n");
@@ -311,28 +408,78 @@ pub async fn run_proxy_server(
                 return;
             }
 
-            let should_cache = status.as_u16() == 200
-                && range_header.is_none()
+            let parsed_cr = content_range_hdr.as_deref().and_then(parse_content_range);
+            let start_offset = parsed_cr.map(|(s, _, _)| s).unwrap_or(0);
+            let is_full_206 = status.as_u16() == 206
+                && parsed_cr.is_some_and(|(s, e, total)| s == 0 && e + 1 == total);
+            let expected_total = if status.as_u16() == 200 {
+                content_len
+            } else if is_full_206 {
+                parsed_cr.map(|(_, _, total)| total)
+            } else {
+                None
+            };
+
+            let should_cache = (status.as_u16() == 200 && range_header.is_none() || is_full_206)
                 && cache.is_enabled()
                 && source_str.as_deref() != Some("video");
             let mut cache_buf: Vec<u8> = Vec::new();
             let mut cache_ok = should_cache;
+            let mut bytes_sent: u64 = 0;
+            let mut resume_retries: u32 = 0;
 
-            while let Ok(Some(chunk)) = upstream.chunk().await {
-                if cache_ok {
-                    if cache_buf.len() + chunk.len() <= 40 * 1024 * 1024 {
-                        cache_buf.extend_from_slice(&chunk);
-                    } else {
-                        cache_ok = false;
-                        cache_buf.clear();
+            loop {
+                match upstream.chunk().await {
+                    Ok(Some(chunk)) => {
+                        bytes_sent += chunk.len() as u64;
+                        if cache_ok {
+                            if cache_buf.len() + chunk.len() <= 40 * 1024 * 1024 {
+                                cache_buf.extend_from_slice(&chunk);
+                            } else {
+                                cache_ok = false;
+                                cache_buf.clear();
+                            }
+                        }
+                        if writer.write_all(&chunk).await.is_err() {
+                            cache_ok = false;
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!(
+                            "[proxy] mid-stream error at byte {}: {}",
+                            start_offset + bytes_sent,
+                            e
+                        );
+                        if resume_retries >= 2 || bytes_sent == 0 {
+                            cache_ok = false;
+                            break;
+                        }
+                        resume_retries += 1;
+                        let resume_from = start_offset + bytes_sent;
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            350 * resume_retries as u64,
+                        ))
+                        .await;
+                        let req = client
+                            .get(&fetch_url)
+                            .timeout(std::time::Duration::from_secs(10))
+                            .header("Range", format!("bytes={}-", resume_from));
+                        match req.send().await {
+                            Ok(r) if r.status().as_u16() == 206 => {
+                                upstream = r;
+                            }
+                            _ => {
+                                cache_ok = false;
+                                break;
+                            }
+                        }
                     }
                 }
-                if writer.write_all(&chunk).await.is_err() {
-                    cache_ok = false;
-                    break;
-                }
             }
-            if cache_ok && !cache_buf.is_empty() {
+            let complete = expected_total.is_none_or(|t| bytes_sent == t);
+            if cache_ok && complete && !cache_buf.is_empty() {
                 cache.store_bytes(&url, &content_type, &cache_buf).await;
             }
         });
@@ -341,6 +488,16 @@ pub async fn run_proxy_server(
 
 #[allow(dead_code)]
 fn _ensure_source_kind_used(_: SourceKind) {}
+
+fn parse_content_range(cr: &str) -> Option<(u64, u64, u64)> {
+    let rest = cr.trim().strip_prefix("bytes ")?;
+    let (span, total_str) = rest.split_once('/')?;
+    let (start_s, end_s) = span.split_once('-')?;
+    let start: u64 = start_s.trim().parse().ok()?;
+    let end: u64 = end_s.trim().parse().ok()?;
+    let total: u64 = total_str.trim().parse().ok()?;
+    (start <= end && end < total).then_some((start, end, total))
+}
 
 /// Скачивает один HLS-сегмент целиком. Обрыв соединения — не повод терять всю
 /// сборку: до 3 попыток с бэкоффом.
@@ -455,6 +612,7 @@ async fn serve_hls_as_mp4(
     playlist_url: &str,
     wrap_via_worker: bool,
     range_header: Option<&str>,
+    cors_line: &str,
     cache: &crate::track_cache::TrackCache,
     writer: &mut tokio::net::tcp::WriteHalf<'_>,
 ) -> bool {
@@ -466,7 +624,7 @@ async fn serve_hls_as_mp4(
     cache.store_bytes(playlist_url, "audio/mp4", &buf).await;
 
     // Отдача с Range-поддержкой
-    serve_bytes(&buf, "audio/mp4", range_header, writer).await;
+    serve_bytes(&buf, "audio/mp4", range_header, cors_line, writer).await;
     true
 }
 
@@ -475,36 +633,18 @@ async fn serve_bytes(
     data: &[u8],
     mime: &str,
     range_header: Option<&str>,
+    cors_line: &str,
     writer: &mut tokio::net::tcp::WriteHalf<'_>,
 ) {
     let total_len = data.len() as u64;
     if total_len == 0 {
         let _ = writer
-            .write_all(b"HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .await;
         return;
     }
 
-    let (start, end, is_partial) = if let Some(rng) = range_header {
-        if let Some(spec) = rng.strip_prefix("bytes=") {
-            let mut parts = spec.split('-');
-            let s = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let e = parts
-                .next()
-                .and_then(|v| if v.is_empty() { None } else { v.parse::<u64>().ok() })
-                .unwrap_or(total_len - 1)
-                .min(total_len - 1);
-            if s <= e && s < total_len {
-                (s, e, true)
-            } else {
-                (0, total_len - 1, false)
-            }
-        } else {
-            (0, total_len - 1, false)
-        }
-    } else {
-        (0, total_len - 1, false)
-    };
+    let (start, end, is_partial) = parse_range(range_header, total_len);
 
     let content_len = end - start + 1;
     let mut headers = String::new();
@@ -514,7 +654,7 @@ async fn serve_bytes(
     } else {
         headers.push_str("HTTP/1.1 200 OK\r\n");
     }
-    headers.push_str("Access-Control-Allow-Origin: *\r\n");
+    headers.push_str(cors_line);
     headers.push_str("Access-Control-Allow-Headers: Range\r\n");
     headers.push_str("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n");
     headers.push_str("Accept-Ranges: bytes\r\n");
@@ -533,6 +673,7 @@ async fn serve_bytes(
 async fn serve_local_file(
     file_path: &str,
     range_header: Option<&str>,
+    cors_line: &str,
     writer: &mut tokio::net::tcp::WriteHalf<'_>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -574,26 +715,7 @@ async fn serve_local_file(
         _ => "application/octet-stream",
     };
 
-    let (start, end, is_partial) = if let Some(rng) = range_header {
-        if let Some(spec) = rng.strip_prefix("bytes=") {
-            let mut parts = spec.split('-');
-            let s = parts.next().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-            let e = parts
-                .next()
-                .and_then(|v| if v.is_empty() { None } else { v.parse::<u64>().ok() })
-                .unwrap_or(total_len - 1)
-                .min(total_len - 1);
-            if s <= e && s < total_len {
-                (s, e, true)
-            } else {
-                (0, total_len - 1, false)
-            }
-        } else {
-            (0, total_len - 1, false)
-        }
-    } else {
-        (0, total_len - 1, false)
-    };
+    let (start, end, is_partial) = parse_range(range_header, total_len);
 
     let content_len = end - start + 1;
     let mut headers = String::new();
@@ -603,7 +725,7 @@ async fn serve_local_file(
     } else {
         headers.push_str("HTTP/1.1 200 OK\r\n");
     }
-    headers.push_str("Access-Control-Allow-Origin: *\r\n");
+    headers.push_str(cors_line);
     headers.push_str("Access-Control-Allow-Headers: Range\r\n");
     headers.push_str("Access-Control-Expose-Headers: Content-Length, Content-Range, Accept-Ranges\r\n");
     headers.push_str("Accept-Ranges: bytes\r\n");
@@ -730,4 +852,42 @@ fn obs_overlay_html(theme: &str) -> String {
 </body>
 </html>"##
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_allows_tauri_and_rejects_external() {
+        assert!(is_allowed_origin("http://tauri.localhost"));
+        assert!(is_allowed_origin("tauri://localhost"));
+        assert!(is_allowed_origin("http://localhost:1420"));
+        assert!(!is_allowed_origin("https://evil.example"));
+        assert!(!is_allowed_origin("null"));
+    }
+
+    #[test]
+    fn local_ext_allows_media_and_blocks_secrets() {
+        assert!(is_allowed_local_ext("C:\\Music\\song.flac"));
+        assert!(is_allowed_local_ext("/tmp/bg.webp"));
+        assert!(!is_allowed_local_ext("C:\\Users\\x\\aura_vault.json"));
+        assert!(!is_allowed_local_ext("/etc/passwd"));
+    }
+
+    #[test]
+    fn range_parsing_clamps_and_validates() {
+        assert_eq!(parse_range(Some("bytes=0-99"), 1000), (0, 99, true));
+        assert_eq!(parse_range(Some("bytes=500-"), 1000), (500, 999, true));
+        assert_eq!(parse_range(Some("bytes=2000-2500"), 1000), (0, 999, false));
+        assert_eq!(parse_range(None, 1000), (0, 999, false));
+    }
+
+    #[test]
+    fn content_range_parses_full_and_partial() {
+        assert_eq!(parse_content_range("bytes 0-999/1000"), Some((0, 999, 1000)));
+        assert_eq!(parse_content_range("bytes 500-999/1000"), Some((500, 999, 1000)));
+        assert_eq!(parse_content_range("bytes 0-1000/1000"), None);
+        assert_eq!(parse_content_range("bytes */1000"), None);
+    }
 }

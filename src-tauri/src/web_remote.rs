@@ -1,5 +1,7 @@
-use std::net::UdpSocket;
+use std::collections::HashMap;
+use std::net::{IpAddr, UdpSocket};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -90,12 +92,12 @@ impl WebRemoteHandle {
             .map_err(|e| format!("Не удалось запустить Web Remote: {e}"))?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         let ip = detect_lan_ip().unwrap_or_else(|| "127.0.0.1".to_string());
-        let pin_num: u16 = 1000 + (rand::random::<u16>() % 9000);
-        let pin = pin_num.to_string();
+        let pin = format!("{:08x}", rand::random::<u32>());
         let url = format!("http://{ip}:{port}/remote?pin={pin}");
 
         let (stop_tx, mut stop_rx) = watch::channel(false);
         let pin_srv = pin.clone();
+        let failures = Arc::new(Mutex::new(HashMap::<IpAddr, (u32, Instant)>::new()));
 
         tauri::async_runtime::spawn(async move {
             loop {
@@ -106,12 +108,13 @@ impl WebRemoteHandle {
                         }
                     }
                     accept_res = listener.accept() => {
-                        let Ok((mut socket, _)) = accept_res else { continue };
+                        let Ok((mut socket, peer_addr)) = accept_res else { continue };
                         let app_c = app.clone();
                         let player_c = Arc::clone(&player);
                         let pin_c = pin_srv.clone();
+                        let failures_c = Arc::clone(&failures);
                         tokio::spawn(async move {
-                            handle_conn(&mut socket, &app_c, &player_c, &pin_c).await;
+                            handle_conn(&mut socket, peer_addr.ip(), &app_c, &player_c, &pin_c, &failures_c).await;
                         });
                     }
                 }
@@ -141,43 +144,67 @@ fn detect_lan_ip() -> Option<String> {
 
 async fn handle_conn(
     socket: &mut tokio::net::TcpStream,
+    peer_ip: IpAddr,
     app: &AppHandle,
     player: &Arc<RwLock<PlayerState>>,
     expected_pin: &str,
+    failures: &Arc<Mutex<HashMap<IpAddr, (u32, Instant)>>>,
 ) {
     let (reader, mut writer) = socket.split();
     let mut buf_reader = BufReader::new(reader);
 
-    let mut req_line = String::new();
-    if buf_reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+    let read_hdrs = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut req_line = String::new();
+        if buf_reader.read_line(&mut req_line).await.unwrap_or(0) == 0 || req_line.len() > 8192 {
+            return None;
+        }
+        let mut content_len: usize = 0;
+        for _ in 0..64 {
+            let mut line = String::new();
+            if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 || line.len() > 8192 {
+                break;
+            }
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':') {
+                if k.eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        Some((req_line, content_len))
+    })
+    .await;
+
+    let Ok(Some((req_line, content_len))) = read_hdrs else {
         return;
-    }
+    };
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
-
-    let mut content_len: usize = 0;
-    loop {
-        let mut line = String::new();
-        if buf_reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-            break;
-        }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            break;
-        }
-        if let Some((k, v)) = trimmed.split_once(':') {
-            if k.eq_ignore_ascii_case("content-length") {
-                content_len = v.trim().parse().unwrap_or(0);
-            }
-        }
-    }
 
     if method.eq_ignore_ascii_case("OPTIONS") {
         let _ = writer
             .write_all(b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n")
             .await;
         return;
+    }
+
+    {
+        let mut map = failures.lock().await;
+        if let Some((count, since)) = map.get(&peer_ip) {
+            if *count >= 10 && since.elapsed() < Duration::from_secs(60) {
+                let _ = writer
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\n\r\n")
+                    .await;
+                return;
+            }
+            if since.elapsed() >= Duration::from_secs(60) {
+                map.remove(&peer_ip);
+            }
+        }
     }
 
     let Ok(parsed) = url::Url::parse(&format!("http://127.0.0.1{raw_path}")) else {
@@ -189,6 +216,15 @@ async fn handle_conn(
         .query_pairs()
         .any(|(k, v)| k == "pin" && v == expected_pin);
     if !pin_ok {
+        {
+            let mut map = failures.lock().await;
+            let entry = map.entry(peer_ip).or_insert((0, Instant::now()));
+            if entry.1.elapsed() >= Duration::from_secs(60) {
+                *entry = (1, Instant::now());
+            } else {
+                entry.0 += 1;
+            }
+        }
         let body = "Unauthorized: invalid PIN";
         let resp = format!(
             "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",

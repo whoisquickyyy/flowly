@@ -282,6 +282,43 @@ export async function getDiscordRpcStatus(): Promise<'idle' | 'connected' | 'una
   return invoke<'idle' | 'connected' | 'unavailable'>('get_discord_rpc_status');
 }
 
+export interface OtaUpdateInfo {
+  version: string;
+  body: string | null;
+  date: string | null;
+}
+
+const BETA_UPDATES_KEY = 'flowly_beta_updates';
+
+export function isBetaUpdatesEnabled(isBetaProfile?: boolean): boolean {
+  try {
+    const raw = localStorage.getItem(BETA_UPDATES_KEY);
+    if (raw === '1') return true;
+    if (raw === '0') return false;
+  } catch {
+    // ignore
+  }
+  return Boolean(isBetaProfile);
+}
+
+export function setBetaUpdatesEnabled(enabled: boolean): void {
+  try {
+    localStorage.setItem(BETA_UPDATES_KEY, enabled ? '1' : '0');
+  } catch {
+    // ignore
+  }
+}
+
+export async function checkOtaUpdate(beta: boolean): Promise<OtaUpdateInfo | null> {
+  if (!isTauri()) return null;
+  return invoke<OtaUpdateInfo | null>('check_ota_update', { beta });
+}
+
+export async function installOtaUpdate(beta: boolean): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<boolean>('install_ota_update', { beta });
+}
+
 export async function cacheLikedTracks(): Promise<[number, number]> {
   return invoke<[number, number]>('cache_liked_tracks');
 }

@@ -298,13 +298,24 @@ function json(obj, status = 200) {
   });
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function htmlPage(title, desc) {
+  const safeTitle = escapeHtml(title);
+  const safeDesc = escapeHtml(desc);
   const html = `<!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><title>${title}</title>
+<html lang="ru"><head><meta charset="utf-8"><title>${safeTitle}</title>
 <style>body{font-family:system-ui,sans-serif;background:#0e0e13;color:#f4f4f6;display:grid;place-items:center;min-height:100vh;margin:0}
 .card{background:#181820;border:1px solid rgba(255,255,255,.1);border-radius:16px;padding:28px 32px;max-width:420px;text-align:center}
 h2{margin:0 0 10px;font-size:18px}p{margin:0;color:#a1a1aa;font-size:14px;line-height:1.5}</style></head>
-<body><div class="card"><h2>${title}</h2><p>${desc}</p></div></body></html>`;
+<body><div class="card"><h2>${safeTitle}</h2><p>${safeDesc}</p></div></body></html>`;
   return new Response(html, {
     status: 200,
     headers: { 'Content-Type': 'text/html; charset=utf-8' },

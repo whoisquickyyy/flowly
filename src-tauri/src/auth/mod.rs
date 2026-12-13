@@ -150,6 +150,24 @@ pub struct SecretStore {
     pub data: StoredSecrets,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PlaybackSession {
+    position_sec: u32,
+    is_playing: bool,
+}
+
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        e.to_string()
+    })
+}
+
 impl SecretStore {
     pub fn load(app_data_dir: PathBuf) -> Self {
         let _ = fs::create_dir_all(&app_data_dir);
@@ -165,18 +183,64 @@ impl SecretStore {
             }
         }
 
-        let data = fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let mut data = match fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<StoredSecrets>(&raw) {
+                Ok(parsed) => parsed,
+                Err(e) => {
+                    eprintln!("[vault] corrupt aura_vault.json ({e}), backing up to .corrupt");
+                    let backup = app_data_dir.join("aura_vault.json.corrupt");
+                    let _ = fs::copy(&path, &backup);
+                    StoredSecrets::default()
+                }
+            },
+            Err(_) => StoredSecrets::default(),
+        };
+
+        let session_path = app_data_dir.join("playback_session.json");
+        if let Ok(raw) = fs::read_to_string(&session_path) {
+            if let Ok(sess) = serde_json::from_str::<PlaybackSession>(&raw) {
+                data.last_position_sec = Some(sess.position_sec);
+                data.last_is_playing = Some(sess.is_playing);
+            }
+        }
+
         Self { path, data }
     }
 
     pub fn save(&self) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
         let json = serde_json::to_string_pretty(&self.data).map_err(|e| e.to_string())?;
-        fs::write(&self.path, json).map_err(|e| e.to_string())
+        atomic_write(&self.path, json.as_bytes())
+    }
+
+    pub fn save_playback_session(app_data_dir: &std::path::Path, position_sec: u32, is_playing: bool) -> Result<(), String> {
+        let sess = PlaybackSession { position_sec, is_playing };
+        let json = serde_json::to_string(&sess).map_err(|e| e.to_string())?;
+        atomic_write(&app_data_dir.join("playback_session.json"), json.as_bytes())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_round_trip_and_corrupt_backup() {
+        let dir = std::env::temp_dir().join(format!("flowly_vault_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut store = SecretStore::load(dir.clone());
+        store.data.yandex_token = Some("tok_123".into());
+        store.save().expect("save succeeds");
+
+        SecretStore::save_playback_session(&dir, 42, true).expect("session save succeeds");
+        let reloaded = SecretStore::load(dir.clone());
+        assert_eq!(reloaded.data.yandex_token.as_deref(), Some("tok_123"));
+        assert_eq!(reloaded.data.last_position_sec, Some(42));
+        assert_eq!(reloaded.data.last_is_playing, Some(true));
+
+        fs::write(dir.join("aura_vault.json"), b"{broken json").unwrap();
+        let recovered = SecretStore::load(dir.clone());
+        assert!(recovered.data.yandex_token.is_none());
+        assert!(dir.join("aura_vault.json.corrupt").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

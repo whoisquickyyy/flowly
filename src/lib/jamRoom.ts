@@ -7,6 +7,7 @@ export interface JamMember {
   avatarUrl?: string;
   tag?: string;
   role?: UserRole;
+  is_beta?: boolean;
   isHost: boolean;
   tasteLabel: string;
   trackCount: number;

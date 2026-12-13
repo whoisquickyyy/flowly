@@ -27,7 +27,7 @@
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
   import RadixSelect, { type SelectOption } from './ui/RadixSelect.svelte';
   import { pickDiverseSample, type JamRoomState, type PublicJamRoomInfo } from '../jamRoom';
-  import { ROLE_BADGES } from '../supabase';
+  import { getRoleBadges, getRoleVisual } from '../supabase';
   import type { Playlist, Track } from '../types';
   import * as api from '../api';
   import { listen } from '@tauri-apps/api/event';
@@ -718,23 +718,23 @@
     <!-- Участники -->
     <div class="members-strip">
       {#each room.members as m (m.id)}
+        {@const memberVis = (m.role && m.role !== 'listener') || m.is_beta ? getRoleVisual(m.role, m.is_beta) : null}
         <div class="member-pill" class:me={m.id === room.myId}>
-          {#if m.avatarUrl}
-            <img class="avatar-img" src={m.avatarUrl} alt={m.name} />
-          {:else}
-            <span class="avatar">{m.name.slice(0, 1).toUpperCase()}</span>
-          {/if}
+          <div class="avatar-ring" style={memberVis ? `background: ${memberVis.ring}; box-shadow: ${memberVis.glow}` : ''}>
+            {#if m.avatarUrl}
+              <img class="avatar-img" src={m.avatarUrl} alt={m.name} />
+            {:else}
+              <span class="avatar">{m.name.slice(0, 1).toUpperCase()}</span>
+            {/if}
+          </div>
           <div class="m-info">
             <div class="m-name">
               {m.name}{#if m.tag}<span class="m-tag">#{m.tag}</span>{/if}
-              {#if m.role && ROLE_BADGES[m.role]}
-                {@const rb = ROLE_BADGES[m.role]}
-                {#if rb}
-                  <span class="m-role" style={`color: ${rb.color}; background: ${rb.bg}`}>
-                    {rb.label}
-                  </span>
-                {/if}
-              {/if}
+              {#each getRoleBadges(m.role, m.is_beta) as rb}
+                <span class="m-role" style={`color: ${rb.color}; background: ${rb.bg}`}>
+                  {rb.label}
+                </span>
+              {/each}
               {#if m.isHost}
                 <Crown size={11} class="crown-ico" />
               {/if}
@@ -1339,6 +1339,12 @@
     border-radius: 12px;
     background: rgba(19, 19, 24, 0.72);
     border: 1px solid var(--border-subtle);
+  }
+
+  .avatar-ring {
+    padding: 2px;
+    border-radius: 50%;
+    flex-shrink: 0;
   }
 
   .member-pill.me {
