@@ -44,5 +44,5 @@ writeFileSync(cargoPath, nextCargo, 'utf8');
 const run = (cmd) => execSync(cmd, { stdio: 'inherit' });
 run('git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json');
 run(`git commit -m "chore: release v${version}"`);
-run(`git tag v${version}`);
+run(`git tag -a v${version} -m "Release v${version}"`);
 run('git push origin main --follow-tags');
