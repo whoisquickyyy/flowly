@@ -764,7 +764,7 @@ private struct LyricsLookSettingsView: View {
                                     .foregroundStyle(.white)
                                     .padding(.horizontal, 14)
                                     .padding(.vertical, 8)
-                                    .background(.ultraThinMaterial, in: Capsule())
+                                    .flowlySurface(in: Capsule())
                                     .overlay {
                                         Capsule().stroke(.white.opacity(0.16), lineWidth: 0.6)
                                     }

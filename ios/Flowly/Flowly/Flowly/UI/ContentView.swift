@@ -38,6 +38,7 @@ struct ContentView: View {
         var id: String { rawValue }
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var coordinator = PerformanceCoordinator.shared
     @State private var selectedTab: FlowlyTab = .home
     @State private var activeSheet: ActiveSheet?
@@ -75,34 +76,53 @@ struct ContentView: View {
 
     var body: some View {
         let effectiveStyle = coordinator.effectiveVisualStyle
-        Group {
-            if #available(iOS 26.0, *), effectiveStyle == .glass {
-                nativeTabRoot
-            } else {
-                legacyTabRoot
+        ZStack {
+            Group {
+                if #available(iOS 26.0, *), effectiveStyle == .glass {
+                    nativeTabRoot
+                } else {
+                    legacyTabRoot
+                }
+            }
+            .environment(\.atmosphereAnimationsPaused, showFullPlayer)
+
+            if showFullPlayer {
+                FullPlayerView(
+                    playerNamespace: playerTransition,
+                    onDismiss: {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.36, dampingFraction: 0.88)) {
+                            showFullPlayer = false
+                        }
+                    }
+                )
+                .transition(
+                    reduceMotion
+                        ? .opacity
+                        : .asymmetric(
+                            insertion: .move(edge: .bottom).combined(with: .opacity),
+                            removal: .move(edge: .bottom).combined(with: .opacity)
+                        )
+                )
+                .zIndex(1000)
             }
         }
-        .environment(\.atmosphereAnimationsPaused, showFullPlayer)
         .environment(\.flowlyVisualStyle, effectiveStyle)
-        .fullScreenCover(isPresented: $showFullPlayer) {
-            FullPlayerView(
-                onDismiss: {
-                    showFullPlayer = false
-                }
-            )
-        }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
             case .connect:
                 ConnectDevicesSheet()
                     .presentationDetents([.medium, .large])
+                    .flowlySheetBackground()
             case .login:
                 YandexLoginSheet()
                     .presentationDetents([.medium, .large])
+                    .flowlySheetBackground()
             case .eq:
                 EqualizerSheet()
+                    .flowlySheetBackground()
             case .settings:
                 SettingsView()
+                    .flowlySheetBackground()
             }
         }
         .task(id: playerStore.isAuthorized) {
@@ -1862,7 +1882,9 @@ private struct MiniPlayerBar: View {
         .contentShape(Rectangle())
         .onTapGesture {
             Haptics.light()
-            showFullPlayer = true
+            withAnimation(.spring(response: 0.38, dampingFraction: 0.88)) {
+                showFullPlayer = true
+            }
         }
         .gesture(
             DragGesture(minimumDistance: 28)

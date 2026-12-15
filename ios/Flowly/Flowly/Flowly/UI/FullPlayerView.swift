@@ -117,7 +117,9 @@ struct FullPlayerView: View {
     @State private var selectedArtistToOpen: String?
     @State private var showSongDNA = false
     @State private var showUncutInfo = false
+    @State private var showMoreActionsSheet = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.flowlyVisualStyle) private var visualStyle
     @State private var dismissDragY: CGFloat = 0
     @State private var gesturePhase: PlayerGesturePhase = .idle
     @State private var swipeGeneration: UInt64 = 0
@@ -222,99 +224,113 @@ struct FullPlayerView: View {
 
                 Spacer()
 
-                Menu {
-                    Section {
-                        if let track = playerStore.currentTrack {
-                            Button {
-                                Task { await playerStore.startWave(seed: "track:\(track.id)") }
-                            } label: {
-                                Label("Волна по этому треку", systemImage: "waveform")
+                if visualStyle == .classic {
+                    Button {
+                        Haptics.light()
+                        showMoreActionsSheet = true
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(AtmospherePalette.primaryText)
+                            .frame(width: 36, height: 36)
+                            .flowlyGlass(in: Circle(), interactive: true)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Menu {
+                        Section {
+                            if let track = playerStore.currentTrack {
+                                Button {
+                                    Task { await playerStore.startWave(seed: "track:\(track.id)") }
+                                } label: {
+                                    Label("Волна по этому треку", systemImage: "waveform")
+                                }
+
+                                Button {
+                                    Task {
+                                        if playerStore.isDownloadedOffline(track.id) {
+                                            playerStore.removeOfflineTrack(track.id)
+                                        } else {
+                                            _ = await playerStore.downloadTrackOffline(track)
+                                        }
+                                    }
+                                } label: {
+                                    Label(
+                                        playerStore.isDownloadedOffline(track.id) ? "Удалить из оффлайн" : "Скачать оффлайн",
+                                        systemImage: playerStore.isDownloadedOffline(track.id) ? "checkmark.circle.fill" : "arrow.down.circle"
+                                    )
+                                }
+                            }
+
+                            let artists = splitArtists(playerStore.currentTrack?.artist ?? "")
+                            if artists.count > 1 {
+                                Menu {
+                                    ForEach(artists, id: \.self) { artist in
+                                        Button {
+                                            selectedArtistToOpen = artist
+                                            showArtistSheet = true
+                                        } label: {
+                                            Label(artist, systemImage: "person.fill")
+                                        }
+                                    }
+                                } label: {
+                                    Label("Перейти к артисту", systemImage: "person.wave.2")
+                                }
+                            } else {
+                                Button {
+                                    selectedArtistToOpen = artists.first
+                                    showArtistSheet = true
+                                } label: {
+                                    Label("Перейти к артисту", systemImage: "person.wave.2")
+                                }
                             }
 
                             Button {
-                                Task {
-                                    if playerStore.isDownloadedOffline(track.id) {
-                                        playerStore.removeOfflineTrack(track.id)
-                                    } else {
-                                        _ = await playerStore.downloadTrackOffline(track)
-                                    }
-                                }
+                                showSongDNA = true
+                            } label: {
+                                Label("Song DNA", systemImage: "waveform.path.ecg")
+                            }
+                        }
+
+                        Section {
+                            Button {
+                                showEQ = true
+                            } label: {
+                                Label("Эквалайзер и DSP", systemImage: "slider.vertical.3")
+                            }
+
+                            Button {
+                                Haptics.light()
+                                playerStore.videoshotsEnabled.toggle()
                             } label: {
                                 Label(
-                                    playerStore.isDownloadedOffline(track.id) ? "Удалить из оффлайн" : "Скачать оффлайн",
-                                    systemImage: playerStore.isDownloadedOffline(track.id) ? "checkmark.circle.fill" : "arrow.down.circle"
+                                    playerStore.videoshotsEnabled ? "Выключить видеообложки" : "Включить видеообложки",
+                                    systemImage: playerStore.videoshotsEnabled ? "play.rectangle.fill" : "play.rectangle"
                                 )
                             }
-                        }
 
-                        let artists = splitArtists(playerStore.currentTrack?.artist ?? "")
-                        if artists.count > 1 {
-                            Menu {
-                                ForEach(artists, id: \.self) { artist in
-                                    Button {
-                                        selectedArtistToOpen = artist
-                                        showArtistSheet = true
-                                    } label: {
-                                        Label(artist, systemImage: "person.fill")
-                                    }
-                                }
-                            } label: {
-                                Label("Перейти к артисту", systemImage: "person.wave.2")
-                            }
-                        } else {
                             Button {
-                                selectedArtistToOpen = artists.first
-                                showArtistSheet = true
+                                showSettings = true
                             } label: {
-                                Label("Перейти к артисту", systemImage: "person.wave.2")
+                                Label("Настройки Flowly", systemImage: "gearshape")
                             }
                         }
 
-                        Button {
-                            showSongDNA = true
-                        } label: {
-                            Label("Song DNA", systemImage: "waveform.path.ecg")
+                        Section {
+                            Button(role: .destructive) {
+                                Task { await playerStore.dislikeAndSkipCurrent() }
+                            } label: {
+                                Label("Не нравится (пропустить)", systemImage: "hand.thumbsdown")
+                            }
+                            .disabled(playerStore.isProcessingDislike)
                         }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(AtmospherePalette.primaryText)
+                            .frame(width: 36, height: 36)
+                            .flowlyGlass(in: Circle(), interactive: true)
                     }
-
-                    Section {
-                        Button {
-                            showEQ = true
-                        } label: {
-                            Label("Эквалайзер и DSP", systemImage: "slider.vertical.3")
-                        }
-
-                        Button {
-                            Haptics.light()
-                            playerStore.videoshotsEnabled.toggle()
-                        } label: {
-                            Label(
-                                playerStore.videoshotsEnabled ? "Выключить видеообложки" : "Включить видеообложки",
-                                systemImage: playerStore.videoshotsEnabled ? "play.rectangle.fill" : "play.rectangle"
-                            )
-                        }
-
-                        Button {
-                            showSettings = true
-                        } label: {
-                            Label("Настройки Flowly", systemImage: "gearshape")
-                        }
-                    }
-
-                    Section {
-                        Button(role: .destructive) {
-                            Task { await playerStore.dislikeAndSkipCurrent() }
-                        } label: {
-                            Label("Не нравится (пропустить)", systemImage: "hand.thumbsdown")
-                        }
-                        .disabled(playerStore.isProcessingDislike)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(AtmospherePalette.primaryText)
-                        .frame(width: 36, height: 36)
-                        .flowlyGlass(in: Circle(), interactive: true)
                 }
             }
             .padding(.horizontal, 20)
@@ -330,9 +346,7 @@ struct FullPlayerView: View {
                 LyricsView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                VStack(spacing: 14) {
-                    Spacer(minLength: 4)
-
+                VStack(spacing: 10) {
                     let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
                     ZStack {
                         if !showingMotionVideo {
@@ -378,36 +392,63 @@ struct FullPlayerView: View {
                         }
                     }
 
-                    // Compact centered Flowly Audio Identity indicator grouped directly below artwork
-                    Button {
-                        Haptics.light()
-                        showSongDNA = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "waveform")
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(playerStore.audioIdentityCategory)
-                                .font(AtmosphereTypography.ui(size: 12, weight: .medium))
+                    // Compact centered Audio Quality + confirmed UNCUT row directly under artwork
+                    HStack(spacing: 10) {
+                        if audioEngine.hasLoadedAudio {
+                            Button {
+                                Haptics.light()
+                                showSongDNA = true
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: "waveform")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Text(playerStore.audioIdentityCategory)
+                                        .font(AtmosphereTypography.ui(size: 12, weight: .medium))
+                                }
+                                .foregroundStyle(AtmospherePalette.secondaryText)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Качество звука: \(playerStore.audioIdentityCategory)")
+                            .accessibilityHint("Открыть Song DNA")
                         }
-                        .foregroundStyle(AtmospherePalette.secondaryText)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 4)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .frame(height: 24)
-                    .opacity(hideChromeForVideo || !audioEngine.hasLoadedAudio ? 0 : 1)
-                    .allowsHitTesting(!hideChromeForVideo && audioEngine.hasLoadedAudio)
-                    .accessibilityLabel("Качество звука: \(playerStore.audioIdentityCategory)")
-                    .accessibilityHint("Открыть Song DNA")
 
-                    Spacer(minLength: 4)
+                        if playerStore.uncutStatus == .confirmedUncut {
+                            Button {
+                                Haptics.light()
+                                showUncutInfo = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "checkmark.seal.fill")
+                                        .font(.system(size: 10.5, weight: .semibold))
+                                    Text("UNCUT")
+                                        .font(AtmosphereTypography.ui(size: 11.5, weight: .semibold))
+                                }
+                                .foregroundStyle(playerStore.effectiveAccentColor)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 3.5)
+                                .background(playerStore.effectiveAccentColor.opacity(0.14), in: Capsule())
+                                .overlay {
+                                    Capsule().stroke(playerStore.effectiveAccentColor.opacity(0.32), lineWidth: 0.5)
+                                }
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Flowly Uncut")
+                            .accessibilityHint("Открыть объяснение Flowly Uncut")
+                        }
+                    }
+                    .frame(height: 24)
+                    .opacity(hideChromeForVideo ? 0 : 1)
+                    .allowsHitTesting(!hideChromeForVideo)
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
                 trackInfoRow
                     .padding(.horizontal, 24)
-                    .padding(.top, 10)
+                    .padding(.top, 16)
                     .opacity(hideChromeForVideo ? 0 : 1)
                     .allowsHitTesting(!hideChromeForVideo)
             }
@@ -498,7 +539,13 @@ struct FullPlayerView: View {
                 }
             }
         }
-        .scaleEffect(max(0.93, 1.0 - dismissDragY / 1800.0))
+        .clipShape(
+            RoundedRectangle(
+                cornerRadius: (reduceMotion || visualStyle == .classic) ? 0 : min(max(dismissDragY / 320.0, 0), 1.0) * 36.0,
+                style: .continuous
+            )
+        )
+        .scaleEffect(reduceMotion ? 1.0 : max(0.92, 1.0 - min(max(dismissDragY / 320.0, 0), 1.0) * 0.08))
         .offset(y: max(0, dismissDragY))
         .gesture(
             DragGesture(minimumDistance: 20)
@@ -577,7 +624,6 @@ struct FullPlayerView: View {
                             )
                             Haptics.light()
                             closePlayer()
-                            resetGestureState(animated: false)
                         } else {
                             resetGestureState(animated: true)
                         }
@@ -612,23 +658,72 @@ struct FullPlayerView: View {
         }
         .sheet(isPresented: $showEQ) {
             EqualizerSheet()
+                .flowlySheetBackground()
         }
         .sheet(isPresented: $showSettings) {
             SettingsView()
+                .flowlySheetBackground()
         }
         .sheet(isPresented: $showArtistSheet) {
             if let target = selectedArtistToOpen ?? splitArtists(playerStore.currentTrack?.artist ?? "").first {
                 NavigationStack {
                     ArtistDetailView(artistName: target)
                 }
+                .flowlySheetBackground()
             }
         }
         .sheet(isPresented: $showConnect) {
             ConnectDevicesSheet()
                 .presentationDetents([.medium, .large])
+                .flowlySheetBackground()
         }
         .sheet(isPresented: $showSongDNA) {
             SongDNAView()
+                .flowlySheetBackground()
+        }
+        .sheet(isPresented: $showUncutInfo) {
+            UncutExplanationSheet(
+                status: playerStore.uncutStatus,
+                accent: playerStore.effectiveAccentColor
+            )
+            .presentationDetents([.height(290)])
+            .presentationDragIndicator(.visible)
+            .flowlySheetBackground()
+        }
+        .sheet(isPresented: $showMoreActionsSheet) {
+            FullPlayerActionsSheet(
+                artists: splitArtists(playerStore.currentTrack?.artist ?? ""),
+                onStartWave: {
+                    if let track = playerStore.currentTrack {
+                        Task { await playerStore.startWave(seed: "track:\(track.id)") }
+                    }
+                },
+                onToggleOffline: {
+                    if let track = playerStore.currentTrack {
+                        Task {
+                            if playerStore.isDownloadedOffline(track.id) {
+                                playerStore.removeOfflineTrack(track.id)
+                            } else {
+                                _ = await playerStore.downloadTrackOffline(track)
+                            }
+                        }
+                    }
+                },
+                onOpenArtist: { artist in
+                    selectedArtistToOpen = artist
+                    showArtistSheet = true
+                },
+                onOpenSongDNA: { showSongDNA = true },
+                onOpenEQ: { showEQ = true },
+                onToggleVideoshots: { playerStore.videoshotsEnabled.toggle() },
+                onOpenSettings: { showSettings = true },
+                onDislike: {
+                    Task { await playerStore.dislikeAndSkipCurrent() }
+                }
+            )
+            .presentationDetents([.medium])
+            .presentationDragIndicator(.visible)
+            .flowlySheetBackground()
         }
         .task(id: playerStore.currentTrack?.id) {
             await playerStore.loadLyricsForCurrentTrack()
@@ -917,7 +1012,7 @@ struct FullPlayerView: View {
 
     @ViewBuilder
     private var proStatusRow: some View {
-        let hasAnyBadge = audioEngine.isCrossfading || playerStore.eqEnabled || playerStore.uncutStatus == .confirmedUncut || playerStore.isCurrentAiTrack
+        let hasAnyBadge = audioEngine.isCrossfading || playerStore.eqEnabled || playerStore.isCurrentAiTrack
         if hasAnyBadge {
             HStack(spacing: 8) {
                 if audioEngine.isCrossfading {
@@ -931,54 +1026,6 @@ struct FullPlayerView: View {
                         ProPill(icon: "headphones", text: playerStore.activeEqPresetName)
                     }
                     .buttonStyle(.plain)
-                }
-
-                if playerStore.uncutStatus == .confirmedUncut {
-                    Button {
-                        Haptics.light()
-                        showUncutInfo = true
-                    } label: {
-                        ProPill(
-                            icon: "checkmark.seal.fill",
-                            text: "UNCUT",
-                            tint: playerStore.effectiveAccentColor
-                        )
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Flowly Uncut")
-                    .accessibilityHint("Показать статус воспроизведения без цензуры")
-                    .sheet(isPresented: $showUncutInfo) {
-                        VStack(alignment: .leading, spacing: 14) {
-                            HStack(spacing: 10) {
-                                Image(systemName: "checkmark.seal.fill")
-                                    .font(.title2)
-                                    .foregroundStyle(playerStore.effectiveAccentColor)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Flowly Uncut")
-                                        .font(AtmosphereTypography.ui(size: 18, weight: .semibold))
-                                    Text("Без цензуры. Как задумано.")
-                                        .font(AtmosphereTypography.ui(size: 13, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Button("Закрыть") {
-                                    showUncutInfo = false
-                                }
-                                .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
-                                .foregroundStyle(playerStore.effectiveAccentColor)
-                            }
-
-                            Text(playerStore.uncutStatus.explanationRu)
-                                .font(AtmosphereTypography.ui(size: 14))
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        .padding(20)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .presentationDetents([.height(210), .medium])
-                        .presentationDragIndicator(.visible)
-                        .preferredColorScheme(.dark)
-                    }
                 }
 
                 if playerStore.isCurrentAiTrack {
@@ -1380,6 +1427,158 @@ private struct ProPill: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(.white.opacity(0.12), in: Capsule())
+    }
+}
+
+private struct UncutExplanationSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let status: PlayerStore.UncutPlaybackStatus
+    let accent: Color
+
+    var body: some View {
+        VStack(spacing: 16) {
+            VStack(spacing: 8) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 30, weight: .semibold))
+                    .foregroundStyle(accent)
+
+                Text("Flowly Uncut")
+                    .font(AtmosphereTypography.editorialSerif(size: 22, weight: .regular, italic: false))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+
+                Text("Без цензуры. Как задумано.")
+                    .font(AtmosphereTypography.ui(size: 13, weight: .medium))
+                    .foregroundStyle(AtmospherePalette.secondaryText)
+            }
+
+            Text(status.explanationRu)
+                .font(AtmosphereTypography.ui(size: 14))
+                .foregroundStyle(AtmospherePalette.secondaryText)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 8)
+
+            Spacer(minLength: 4)
+
+            Button {
+                Haptics.light()
+                dismiss()
+            } label: {
+                Text("Понятно")
+                    .font(AtmosphereTypography.ui(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(accent.opacity(0.26), in: Capsule())
+                    .overlay {
+                        Capsule().stroke(accent.opacity(0.55), lineWidth: 0.7)
+                    }
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 22)
+        .padding(.top, 22)
+        .padding(.bottom, 16)
+        .preferredColorScheme(.dark)
+    }
+}
+
+private struct FullPlayerActionsSheet: View {
+    @Environment(PlayerStore.self) private var playerStore
+    @Environment(\.dismiss) private var dismiss
+
+    let artists: [String]
+    let onStartWave: () -> Void
+    let onToggleOffline: () -> Void
+    let onOpenArtist: (String) -> Void
+    let onOpenSongDNA: () -> Void
+    let onOpenEQ: () -> Void
+    let onToggleVideoshots: () -> Void
+    let onOpenSettings: () -> Void
+    let onDislike: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let track = playerStore.currentTrack {
+                    Section {
+                        actionRow(icon: "waveform", title: "Волна по этому треку") {
+                            dismiss()
+                            onStartWave()
+                        }
+                        actionRow(
+                            icon: playerStore.isDownloadedOffline(track.id) ? "checkmark.circle.fill" : "arrow.down.circle",
+                            title: playerStore.isDownloadedOffline(track.id) ? "Удалить из оффлайн" : "Скачать оффлайн"
+                        ) {
+                            dismiss()
+                            onToggleOffline()
+                        }
+                        if let firstArtist = artists.first, !firstArtist.isEmpty {
+                            actionRow(icon: "person.wave.2", title: "Перейти к артисту (\(firstArtist))") {
+                                dismiss()
+                                onOpenArtist(firstArtist)
+                            }
+                        }
+                    }
+                }
+
+                Section {
+                    actionRow(icon: "waveform.path.ecg", title: "Song DNA") {
+                        dismiss()
+                        onOpenSongDNA()
+                    }
+                    actionRow(icon: "slider.vertical.3", title: "Эквалайзер и DSP") {
+                        dismiss()
+                        onOpenEQ()
+                    }
+                    actionRow(
+                        icon: playerStore.videoshotsEnabled ? "play.rectangle.fill" : "play.rectangle",
+                        title: playerStore.videoshotsEnabled ? "Выключить видеообложки" : "Включить видеообложки"
+                    ) {
+                        onToggleVideoshots()
+                        dismiss()
+                    }
+                    actionRow(icon: "gearshape", title: "Настройки Flowly") {
+                        dismiss()
+                        onOpenSettings()
+                    }
+                }
+
+                Section {
+                    Button(role: .destructive) {
+                        dismiss()
+                        onDislike()
+                    } label: {
+                        Label("Не нравится (пропустить)", systemImage: "hand.thumbsdown")
+                    }
+                    .disabled(playerStore.isProcessingDislike)
+                    .listRowBackground(AtmospherePalette.surface)
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(AtmospherePalette.oledBlack)
+            .navigationTitle(playerStore.currentTrack?.title ?? "Действия")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Готово") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    private func actionRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            Haptics.light()
+            action()
+        } label: {
+            Label(title, systemImage: icon)
+                .foregroundStyle(AtmospherePalette.primaryText)
+        }
+        .listRowBackground(AtmospherePalette.surface)
     }
 }
 
