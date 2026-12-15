@@ -392,12 +392,21 @@ pub trait FlowlyEventListener: Send + Sync {
     fn on_error(&self, message: String);
 }
 
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWaveBatch {
+    pub session_id: String,
+    pub batch_id: Option<String>,
+    pub generation: u64,
+    pub tracks: Vec<FfiTrack>,
+}
+
 #[derive(uniffi::Object)]
 pub struct FlowlyCore {
     rt: Runtime,
     data_dir: PathBuf,
     cache_dir: PathBuf,
     yandex: Arc<RwLock<YandexMusicProvider>>,
+    wave_fetch_lock: Arc<tokio::sync::Mutex<()>>,
     #[allow(dead_code)]
     track_cache: TrackCache,
     ios_audio_cache: Arc<track_cache::AudioCacheV2>,
@@ -451,6 +460,7 @@ impl FlowlyCore {
             data_dir: data_path,
             cache_dir: cache_path,
             yandex: Arc::new(RwLock::new(yandex)),
+            wave_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
             track_cache,
             ios_audio_cache,
             censor_map: Arc::new(RwLock::new(None)),
@@ -550,12 +560,138 @@ impl FlowlyCore {
         })
     }
 
+    /// Запускает новую Rotor-сессию с указанными seeds, сохраняя cross-mood историю.
+    /// Не удерживает write lock на `yandex` во время сетевых запросов.
+    pub fn wave_start(
+        &self,
+        seeds: Vec<String>,
+        exclude_ids: Vec<String>,
+        current_track_id: Option<String>,
+    ) -> Result<FfiWaveBatch, FlowlyError> {
+        self.rt.block_on(async {
+            let (snapshot, my_gen) = {
+                let mut ym = self.yandex.write().await;
+                ym.set_wave_tuned_seeds(seeds);
+                let g = ym.wave_generation();
+                (ym.prepare_rotor_fetch(Some(g))?, g)
+            };
+            let _guard = self.wave_fetch_lock.lock().await;
+            let current_gen = self.yandex.read().await.wave_generation();
+            if current_gen != my_gen {
+                return Err(FlowlyError::Internal {
+                    msg: "Stale wave generation".into(),
+                });
+            }
+            let exclude_set: std::collections::HashSet<String> = exclude_ids.into_iter().collect();
+            let outcome = YandexMusicProvider::execute_rotor_fetch(
+                snapshot,
+                &exclude_set,
+                current_track_id.as_deref(),
+            )
+            .await?;
+            let mut ym = self.yandex.write().await;
+            let batch = ym.commit_rotor_fetch(outcome)?;
+            Ok(FfiWaveBatch {
+                session_id: batch.session.session_id,
+                batch_id: batch.session.batch_id,
+                generation: ym.wave_generation(),
+                tracks: batch.tracks.into_iter().map(FfiTrack::from).collect(),
+            })
+        })
+    }
+
+    /// Продолжает активную Rotor-сессию (prefetch или дозагрузка в конце очереди)
+    /// без сброса сессии и без блокировки остальных запросов.
+    pub fn wave_next_batch(
+        &self,
+        expected_generation: Option<u64>,
+        current_track_id: Option<String>,
+        exclude_ids: Vec<String>,
+    ) -> Result<FfiWaveBatch, FlowlyError> {
+        self.rt.block_on(async {
+            let _guard = self.wave_fetch_lock.lock().await;
+            let snapshot = {
+                let ym = self.yandex.read().await;
+                ym.prepare_rotor_fetch(expected_generation)?
+            };
+            let exclude_set: std::collections::HashSet<String> = exclude_ids.into_iter().collect();
+            let outcome = YandexMusicProvider::execute_rotor_fetch(
+                snapshot,
+                &exclude_set,
+                current_track_id.as_deref(),
+            )
+            .await?;
+            let mut ym = self.yandex.write().await;
+            let batch = ym.commit_rotor_fetch(outcome)?;
+            Ok(FfiWaveBatch {
+                session_id: batch.session.session_id,
+                batch_id: batch.session.batch_id,
+                generation: ym.wave_generation(),
+                tracks: batch.tracks.into_iter().map(FfiTrack::from).collect(),
+            })
+        })
+    }
+
+    /// Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
+    pub fn wave_track_started(&self, track_id: String) {
+        self.rt.block_on(async {
+            let req = {
+                let ym = self.yandex.read().await;
+                ym.prepare_track_started_request(&track_id)
+            };
+            if let Some((client, token, device_header, url, body)) = req {
+                let _ = client
+                    .post(&url)
+                    .header("Authorization", format!("OAuth {}", token))
+                    .header("User-Agent", "Yandex-Music-API")
+                    .header("X-Yandex-Music-Client", "YandexMusicDesktop/5.0")
+                    .header("X-Yandex-Music-Device", device_header)
+                    .header("X-Yandex-Music-Without-Invocation-Info", "1")
+                    .json(&body)
+                    .send()
+                    .await;
+            }
+        });
+    }
+
+    /// Синхронно кладёт deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
+    /// до вызова `wave_next_batch`.
+    pub fn wave_queue_feedback(
+        &self,
+        kind: String,
+        track_id: Option<String>,
+        played_sec: Option<f64>,
+    ) {
+        let mut ym = self.yandex.blocking_write();
+        ym.queue_rotor_feedback(&kind, track_id.as_deref(), played_sec);
+    }
+
     pub fn wave_next(&self) -> Result<Vec<FfiTrack>, FlowlyError> {
+        let batch = self.wave_next_batch(None, None, Vec::new())?;
+        Ok(batch.tracks)
+    }
+
+    pub fn report_play(
+        &self,
+        track_id: String,
+        played_sec: f64,
+        finished: bool,
+        context: String,
+        context_item: String,
+        is_wave: bool,
+    ) {
         self.rt.block_on(async {
             let mut ym = self.yandex.write().await;
-            let tracks = ym.fetch_wave_tracks().await?;
-            Ok(tracks.into_iter().map(FfiTrack::from).collect())
-        })
+            ym.report_play_with_context(
+                &track_id,
+                played_sec,
+                finished,
+                &context,
+                &context_item,
+                is_wave,
+            )
+            .await;
+        });
     }
 
     pub fn wave_report_play(&self, track_id: String, played_sec: f64, finished: bool) {
@@ -573,11 +709,32 @@ impl FlowlyCore {
         })
     }
 
+    pub fn set_track_dislike_with_context(
+        &self,
+        track_id: String,
+        is_wave: bool,
+    ) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            ym.set_track_dislike_with_context(&track_id, is_wave)
+                .await?;
+            Ok(())
+        })
+    }
+
     pub fn set_track_dislike(&self, track_id: String) -> Result<(), FlowlyError> {
         self.rt.block_on(async {
             let ym = self.yandex.read().await;
             ym.set_track_dislike(&track_id).await?;
             Ok(())
+        })
+    }
+
+    pub fn similar_tracks(&self, track_id: String) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let tracks = ym.fetch_similar_tracks(&track_id).await?;
+            Ok(tracks.into_iter().map(FfiTrack::from).collect())
         })
     }
 

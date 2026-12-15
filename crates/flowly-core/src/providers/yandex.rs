@@ -92,6 +92,41 @@ pub fn load_or_create_device_id(data_dir: &std::path::Path) -> String {
     hex
 }
 
+const MAX_WAVE_HISTORY: usize = 200;
+const MAX_ROTOR_DEFERRED: usize = 50;
+
+/// Снимок состояния Rotor для выполнения сетевых запросов без удержания блокировки.
+#[derive(Debug, Clone)]
+pub struct RotorFetchSnapshot {
+    pub client: Client,
+    pub token: String,
+    pub device_header: String,
+    pub rotor_base_url: String,
+    pub rotor_session: Option<String>,
+    pub rotor_prev: Option<String>,
+    pub rotor_batch_id: Option<String>,
+    pub rotor_deferred: Vec<serde_json::Value>,
+    pub clone_pending: bool,
+    pub rotor_settings: Option<Vec<String>>,
+    pub wave_tuned_seeds: Option<Vec<String>>,
+    pub wave_generation: u64,
+    pub auth_epoch: u64,
+    pub wave_recent_history: std::collections::VecDeque<String>,
+}
+
+/// Результат сетевого запроса Rotor до атомарного коммита.
+#[derive(Debug, Clone)]
+pub struct RotorFetchOutcome {
+    pub session_id: Option<String>,
+    pub batch_id: String,
+    pub new_prev: Option<String>,
+    pub deferred_consumed: usize,
+    pub new_settings: Option<Vec<String>>,
+    pub tracks: Vec<Track>,
+    pub snapshot_wave_gen: u64,
+    pub snapshot_auth_epoch: u64,
+}
+
 pub struct YandexMusicProvider {
     proxy: ProxyConfig,
     client: Client,
@@ -113,6 +148,12 @@ pub struct YandexMusicProvider {
     /// Явно выбранные в Flowly настройки волны (serializedSeed'ы из rotor/wave/settings).
     /// Some — перекрывает rotor_settings (пустой vec = «любое» по всем группам)
     wave_tuned_seeds: Option<Vec<String>>,
+    /// Поколение волны (растёт при смене настроения/seeds, reset_rotor и смене аккаунта)
+    wave_generation: u64,
+    /// Ограниченная cross-mood история недавно проигранных/рекомендованных треков (raw IDs)
+    wave_recent_history: std::collections::VecDeque<String>,
+    /// Базовый URL Rotor API (переопределяется в тестах для mock HTTP)
+    rotor_base_url: String,
     /// Постоянный 32-символьный device_id для заголовков клиента и OAuth
     device_id: String,
     /// Операционная система устройства для `X-Yandex-Music-Device` (`iOS`, `win32` и т.д.)
@@ -135,6 +176,9 @@ impl YandexMusicProvider {
             rotor_deferred: Vec::new(),
             rotor_settings: None,
             wave_tuned_seeds: None,
+            wave_generation: 1,
+            wave_recent_history: std::collections::VecDeque::with_capacity(MAX_WAVE_HISTORY),
+            rotor_base_url: "https://api.music.yandex.net".to_string(),
             device_id: format!(
                 "{:032x}",
                 std::time::SystemTime::now()
@@ -226,11 +270,43 @@ impl YandexMusicProvider {
         self.token.as_deref()
     }
 
+    pub fn set_rotor_base_url(&mut self, base_url: impl Into<String>) {
+        self.rotor_base_url = base_url.into().trim_end_matches('/').to_string();
+    }
+
+    pub fn wave_generation(&self) -> u64 {
+        self.wave_generation
+    }
+
+    pub fn record_wave_history(&mut self, track_id: &str) {
+        let raw = track_id.trim_start_matches("ym:").to_string();
+        if raw.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.wave_recent_history.iter().position(|x| x == &raw) {
+            self.wave_recent_history.remove(pos);
+        }
+        self.wave_recent_history.push_back(raw);
+        while self.wave_recent_history.len() > MAX_WAVE_HISTORY {
+            self.wave_recent_history.pop_front();
+        }
+    }
+
+    pub fn wave_session_info(&self) -> (Option<String>, Option<String>, u64, Vec<String>) {
+        (
+            self.rotor_session.clone(),
+            self.rotor_batch_id.clone(),
+            self.wave_generation,
+            self.wave_tuned_seeds.clone().unwrap_or_default(),
+        )
+    }
+
     pub fn restore_wave_session(&mut self, session_id: String, last_track: Option<String>) {
         if !session_id.is_empty() {
             self.rotor_session = Some(session_id);
             self.rotor_prev = last_track.map(|s| s.trim_start_matches("ym:").to_string());
             self.clone_pending = true;
+            self.wave_generation = self.wave_generation.wrapping_add(1);
         }
     }
 
@@ -286,6 +362,8 @@ impl YandexMusicProvider {
         uid: Option<u64>,
     ) {
         self.reset_rotor();
+        self.wave_recent_history.clear();
+        self.rotor_settings = None;
         self.auth_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.resolve_cache
@@ -685,24 +763,36 @@ impl YandexMusicProvider {
 
     // ---------- волна: rotor-сессии ----------
 
+    async fn rotor_post_with_client(
+        client: &Client,
+        token: &str,
+        device_header: &str,
+        url: &str,
+        body: &serde_json::Value,
+    ) -> Result<Value, ProviderError> {
+        let resp = client
+            .post(url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", DESKTOP_CLIENT)
+            .header("X-Yandex-Music-Device", device_header)
+            .header("X-Yandex-Music-Without-Invocation-Info", "1")
+            .json(body)
+            .send()
+            .await?;
+        let ok = Self::check_response(resp)?;
+        ok.json::<Value>()
+            .await
+            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))
+    }
+
     async fn rotor_post(
         &self,
         url: &str,
         body: &serde_json::Value,
     ) -> Result<Value, ProviderError> {
-        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
-        let resp = self
-            .client
-            .post(url)
-            .header("Authorization", format!("OAuth {}", token))
-            .header("User-Agent", "Yandex-Music-API")
-            .header("X-Yandex-Music-Client", DESKTOP_CLIENT)
-            .header("X-Yandex-Music-Device", self.device_header())
-            .header("X-Yandex-Music-Without-Invocation-Info", "1")
-            .json(body)
-            .send()
-            .await?;
-        Ok(resp.error_for_status()?.json::<Value>().await?)
+        let token = self.token.as_deref().ok_or(ProviderError::Unauthorized)?;
+        Self::rotor_post_with_client(&self.client, token, &self.device_header(), url, body).await
     }
 
     fn parse_rotor_batch(v: &Value) -> Option<(String, Vec<Track>)> {
@@ -735,22 +825,20 @@ impl YandexMusicProvider {
     /// любом клиенте Яндекса: seeds `setting…` из rotor/wave/last, если последняя
     /// волна была «Моей». Кэшируется на жизнь провайдера.
     /// Перекрывается явным выбором из Flowly (wave_tuned_seeds).
-    async fn rotor_settings_seeds(&mut self) -> Vec<String> {
-        if let Some(ref s) = self.rotor_settings {
-            return s.clone();
-        }
-        let Some(ref token) = self.token.clone() else {
-            return Vec::new();
-        };
-        let res = self
-            .client
-            .get("https://api.music.yandex.net/rotor/wave/last")
+    async fn rotor_settings_seeds_with_client(
+        client: &Client,
+        token: &str,
+        base_url: &str,
+    ) -> Vec<String> {
+        let url = format!("{base_url}/rotor/wave/last");
+        let res = client
+            .get(&url)
             .header("Authorization", format!("OAuth {}", token))
             .header("User-Agent", "Yandex-Music-API")
             .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
             .send()
             .await;
-        let seeds = match res {
+        match res {
             Ok(r) => match r.json::<Value>().await {
                 Ok(v) => {
                     let arr = v["result"]["seeds"].as_array().cloned().unwrap_or_default();
@@ -769,150 +857,496 @@ impl YandexMusicProvider {
                 Err(_) => Vec::new(),
             },
             Err(_) => Vec::new(),
-        };
-        self.rotor_settings = Some(seeds.clone());
-        seeds
+        }
     }
 
-    /// Очередной пакет волны внутри rotor-сессии; при отсутствии/поломке сессии
-    /// заводит новую (`session/new` c seeds станции + настройками волны).
-    /// Возвращает (batchId, треки).
-    async fn rotor_session_tracks(
-        &mut self,
-        queue: Vec<String>,
-    ) -> Result<(String, Vec<Track>), ProviderError> {
-        if let Some(ref sid) = self.rotor_session.clone() {
-            let was_clone = self.clone_pending;
-            self.clone_pending = false;
-            if was_clone {
-                let clone_body = serde_json::json!({
+    /// Подготавливает снимок состояния Rotor для выполнения сетевых запросов без блокировки.
+    pub fn prepare_rotor_fetch(
+        &self,
+        expected_wave_gen: Option<u64>,
+    ) -> Result<RotorFetchSnapshot, ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        if let Some(expected) = expected_wave_gen {
+            if expected != self.wave_generation {
+                return Err(ProviderError::Api("Stale wave generation".into()));
+            }
+        }
+        Ok(RotorFetchSnapshot {
+            client: self.client.clone(),
+            token,
+            device_header: self.device_header(),
+            rotor_base_url: self.rotor_base_url.clone(),
+            rotor_session: self.rotor_session.clone(),
+            rotor_prev: self.rotor_prev.clone(),
+            rotor_batch_id: self.rotor_batch_id.clone(),
+            rotor_deferred: self.rotor_deferred.clone(),
+            clone_pending: self.clone_pending,
+            rotor_settings: self.rotor_settings.clone(),
+            wave_tuned_seeds: self.wave_tuned_seeds.clone(),
+            wave_generation: self.wave_generation,
+            auth_epoch: self.auth_epoch(),
+            wave_recent_history: self.wave_recent_history.clone(),
+        })
+    }
+
+    fn is_transient_rotor_error(err: &ProviderError) -> bool {
+        matches!(
+            err,
+            ProviderError::Unauthorized
+                | ProviderError::RateLimited { .. }
+                | ProviderError::Network(_)
+                | ProviderError::Http(_)
+        )
+    }
+
+    /// Выполняет запрос следующего батча Rotor (или создание/клонирование сессии) без удержания lock.
+    pub async fn execute_rotor_fetch(
+        snapshot: RotorFetchSnapshot,
+        exclude_ids: &std::collections::HashSet<String>,
+        current_track_id: Option<&str>,
+    ) -> Result<RotorFetchOutcome, ProviderError> {
+        let base = snapshot.rotor_base_url.as_str();
+        let current = current_track_id
+            .map(|s| s.trim_start_matches("ym:").to_string())
+            .filter(|s| !s.is_empty());
+
+        // Формируем queue = [prev, current] (или [current]) для контекста Rotor.
+        let mut queue: Vec<String> = Vec::new();
+        if let Some(ref p) = snapshot.rotor_prev {
+            if !p.is_empty() {
+                queue.push(p.clone());
+            }
+        }
+        if let Some(ref c) = current {
+            if queue.last() != Some(c) {
+                queue.push(c.clone());
+            }
+        }
+
+        let mut active_session = snapshot.rotor_session.clone();
+        let mut batch_result: Option<(String, Vec<Track>)> = None;
+        let mut deferred_consumed: usize = 0;
+        let mut created_new_session = false;
+
+        if let Some(ref sid) = active_session.clone() {
+            if snapshot.clone_pending {
+                let mut clone_body = serde_json::json!({
                     "queue": queue,
                     "includeTracksInResponse": true,
                     "includeWaveModel": true,
                     "interactive": false,
                 });
-                if let Ok(v) = self
-                    .rotor_post(
-                        &format!("https://api.music.yandex.net/rotor/session/{sid}/clone"),
-                        &clone_body,
-                    )
-                    .await
+                if !snapshot.rotor_deferred.is_empty() {
+                    clone_body["feedbacks"] = serde_json::json!(snapshot.rotor_deferred);
+                }
+                match Self::rotor_post_with_client(
+                    &snapshot.client,
+                    &snapshot.token,
+                    &snapshot.device_header,
+                    &format!("{base}/rotor/session/{sid}/clone"),
+                    &clone_body,
+                )
+                .await
                 {
-                    let new_sid = v["result"]["radioSessionId"]
-                        .as_str()
-                        .filter(|s| !s.is_empty())
-                        .map(String::from);
-                    if let Some(ns) = new_sid {
-                        self.rotor_session = Some(ns);
+                    Ok(v) => {
+                        let new_sid = v["result"]["radioSessionId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(String::from);
+                        if let Some(ns) = new_sid {
+                            active_session = Some(ns);
+                        }
+                        if let Some((bid, tracks)) = Self::parse_rotor_batch(&v) {
+                            deferred_consumed = snapshot.rotor_deferred.len();
+                            batch_result = Some((bid, tracks));
+                        } else {
+                            active_session = None;
+                        }
                     }
-                    if let Some((bid, tracks)) = Self::parse_rotor_batch(&v) {
-                        return Ok((bid, tracks));
+                    Err(e) if Self::is_transient_rotor_error(&e) => {
+                        // Сохраняем сессию и отложенные фидбеки для повторной попытки
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        active_session = None;
                     }
                 }
-                self.rotor_session = None;
             } else {
-                let mut body =
-                    serde_json::json!({ "queue": queue, "includeTracksInResponse": true });
-                let deferred = std::mem::take(&mut self.rotor_deferred);
-                if !deferred.is_empty() {
-                    body["feedbacks"] = serde_json::json!(deferred);
+                let mut body = serde_json::json!({
+                    "queue": queue,
+                    "includeTracksInResponse": true,
+                });
+                if !snapshot.rotor_deferred.is_empty() {
+                    body["feedbacks"] = serde_json::json!(snapshot.rotor_deferred);
                 }
-                match self
-                    .rotor_post(
-                        &format!("https://api.music.yandex.net/rotor/session/{sid}/tracks"),
-                        &body,
-                    )
-                    .await
+                match Self::rotor_post_with_client(
+                    &snapshot.client,
+                    &snapshot.token,
+                    &snapshot.device_header,
+                    &format!("{base}/rotor/session/{sid}/tracks"),
+                    &body,
+                )
+                .await
                 {
                     Ok(v) => {
                         if let Some((bid, tracks)) = Self::parse_rotor_batch(&v) {
-                            return Ok((bid, tracks));
+                            deferred_consumed = snapshot.rotor_deferred.len();
+                            batch_result = Some((bid, tracks));
+                        } else {
+                            active_session = None;
                         }
                     }
+                    Err(e) if Self::is_transient_rotor_error(&e) => {
+                        // Не сбрасываем сессию и не теряем feedbacks при сетевой ошибке / 429 / 401
+                        return Err(e);
+                    }
                     Err(_) => {
-                        // Сессия истекла/сломалась — начнём новую ниже
-                        self.rotor_session = None;
+                        // Сессия истекла на сервере (400/404/410) — создадим новую ниже
+                        active_session = None;
                     }
                 }
             }
         }
 
-        let settings = self.rotor_settings_seeds().await;
-        let mut seeds: Vec<String> = Vec::new();
-        match self.wave_tuned_seeds.clone() {
-            Some(tuned) if !tuned.is_empty() => {
-                let cleaned: Vec<String> = tuned
-                    .into_iter()
-                    .filter(|s| !s.is_empty())
-                    .map(|s| {
-                        if let Some(rest) = s.strip_prefix("mood:") {
-                            format!("settingMood:{rest}")
-                        } else {
-                            s
-                        }
-                    })
-                    .collect();
-                let is_standalone_station = cleaned.iter().any(|s| {
-                    s.starts_with("track:")
-                        || s.starts_with("genre:")
-                        || s.starts_with("artist:")
-                        || s.starts_with("album:")
-                        || s.starts_with("playlist:")
-                });
-                if is_standalone_station {
-                    seeds = cleaned;
-                } else {
+        let mut new_settings: Option<Vec<String>> = None;
+        let (batch_id, raw_tracks) = if let Some(res) = batch_result {
+            res
+        } else {
+            let settings = match snapshot.rotor_settings {
+                Some(ref s) => s.clone(),
+                None => {
+                    let fetched = Self::rotor_settings_seeds_with_client(
+                        &snapshot.client,
+                        &snapshot.token,
+                        base,
+                    )
+                    .await;
+                    new_settings = Some(fetched.clone());
+                    fetched
+                }
+            };
+
+            let mut seeds: Vec<String> = Vec::new();
+            match snapshot.wave_tuned_seeds {
+                Some(ref tuned) if !tuned.is_empty() => {
+                    let cleaned: Vec<String> = tuned
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| {
+                            if let Some(rest) = s.strip_prefix("mood:") {
+                                format!("settingMood:{rest}")
+                            } else {
+                                s.clone()
+                            }
+                        })
+                        .collect();
+                    let is_standalone_station = cleaned.iter().any(|s| {
+                        s.starts_with("track:")
+                            || s.starts_with("genre:")
+                            || s.starts_with("artist:")
+                            || s.starts_with("album:")
+                            || s.starts_with("playlist:")
+                    });
+                    if is_standalone_station {
+                        seeds = cleaned;
+                    } else {
+                        seeds.push("user:onyourwave".to_string());
+                        seeds.extend(cleaned);
+                    }
+                }
+                _ => {
                     seeds.push("user:onyourwave".to_string());
-                    seeds.extend(cleaned);
+                    seeds.extend(settings);
                 }
             }
-            _ => {
-                seeds.push("user:onyourwave".to_string());
-                seeds.extend(settings);
+
+            let mut body = serde_json::json!({
+                "seeds": seeds,
+                "includeTracksInResponse": true,
+                "includeWaveModel": true,
+                "interactive": true,
+            });
+            if !queue.is_empty() {
+                body["queue"] = serde_json::json!(queue);
             }
-        }
-        let mut body = serde_json::json!({
-            "seeds": seeds,
-            "includeTracksInResponse": true,
-            "includeWaveModel": true,
-            "interactive": true,
-        });
-        if !queue.is_empty() {
-            body["queue"] = serde_json::json!(queue);
-        }
-        let v = match self
-            .rotor_post("https://api.music.yandex.net/rotor/session/new", &body)
+            let v = match Self::rotor_post_with_client(
+                &snapshot.client,
+                &snapshot.token,
+                &snapshot.device_header,
+                &format!("{base}/rotor/session/new"),
+                &body,
+            )
             .await
-        {
-            Ok(resp) if Self::parse_rotor_batch(&resp).is_some() => resp,
-            Ok(_) | Err(_) if seeds != vec!["user:onyourwave".to_string()] || !queue.is_empty() => {
-                // Retry clean My Wave without stale settings/queue if Rotor returned empty or failed
-                let fallback_body = serde_json::json!({
-                    "seeds": ["user:onyourwave"],
-                    "includeTracksInResponse": true,
-                    "includeWaveModel": true,
-                    "interactive": true,
-                });
-                self.rotor_post(
-                    "https://api.music.yandex.net/rotor/session/new",
-                    &fallback_body,
-                )
-                .await?
-            }
-            Ok(resp) => resp,
-            Err(e) => return Err(e),
+            {
+                Ok(resp) if Self::parse_rotor_batch(&resp).is_some() => resp,
+                Err(e) if Self::is_transient_rotor_error(&e) => return Err(e),
+                Ok(_) | Err(_)
+                    if seeds != vec!["user:onyourwave".to_string()] || !queue.is_empty() =>
+                {
+                    let fallback_body = serde_json::json!({
+                        "seeds": ["user:onyourwave"],
+                        "includeTracksInResponse": true,
+                        "includeWaveModel": true,
+                        "interactive": true,
+                    });
+                    Self::rotor_post_with_client(
+                        &snapshot.client,
+                        &snapshot.token,
+                        &snapshot.device_header,
+                        &format!("{base}/rotor/session/new"),
+                        &fallback_body,
+                    )
+                    .await?
+                }
+                Ok(resp) => resp,
+                Err(e) => return Err(e),
+            };
+
+            let sid = v["result"]["radioSessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(String::from);
+            active_session = sid;
+            created_new_session = active_session.is_some();
+            Self::parse_rotor_batch(&v)
+                .ok_or_else(|| ProviderError::Api("Rotor returned empty sequence".into()))?
         };
-        let sid = v["result"]["radioSessionId"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .map(String::from);
-        self.rotor_session = sid.clone();
-        let (bid, tracks) = Self::parse_rotor_batch(&v)
-            .ok_or_else(|| ProviderError::Api("Rotor returned empty sequence".into()))?;
-        if sid.is_some() {
-            self.rotor_track_event("radioStarted", None, None).await;
+
+        if created_new_session {
+            if let Some(ref sid) = active_session {
+                let mut fb_event = serde_json::json!({
+                    "type": "radioStarted",
+                    "timestamp": std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs_f64(),
+                    "from": "desktop-wave_landing_screen-my_wave-radio-default"
+                });
+                if !batch_id.is_empty() {
+                    fb_event["batchId"] = serde_json::json!(batch_id);
+                }
+                let fb_body = serde_json::json!({
+                    "event": fb_event,
+                    "from": "desktop-wave_landing_screen-my_wave-radio-default"
+                });
+                let _ = Self::rotor_post_with_client(
+                    &snapshot.client,
+                    &snapshot.token,
+                    &snapshot.device_header,
+                    &format!("{base}/rotor/session/{sid}/feedback/"),
+                    &fb_body,
+                )
+                .await;
+            }
         }
-        Ok((bid, tracks))
+
+        // Дедупликация по exclude_ids, cross-mood wave_recent_history и внутри батча.
+        // Любимые треки НЕ исключаются, если их действительно рекомендовал Rotor.
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for id in exclude_ids {
+            let raw = id.trim_start_matches("ym:").to_string();
+            if !raw.is_empty() {
+                seen.insert(raw);
+            }
+        }
+        for id in &snapshot.wave_recent_history {
+            seen.insert(id.clone());
+        }
+
+        let mut collected = Vec::new();
+        for t in &raw_tracks {
+            let raw_id = t.id.trim_start_matches("ym:").to_string();
+            if seen.insert(raw_id) {
+                collected.push(t.clone());
+            }
+        }
+
+        // Добираем похожие треки только если Rotor вернул мало (< 4 новых треков), но не подменяем лайками.
+        if collected.len() < 4 {
+            let sim_seed = current
+                .clone()
+                .or_else(|| {
+                    collected
+                        .first()
+                        .map(|t| t.id.trim_start_matches("ym:").to_string())
+                })
+                .or_else(|| {
+                    raw_tracks
+                        .first()
+                        .map(|t| t.id.trim_start_matches("ym:").to_string())
+                });
+            if let Some(raw_seed) = sim_seed {
+                let sim_url = format!("{base}/tracks/{raw_seed}/similar");
+                if let Ok(resp) = snapshot
+                    .client
+                    .get(&sim_url)
+                    .header("Authorization", format!("OAuth {}", snapshot.token))
+                    .header("User-Agent", "Yandex-Music-API")
+                    .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                    .send()
+                    .await
+                {
+                    if let Ok(ok_r) = Self::check_response(resp) {
+                        if let Ok(json) = ok_r.json::<Value>().await {
+                            if let Some(arr) = json["result"]["similarTracks"].as_array() {
+                                for item in arr {
+                                    if let Some(t) = Self::parse_track(item) {
+                                        let raw_id = t.id.trim_start_matches("ym:").to_string();
+                                        if seen.insert(raw_id) {
+                                            collected.push(t);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if collected.is_empty() {
+            return Err(ProviderError::Api(
+                "Моя волна не вернула новых рекомендаций".into(),
+            ));
+        }
+
+        let new_prev = current.or_else(|| {
+            collected
+                .first()
+                .map(|t| t.id.trim_start_matches("ym:").to_string())
+        });
+
+        Ok(RotorFetchOutcome {
+            session_id: active_session,
+            batch_id,
+            new_prev,
+            deferred_consumed,
+            new_settings,
+            tracks: collected,
+            snapshot_wave_gen: snapshot.wave_generation,
+            snapshot_auth_epoch: snapshot.auth_epoch,
+        })
+    }
+
+    /// Атомарно фиксирует результат Rotor-запроса при совпадении поколения волны и auth_epoch.
+    pub fn commit_rotor_fetch(
+        &mut self,
+        outcome: RotorFetchOutcome,
+    ) -> Result<RotorBatch, ProviderError> {
+        if self.wave_generation != outcome.snapshot_wave_gen
+            || self.auth_epoch() != outcome.snapshot_auth_epoch
+        {
+            return Err(ProviderError::Api("Stale wave response discarded".into()));
+        }
+
+        self.rotor_session = outcome.session_id.clone();
+        self.rotor_batch_id = if outcome.batch_id.is_empty() {
+            None
+        } else {
+            Some(outcome.batch_id.clone())
+        };
+        if let Some(ref p) = outcome.new_prev {
+            self.rotor_prev = Some(p.clone());
+            self.record_wave_history(p);
+        }
+        self.clone_pending = false;
+
+        if outcome.new_settings.is_some() && self.rotor_settings.is_none() {
+            self.rotor_settings = outcome.new_settings;
+        }
+        if outcome.deferred_consumed > 0 {
+            let drain_n = outcome.deferred_consumed.min(self.rotor_deferred.len());
+            self.rotor_deferred.drain(0..drain_n);
+        }
+
+        for t in &outcome.tracks {
+            self.record_wave_history(&t.id);
+        }
+
+        Ok(RotorBatch {
+            session: RotorSessionInfo {
+                session_id: outcome.session_id.unwrap_or_default(),
+                batch_id: self.rotor_batch_id.clone(),
+                pumpkin: false,
+            },
+            tracks: outcome.tracks,
+        })
+    }
+
+    fn build_rotor_feedback_body(
+        kind: &str,
+        track_id: Option<&str>,
+        played_sec: Option<f64>,
+        batch_id: Option<&str>,
+    ) -> serde_json::Value {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let mut event = serde_json::json!({ "type": kind, "timestamp": now });
+        if kind == "radioStarted" {
+            event["from"] = serde_json::json!("desktop-wave_landing_screen-my_wave-radio-default");
+        }
+        if let Some(t) = track_id {
+            let raw = t.trim_start_matches("ym:");
+            if !raw.is_empty() {
+                event["trackId"] = serde_json::json!(raw);
+            }
+        }
+        if let Some(p) = played_sec {
+            event["totalPlayedSeconds"] = serde_json::json!((p.max(0.0) * 1000.0).round() / 1000.0);
+        }
+        if let Some(bid) = batch_id.filter(|b| !b.is_empty()) {
+            event["batchId"] = serde_json::json!(bid);
+        }
+        serde_json::json!({
+            "event": event,
+            "from": "desktop-wave_landing_screen-my_wave-radio-default"
+        })
+    }
+
+    /// Синхронно ставит deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
+    /// и обновляет `wave_recent_history`. Гарантирует, что фидбек уедет в следующем `/tracks`.
+    pub fn queue_rotor_feedback(
+        &mut self,
+        kind: &str,
+        track_id: Option<&str>,
+        played_sec: Option<f64>,
+    ) {
+        if let Some(t) = track_id {
+            self.record_wave_history(t);
+        }
+        if self.rotor_session.is_none() {
+            return;
+        }
+        let body = Self::build_rotor_feedback_body(
+            kind,
+            track_id,
+            played_sec,
+            self.rotor_batch_id.as_deref(),
+        );
+        if self.rotor_deferred.len() >= MAX_ROTOR_DEFERRED {
+            let overflow = self.rotor_deferred.len() + 1 - MAX_ROTOR_DEFERRED;
+            self.rotor_deferred.drain(0..overflow);
+        }
+        self.rotor_deferred.push(body);
+    }
+
+    /// Подготавливает данные для отправки `trackStarted` без удержания блокировки.
+    pub fn prepare_track_started_request(
+        &self,
+        track_id: &str,
+    ) -> Option<(Client, String, String, String, serde_json::Value)> {
+        let token = self.token.clone()?;
+        let sid = self.rotor_session.as_ref()?;
+        let url = format!("{}/rotor/session/{sid}/feedback/", self.rotor_base_url);
+        let body = Self::build_rotor_feedback_body(
+            "trackStarted",
+            Some(track_id),
+            None,
+            self.rotor_batch_id.as_deref(),
+        );
+        Some((self.client.clone(), token, self.device_header(), url, body))
     }
 
     /// Фидбек события сессии ротора (radioStarted/trackStarted/trackFinished/skip):
@@ -923,33 +1357,27 @@ impl YandexMusicProvider {
         track_id: Option<&str>,
         played_sec: Option<f64>,
     ) {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-        let mut event = serde_json::json!({ "type": kind, "timestamp": now });
-        if kind == "radioStarted" {
-            event["from"] = serde_json::json!("desktop-wave_landing_screen-my_wave-radio-default");
-        }
         if let Some(t) = track_id {
-            event["trackId"] = serde_json::json!(t.trim_start_matches("ym:"));
+            self.record_wave_history(t);
         }
-        if let Some(p) = played_sec {
-            event["totalPlayedSeconds"] = serde_json::json!((p * 1000.0).round() / 1000.0);
-        }
-        if let Some(ref bid) = self.rotor_batch_id {
-            event["batchId"] = serde_json::json!(bid);
-        }
-        let body = serde_json::json!({
-            "event": event,
-            "from": "desktop-wave_landing_screen-my_wave-radio-default"
-        });
+        let body = Self::build_rotor_feedback_body(
+            kind,
+            track_id,
+            played_sec,
+            self.rotor_batch_id.as_deref(),
+        );
         // Как в yamusic-rs: skip/dislike/trackFinished накапливаются и уходят вместе со следующим /tracks
         if self.rotor_session.is_some() && matches!(kind, "skip" | "dislike" | "trackFinished") {
+            if self.rotor_deferred.len() >= MAX_ROTOR_DEFERRED {
+                let overflow = self.rotor_deferred.len() + 1 - MAX_ROTOR_DEFERRED;
+                self.rotor_deferred.drain(0..overflow);
+            }
             self.rotor_deferred.push(body);
         } else if let Some(ref sid) = self.rotor_session.clone() {
-            let url = format!("https://api.music.yandex.net/rotor/session/{sid}/feedback/");
+            let url = format!("{}/rotor/session/{sid}/feedback/", self.rotor_base_url);
             let _ = self.rotor_post(&url, &body).await;
+        } else if matches!(kind, "skip" | "dislike" | "trackFinished") {
+            // Без активной Rotor-сессии не копим мусорные события от чужих контекстов
         } else {
             self.rotor_deferred.push(body);
         }
@@ -957,12 +1385,14 @@ impl YandexMusicProvider {
 
     /// Выход из контекста волны (плейлист/станция/медиатека) гасит rotor-сессию:
     /// иначе она протянула бы устаревший контекст до следующего запуска волны.
-    /// Как clear_queue() у оригинала. Настройки волны (rotor_settings) сохраняются.
+    /// Настройки волны (rotor_settings) и cross-mood история (wave_recent_history) сохраняются.
     pub fn reset_rotor(&mut self) {
         self.rotor_session = None;
         self.rotor_prev = None;
         self.rotor_batch_id = None;
         self.rotor_deferred.clear();
+        self.clone_pending = false;
+        self.wave_generation = self.wave_generation.wrapping_add(1);
     }
 
     /// Живая rotor-сессия: пока она есть, поток курует сервер, и локальная
@@ -971,9 +1401,17 @@ impl YandexMusicProvider {
         self.rotor_session.is_some()
     }
 
-    /// plays при смене трека + фидбек сессии: без plays Яндекс не знает, что
-    /// звучало, и волна не адаптируется под вкус (как у оригинала).
-    pub async fn rotor_report_play(&mut self, track_id: &str, played_sec: f64, finished: bool) {
+    /// Отправка `/plays` с реальным контекстом воспроизведения.
+    /// События Rotor (`radioSessionId`, `batchId`, `rotor_deferred`) добавляются ТОЛЬКО в контексте `is_wave`.
+    pub async fn report_play_with_context(
+        &mut self,
+        track_id: &str,
+        played_sec: f64,
+        finished: bool,
+        context: &str,
+        context_item: &str,
+        is_wave: bool,
+    ) {
         let Some(ref token) = self.token.clone() else {
             return;
         };
@@ -984,28 +1422,31 @@ impl YandexMusicProvider {
             .as_secs_f64();
         let mut play = serde_json::json!({
             "trackId": raw,
-            "from": "desktop-wave_landing_screen-my_wave-radio-default",
-            "totalPlayedSeconds": (played_sec.min(3600.0) * 1000.0).round() / 1000.0,
-            "endPositionSeconds": (played_sec.min(3600.0) * 1000.0).round() / 1000.0,
+            "from": if is_wave {
+                "desktop-wave_landing_screen-my_wave-radio-default"
+            } else {
+                "ios-flowly-player"
+            },
+            "totalPlayedSeconds": (played_sec.max(0.0).min(3600.0) * 1000.0).round() / 1000.0,
+            "endPositionSeconds": (played_sec.max(0.0).min(3600.0) * 1000.0).round() / 1000.0,
             "timestamp": now,
-            "context": "radio",
-            "contextItem": "user:onyourwave",
+            "context": context,
+            "contextItem": context_item,
             "audioOutputType": "Speaker",
             "maxPlayerStage": "play",
             "changeReason": if finished { "finish" } else { "skip" },
             "isFromAutoflow": false,
             "isFromPumpkin": false,
         });
-        if let Some(ref bid) = self.rotor_batch_id {
-            play["batchId"] = serde_json::json!(bid);
+        if is_wave {
+            if let Some(ref bid) = self.rotor_batch_id {
+                play["batchId"] = serde_json::json!(bid);
+            }
+            if let Some(ref sid) = self.rotor_session {
+                play["radioSessionId"] = serde_json::json!(sid);
+            }
         }
-        if let Some(ref sid) = self.rotor_session {
-            play["radioSessionId"] = serde_json::json!(sid);
-        }
-        let url = format!(
-            "https://api.music.yandex.net/plays?clientNow={}",
-            now as i64
-        );
+        let url = format!("{}/plays?clientNow={}", self.rotor_base_url, now as i64);
         let _ = self
             .client
             .post(&url)
@@ -1015,9 +1456,25 @@ impl YandexMusicProvider {
             .json(&serde_json::json!({ "plays": [play] }))
             .send()
             .await;
-        let kind = if finished { "trackFinished" } else { "skip" };
-        self.rotor_track_event(kind, Some(&raw), Some(played_sec))
-            .await;
+
+        if is_wave {
+            let kind = if finished { "trackFinished" } else { "skip" };
+            self.rotor_track_event(kind, Some(&raw), Some(played_sec))
+                .await;
+        }
+    }
+
+    /// Совместимый метод для legacy/Desktop вызовов: отчитывается как `radio` (`user:onyourwave`).
+    pub async fn rotor_report_play(&mut self, track_id: &str, played_sec: f64, finished: bool) {
+        self.report_play_with_context(
+            track_id,
+            played_sec,
+            finished,
+            "radio",
+            "user:onyourwave",
+            true,
+        )
+        .await;
     }
 
     /// Finalizes a Rotor batch: deduplicates against `seen` without excluding liked tracks
@@ -1045,79 +1502,10 @@ impl YandexMusicProvider {
         exclude_ids: &std::collections::HashSet<String>,
         seed_track_id: Option<&str>,
     ) -> Result<Vec<Track>, ProviderError> {
-        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
-        let mut seen = exclude_ids.clone();
-        let current = seed_track_id.map(|s| s.trim_start_matches("ym:").to_string());
-
-        // Как в yamusic-rs (rotor_queue): 1 честный запрос с [prev, current] без фейкового сдвига
-        let mut queue: Vec<String> = Vec::new();
-        if let Some(ref p) = self.rotor_prev {
-            queue.push(p.clone());
-        }
-        if let Some(ref c) = current {
-            if queue.last() != Some(c) {
-                queue.push(c.clone());
-            }
-        }
-
-        // Ошибки Rotor пробрасываются наверх, никогда не подменяются медиатекой.
-        let (batch_id, batch) = self.rotor_session_tracks(queue).await?;
-        self.rotor_batch_id = Some(batch_id);
-        if let Some(c) = current.clone() {
-            self.rotor_prev = Some(c);
-        }
-
-        let mut collected = Vec::new();
-        for t in &batch {
-            if seen.insert(t.id.clone()) {
-                collected.push(t.clone());
-            }
-        }
-
-        // Добираем похожие треки только если Rotor вернул мало (< 4 треков), но не подменяем лайками.
-        if collected.len() < 4 {
-            let sim_seed = seed_track_id
-                .map(|s| s.trim_start_matches("ym:").to_string())
-                .or_else(|| {
-                    collected
-                        .first()
-                        .map(|t| t.id.trim_start_matches("ym:").to_string())
-                });
-            if let Some(raw_seed) = sim_seed {
-                let sim_url = format!("https://api.music.yandex.net/tracks/{}/similar", raw_seed);
-                if let Ok(resp) = self
-                    .client
-                    .get(&sim_url)
-                    .header("Authorization", format!("OAuth {}", token))
-                    .header("User-Agent", "Yandex-Music-API")
-                    .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
-                    .send()
-                    .await
-                {
-                    if let Ok(ok_r) = resp.error_for_status() {
-                        if let Ok(json) = ok_r.json::<Value>().await {
-                            if let Some(arr) = json["result"]["similarTracks"].as_array() {
-                                for item in arr {
-                                    if let Some(t) = Self::parse_track(item) {
-                                        if seen.insert(t.id.clone()) {
-                                            collected.push(t);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        if collected.is_empty() {
-            return Err(ProviderError::Api(
-                "Моя волна не вернула новых рекомендаций".into(),
-            ));
-        }
-
-        Ok(collected)
+        let snapshot = self.prepare_rotor_fetch(None)?;
+        let outcome = Self::execute_rotor_fetch(snapshot, exclude_ids, seed_track_id).await?;
+        let batch = self.commit_rotor_fetch(outcome)?;
+        Ok(batch.tracks)
     }
 
     #[allow(dead_code)]
@@ -1126,7 +1514,39 @@ impl YandexMusicProvider {
         self.fetch_wave_tracks_excluding(&empty, None).await
     }
 
-    pub async fn set_track_dislike(&self, track_id: &str) -> Result<(), ProviderError> {
+    pub async fn fetch_similar_tracks(&self, track_id: &str) -> Result<Vec<Track>, ProviderError> {
+        let token = self.token.as_deref().ok_or(ProviderError::Unauthorized)?;
+        let raw_seed = track_id.trim_start_matches("ym:");
+        let sim_url = format!("{}/tracks/{}/similar", self.rotor_base_url, raw_seed);
+        let resp = self
+            .client
+            .get(&sim_url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .send()
+            .await?;
+        let ok = Self::check_response(resp)?;
+        let json: Value = ok
+            .json()
+            .await
+            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+        let mut tracks = Vec::new();
+        if let Some(arr) = json["result"]["similarTracks"].as_array() {
+            for item in arr {
+                if let Some(t) = Self::parse_track(item) {
+                    tracks.push(t);
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
+    pub async fn set_track_dislike_with_context(
+        &self,
+        track_id: &str,
+        is_wave: bool,
+    ) -> Result<(), ProviderError> {
         let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
         let uid = self.ensure_uid().await?;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1145,21 +1565,40 @@ impl YandexMusicProvider {
             .send()
             .await;
 
-        // Также отправим фидбек ротору волны, чтобы этот трек больше не подбирался
-        let fb_url = "https://api.music.yandex.net/rotor/station/user:onyourwave/feedback";
-        let _ = self
-            .client
-            .post(fb_url)
-            .header("Authorization", format!("OAuth {}", token))
-            .header("User-Agent", "Yandex-Music-API")
-            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
-            .json(&serde_json::json!({
-                "type": "dislike",
-                "trackId": raw_id
-            }))
-            .send()
-            .await;
+        if is_wave {
+            if let Some(ref sid) = self.rotor_session {
+                let fb_url = format!("{}/rotor/session/{sid}/feedback/", self.rotor_base_url);
+                let body = Self::build_rotor_feedback_body(
+                    "dislike",
+                    Some(raw_id),
+                    None,
+                    self.rotor_batch_id.as_deref(),
+                );
+                let _ = self.rotor_post(&fb_url, &body).await;
+            } else {
+                let fb_url = format!(
+                    "{}/rotor/station/user:onyourwave/feedback",
+                    self.rotor_base_url
+                );
+                let _ = self
+                    .client
+                    .post(&fb_url)
+                    .header("Authorization", format!("OAuth {}", token))
+                    .header("User-Agent", "Yandex-Music-API")
+                    .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                    .json(&serde_json::json!({
+                        "type": "dislike",
+                        "trackId": raw_id
+                    }))
+                    .send()
+                    .await;
+            }
+        }
         Ok(())
+    }
+
+    pub async fn set_track_dislike(&self, track_id: &str) -> Result<(), ProviderError> {
+        self.set_track_dislike_with_context(track_id, true).await
     }
 
     pub async fn set_track_like(&self, track_id: &str, liked: bool) -> Result<(), ProviderError> {
@@ -2286,5 +2725,272 @@ mod tests {
         };
         assert!(res.is_partial);
         assert_eq!(res.total_expected, Some(50));
+    }
+
+    fn make_mock_track_json(id: &str, title: &str) -> serde_json::Value {
+        serde_json::json!({
+            "track": {
+                "id": id,
+                "title": title,
+                "artists": [{"name": "Test Artist"}],
+                "albums": [{"title": "Test Album"}],
+                "durationMs": 180000
+            }
+        })
+    }
+
+    async fn read_http_request(sock: &mut tokio::net::TcpStream) -> (String, String) {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::with_capacity(4096);
+        let mut tmp = [0u8; 2048];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(buf.len());
+        let req_line = String::from_utf8_lossy(&buf[..end])
+            .lines()
+            .next()
+            .unwrap_or("")
+            .to_string();
+        let body = if buf.len() > end {
+            String::from_utf8_lossy(&buf[end..]).to_string()
+        } else {
+            String::new()
+        };
+        (req_line, body)
+    }
+
+    #[tokio::test]
+    async fn rotor_continuous_session_and_feedback_ordering() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
+        let rec_srv = recorded.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (req_line, body) = read_http_request(&mut sock).await;
+                rec_srv
+                    .lock()
+                    .unwrap()
+                    .push((req_line.clone(), body.clone()));
+                let resp_json = if req_line.contains("/rotor/wave/last") {
+                    serde_json::json!({ "result": { "seeds": ["user:onyourwave"] } })
+                } else if req_line.contains("/rotor/session/new") {
+                    serde_json::json!({
+                        "result": {
+                            "radioSessionId": "sid-1",
+                            "batchId": "b-1",
+                            "sequence": [
+                                make_mock_track_json("101", "Track 101"),
+                                make_mock_track_json("102", "Track 102"),
+                                make_mock_track_json("103", "Track 103"),
+                                make_mock_track_json("104", "Track 104")
+                            ]
+                        }
+                    })
+                } else if req_line.contains("/rotor/session/sid-1/tracks") {
+                    serde_json::json!({
+                        "result": {
+                            "radioSessionId": "sid-1",
+                            "batchId": "b-2",
+                            "sequence": [
+                                make_mock_track_json("105", "Track 105"),
+                                make_mock_track_json("106", "Track 106"),
+                                make_mock_track_json("107", "Track 107"),
+                                make_mock_track_json("108", "Track 108")
+                            ]
+                        }
+                    })
+                } else {
+                    serde_json::json!({ "result": "ok" })
+                };
+                let body_str = resp_json.to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                    body_str.len(),
+                    body_str
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut ym = YandexMusicProvider::new(ProxyConfig::direct(), Some("tok".into()), None);
+        ym.set_rotor_base_url(format!("http://{addr}"));
+
+        // Batch 1: starts session sid-1
+        let snap1 = ym.prepare_rotor_fetch(None).unwrap();
+        let out1 = YandexMusicProvider::execute_rotor_fetch(
+            snap1,
+            &std::collections::HashSet::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        let b1 = ym.commit_rotor_fetch(out1).unwrap();
+        assert_eq!(b1.session.session_id, "sid-1");
+        assert_eq!(b1.session.batch_id.as_deref(), Some("b-1"));
+        assert_eq!(b1.tracks.len(), 4);
+
+        // Queue trackFinished feedback before batch 2
+        ym.queue_rotor_feedback("trackFinished", Some("ym:101"), Some(180.0));
+
+        // Batch 2: continues sid-1 (no /session/new!), sends feedbacks & queue
+        let snap2 = ym.prepare_rotor_fetch(Some(ym.wave_generation())).unwrap();
+        let out2 = YandexMusicProvider::execute_rotor_fetch(
+            snap2,
+            &std::collections::HashSet::new(),
+            Some("ym:102"),
+        )
+        .await
+        .unwrap();
+        let b2 = ym.commit_rotor_fetch(out2).unwrap();
+        assert_eq!(b2.session.session_id, "sid-1");
+        assert_eq!(b2.session.batch_id.as_deref(), Some("b-2"));
+        assert_eq!(b2.tracks.len(), 4);
+        assert!(ym.rotor_deferred.is_empty());
+
+        let log = recorded.lock().unwrap();
+        let tracks_req = log
+            .iter()
+            .find(|(req, _)| req.contains("/rotor/session/sid-1/tracks"))
+            .expect("expected /tracks request on sid-1");
+        let parsed: serde_json::Value = serde_json::from_str(&tracks_req.1).unwrap();
+        assert_eq!(parsed["queue"], serde_json::json!(["101", "102"]));
+        let fbs = parsed["feedbacks"].as_array().unwrap();
+        assert_eq!(fbs.len(), 1);
+        assert_eq!(fbs[0]["event"]["type"], "trackFinished");
+        assert_eq!(fbs[0]["event"]["trackId"], "101");
+        assert_eq!(fbs[0]["event"]["batchId"], "b-1");
+    }
+
+    #[tokio::test]
+    async fn rotor_mood_change_discards_stale_response_and_preserves_history() {
+        let mut ym = YandexMusicProvider::new(ProxyConfig::direct(), Some("tok".into()), None);
+        ym.record_wave_history("ym:901");
+        let g1 = ym.wave_generation();
+
+        // Simulate in-flight outcome from generation g1
+        let stale_outcome = RotorFetchOutcome {
+            session_id: Some("old-sid".into()),
+            batch_id: "old-batch".into(),
+            new_prev: Some("902".into()),
+            deferred_consumed: 0,
+            new_settings: None,
+            tracks: vec![],
+            snapshot_wave_gen: g1,
+            snapshot_auth_epoch: ym.auth_epoch(),
+        };
+
+        // User switches mood -> bumps generation
+        ym.set_wave_tuned_seeds(vec!["mood:happy".into()]);
+        assert_ne!(ym.wave_generation(), g1);
+
+        // Stale outcome from g1 must be discarded without mutating state
+        let err = ym.commit_rotor_fetch(stale_outcome).unwrap_err();
+        assert!(err.to_string().contains("Stale"));
+        assert!(ym.rotor_session.is_none());
+
+        // Cross-mood history (901) is preserved after mood change!
+        let snap2 = ym.prepare_rotor_fetch(Some(ym.wave_generation())).unwrap();
+        assert!(snap2.wave_recent_history.contains(&"901".to_string()));
+    }
+
+    #[tokio::test]
+    async fn rotor_network_error_preserves_session_and_deferred_feedbacks() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let _ = read_http_request(&mut sock).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 15\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut ym = YandexMusicProvider::new(ProxyConfig::direct(), Some("tok".into()), None);
+        ym.set_rotor_base_url(format!("http://{addr}"));
+        ym.rotor_session = Some("sid-keep".into());
+        ym.rotor_batch_id = Some("b-keep".into());
+        ym.queue_rotor_feedback("skip", Some("ym:555"), Some(5.0));
+
+        let snap = ym.prepare_rotor_fetch(None).unwrap();
+        let err = YandexMusicProvider::execute_rotor_fetch(
+            snap,
+            &std::collections::HashSet::new(),
+            Some("ym:555"),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ProviderError::RateLimited {
+                retry_after_secs: 15
+            }
+        ));
+        // Session and deferred feedbacks must remain intact for retry!
+        assert_eq!(ym.rotor_session.as_deref(), Some("sid-keep"));
+        assert_eq!(ym.rotor_deferred.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rotor_context_isolation_non_wave_does_not_touch_deferred() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec_srv = recorded.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let (_req_line, body) = read_http_request(&mut sock).await;
+                rec_srv.lock().unwrap().push(body);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\n\r\n{\"result\":\"ok\"}")
+                    .await;
+            }
+        });
+
+        let mut ym = YandexMusicProvider::new(ProxyConfig::direct(), Some("tok".into()), None);
+        ym.set_rotor_base_url(format!("http://{addr}"));
+        ym.rotor_session = Some("sid-wave".into());
+        ym.rotor_batch_id = Some("b-wave".into());
+
+        ym.report_play_with_context("ym:777", 120.0, true, "album", "album:42", false)
+            .await;
+
+        assert!(ym.rotor_deferred.is_empty());
+        let log = recorded.lock().unwrap();
+        assert_eq!(log.len(), 1);
+        let payload: serde_json::Value = serde_json::from_str(&log[0]).unwrap();
+        assert_eq!(payload["plays"][0]["context"], "album");
+        assert_eq!(payload["plays"][0]["contextItem"], "album:42");
+        assert!(payload["plays"][0].get("radioSessionId").is_none());
     }
 }
