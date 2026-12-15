@@ -25,7 +25,7 @@
 
 ## 2. Wave Diagnostics в Performance Lab
 
-В [PerformanceCoordinator.swift](file:///Users/dmitrij/.gemini/antigravity/scratch/flowly/ios/Flowly/Flowly/Flowly/App/PerformanceCoordinator.swift) и [PerformanceLabView.swift](file:///Users/dmitrij/.gemini/antigravity/scratch/flowly/ios/Flowly/Flowly/Flowly/UI/PerformanceLabView.swift) добавлена секция **Wave Diagnostics (Rotor 2.0)** без токенов, UID и персональных данных:
+В [PerformanceCoordinator.swift](../../ios/Flowly/Flowly/Flowly/App/PerformanceCoordinator.swift) и [PerformanceLabView.swift](../../ios/Flowly/Flowly/Flowly/UI/PerformanceLabView.swift) добавлена секция **Wave Diagnostics (Rotor 2.0)** без токенов, UID и персональных данных:
 - Тип станции и активные `used_seeds`.
 - Режим сессии (`new` / `continued` / `cloned`) и префиксы ID сессии/батча.
 - Размер исходного батча (`raw`) vs принято (`accepted`), число исключённых по очереди и мягкой истории (`softHistoryRelaxed`).

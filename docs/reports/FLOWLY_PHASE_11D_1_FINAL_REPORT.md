@@ -54,7 +54,7 @@
   - **Причина:** на iOS 26+ `TabView` с `.tabViewBottomAccessory` уже добавляет системный нижний inset под мини-плеер и таб-бар, а `.padding(.bottom, AtmosphereSpacing.dockClearance)` (172 pt) дублировал отступ и создавал пустую чёрную зону.
   - **Исправление:** на iOS 26+ используется `homeBottomClearance = 24 pt` (на iOS < 26 сохраняется `dockClearance`), а в конец прокручиваемого `HomeView` добавлен сдержанный футер `flowly.` + `Music is a feeling.`.
 - **Инвентаризация `TransitionEditorView` и планы `ArtistDetailView` (Phase 13A / 12D):**
-  - Обновлён [FLOWLY_AUTOMIX_V2_PLAN.md](file:///Users/dmitrij/.gemini/antigravity/scratch/flowly/FLOWLY_AUTOMIX_V2_PLAN.md) с разделением контролов редактора на подключённые к аудио-движку, оценочные (`TrackAnalyzer`) и презентационные.
+  - Обновлён [FLOWLY_AUTOMIX_V2_PLAN.md](../plans/FLOWLY_AUTOMIX_V2_PLAN.md) с разделением контролов редактора на подключённые к аудио-движку, оценочные (`TrackAnalyzer`) и презентационные.
   - Для Phase 13A зафиксированы будущие доработки `ArtistDetailView` (избранное артиста, локализованный счётчик слушателей, дискография, свежие релизы, популярные треки, похожие артисты, станция Rotor по артисту, нативное сворачивание hero).
 
 ---
