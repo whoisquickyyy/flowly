@@ -738,7 +738,7 @@ private struct AtmosphereWaveHero: View {
     private var isWaveActive: Bool {
         audioEngine.isPlaying
             && playerStore.currentTrack != nil
-            && playerStore.currentContextName == "Моя волна"
+            && playerStore.playbackContext.isWave
     }
 
     var body: some View {
@@ -778,7 +778,7 @@ private struct AtmosphereWaveHero: View {
                     Haptics.medium()
                     if !playerStore.authState.isRestoringOrCached {
                         showLoginSheet = true
-                    } else if playerStore.currentContextName == "Моя волна", playerStore.currentTrack != nil {
+                    } else if playerStore.playbackContext.isWave, playerStore.currentTrack != nil {
                         playerStore.togglePlayPause()
                     } else {
                         Task { await playerStore.startWave(seed: playerStore.selectedWaveSeed) }

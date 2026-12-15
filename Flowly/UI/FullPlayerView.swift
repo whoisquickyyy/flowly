@@ -44,13 +44,73 @@ struct FullPlayerView: View {
     @State private var selectedArtistToOpen: String?
     @State private var showSongDNA = false
     @State private var showUncutInfo = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dismissDragY: CGFloat = 0
-    @State private var activeSwipeAxis: SwipeAxis?
+    @State private var gesturePhase: PlayerGesturePhase = .idle
+    @GestureState private var isGestureActive: Bool = false
     @State private var isMotionVideoReady = false
 
-    private enum SwipeAxis {
-        case horizontal
-        case vertical
+    private enum PlayerGesturePhase: Equatable {
+        case idle
+        case undecided
+        case horizontalDragging
+        case verticalDismissing
+        case committingTransition
+        case returningToOrigin
+    }
+
+    private enum HorizontalSwipeDirection {
+        case next
+        case previous
+    }
+
+    private func resetGestureState(animated: Bool) {
+        let shouldAnimate = animated && !reduceMotion
+        gesturePhase = .returningToOrigin
+        if shouldAnimate {
+            withAnimation(AtmosphereMotion.snappy) {
+                coverDragX = 0
+                dismissDragY = 0
+            }
+        } else {
+            coverDragX = 0
+            dismissDragY = 0
+        }
+        gesturePhase = .idle
+    }
+
+    private func commitHorizontalTrackTransition(direction: HorizontalSwipeDirection) {
+        gesturePhase = .committingTransition
+        Haptics.medium()
+        let targetOffset: CGFloat = (direction == .next) ? -320 : 320
+        if reduceMotion {
+            coverDragX = 0
+        } else {
+            withAnimation(.easeOut(duration: 0.16)) {
+                coverDragX = targetOffset
+            }
+        }
+        PerformanceCoordinator.shared.recordEvent(
+            category: "Gesture",
+            message: "Horizontal swipe committed -> \(direction == .next ? "next" : "previous")"
+        )
+        Task { @MainActor in
+            switch direction {
+            case .next:
+                await playerStore.playNext(finished: false)
+            case .previous:
+                await playerStore.playPrevious()
+            }
+            if reduceMotion {
+                coverDragX = 0
+            } else {
+                withAnimation(AtmosphereMotion.snappy) {
+                    coverDragX = 0
+                }
+            }
+            dismissDragY = 0
+            gesturePhase = .idle
+        }
     }
 
     private func closePlayer() {
@@ -228,57 +288,6 @@ struct FullPlayerView: View {
                             hideChromeForVideo.toggle()
                         }
                     }
-                    .gesture(
-                        DragGesture(minimumDistance: 20)
-                            .onChanged { val in
-                                let dx = val.translation.width
-                                let dy = val.translation.height
-                                if activeSwipeAxis == nil, abs(dx) >= 14 || abs(dy) >= 14 {
-                                    if abs(dx) > abs(dy) * 1.25 {
-                                        activeSwipeAxis = .horizontal
-                                    } else if abs(dy) > abs(dx) * 1.25 {
-                                        activeSwipeAxis = .vertical
-                                    }
-                                }
-                                guard activeSwipeAxis == .horizontal else { return }
-                                coverDragX = dx * 0.85
-                            }
-                            .onEnded { val in
-                                let wasHorizontal = (activeSwipeAxis == .horizontal)
-                                if activeSwipeAxis == .horizontal {
-                                    activeSwipeAxis = nil
-                                }
-                                guard wasHorizontal else {
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                        coverDragX = 0
-                                    }
-                                    return
-                                }
-                                if val.translation.width < -65 || val.predictedEndTranslation.width < -140 {
-                                    Haptics.medium()
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        coverDragX = -320
-                                    }
-                                    Task {
-                                        await playerStore.playNext(finished: false)
-                                        coverDragX = 0
-                                    }
-                                } else if val.translation.width > 65 || val.predictedEndTranslation.width > 140 {
-                                    Haptics.medium()
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        coverDragX = 320
-                                    }
-                                    Task {
-                                        await playerStore.playPrevious()
-                                        coverDragX = 0
-                                    }
-                                } else {
-                                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                                        coverDragX = 0
-                                    }
-                                }
-                            }
-                    )
                 trackInfoRow
                     .padding(.horizontal, 24)
                     .opacity(hideChromeForVideo ? 0 : 1)
@@ -373,41 +382,103 @@ struct FullPlayerView: View {
         }
         .scaleEffect(max(0.93, 1.0 - dismissDragY / 1800.0))
         .offset(y: max(0, dismissDragY))
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 24)
+        .gesture(
+            DragGesture(minimumDistance: 20)
+                .updating($isGestureActive) { _, state, _ in
+                    state = true
+                }
                 .onChanged { val in
                     guard !showLyrics else { return }
+                    guard gesturePhase != .committingTransition else { return }
                     let dx = val.translation.width
                     let dy = val.translation.height
-                    if activeSwipeAxis == nil, abs(dx) >= 14 || abs(dy) >= 14 {
-                        if dy > 0 && dy > abs(dx) * 1.35 {
-                            activeSwipeAxis = .vertical
-                        } else if abs(dx) > abs(dy) * 1.2 {
-                            activeSwipeAxis = .horizontal
+
+                    if gesturePhase == .idle || gesturePhase == .returningToOrigin {
+                        gesturePhase = .undecided
+                    }
+
+                    if gesturePhase == .undecided {
+                        guard abs(dx) >= 14 || abs(dy) >= 14 else { return }
+                        if abs(dx) > abs(dy) * 1.25 {
+                            gesturePhase = .horizontalDragging
+                            PerformanceCoordinator.shared.recordEvent(
+                                category: "Gesture",
+                                message: "Swipe locked -> horizontal"
+                            )
+                        } else if dy > 0 && dy > abs(dx) * 1.35 {
+                            gesturePhase = .verticalDismissing
+                            PerformanceCoordinator.shared.recordEvent(
+                                category: "Gesture",
+                                message: "Swipe locked -> vertical"
+                            )
+                        } else {
+                            return
                         }
                     }
-                    guard activeSwipeAxis == .vertical, dy > 0 else { return }
-                    dismissDragY = dy
+
+                    switch gesturePhase {
+                    case .horizontalDragging:
+                        coverDragX = min(max(dx * 0.85, -340), 340)
+                        dismissDragY = 0
+                    case .verticalDismissing:
+                        dismissDragY = min(max(dy, 0), 600)
+                        coverDragX = 0
+                    default:
+                        break
+                    }
                 }
                 .onEnded { val in
-                    let wasVertical = (activeSwipeAxis == .vertical)
-                    activeSwipeAxis = nil
-                    guard !showLyrics, wasVertical, dismissDragY > 20 else {
-                        withAnimation(AtmosphereMotion.snappy) {
-                            dismissDragY = 0
-                        }
+                    let phase = gesturePhase
+                    guard !showLyrics else {
+                        resetGestureState(animated: true)
                         return
                     }
-                    if dismissDragY > 110 || val.predictedEndTranslation.height > 190 {
-                        Haptics.light()
-                        closePlayer()
-                    } else {
-                        withAnimation(AtmosphereMotion.snappy) {
-                            dismissDragY = 0
+
+                    switch phase {
+                    case .horizontalDragging:
+                        let dx = val.translation.width
+                        let predDx = val.predictedEndTranslation.width
+                        if dx < -65 || predDx < -140 {
+                            commitHorizontalTrackTransition(direction: .next)
+                        } else if dx > 65 || predDx > 140 {
+                            commitHorizontalTrackTransition(direction: .previous)
+                        } else {
+                            PerformanceCoordinator.shared.recordEvent(
+                                category: "Gesture",
+                                message: "Horizontal swipe cancelled -> return to origin"
+                            )
+                            resetGestureState(animated: true)
                         }
+
+                    case .verticalDismissing:
+                        if dismissDragY > 110 || val.predictedEndTranslation.height > 190 {
+                            gesturePhase = .committingTransition
+                            PerformanceCoordinator.shared.recordEvent(
+                                category: "Gesture",
+                                message: "Vertical dismiss committed"
+                            )
+                            Haptics.light()
+                            closePlayer()
+                            resetGestureState(animated: false)
+                        } else {
+                            resetGestureState(animated: true)
+                        }
+
+                    default:
+                        resetGestureState(animated: true)
                     }
                 }
         )
+        .onChange(of: isGestureActive) { _, active in
+            if !active && (gesturePhase == .undecided || gesturePhase == .horizontalDragging || gesturePhase == .verticalDismissing) {
+                resetGestureState(animated: true)
+            }
+        }
+        .onChange(of: playerStore.currentTrack?.id) { _, _ in
+            if gesturePhase != .committingTransition {
+                resetGestureState(animated: false)
+            }
+        }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showQueueSheet) {
             TaurusQueueSheet()
@@ -725,22 +796,37 @@ struct FullPlayerView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Flowly Uncut")
                 .accessibilityHint("Показать статус воспроизведения без цензуры")
-                .popover(isPresented: $showUncutInfo, arrowEdge: .bottom) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack(spacing: 6) {
+                .sheet(isPresented: $showUncutInfo) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 10) {
                             Image(systemName: "checkmark.seal.fill")
+                                .font(.title2)
                                 .foregroundStyle(playerStore.effectiveAccentColor)
-                            Text(playerStore.uncutStatus.titleRu)
-                                .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Flowly Uncut")
+                                    .font(AtmosphereTypography.ui(size: 18, weight: .semibold))
+                                Text("Без цензуры. Как задумано.")
+                                    .font(AtmosphereTypography.ui(size: 13, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Закрыть") {
+                                showUncutInfo = false
+                            }
+                            .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                            .foregroundStyle(playerStore.effectiveAccentColor)
                         }
+
                         Text(playerStore.uncutStatus.explanationRu)
-                            .font(AtmosphereTypography.ui(size: 13))
+                            .font(AtmosphereTypography.ui(size: 14))
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    .padding(14)
-                    .frame(maxWidth: 280, alignment: .leading)
-                    .presentationCompactAdaptation(.popover)
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .presentationDetents([.height(210), .medium])
+                    .presentationDragIndicator(.visible)
+                    .preferredColorScheme(.dark)
                 }
             }
 

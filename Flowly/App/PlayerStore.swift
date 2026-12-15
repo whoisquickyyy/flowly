@@ -278,9 +278,50 @@ final class PlayerStore {
     private(set) var repeatMode: RepeatMode = .all
     private(set) var sleepTimerEndDate: Date?
     private var sleepTimerTask: Task<Void, Never>?
-    private(set) var currentContextName = "Моя волна"
+    enum PlaybackContext: Equatable {
+        case wave(seed: String?)
+        case likedTracks
+        case playlist(title: String)
+        case album(title: String)
+        case artist(name: String)
+        case search
+        case chart
+        case custom(String)
+
+        var displayTitle: String {
+            switch self {
+            case .wave: return "Моя волна"
+            case .likedTracks: return "Любимые треки"
+            case .playlist(let title): return title
+            case .album(let title): return title
+            case .artist(let name): return name
+            case .search: return "Поиск"
+            case .chart: return "Чарт"
+            case .custom(let title): return title
+            }
+        }
+
+        var isWave: Bool {
+            if case .wave = self { return true }
+            return false
+        }
+
+        static func from(title: String, seed: String? = nil) -> PlaybackContext {
+            switch title {
+            case "Моя волна": return .wave(seed: seed)
+            case "Любимые треки": return .likedTracks
+            case "Поиск": return .search
+            case "Чарт": return .chart
+            default: return .custom(title)
+            }
+        }
+    }
+
+    private(set) var playbackContext: PlaybackContext = .wave(seed: nil)
+    var currentContextName: String { playbackContext.displayTitle }
     private var unshuffledQueue: [FfiTrack] = []
     private var trackLoadGeneration = 0
+    private var queueGeneration: UInt64 = 0
     private var artworkGeneration: UInt64 = 0
     private var artworkTask: Task<Void, Never>?
     private var videoshotTask: Task<Void, Never>?
@@ -642,32 +683,42 @@ final class PlayerStore {
                 return try core.waveNext()
             }.value
             guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
-            guard let first = tracks.first else {
+            let uniqueTracks = deduplicatedTracks(tracks)
+            guard let first = uniqueTracks.first else {
                 self.errorMessage = "Не удалось получить рекомендации Моей волны"
                 PerformanceCoordinator.shared.recordEvent(
-                    category: "Queue",
-                    message: "Wave returned empty queue (preserving current session)"
+                    category: "Wave",
+                    message: "Wave empty (req=wave, rotorCount=\(tracks.count), accepted=0, fallback=false, qGen=\(queueGeneration))"
                 )
                 return
             }
-            self.currentContextName = "Моя волна"
+            self.queueGeneration &+= 1
+            let newQGen = self.queueGeneration
+            self.playbackContext = .wave(seed: seed)
             self.shuffleEnabled = false
-            self.unshuffledQueue = tracks
-            self.queue = tracks
+            self.unshuffledQueue = uniqueTracks
+            self.queue = uniqueTracks
+            let rejected = tracks.count - uniqueTracks.count
+            let belongsToRotor = uniqueTracks.contains(where: { $0.id == first.id })
             PerformanceCoordinator.shared.recordEvent(
-                category: "Queue",
-                message: "Wave started (source=rotor, context=Моя волна, count=\(tracks.count))"
+                category: "Wave",
+                message: "Wave committed (req=wave, src=rotor, rotorCount=\(tracks.count), accepted=\(uniqueTracks.count), dupRejected=\(rejected), qGen=\(newQGen), inRotor=\(belongsToRotor))"
             )
-            Task { await checkAi(tracks: tracks) }
-            await playTrack(first, queueContext: tracks, contextName: "Моя волна")
+            Task { await checkAi(tracks: uniqueTracks) }
+            await playTrack(first, queueContext: uniqueTracks, contextName: "Моя волна")
         } catch {
             guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
             self.errorMessage = "Ошибка Моей волны: \(error.localizedDescription)"
             PerformanceCoordinator.shared.recordEvent(
-                category: "Queue",
-                message: "Wave failed (preserving current session)"
+                category: "Wave",
+                message: "Wave error (req=wave, fallback=false, qGen=\(queueGeneration))"
             )
         }
+    }
+
+    private func deduplicatedTracks(_ tracks: [FfiTrack]) -> [FfiTrack] {
+        var seen = Set<String>()
+        return tracks.filter { seen.insert($0.id).inserted }
     }
 
     func playTrack(
@@ -679,10 +730,19 @@ final class PlayerStore {
     ) async {
         guard let core else { return }
         if let contextName {
-            self.currentContextName = contextName
+            let nextCtx = PlaybackContext.from(title: contextName, seed: selectedWaveSeed)
+            if nextCtx != self.playbackContext {
+                PerformanceCoordinator.shared.recordEvent(
+                    category: "Context",
+                    message: "Context -> \(nextCtx.displayTitle) (qGen=\(queueGeneration))"
+                )
+            }
+            self.playbackContext = nextCtx
         }
         if let queueContext, !queueContext.isEmpty {
-            self.queue = queueContext
+            self.queueGeneration &+= 1
+            self.unshuffledQueue = queueContext
+            self.queue = shuffleEnabled ? queueContext.shuffled() : queueContext
         }
         if let prev = currentTrack, prev.id != track.id {
             history.append(prev)
@@ -909,11 +969,16 @@ final class PlayerStore {
         if nextIdx < queue.count {
             await playTrack(queue[nextIdx], useCrossfade: useCrossfade)
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
-            if queue.count - nextIdx <= 2, let core {
+            if playbackContext.isWave, queue.count - nextIdx <= 2, let core {
+                let expectedQGen = queueGeneration
+                let expectedAuthGen = authGeneration
                 Task {
                     if let more = try? await Task.detached(priority: .utility, operation: {
                         try core.waveNext()
                     }).value {
+                        guard self.queueGeneration == expectedQGen,
+                              self.authGeneration == expectedAuthGen,
+                              self.playbackContext.isWave else { return }
                         let existing = Set(self.queue.map(\.id))
                         let fresh = more.filter { !existing.contains($0.id) }
                         self.queue.append(contentsOf: fresh)
@@ -1921,7 +1986,7 @@ final class PlayerStore {
         self.queue = state.queue.map { $0.toFfi() }
         self.unshuffledQueue = self.queue
         self.history = state.history.map { $0.toFfi() }
-        self.currentContextName = state.currentContextName
+        self.playbackContext = PlaybackContext.from(title: state.currentContextName, seed: state.selectedWaveSeed)
         self.selectedWaveSeed = state.selectedWaveSeed
         self.shuffleEnabled = state.shuffleEnabled
         self.repeatMode = RepeatMode(rawValue: state.repeatMode) ?? .all
