@@ -212,14 +212,11 @@ struct AtmosphereBackground: View {
     }
 
     private var isAnimationPaused: Bool {
-        let thermal = ProcessInfo.processInfo.thermalState
-        return reduceMotion
+        reduceMotion
             || envPaused
             || !isVisible
             || scenePhase != .active
-            || ProcessInfo.processInfo.isLowPowerModeEnabled
-            || thermal == .serious
-            || thermal == .critical
+            || PerformanceCoordinator.shared.shouldPauseDecorativeAnimations
             || mode == .minimal
             || intensity == .low
             || clampedAttenuation < 0.08

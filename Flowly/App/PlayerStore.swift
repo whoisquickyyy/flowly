@@ -27,6 +27,7 @@ final class PlayerStore {
     private var searchGeneration: UInt64 = 0
     private var librarySyncGeneration: UInt64 = 0
     private var launchSignpost: OSSignpostIntervalState?
+    private let launchStartTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
     private var firstHomeRendered = false
     private(set) var queue: [FfiTrack] = []
     private(set) var history: [FfiTrack] = []
@@ -307,6 +308,7 @@ final class PlayerStore {
     func markFirstHomeRendered() {
         guard !firstHomeRendered else { return }
         firstHomeRendered = true
+        PerformanceCoordinator.shared.startupTimings.cachedHomeRenderMs = (CFAbsoluteTimeGetCurrent() - launchStartTime) * 1000.0
         if let launchSignpost {
             StartupTelemetry.endInterval("AppLaunchToFirstHomeRender", launchSignpost)
             self.launchSignpost = nil
@@ -314,6 +316,7 @@ final class PlayerStore {
     }
 
     private func restoreStartupStateAsync(accountHash: String?) async {
+        let snapStart = CFAbsoluteTimeGetCurrent()
         let snapshotSignpost = StartupTelemetry.beginInterval("SnapshotLoading")
         let stateURL = stateFileURL
         let (decodedState, decodedSnapshot) = await Task.detached(priority: .userInitiated) { () -> (PersistedPlayerState?, HomeLibrarySnapshot?) in
@@ -325,6 +328,7 @@ final class PlayerStore {
             return (pState, snap)
         }.value
         StartupTelemetry.endInterval("SnapshotLoading", snapshotSignpost)
+        PerformanceCoordinator.shared.startupTimings.snapshotLoadMs = (CFAbsoluteTimeGetCurrent() - snapStart) * 1000.0
 
         if let state = decodedState {
             applyPersistedPlayerState(state)
@@ -362,12 +366,14 @@ final class PlayerStore {
         let dataDir = appSupport.appendingPathComponent("flowly", isDirectory: true).path
         let cacheDir = caches.appendingPathComponent("flowly", isDirectory: true).path
 
+        let coreStart = CFAbsoluteTimeGetCurrent()
         let coreSignpost = StartupTelemetry.beginInterval("CoreInit")
         do {
             let instance = try await Task.detached(priority: .userInitiated) {
                 try FlowlyCore(dataDir: dataDir, cacheDir: cacheDir)
             }.value
             StartupTelemetry.endInterval("CoreInit", coreSignpost)
+            PerformanceCoordinator.shared.startupTimings.coreInitMs = (CFAbsoluteTimeGetCurrent() - coreStart) * 1000.0
 
             instance.setAudioQuality(quality: audioQuality)
             self.core = instance
@@ -442,8 +448,12 @@ final class PlayerStore {
     func verifyAndSignIn(token: String, isBackgroundValidation: Bool = false) async {
         guard let core else { return }
         let gen = authGeneration
+        let verifyStart = CFAbsoluteTimeGetCurrent()
         let verifySignpost = StartupTelemetry.beginInterval("YandexAuthValidation")
-        defer { StartupTelemetry.endInterval("YandexAuthValidation", verifySignpost) }
+        defer {
+            StartupTelemetry.endInterval("YandexAuthValidation", verifySignpost)
+            PerformanceCoordinator.shared.startupTimings.authValidationMs = (CFAbsoluteTimeGetCurrent() - verifyStart) * 1000.0
+        }
 
         do {
             let info = try await Task.detached {
@@ -664,11 +674,15 @@ final class PlayerStore {
             var localPath: String?
             if let offlinePath = offlineFilePath(for: track.id) {
                 localPath = offlinePath
-            } else if let cached = resolvedPathCache[track.id],
-               FileManager.default.fileExists(atPath: cached.path) {
-                localPath = cached.path
-                isCurrentCleanReplaced = cached.isClean
-            } else {
+            } else if let cached = resolvedPathCache[track.id] {
+                if FileManager.default.fileExists(atPath: cached.path) {
+                    localPath = cached.path
+                    isCurrentCleanReplaced = cached.isClean
+                } else {
+                    resolvedPathCache.removeValue(forKey: track.id)
+                }
+            }
+            if localPath == nil {
                 if censorBypassEnabled {
                     let cleanId = await Task.detached(priority: .userInitiated) {
                         core.resolveCleanTrackId(trackId: track.id)
@@ -1642,6 +1656,7 @@ final class PlayerStore {
 
     private func preloadNextTrack() {
         preloadTask?.cancel()
+        guard PerformanceCoordinator.shared.shouldAllowPrefetch else { return }
         guard let core,
               let currentTrack,
               let idx = queue.firstIndex(where: { $0.id == currentTrack.id }) else { return }
@@ -1692,6 +1707,7 @@ final class PlayerStore {
     }
 
     private func loadVideoshot(for track: FfiTrack, generation: UInt64) async {
+        guard PerformanceCoordinator.shared.shouldPlayVideoArtwork else { return }
         guard let core, !Task.isCancelled else { return }
         var resolvedURL: URL?
 

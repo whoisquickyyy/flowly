@@ -48,15 +48,37 @@ final class AudioEngineManager {
     private var startFrameA: AVAudioFramePosition = 0
     private var startFrameB: AVAudioFramePosition = 0
 
+    private struct VisualizerTapSample: Sendable {
+        var lastTimestamp: CFTimeInterval = 0
+        var b0: Float = 0.08
+        var b1: Float = 0.12
+        var b2: Float = 0.15
+        var b3: Float = 0.12
+        var b4: Float = 0.09
+        var b5: Float = 0.06
+        var dirty: Bool = false
+    }
+
     let progress = PlaybackProgress()
     let visualizer = AudioVisualizerState()
     private var visualizerTapInstalled = false
-    private let visualizerTimestampLock = OSAllocatedUnfairLock<CFTimeInterval>(initialState: 0)
+    private let visualizerTapLock = OSAllocatedUnfairLock<VisualizerTapSample>(initialState: VisualizerTapSample())
     private(set) var isPlaying = false
     private(set) var isCrossfading = false
+    private(set) var interruptionCount: Int = 0
     private(set) var currentOutputDeviceIcon: String = "speaker.wave.2.fill"
     var hasLoadedAudio: Bool {
         (activeDeck == .a ? fileA : fileB) != nil
+    }
+    var activeDeckLabel: String { activeDeck == .a ? "Deck A" : "Deck B" }
+    var hasInactiveDeckFile: Bool {
+        (activeDeck == .a ? fileB : fileA) != nil
+    }
+    var activeAudioFormatSummary: String {
+        guard let file = (activeDeck == .a ? fileA : fileB) else { return "Idle" }
+        let sr = Int(file.processingFormat.sampleRate)
+        let ch = file.processingFormat.channelCount
+        return "\(sr) Hz • \(ch)ch"
     }
 
     func restoreDisplayPosition(currentSec: Double, durationSec: Double) {
@@ -605,6 +627,26 @@ final class AudioEngineManager {
         let renderedSec = Double(playerTime.sampleTime) / playerTime.sampleRate
         currentTimeSec = min(max(startSec + renderedSec, 0), durationSec)
 
+        if visualizerTapInstalled {
+            let sample = visualizerTapLock.withLock { s -> VisualizerTapSample? in
+                guard s.dirty else { return nil }
+                s.dirty = false
+                return s
+            }
+            if let s = sample {
+                let raw: (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) = (
+                    CGFloat(s.b0), CGFloat(s.b1), CGFloat(s.b2),
+                    CGFloat(s.b3), CGFloat(s.b4), CGFloat(s.b5)
+                )
+                visualizer.bands[0] = visualizer.bands[0] * 0.55 + raw.0 * 0.45
+                visualizer.bands[1] = visualizer.bands[1] * 0.55 + raw.1 * 0.45
+                visualizer.bands[2] = visualizer.bands[2] * 0.55 + raw.2 * 0.45
+                visualizer.bands[3] = visualizer.bands[3] * 0.55 + raw.3 * 0.45
+                visualizer.bands[4] = visualizer.bands[4] * 0.55 + raw.4 * 0.45
+                visualizer.bands[5] = visualizer.bands[5] * 0.55 + raw.5 * 0.45
+            }
+        }
+
         if isPlaying,
            crossfadeLeadSec > 0.3,
            !approachingEndFired,
@@ -622,13 +664,13 @@ final class AudioEngineManager {
             let format = engine.mainMixerNode.outputFormat(forBus: 0)
             guard format.sampleRate > 0 else { return }
             visualizerTapInstalled = true
-            let tsLock = visualizerTimestampLock
-            engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-                guard let self, let channelData = buffer.floatChannelData?[0] else { return }
+            let tapLock = visualizerTapLock
+            engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                guard let channelData = buffer.floatChannelData?[0] else { return }
                 let now = CACurrentMediaTime()
-                let shouldProcess = tsLock.withLock { last -> Bool in
-                    guard now - last >= 0.038 else { return false }
-                    last = now
+                let shouldProcess = tapLock.withLock { state -> Bool in
+                    guard now - state.lastTimestamp >= 0.038 else { return false }
+                    state.lastTimestamp = now
                     return true
                 }
                 guard shouldProcess else { return }
@@ -637,8 +679,9 @@ final class AudioEngineManager {
                 guard frameCount > 0 else { return }
                 let bandCount = 6
                 let chunkSize = max(frameCount / bandCount, 1)
-                var levels = [CGFloat](repeating: 0, count: bandCount)
-                for b in 0..<bandCount {
+
+                @inline(__always)
+                func bandLevel(_ b: Int) -> Float {
                     let start = b * chunkSize
                     let end = min(start + chunkSize, frameCount)
                     var sum: Float = 0
@@ -649,16 +692,25 @@ final class AudioEngineManager {
                         i += 2
                     }
                     let count = max((end - start) / 2, 1)
-                    let rms = sqrt(sum / Float(count))
-                    levels[b] = min(max(CGFloat(rms * 3.2), 0.06), 1.0)
+                    let rms = sqrtf(sum / Float(count))
+                    return min(max(rms * 3.2, 0.06), 1.0)
                 }
 
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    for i in 0..<bandCount {
-                        let prev = self.visualizer.bands[i]
-                        self.visualizer.bands[i] = prev * 0.55 + levels[i] * 0.45
-                    }
+                let l0 = bandLevel(0)
+                let l1 = bandLevel(1)
+                let l2 = bandLevel(2)
+                let l3 = bandLevel(3)
+                let l4 = bandLevel(4)
+                let l5 = bandLevel(5)
+
+                tapLock.withLock { state in
+                    state.b0 = l0
+                    state.b1 = l1
+                    state.b2 = l2
+                    state.b3 = l3
+                    state.b4 = l4
+                    state.b5 = l5
+                    state.dirty = true
                 }
             }
         } else if visualizerTapInstalled {
@@ -681,7 +733,12 @@ final class AudioEngineManager {
                       let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
 
                 if type == .began {
+                    self.interruptionCount += 1
                     self.wasPlayingBeforeInterruption = self.isPlaying
+                    PerformanceCoordinator.shared.recordEvent(
+                        category: "Audio",
+                        message: "AudioSession interruption #\(self.interruptionCount)"
+                    )
                     if self.isPlaying {
                         let node = self.activeDeck == .a ? self.deckA : self.deckB
                         node.pause()

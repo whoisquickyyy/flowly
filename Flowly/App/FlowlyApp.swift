@@ -58,6 +58,7 @@ struct FlowlyApp: App {
                 connectService.startBrowsing()
             }
             .onChange(of: scenePhase) { _, newPhase in
+                PerformanceCoordinator.shared.updateScenePhase(newPhase == .active)
                 if newPhase == .active {
                     connectService.resyncIfNeeded()
                 } else if newPhase == .background || newPhase == .inactive {
