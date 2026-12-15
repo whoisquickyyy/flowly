@@ -759,11 +759,7 @@ struct ListeningStatsView: View {
     @Environment(\.dismiss) private var dismiss
 
     private var listeningMinutes: Int {
-        if let profileMinutes = flowlyAccount.profile?.totalMinutes, profileMinutes > 0 {
-            return profileMinutes
-        }
-        let historySeconds = playerStore.history.reduce(0.0) { $0 + Double($1.durationSec) }
-        return Int((historySeconds / 60.0).rounded())
+        max(flowlyAccount.profile?.totalMinutes ?? 0, playerStore.localListeningMinutes)
     }
 
     private var hasListeningStats: Bool {

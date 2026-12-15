@@ -30,6 +30,8 @@ final class PlayerStore {
     private var wavePrefetchTask: Task<FfiWaveBatch?, Never>?
     private var recentWaveSkipTimestamps: [CFAbsoluteTime] = []
     private(set) var isProcessingDislike = false
+    private(set) var totalListeningSeconds: Double = UserDefaults.standard.double(forKey: "flowly_listening_seconds")
+    var localListeningMinutes: Int { Int(totalListeningSeconds / 60.0) }
     private var searchGeneration: UInt64 = 0
     private var librarySyncGeneration: UInt64 = 0
     private var launchSignpost: OSSignpostIntervalState?
@@ -1273,6 +1275,11 @@ final class PlayerStore {
         let prevPlayed = audioEngine.currentTimeSec
         let prevCtx = playbackContext.apiContext
 
+        if prevTrack != nil, prevPlayed > 1.0 {
+            totalListeningSeconds += min(prevPlayed, 3600.0)
+            UserDefaults.standard.set(totalListeningSeconds, forKey: "flowly_listening_seconds")
+        }
+
         if !finished && prevCtx.isWave {
             recentWaveSkipTimestamps.append(CFAbsoluteTimeGetCurrent())
             if recentWaveSkipTimestamps.count > 12 {
@@ -2029,6 +2036,7 @@ final class PlayerStore {
     }
 
     func toggleShuffleQueue() {
+        guard !playbackContext.isWave else { return }
         shuffleEnabled.toggle()
         if shuffleEnabled {
             unshuffledQueue = queue
@@ -2054,6 +2062,11 @@ final class PlayerStore {
     }
 
     func cycleRepeatMode() {
+        if playbackContext.isWave {
+            repeatMode = (repeatMode == .one) ? .off : .one
+            saveState()
+            return
+        }
         switch repeatMode {
         case .off: repeatMode = .all
         case .all: repeatMode = .one

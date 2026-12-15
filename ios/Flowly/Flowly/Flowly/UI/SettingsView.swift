@@ -8,6 +8,7 @@ struct SettingsView: View {
 
     @State private var showConnectSheet = false
     @State private var showStatsSheet = false
+    @State private var searchText = ""
 
     private var qualitySummary: String {
         switch playerStore.audioQuality {
@@ -21,207 +22,311 @@ struct SettingsView: View {
         playerStore.videoshotsEnabled ? "Atmosphere Motion" : "Atmosphere"
     }
 
+    private var displayedMinutes: Int {
+        max(flowlyAccount.profile?.totalMinutes ?? 0, playerStore.localListeningMinutes)
+    }
+
+    private var appVersionLabel: String {
+        let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "\(ver) (\(build))"
+    }
+
+    private func matchesSearch(_ keywords: String...) -> Bool {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return true }
+        return keywords.contains { $0.lowercased().contains(q) }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 18) {
-                    Text("Настройки")
-                        .font(AtmosphereTypography.pageTitle)
-                        .foregroundStyle(AtmospherePalette.primaryText)
-                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
-                        .padding(.top, 4)
+                VStack(alignment: .leading, spacing: 24) {
+                    // 1. Аккаунт (компактная карточка с реальными данными)
+                    if matchesSearch("Аккаунт", "Flowly ID", "Яндекс Музыка", flowlyAccount.displayUsername, playerStore.accountName ?? "") {
+                        settingsSection("Аккаунт") {
+                            NavigationLink {
+                                AccountSettingsView()
+                            } label: {
+                                HStack(spacing: 14) {
+                                    Circle()
+                                        .fill(playerStore.brandAccentColor.opacity(0.22))
+                                        .frame(width: 44, height: 44)
+                                        .overlay {
+                                            Image(systemName: "person.fill")
+                                                .font(.system(size: 18, weight: .medium))
+                                                .foregroundStyle(playerStore.brandAccentColor)
+                                        }
 
-                    // Top 3 Quick-Toggle Cards
-                    HStack(spacing: 10) {
-                        SettingsQuickCard(
-                            icon: "chart.bar.fill",
-                            title: "Экономия трафика",
-                            subtitle: playerStore.audioQuality == 2 ? "Вкл (192)" : "Выкл",
-                            isActive: playerStore.audioQuality == 2,
-                            accent: playerStore.effectiveAccentColor
-                        ) {
-                            Haptics.light()
-                            playerStore.audioQuality = (playerStore.audioQuality == 2) ? 1 : 2
-                        }
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(flowlyAccount.isSignedIn ? flowlyAccount.displayUsername : "Flowly ID")
+                                            .font(AtmosphereTypography.ui(size: 16, weight: .semibold))
+                                            .foregroundStyle(AtmospherePalette.primaryText)
+                                        Text(playerStore.isAuthorized ? "Яндекс Музыка: \(playerStore.accountName ?? "подключено")" : "Яндекс Музыка не подключена")
+                                            .font(AtmosphereTypography.metadata)
+                                            .foregroundStyle(AtmospherePalette.secondaryText)
+                                            .lineLimit(1)
+                                    }
 
-                        SettingsQuickCard(
-                            icon: "eye.slash.fill",
-                            title: "Приватный режим",
-                            subtitle: flowlyAccount.privateMode ? "Вкл" : "Выкл",
-                            isActive: flowlyAccount.privateMode,
-                            accent: playerStore.effectiveAccentColor
-                        ) {
-                            Haptics.light()
-                            flowlyAccount.privateMode.toggle()
-                        }
+                                    Spacer(minLength: 6)
 
-                        SettingsQuickCard(
-                            icon: "checkmark.shield.fill",
-                            title: "Обход цензуры",
-                            subtitle: playerStore.censorBypassEnabled ? "Вкл" : "Выкл",
-                            isActive: playerStore.censorBypassEnabled,
-                            accent: playerStore.effectiveAccentColor
-                        ) {
-                            Haptics.light()
-                            playerStore.toggleCensorBypass()
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .foregroundStyle(AtmospherePalette.mutedText)
+                                }
+                                .padding(.vertical, 12)
+                            }
+                            .buttonStyle(.plain)
                         }
                     }
-                    .padding(.horizontal, FlowlyTokens.pageMargin)
+
+                    // 2. Воспроизведение: качество, AutoMix, DSP
+                    if matchesSearch("Воспроизведение", "Качество", "FLAC", "320", "192", "AutoMix", "DSP", "Эквалайзер", "EQ", "Экономия трафика") {
+                        settingsSection("Воспроизведение") {
+                            NavigationLink {
+                                PlaybackSettingsView()
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "waveform.path.ecg",
+                                    title: "Качество, AutoMix и DSP",
+                                    subtitle: "\(qualitySummary) • \(playerStore.smartAutoMixEnabled ? "AutoMix" : "Обычное") • \(playerStore.eqEnabled ? playerStore.activeEqPresetName : "EQ выкл")"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            AtmosphereHairline()
+
+                            Toggle(isOn: Binding(
+                                get: { playerStore.audioQuality == 2 },
+                                set: { saveData in
+                                    Haptics.light()
+                                    playerStore.audioQuality = saveData ? 2 : 1
+                                }
+                            )) {
+                                AtmosphereToggleLabel(
+                                    icon: "chart.bar.fill",
+                                    title: "Экономия трафика",
+                                    subtitle: playerStore.audioQuality == 2 ? "192 kbps для новых треков" : "Выкл"
+                                )
+                            }
+                            .tint(playerStore.brandAccentColor)
+                            .padding(.vertical, 10)
+                        }
+                    }
+
+                    // 3. Персонализация: Atmosphere, плеер, Motion, Lyrics, таб-бар, Haptics
+                    if matchesSearch("Персонализация", "Atmosphere", "плеер", "Motion", "Видеошоты", "Lyrics", "Тексты", "таб-бар", "Haptics", "вибрации", "OLED") {
+                        settingsSection("Персонализация") {
+                            NavigationLink {
+                                PlayerAppearanceSettingsView()
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "play.rectangle.fill",
+                                    title: "Atmosphere, плеер и Motion",
+                                    subtitle: "\(backdropSummary) • \(playerStore.videoshotsEnabled ? "Видеошоты вкл" : "Видеошоты выкл")"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            AtmosphereHairline()
+
+                            NavigationLink {
+                                LyricsLookSettingsView()
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "quote.bubble.fill",
+                                    title: "Тексты песен (Lyrics)",
+                                    subtitle: "\(Int(playerStore.lyricsFontSize))pt • \(playerStore.lyricsGlowEnabled ? "Свечение вкл" : "Без свечения")"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            AtmosphereHairline()
+
+                            NavigationLink {
+                                NavigationAndHapticsSettingsView()
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "square.grid.2x2.fill",
+                                    title: "Оформление, таб-бар и Haptics",
+                                    subtitle: "\(playerStore.oledModeEnabled ? "OLED" : "Стекло") • \(playerStore.showTabLabels ? "С подписями" : "Иконки") • Haptics \(playerStore.hapticsEnabled ? "вкл" : "выкл")"
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // 4. Музыка и библиотека: Волна, загрузки, хранилище, статистика
+                    if matchesSearch("Музыка", "библиотека", "Волна", "загрузки", "хранилище", "кеш", "статистика", "любимых") {
+                        settingsSection("Музыка и библиотека") {
+                            Button {
+                                Haptics.light()
+                                showStatsSheet = true
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "chart.line.uptrend.xyaxis",
+                                    title: "Статистика прослушивания",
+                                    subtitle: "\(displayedMinutes) мин • \(playerStore.displayedLikedCount) любимых"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            AtmosphereHairline()
+
+                            NavigationLink {
+                                StorageSettingsView()
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "internaldrive.fill",
+                                    title: "Загрузки и хранилище",
+                                    subtitle: "Кеш \(playerStore.getAudioCacheMb()) МБ • Офлайн \(playerStore.getOfflineDownloadsMb()) МБ"
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    // 5. Приложение: приватность, Flowly Uncut, Connect, производительность
+                    if matchesSearch("Приложение", "приватность", "Uncut", "цензуры", "Connect", "Устройства", "производительность", "AI") {
+                        settingsSection("Приложение") {
+                            Toggle(isOn: Binding(
+                                get: { playerStore.censorBypassEnabled },
+                                set: { _ in
+                                    Haptics.light()
+                                    playerStore.toggleCensorBypass()
+                                }
+                            )) {
+                                AtmosphereToggleLabel(
+                                    icon: "checkmark.shield.fill",
+                                    title: "Flowly Uncut (обход цензуры)",
+                                    subtitle: playerStore.censorBypassEnabled ? "Поиск оригинальных версий вкл" : "Выкл"
+                                )
+                            }
+                            .tint(playerStore.brandAccentColor)
+                            .padding(.vertical, 10)
+
+                            AtmosphereHairline()
+
+                            Toggle(isOn: Binding(
+                                get: { flowlyAccount.privateMode },
+                                set: { v in
+                                    Haptics.light()
+                                    flowlyAccount.privateMode = v
+                                }
+                            )) {
+                                AtmosphereToggleLabel(
+                                    icon: "eye.slash.fill",
+                                    title: "Приватный режим",
+                                    subtitle: flowlyAccount.privateMode ? "Скрыто от друзей" : "Выкл"
+                                )
+                            }
+                            .tint(playerStore.brandAccentColor)
+                            .padding(.vertical, 10)
+
+                            AtmosphereHairline()
+
+                            NavigationLink {
+                                ContentPrivacySettingsView()
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "hand.raised.fill",
+                                    title: "Контент, AI-метки и приватность",
+                                    subtitle: playerStore.aiTagsEnabled ? "AI-метки вкл" : "AI-метки выкл"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            AtmosphereHairline()
+
+                            Button {
+                                Haptics.light()
+                                showConnectSheet = true
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "antenna.radiowaves.left.and.right",
+                                    title: "Flowly Connect",
+                                    subtitle: connectService.connectedDeviceName ?? "Локальное воспроизведение"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            AtmosphereHairline()
+
+                            HStack(spacing: 12) {
+                                Image(systemName: "gauge.with.dots.needle.33percent")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
+                                    .frame(width: 24, height: 24)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Режим производительности")
+                                        .font(AtmosphereTypography.ui(size: 15, weight: .medium))
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                    Text("Профиль: \(PerformanceCoordinator.shared.profile.rawValue) • \(PerformanceCoordinator.thermalLabel(for: PerformanceCoordinator.shared.thermalState))")
+                                        .font(AtmosphereTypography.metadata)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+                                Spacer()
+                            }
+                            .padding(.vertical, 10)
+                        }
+                    }
+
+                    // 6. О Flowly: версия, GitHub, лицензии, скрытый Performance Lab
+                    if matchesSearch("О Flowly", "версия", "GitHub", "лицензии", "Performance Lab") {
+                        settingsSection("О Flowly") {
+                            NavigationLink {
+                                AboutSettingsView()
+                            } label: {
+                                AtmosphereSettingsRow(
+                                    icon: "sparkles",
+                                    title: "О приложении и лицензии",
+                                    subtitle: "Версия \(appVersionLabel) • Atmosphere"
+                                )
+                            }
+                            .buttonStyle(.plain)
+
+                            AtmosphereHairline()
+
+                            if let repoURL = URL(string: "https://github.com/whoisquickyyy/flowly") {
+                                Link(destination: repoURL) {
+                                    AtmosphereSettingsRow(
+                                        icon: "arrow.up.right.square",
+                                        title: "GitHub проекта",
+                                        subtitle: "github.com/whoisquickyyy/flowly"
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    // Брендовый footer
+                    VStack(spacing: 4) {
+                        HStack(spacing: 0) {
+                            Text("flowly")
+                                .font(AtmosphereTypography.ui(size: 18, weight: .bold))
+                                .foregroundStyle(AtmospherePalette.primaryText)
+                            Text(".")
+                                .font(AtmosphereTypography.ui(size: 18, weight: .bold))
+                                .foregroundStyle(playerStore.brandAccentColor)
+                        }
+                        Text("Music is a feeling.")
+                            .font(AtmosphereTypography.editorialSerif(size: 13, italic: true))
+                            .foregroundStyle(AtmospherePalette.mutedText)
+                    }
+                    .frame(maxWidth: .infinity)
                     .padding(.top, 8)
-
-                    // Group 1: Account, Stats & Connect
-                    VitrineSettingsGroup {
-                        NavigationLink {
-                            AccountSettingsView()
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "person.crop.circle.fill",
-                                tileColor: .blue,
-                                title: "Аккаунт",
-                                subtitle: "\(flowlyAccount.isSignedIn ? flowlyAccount.displayUsername : "Flowly ID") • \(playerStore.isAuthorized ? (playerStore.accountName ?? "ЯМ") : "ЯМ не подключён")"
-                            )
-                        }
-
-                        VitrineRowDivider()
-
-                        Button {
-                            Haptics.light()
-                            showStatsSheet = true
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "chart.line.uptrend.xyaxis",
-                                tileColor: .green,
-                                title: "Статистика прослушивания",
-                                subtitle: "\(flowlyAccount.profile?.totalMinutes ?? (playerStore.history.count * 3)) мин • \(playerStore.displayedLikedCount) любимых"
-                            )
-                        }
-
-                        VitrineRowDivider()
-
-                        Button {
-                            Haptics.light()
-                            showConnectSheet = true
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "antenna.radiowaves.left.and.right",
-                                tileColor: .indigo,
-                                title: "Устройства и Connect",
-                                subtitle: connectService.connectedDeviceName ?? "Локальное воспроизведение"
-                            )
-                        }
-                    }
-
-                    // Group 2: Vitrine Redesign (Player, Lyrics, Navigation & Haptics)
-                    VitrineSettingsGroup {
-                        NavigationLink {
-                            PlayerAppearanceSettingsView()
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "play.rectangle.fill",
-                                tileColor: .purple,
-                                title: "Плеер и мини-плеер",
-                                subtitle: "Фон \(backdropSummary) • \(playerStore.videoshotsEnabled ? "Видеошоты вкл" : "Видеошоты выкл")"
-                            )
-                        }
-
-                        VitrineRowDivider()
-
-                        NavigationLink {
-                            LyricsLookSettingsView()
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "quote.bubble.fill",
-                                tileColor: .pink,
-                                title: "Тексты песен (Lyrics)",
-                                subtitle: "\(Int(playerStore.lyricsFontSize))pt • \(playerStore.lyricsGlowEnabled ? "Свечение вкл" : "Без свечения")"
-                            )
-                        }
-
-                        VitrineRowDivider()
-
-                        NavigationLink {
-                            NavigationAndHapticsSettingsView()
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "square.grid.2x2.fill",
-                                tileColor: .teal,
-                                title: "Оформление, таб-бар и вибрации",
-                                subtitle: "\(playerStore.oledModeEnabled ? "OLED" : "Стекло") • \(playerStore.showTabLabels ? "С подписями" : "Иконки") • Haptics \(playerStore.hapticsEnabled ? "вкл" : "выкл")"
-                            )
-                        }
-                    }
-
-                    // Group 3: Audio, DSP & Content
-                    VitrineSettingsGroup {
-                        NavigationLink {
-                            PlaybackSettingsView()
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "waveform.path.ecg",
-                                tileColor: .orange,
-                                title: "Аудио и Эффекты (DSP)",
-                                subtitle: "\(qualitySummary) • \(playerStore.smartAutoMixEnabled ? "AutoMix" : "Обычное") • \(playerStore.eqEnabled ? playerStore.activeEqPresetName : "EQ выкл")"
-                            )
-                        }
-
-                        VitrineRowDivider()
-
-                        NavigationLink {
-                            ContentPrivacySettingsView()
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "hand.raised.fill",
-                                tileColor: .red,
-                                title: "Контент и приватность",
-                                subtitle: "\(playerStore.censorBypassEnabled ? "Цензура выкл" : "Цензура вкл") • \(playerStore.aiTagsEnabled ? "AI-метки вкл" : "AI-метки выкл")"
-                            )
-                        }
-                    }
-
-                    // Group 4: Storage & About
-                    VitrineSettingsGroup {
-                        NavigationLink {
-                            StorageSettingsView()
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "internaldrive.fill",
-                                tileColor: Color(white: 0.42),
-                                title: "Хранилище и кеш",
-                                subtitle: "Кеш \(playerStore.getAudioCacheMb()) МБ • Офлайн \(playerStore.getOfflineDownloadsMb()) МБ"
-                            )
-                        }
-
-                        VitrineRowDivider()
-
-                        NavigationLink {
-                            AboutSettingsView()
-                        } label: {
-                            VitrineSettingsRow(
-                                icon: "sparkles",
-                                tileColor: playerStore.effectiveAccentColor,
-                                title: "О приложении",
-                                subtitle: "Flowly iOS • Vitrine + Liquid Glass"
-                            )
-                        }
-                    }
+                    .padding(.bottom, 28)
                 }
-                .padding(.bottom, 32)
+                .padding(.top, 8)
             }
-            .background {
-                AtmosphereBackground(
-                    mode: playerStore.atmosphereMode,
-                    intensity: .low,
-                    coverPalette: playerStore.coverPalette,
-                    accent: playerStore.brandAccentColor,
-                    oledEnabled: true,
-                    grainEnabled: playerStore.atmosphereGrainEnabled,
-                    showWaves: false
-                )
-            }
-            .navigationBarTitleDisplayMode(.inline)
+            .background(AtmospherePalette.oledBlack.ignoresSafeArea())
+            .navigationTitle("Настройки")
+            .navigationBarTitleDisplayMode(.large)
+            .searchable(text: $searchText, placement: .navigationBarDrawer(displayMode: .automatic), prompt: "Поиск по настройкам")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Готово") { dismiss() }
+                        .tint(AtmospherePalette.primaryText)
                 }
             }
             .sheet(isPresented: $showConnectSheet) {
@@ -230,6 +335,89 @@ struct SettingsView: View {
             }
             .sheet(isPresented: $showStatsSheet) {
                 ListeningStatsView()
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+
+    @ViewBuilder
+    private func settingsSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(title)
+                .font(AtmosphereTypography.editorialSerif(size: 19, weight: .regular))
+                .foregroundStyle(AtmospherePalette.primaryText)
+                .padding(.bottom, 2)
+
+            VStack(spacing: 0) {
+                content()
+            }
+        }
+        .padding(.horizontal, AtmosphereSpacing.pageMargin)
+    }
+}
+
+private struct AtmosphereHairline: View {
+    var body: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.08))
+            .frame(height: 0.5)
+            .padding(.leading, 36)
+    }
+}
+
+private struct AtmosphereSettingsRow: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(AtmospherePalette.secondaryText)
+                .frame(width: 24, height: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(AtmosphereTypography.ui(size: 15, weight: .medium))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                Text(subtitle)
+                    .font(AtmosphereTypography.metadata)
+                    .foregroundStyle(AtmospherePalette.secondaryText)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 6)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(AtmospherePalette.mutedText)
+        }
+        .padding(.vertical, 11)
+        .contentShape(Rectangle())
+    }
+}
+
+private struct AtmosphereToggleLabel: View {
+    let icon: String
+    let title: String
+    let subtitle: String
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(AtmospherePalette.secondaryText)
+                .frame(width: 24, height: 24)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(AtmosphereTypography.ui(size: 15, weight: .medium))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                Text(subtitle)
+                    .font(AtmosphereTypography.metadata)
+                    .foregroundStyle(AtmospherePalette.secondaryText)
+                    .lineLimit(1)
             }
         }
     }
@@ -864,12 +1052,16 @@ private struct PlaybackSettingsView: View {
         @Bindable var store = playerStore
 
         Form {
-            Section("Качество звука") {
+            Section {
                 Picker("Качество потока", selection: $store.audioQuality) {
                     Text("Lossless (FLAC)").tag(UInt8(0))
                     Text("Высокое (320 kbps)").tag(UInt8(1))
                     Text("Экономия (192 kbps)").tag(UInt8(2))
                 }
+            } header: {
+                Text("Качество звука")
+            } footer: {
+                Text("FLAC применяется к новым загрузкам при наличии lossless у провайдера; ранее закешированные треки сохраняют свой фактический формат (AAC/MP3).")
             }
 
             Section("Обработка и сведение") {

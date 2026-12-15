@@ -47,6 +47,7 @@ struct FullPlayerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var dismissDragY: CGFloat = 0
     @State private var gesturePhase: PlayerGesturePhase = .idle
+    @State private var swipeGeneration: UInt64 = 0
     @GestureState private var isGestureActive: Bool = false
     @State private var isMotionVideoReady = false
 
@@ -65,6 +66,7 @@ struct FullPlayerView: View {
     }
 
     private func resetGestureState(animated: Bool) {
+        swipeGeneration &+= 1
         let shouldAnimate = animated && !reduceMotion
         gesturePhase = .returningToOrigin
         if shouldAnimate {
@@ -80,6 +82,8 @@ struct FullPlayerView: View {
     }
 
     private func commitHorizontalTrackTransition(direction: HorizontalSwipeDirection) {
+        swipeGeneration &+= 1
+        let mySwipeGen = swipeGeneration
         gesturePhase = .committingTransition
         Haptics.medium()
 
@@ -110,7 +114,8 @@ struct FullPlayerView: View {
             coverDragX = targetOffset
         }
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(145))
+            try? await Task.sleep(for: .milliseconds(150))
+            guard swipeGeneration == mySwipeGen else { return }
             withAnimation(AtmosphereMotion.snappy) {
                 coverDragX = 0
                 dismissDragY = 0
@@ -482,7 +487,15 @@ struct FullPlayerView: View {
             }
         }
         .onChange(of: playerStore.currentTrack?.id) { _, _ in
-            resetGestureState(animated: !reduceMotion)
+            if gesturePhase != .committingTransition {
+                resetGestureState(animated: !reduceMotion)
+            }
+        }
+        .onChange(of: playerStore.isLoadingTrack) { _, loading in
+            if !loading && gesturePhase == .idle && (coverDragX != 0 || dismissDragY != 0) {
+                coverDragX = 0
+                dismissDragY = 0
+            }
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showQueueSheet) {
@@ -605,20 +618,23 @@ struct FullPlayerView: View {
                 .stroke(.white.opacity(0.12), lineWidth: 0.6)
         }
         .background {
-            // Lightweight gradient halo avoids two full-size Gaussian blur offscreen passes during 60Hz swipes
-            RadialGradient(
-                colors: [
-                    playerStore.effectiveAccentColor.opacity(0.30),
-                    (playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(0.14),
-                    .clear
-                ],
-                center: .center,
-                startRadius: 40,
-                endRadius: 230
-            )
-            .scaleEffect(1.18)
-            .offset(y: 12)
-            .allowsHitTesting(false)
+            // Circular gradient halo strictly smaller than frame so it never clips into a rectangle
+            Circle()
+                .fill(
+                    RadialGradient(
+                        stops: [
+                            .init(color: playerStore.effectiveAccentColor.opacity(0.28), location: 0.0),
+                            .init(color: (playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(0.14), location: 0.45),
+                            .init(color: .clear, location: 1.0)
+                        ],
+                        center: .center,
+                        startRadius: 20,
+                        endRadius: 210
+                    )
+                )
+                .frame(width: 440, height: 440)
+                .offset(y: 10)
+                .allowsHitTesting(false)
         }
         .shadow(color: .black.opacity(0.45), radius: 22, y: 12)
         .scaleEffect(audioEngine.isPlaying ? 1.0 : 0.90)
@@ -725,9 +741,14 @@ struct FullPlayerView: View {
             } label: {
                 Image(systemName: "shuffle")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(playerStore.shuffleEnabled ? playerStore.effectiveAccentColor : .white.opacity(0.55))
+                    .foregroundStyle(
+                        playerStore.playbackContext.isWave
+                            ? .white.opacity(0.22)
+                            : (playerStore.shuffleEnabled ? playerStore.effectiveAccentColor : .white.opacity(0.55))
+                    )
                     .frame(width: 40, height: 40)
             }
+            .disabled(playerStore.playbackContext.isWave)
             .accessibilityLabel("Перемешать")
 
             Button {
@@ -776,9 +797,12 @@ struct FullPlayerView: View {
                 Haptics.light()
                 playerStore.cycleRepeatMode()
             } label: {
+                let isWaveRepeatActive = playerStore.playbackContext.isWave
+                    ? (playerStore.repeatMode == .one)
+                    : (playerStore.repeatMode != .off)
                 Image(systemName: playerStore.repeatMode == .one ? "repeat.1" : "repeat")
                     .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(playerStore.repeatMode != .off ? playerStore.effectiveAccentColor : .white.opacity(0.55))
+                    .foregroundStyle(isWaveRepeatActive ? playerStore.effectiveAccentColor : .white.opacity(0.55))
                     .frame(width: 40, height: 40)
             }
             .accessibilityLabel("Повтор")

@@ -27,7 +27,21 @@
 
 ---
 
-## 3. Что проверить на устройстве
+## 3. Atmosphere Visual Fix & Flowly Settings 2.0
+
+1. **FullPlayer Visual Fix ([`FullPlayerView.swift`](../../ios/Flowly/Flowly/Flowly/UI/FullPlayerView.swift)):**
+   - Исправлена прямоугольная подложка за обложкой: `RadialGradient` перенесён в `Circle().fill(...)` (`frame(width: 440, height: 440)`, `endRadius: 210`), чтобы свечение плавно растворялось в OLED Black без прямоугольного обрезания и без тяжёлых blur-проходов.
+   - Устранено залипание остаточного смещения и наклона обложки: добавлен токен `swipeGeneration`, сбрасывающий устаревшие `150ms`-задачи свайпа и гарантирующий центрирование в `.idle`.
+2. **Flowly Settings 2.0 ([`SettingsView.swift`](../../ios/Flowly/Flowly/Flowly/UI/SettingsView.swift)):**
+   - Убраны три массивные плитки сверху, тяжёлые серые карточки и наложение кнопки «Готово» на обрезанный заголовок: использованы нативные `.navigationTitle("Настройки")`, `.searchable`, `.toolbar`, OLED Black, editorial serif-заголовки 6 секций (Аккаунт, Воспроизведение, Персонализация, Музыка и библиотека, Приложение, О Flowly), приглушённый бордовый акцент и footer `flowly. / Music is a feeling.`.
+3. **Статистика, FLAC и Shuffle/Repeat в Волне ([`PlayerStore.swift`](../../ios/Flowly/Flowly/Flowly/App/PlayerStore.swift), [`ProfileDrawerView.swift`](../../ios/Flowly/Flowly/Flowly/UI/ProfileDrawerView.swift)):**
+   - Добавлен локальный учёт реального времени прослушивания (`totalListeningSeconds` / `localListeningMinutes`), устраняющий `0 мин` при пустом `profile.totalMinutes`.
+   - Пояснено поведение `Lossless (FLAC)` (фактический формат `AAC`/`MP3 320` отображается честно для ранее закешированных или не-FLAC треков).
+   - В контексте Волны `Shuffle` заблокирован, а `Repeat` переключается только между `.off` и `.one`.
+
+---
+
+## 4. Что проверить на устройстве
 
 1. Запустить «Мою волну» и прослушать/пролистать 10+ треков — в Performance Lab `sessionPrefix` не пустой (`!= "-"`), `sessionMode` после первого батча становится `continued`, а `feedbackSentCount` растёт.
 2. Сделать серию из 5 быстрых горизонтальных свайпов — без пика CPU `190%` и просадки кадров; после остановки на треке 3+ сек появляется motion-обложка на экране блокировки (в профиле `Normal`).
