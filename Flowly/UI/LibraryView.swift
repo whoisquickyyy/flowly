@@ -209,26 +209,36 @@ struct LibraryView: View {
 
     private var likedHeroCard: some View {
         VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 14) {
-                likedCollageThumb
+            NavigationLink {
+                LikedTracksDetailView()
+            } label: {
+                HStack(spacing: 14) {
+                    likedCollageThumb
 
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("ПЛЕЙЛИСТ")
-                        .font(.caption2.weight(.bold))
-                        .tracking(0.8)
-                        .foregroundStyle(.white.opacity(0.65))
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("КОЛЛЕКЦИЯ")
+                            .font(.caption2.weight(.bold))
+                            .tracking(0.8)
+                            .foregroundStyle(.white.opacity(0.65))
 
-                    Text("Мне нравится")
-                        .font(.title2.bold())
-                        .foregroundStyle(.white)
+                        Text("Любимые треки")
+                            .font(.title2.bold())
+                            .foregroundStyle(.white)
 
-                    Text("\(playerStore.displayedLikedCount) треков")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.72))
+                        Text("\(playerStore.displayedLikedCount) треков")
+                            .font(.subheadline)
+                            .foregroundStyle(.white.opacity(0.72))
+                    }
+
+                    Spacer()
+
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.5))
                 }
-
-                Spacer()
+                .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
 
             HStack(spacing: 10) {
                 Button {
@@ -594,6 +604,208 @@ struct LibraryView: View {
             guard !Task.isCancelled else { return }
             withAnimation(.easeOut(duration: 0.25)) {
                 toastMessage = nil
+            }
+        }
+    }
+}
+
+struct LikedTracksDetailView: View {
+    @Environment(AudioEngineManager.self) private var audioEngine
+    @Environment(PlayerStore.self) private var playerStore
+    @State private var searchText = ""
+    @State private var sortOrder: SortOrder = .recent
+    @State private var toastMessage: String?
+
+    enum SortOrder: String, CaseIterable, Identifiable {
+        case recent = "Недавние"
+        case title = "По названию"
+        case artist = "По артисту"
+        var id: String { rawValue }
+    }
+
+    private var displayedTracks: [FfiTrack] {
+        var list = playerStore.likedTracks
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty {
+            list = list.filter {
+                $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q)
+            }
+        }
+        switch sortOrder {
+        case .recent:
+            return list
+        case .title:
+            return list.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .artist:
+            return list.sorted { $0.artist.localizedCaseInsensitiveCompare($1.artist) == .orderedAscending }
+        }
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            ScrollView(showsIndicators: false) {
+                VStack(alignment: .leading, spacing: 18) {
+                    HStack(spacing: 16) {
+                        ZStack {
+                            LinearGradient(
+                                colors: [
+                                    playerStore.effectiveAccentColor,
+                                    Color(red: 0.42, green: 0.06, blue: 0.14),
+                                    AtmospherePalette.void
+                                ],
+                                startPoint: .topLeading,
+                                endPoint: .bottomTrailing
+                            )
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 36, weight: .semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .frame(width: 108, height: 108)
+                        .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous))
+                        .shadow(color: .black.opacity(0.45), radius: 14, y: 8)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Любимые треки")
+                                .font(AtmosphereTypography.editorialSerif(size: 26, weight: .regular, italic: false))
+                                .foregroundStyle(AtmospherePalette.primaryText)
+                                .lineLimit(2)
+                            Text("\(playerStore.displayedLikedCount) треков")
+                                .font(AtmosphereTypography.metadata)
+                                .foregroundStyle(AtmospherePalette.secondaryText)
+                            if playerStore.isLibraryPartialFromCache {
+                                Text("Кешированный снимок • обновление в фоне")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                    .padding(.top, 8)
+
+                    HStack(spacing: 10) {
+                        Button {
+                            Haptics.medium()
+                            if let first = displayedTracks.first {
+                                Task { await playerStore.playTrack(first, queueContext: displayedTracks, contextName: "Любимые треки") }
+                            }
+                        } label: {
+                            Label("Слушать", systemImage: "play.fill")
+                                .font(.subheadline.bold())
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .foregroundStyle(.black)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(.white, in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.medium()
+                            let shuffled = displayedTracks.shuffled()
+                            if let pick = shuffled.first {
+                                Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: "Любимые треки") }
+                            }
+                        } label: {
+                            Label("Перемешать", systemImage: "shuffle")
+                                .font(.subheadline.bold())
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .foregroundStyle(.white)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 11)
+                                .background(.white.opacity(0.14), in: Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.light()
+                            Task {
+                                await playerStore.downloadTracksOffline(displayedTracks)
+                                toastMessage = "Загрузка завершена"
+                            }
+                        } label: {
+                            Image(systemName: playerStore.isDownloadingOffline ? "arrow.down.circle.dotted" : "arrow.down.circle")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 42, height: 42)
+                                .background(.white.opacity(0.12), in: Circle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Скачать любимые треки офлайн")
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                    HStack(spacing: 10) {
+                        HStack(spacing: 8) {
+                            Image(systemName: "magnifyingglass")
+                                .foregroundStyle(.secondary)
+                            TextField("Поиск в любимых", text: $searchText)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 9)
+                        .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+
+                        Menu {
+                            ForEach(SortOrder.allCases) { order in
+                                Button(order.rawValue) { sortOrder = order }
+                            }
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 38, height: 38)
+                                .background(.white.opacity(0.08), in: Circle())
+                        }
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                    if displayedTracks.isEmpty {
+                        Text(playerStore.likedTracks.isEmpty ? "Нет сохранённых треков" : "Ничего не найдено")
+                            .font(AtmosphereTypography.body)
+                            .foregroundStyle(AtmospherePalette.secondaryText)
+                            .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                            .padding(.top, 12)
+                    } else {
+                        LazyVStack(spacing: 2) {
+                            ForEach(displayedTracks, id: \.id) { track in
+                                SwipeableTrackRow(
+                                    track: track,
+                                    queueContext: displayedTracks,
+                                    contextName: "Любимые треки",
+                                    onNavigateArtist: { _ in },
+                                    onToast: { toastMessage = $0 }
+                                )
+                            }
+                        }
+                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                    }
+                }
+                .padding(.bottom, AtmosphereSpacing.dockClearance)
+            }
+            .refreshable {
+                await playerStore.loadLibrary()
+            }
+        }
+        .background {
+            AtmosphereBackground(
+                mode: playerStore.atmosphereMode,
+                intensity: .medium,
+                coverPalette: playerStore.coverPalette,
+                accent: playerStore.effectiveAccentColor,
+                oledEnabled: playerStore.oledModeEnabled,
+                grainEnabled: playerStore.atmosphereGrainEnabled,
+                showWaves: false
+            )
+        }
+        .navigationTitle("Любимые треки")
+        .navigationBarTitleDisplayMode(.inline)
+        .task {
+            if playerStore.isAuthorized && (playerStore.likedTracks.isEmpty || playerStore.isLibraryPartialFromCache) {
+                await playerStore.loadLibrary()
             }
         }
     }

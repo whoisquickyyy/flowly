@@ -290,14 +290,33 @@ final class PlayerStore {
 
         var displayTitle: String {
             switch self {
-            case .wave: return "Моя волна"
+            case .wave(let seed):
+                if let seed, seed.hasPrefix("artist:") { return "Волна по артисту" }
+                if let seed, seed.hasPrefix("track:") { return "Волна по треку" }
+                return "Моя волна"
             case .likedTracks: return "Любимые треки"
             case .playlist(let title): return title
             case .album(let title): return title
             case .artist(let name): return name
             case .search: return "Поиск"
             case .chart: return "Чарт"
-            case .custom(let title): return title
+            case .custom(let title): return title.isEmpty ? "Очередь" : title
+            }
+        }
+
+        var redactedType: String {
+            switch self {
+            case .wave(let seed):
+                if let seed, seed.hasPrefix("artist:") { return "artistWave" }
+                if let seed, seed.hasPrefix("track:") { return "trackWave" }
+                return "personalWave"
+            case .likedTracks: return "likedTracks"
+            case .playlist: return "playlist"
+            case .album: return "album"
+            case .artist: return "artist"
+            case .search: return "search"
+            case .chart: return "chart"
+            case .custom: return "customQueue"
             }
         }
 
@@ -307,12 +326,16 @@ final class PlayerStore {
         }
 
         static func from(title: String, seed: String? = nil) -> PlaybackContext {
-            switch title {
+            let trimmed = title.trimmingCharacters(in: .whitespacesAndNewlines)
+            switch trimmed {
             case "Моя волна": return .wave(seed: seed)
+            case "Волна по артисту": return .wave(seed: seed ?? "artist:")
+            case "Волна по треку": return .wave(seed: seed ?? "track:")
             case "Любимые треки": return .likedTracks
             case "Поиск": return .search
             case "Чарт": return .chart
-            default: return .custom(title)
+            case "": return .custom("Очередь")
+            default: return .custom(trimmed)
             }
         }
     }
@@ -325,6 +348,7 @@ final class PlayerStore {
     private var artworkGeneration: UInt64 = 0
     private var artworkTask: Task<Void, Never>?
     private var videoshotTask: Task<Void, Never>?
+    private var analysisTask: Task<Void, Never>?
     private var resolvedPathCache: [String: (path: String, isClean: Bool)] = [:]
 
     init(
@@ -601,6 +625,8 @@ final class PlayerStore {
         artworkTask = nil
         videoshotTask?.cancel()
         videoshotTask = nil
+        analysisTask?.cancel()
+        analysisTask = nil
         lyricsTask?.cancel()
         lyricsTask = nil
 
@@ -734,7 +760,7 @@ final class PlayerStore {
             if nextCtx != self.playbackContext {
                 PerformanceCoordinator.shared.recordEvent(
                     category: "Context",
-                    message: "Context -> \(nextCtx.displayTitle) (qGen=\(queueGeneration))"
+                    message: "Context -> \(nextCtx.redactedType) (qGen=\(queueGeneration))"
                 )
             }
             self.playbackContext = nextCtx
@@ -754,6 +780,7 @@ final class PlayerStore {
         let myGen = trackLoadGeneration
         artworkTask?.cancel()
         videoshotTask?.cancel()
+        analysisTask?.cancel()
         artworkGeneration &+= 1
         let myArtGen = artworkGeneration
 
@@ -902,12 +929,14 @@ final class PlayerStore {
             )
             isLoadingTrack = false
 
-            if !useCrossfade && smartAutoMixEnabled {
+            if !useCrossfade && smartAutoMixEnabled && !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
                 let tid = track.id
-                Task {
+                analysisTask?.cancel()
+                analysisTask = Task { [weak self] in
                     let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, fileURL: url)
-                    if self.currentTrack?.id == tid {
-                        self.currentBpm = analysis?.bpm
+                    guard !Task.isCancelled else { return }
+                    if self?.currentTrack?.id == tid {
+                        self?.currentBpm = analysis?.bpm
                     }
                 }
             }
@@ -961,7 +990,9 @@ final class PlayerStore {
 
         guard let currentTrack,
               let idx = queue.firstIndex(where: { $0.id == currentTrack.id }) else {
-            await startWave(seed: selectedWaveSeed)
+            if playbackContext.isWave {
+                await startWave(seed: selectedWaveSeed)
+            }
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
             return
         }
@@ -986,8 +1017,17 @@ final class PlayerStore {
                     }
                 }
             }
-        } else {
+        } else if playbackContext.isWave {
             await startWave(seed: selectedWaveSeed)
+            reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
+        } else if repeatMode == .all, let first = queue.first {
+            await playTrack(first, useCrossfade: useCrossfade)
+            reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
+        } else {
+            if audioEngine.isPlaying {
+                audioEngine.togglePlayPause()
+            }
+            saveState()
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
         }
     }

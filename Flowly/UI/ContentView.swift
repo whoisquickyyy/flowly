@@ -361,6 +361,7 @@ private struct HomeView: View {
     var onOpenLibrary: () -> Void
 
     @State private var selectedArtistNav: String?
+    @State private var showLikedDetail = false
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
     @State private var scrollOffset: CGFloat = 0
@@ -481,6 +482,9 @@ private struct HomeView: View {
             }
             .navigationDestination(item: $selectedArtistNav) { artistName in
                 ArtistDetailView(artistName: artistName)
+            }
+            .navigationDestination(isPresented: $showLikedDetail) {
+                LikedTracksDetailView()
             }
             .toolbar(.hidden, for: .navigationBar)
         }
@@ -643,13 +647,11 @@ private struct HomeView: View {
                         subtitle: playerStore.likedTracks.isEmpty ? "Треки" : "\(playerStore.displayedLikedCount) треков",
                         size: 136
                     ) {
-                        Haptics.medium()
-                        if playerStore.currentContextName == "Любимые треки", playerStore.currentTrack != nil {
-                            playerStore.togglePlayPause()
-                        } else if let first = playerStore.likedTracks.first {
-                            Task { await playerStore.playTrack(first, queueContext: playerStore.likedTracks, contextName: "Любимые треки") }
-                        } else if !playerStore.isAuthorized {
+                        Haptics.light()
+                        if !playerStore.authState.isRestoringOrCached {
                             showLoginSheet = true
+                        } else {
+                            showLikedDetail = true
                         }
                     } artwork: {
                         ZStack {

@@ -30,6 +30,40 @@ struct StartupTimingsSnapshot: Codable {
     var authValidationMs: Double?
 }
 
+struct MetricStats: Codable {
+    let count: Int
+    let min: Double
+    let avg: Double
+    let max: Double
+    let p95: Double
+
+    static func compute(_ samples: [Double]) -> MetricStats? {
+        guard !samples.isEmpty else { return nil }
+        let sorted = samples.sorted()
+        let count = sorted.count
+        let sum = sorted.reduce(0, +)
+        let p95Idx = Swift.min(count - 1, Int(Double(count - 1) * 0.95))
+        return MetricStats(
+            count: count,
+            min: sorted.first ?? 0,
+            avg: sum / Double(count),
+            max: sorted.last ?? 0,
+            p95: sorted[p95Idx]
+        )
+    }
+}
+
+struct DiagnosticSessionSummary: Codable {
+    let title: String
+    let startedAt: String
+    let endedAt: String?
+    let durationSec: Double
+    let initialThermalState: String
+    let finalThermalState: String
+    let cpuStats: MetricStats?
+    let memoryStatsMB: MetricStats?
+}
+
 @MainActor
 @Observable
 final class PerformanceCoordinator {
@@ -44,9 +78,16 @@ final class PerformanceCoordinator {
 
     var startupTimings = StartupTimingsSnapshot()
 
-    // Diagnostic session & bounded ring buffer (200 events max)
+    // Diagnostic session & bounded ring buffer (200 events max, 3600 samples = 60m max)
     private(set) var isDiagnosticSessionActive: Bool = false
+    private(set) var diagnosticSessionTitle: String = "Flowly Session"
     private(set) var diagnosticSessionStartedAt: Date?
+    private(set) var diagnosticSessionEndedAt: Date?
+    private var initialSessionThermal: String = "Nominal"
+    private var cpuSamples: [Double] = []
+    private var memorySamplesMB: [Double] = []
+    private var sessionSampleTask: Task<Void, Never>?
+    private let maxSampleCount = 3600
     private(set) var events: [DiagnosticEvent] = []
     private let maxEventCount = 200
 
@@ -208,15 +249,79 @@ final class PerformanceCoordinator {
 
     // MARK: - Diagnostic Session & Bounded Buffer
 
-    func startDiagnosticSession() {
-        isDiagnosticSessionActive = true
-        diagnosticSessionStartedAt = Date()
-        recordEvent(category: "HUD", message: "Diagnostic session started (profile=\(profile.rawValue))")
+    static func thermalLabel(for state: ProcessInfo.ThermalState) -> String {
+        switch state {
+        case .nominal: return "Nominal"
+        case .fair: return "Fair"
+        case .serious: return "Serious"
+        case .critical: return "Critical"
+        @unknown default: return "Unknown"
+        }
     }
 
-    func stopDiagnosticSession() {
-        recordEvent(category: "HUD", message: "Diagnostic session stopped")
+    func startDiagnosticSession(title: String = "Flowly Session") {
+        stopDiagnosticSession(silent: true)
+        let cleanTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        diagnosticSessionTitle = cleanTitle.isEmpty ? "Flowly Session" : cleanTitle
+        isDiagnosticSessionActive = true
+        diagnosticSessionStartedAt = Date()
+        diagnosticSessionEndedAt = nil
+        initialSessionThermal = Self.thermalLabel(for: thermalState)
+        cpuSamples.removeAll()
+        memorySamplesMB.removeAll()
+        recordEvent(category: "HUD", message: "Diagnostic session started (profile=\(profile.rawValue), thermal=\(initialSessionThermal))")
+
+        sessionSampleTask = Task { [weak self] in
+            // Auto-stop after 60 minutes (3600 samples at 1 Hz).
+            for _ in 0..<3600 {
+                guard !Task.isCancelled, let self, self.isDiagnosticSessionActive else { break }
+                if let mem = Self.currentMemoryFootprintMB() {
+                    self.memorySamplesMB.append(mem)
+                    if self.memorySamplesMB.count > self.maxSampleCount {
+                        self.memorySamplesMB.removeFirst()
+                    }
+                }
+                if let cpu = Self.currentProcessCPUPercent() {
+                    self.cpuSamples.append(cpu)
+                    if self.cpuSamples.count > self.maxSampleCount {
+                        self.cpuSamples.removeFirst()
+                    }
+                }
+                try? await Task.sleep(for: .seconds(1))
+            }
+            if let self, self.isDiagnosticSessionActive {
+                self.stopDiagnosticSession()
+            }
+        }
+    }
+
+    func stopDiagnosticSession(silent: Bool = false) {
+        sessionSampleTask?.cancel()
+        sessionSampleTask = nil
+        let wasActive = isDiagnosticSessionActive
         isDiagnosticSessionActive = false
+        if wasActive {
+            diagnosticSessionEndedAt = Date()
+            if !silent {
+                recordEvent(category: "HUD", message: "Diagnostic session stopped (samples=\(memorySamplesMB.count))")
+            }
+        }
+    }
+
+    func currentSessionSummary() -> DiagnosticSessionSummary? {
+        guard let started = diagnosticSessionStartedAt else { return nil }
+        let end = diagnosticSessionEndedAt ?? Date()
+        let iso = ISO8601DateFormatter()
+        return DiagnosticSessionSummary(
+            title: diagnosticSessionTitle,
+            startedAt: iso.string(from: started),
+            endedAt: diagnosticSessionEndedAt.map { iso.string(from: $0) },
+            durationSec: max(0, end.timeIntervalSince(started)),
+            initialThermalState: initialSessionThermal,
+            finalThermalState: Self.thermalLabel(for: thermalState),
+            cpuStats: MetricStats.compute(cpuSamples),
+            memoryStatsMB: MetricStats.compute(memorySamplesMB)
+        )
     }
 
     func recordEvent(category: String, message: String, onlyWhenSessionActive: Bool = false) {

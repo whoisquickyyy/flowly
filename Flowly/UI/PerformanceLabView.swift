@@ -59,11 +59,13 @@ struct DiagnosticExportReport: Codable {
     let audioFormat: String
     let activeDeck: String
     let hasPreloadedDeck: Bool
+    let playbackContextType: String
     let audioInterruptions: Int
     let audioCacheMB: UInt64
     let offlineDownloadsMB: UInt64
     let lockMotionCacheMB: UInt64
     let artworkCacheMB: Double
+    let sessionSummary: DiagnosticSessionSummary?
     let recentEvents: [DiagnosticEvent]
 }
 
@@ -81,6 +83,7 @@ struct PerformanceLabView: View {
     @State private var motionMB: UInt64 = 0
     @State private var sampleTimer: Timer?
     @State private var exportedFileURL: URL?
+    @State private var sessionNameInput: String = "Flowly Session"
 
     private var perf: PerformanceCoordinator { PerformanceCoordinator.shared }
 
@@ -169,12 +172,16 @@ struct PerformanceLabView: View {
                 }
 
                 Section("Диагностическая сессия") {
+                    TextField("Название сессии", text: $sessionNameInput)
+                        .textInputAutocapitalization(.never)
+                        .disabled(perf.isDiagnosticSessionActive)
+
                     HStack {
                         Button(perf.isDiagnosticSessionActive ? "Stop Diagnostic Session" : "Start Diagnostic Session") {
                             if perf.isDiagnosticSessionActive {
                                 perf.stopDiagnosticSession()
                             } else {
-                                perf.startDiagnosticSession()
+                                perf.startDiagnosticSession(title: sessionNameInput)
                             }
                         }
                         .buttonStyle(.borderedProminent)
@@ -186,6 +193,16 @@ struct PerformanceLabView: View {
                             exportedFileURL = buildExportFile()
                         }
                         .buttonStyle(.bordered)
+                    }
+
+                    if let summary = perf.currentSessionSummary() {
+                        row("Session Duration", String(format: "%.0f s", summary.durationSec))
+                        if let mem = summary.memoryStatsMB {
+                            row("Mem (min/avg/p95/max)", String(format: "%.1f / %.1f / %.1f / %.1f MB (n=%d)", mem.min, mem.avg, mem.p95, mem.max, mem.count))
+                        }
+                        if let cpu = summary.cpuStats {
+                            row("CPU (min/avg/p95/max)", String(format: "%.1f / %.1f / %.1f / %.1f%% (n=%d)", cpu.min, cpu.avg, cpu.p95, cpu.max, cpu.count))
+                        }
                     }
 
                     if let exportedFileURL {
@@ -275,11 +292,13 @@ struct PerformanceLabView: View {
             audioFormat: audioEngine.activeAudioFormatSummary,
             activeDeck: audioEngine.activeDeckLabel,
             hasPreloadedDeck: audioEngine.hasInactiveDeckFile,
+            playbackContextType: playerStore.playbackContext.redactedType,
             audioInterruptions: audioEngine.interruptionCount,
             audioCacheMB: audioCacheMB,
             offlineDownloadsMB: offlineMB,
             lockMotionCacheMB: motionMB,
             artworkCacheMB: artworkCacheMB,
+            sessionSummary: perf.currentSessionSummary(),
             recentEvents: Array(perf.events.suffix(100))
         )
 
