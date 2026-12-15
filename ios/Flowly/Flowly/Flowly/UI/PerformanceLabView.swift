@@ -69,6 +69,7 @@ struct DiagnosticExportReport: Codable {
     let artworkCacheMB: Double
     let activeBackgroundTasks: Int
     let waveDiagnostics: WaveDiagnosticsSnapshot
+    let shadowTransitionDiagnostics: ShadowTransitionDiagnosticsSnapshot
     let sessionSummary: DiagnosticSessionSummary?
     let sessionTimeSeries: [DiagnosticSample]
     let recentEvents: [DiagnosticEvent]
@@ -185,6 +186,22 @@ struct PerformanceLabView: View {
                     )
                     if let err = wd.lastError, !err.isEmpty {
                         row("Last Error", err)
+                    }
+                }
+
+                Section("Transition Intelligence (Shadow 12B)") {
+                    let st = perf.shadowTransitionDiagnostics
+                    row("Strategy", st.strategy)
+                    let bpmText = "\(st.fromBpm.map { String(format: "%.1f", $0) } ?? "?") -> \(st.toBpm.map { String(format: "%.1f", $0) } ?? "?") (x\(String(format: "%.4f", st.targetTempoRatio)))"
+                    row("BPM / Ratio", bpmText)
+                    let camText = "\(st.fromCamelot ?? "?") -> \(st.toCamelot ?? "?")"
+                    row("Key Compat", "\(st.keyCompatibility) (\(camText))")
+                    row("Out / In (src)", String(format: "%.1f–%.1f s -> %.1f s", st.outStartSourceSec, st.outEndSourceSec, st.inStartSourceSec))
+                    let barsText = st.durationBars.map { " (\($0) bars)" } ?? ""
+                    row("Duration", String(format: "%.2f s%@", st.durationSec, barsText))
+                    row("Confidence", "\(Int((st.confidence * 100).rounded()))% • \(st.planningTimeUs) µs")
+                    if let reason = st.fallbackReason, !reason.isEmpty {
+                        row("Fallback", reason)
                     }
                 }
 
@@ -331,6 +348,7 @@ struct PerformanceLabView: View {
             artworkCacheMB: artworkCacheMB,
             activeBackgroundTasks: perf.activeBackgroundTaskCount,
             waveDiagnostics: perf.waveDiagnostics,
+            shadowTransitionDiagnostics: perf.shadowTransitionDiagnostics,
             sessionSummary: perf.currentSessionSummary(),
             sessionTimeSeries: perf.sessionTimeSeries,
             recentEvents: Array(perf.events.suffix(100))

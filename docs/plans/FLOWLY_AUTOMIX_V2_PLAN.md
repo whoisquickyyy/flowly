@@ -51,13 +51,14 @@
   - Подключено к `SongDNAView` без фиктивных значений; добавлено 10 детерминированных Rust-тестов (всего `47/47` пройдено).
 - **Отчёт:** [FLOWLY_PHASE_12A_FINAL_REPORT.md](../reports/FLOWLY_PHASE_12A_FINAL_REPORT.md).
 
-### Phase 12B — Transition Intelligence
-- **Задачи:**
-  - Реализовать **confidence-aware `AutoMixPlanner`**: выбор оптимальной пары `outCueSec` / `inCueSec`, совместимости BPM и вокального конфликта с **безопасным fallback-переходом** (простой плавный crossfade при низкой уверенности BPM/ключа).
-  - **Приоритет ручных переопределений (`TransitionStore`)** поверх автопланировщика с сохранением всех существующих пользовательских переходов.
-  - Настроить `limiter` на `kAudioUnitSubType_PeakLimiter` (`-0.5 dB` ceiling) и подключить реальный `normalizationGain` по LUFS.
-  - Перенести `TransitionStore` из синхронного `UserDefaults` в асинхронное файловое хранилище.
-- **Зависимости:** Phase 12A. | **Риск регрессий:** Низкий–Средний.
+### Phase 12B — Transition Intelligence *(Выполнена в коде, на физической верификации)*
+- **Реализовано (`crates/flowly-core/src/transition_planner/` + Shadow Mode в `PlayerStore.swift` и `PerformanceLabView.swift`):**
+  - Переносимый `TransitionPlannerEngine` в Rust Core с выбором между `BeatBlend`, `PhraseMix`, `BassSwap`, `EnergyMatch`, `SmoothFade`, `Gapless` и `Manual` (приоритет ручных правил из `TransitionStore`).
+  - Расчёт совместимости BPM (с half/double tempo), стабильности темпа, Camelot-тональностей, LUFS-гейна и `headroom_db` с привязкой к реальному `beat_grid_sec`/`downbeats_sec`, без принудительного beatmatching при низкой достоверности.
+  - Разделение `source media time` и `render time` (`dsp_latency_compensation_sec`), LRU-кеш с инвалидацией по `account_epoch`/`queue_generation`, исправление `sample_peak_db` с обратной совместимостью кеша `AudioAnalysisV2`.
+  - Shadow Mode в `PlayerStore` + компактная диагностика `Transition Intelligence (Shadow 12B)` в `PerformanceLabView`; добавлено 13 детерминированных Rust-тестов (всего `60/60` пройдено).
+- **Отчёт:** [FLOWLY_PHASE_12B_FINAL_REPORT.md](../reports/FLOWLY_PHASE_12B_FINAL_REPORT.md).
+- *Замечание:* перенос `TransitionStore` из `UserDefaults` и настройка `PeakLimiter` / LUFS-нормализации на исполнителе остаются для Phase 12C.
 
 ### Phase 12C — AutoMix 2.0 (Apple Music-уровень переходов)
 - **Задачи:**

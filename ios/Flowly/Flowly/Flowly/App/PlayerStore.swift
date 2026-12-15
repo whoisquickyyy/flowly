@@ -382,6 +382,8 @@ final class PlayerStore {
     private var artworkTask: Task<Void, Never>?
     private var videoshotTask: Task<Void, Never>?
     private var analysisTask: Task<Void, Never>?
+    private var shadowPlanTask: Task<Void, Never>?
+    private var shadowQueueGeneration: UInt64 = 0
     private var resolvedPathCache: [String: (path: String, isClean: Bool)] = [:]
 
     init(
@@ -661,6 +663,11 @@ final class PlayerStore {
         videoshotTask = nil
         analysisTask?.cancel()
         analysisTask = nil
+        shadowPlanTask?.cancel()
+        shadowPlanTask = nil
+        shadowQueueGeneration &+= 1
+        PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
+        core?.clearTransitionPlans()
         lyricsTask?.cancel()
         lyricsTask = nil
 
@@ -1233,6 +1240,7 @@ final class PlayerStore {
                     guard !Task.isCancelled else { return }
                     if self?.currentTrack?.id == tid {
                         self?.currentBpm = analysis?.detectedBpm
+                        self?.scheduleShadowTransitionPlanIfPossible()
                     }
                 }
             }
@@ -2174,6 +2182,8 @@ final class PlayerStore {
             return i < queue.count ? queue[i].id : nil
         }
         guard let firstNextId = upcomingIds.first else { return }
+        shadowQueueGeneration &+= 1
+        scheduleShadowTransitionPlanIfPossible()
 
         // Dynamically set crossfade lead time for the upcoming transition
         if let custom = TransitionStore.shared.rule(contextId: currentContextName, from: currentTrack.id, to: firstNextId) {
@@ -2212,9 +2222,137 @@ final class PlayerStore {
                             trackId: id,
                             fileURL: URL(fileURLWithPath: path)
                         )
+                        await MainActor.run { [weak self] in
+                            self?.scheduleShadowTransitionPlanIfPossible()
+                        }
                     }
                 }
             }
+        }
+    }
+
+    private func scheduleShadowTransitionPlanIfPossible() {
+        shadowPlanTask?.cancel()
+        guard let core,
+              let current = currentTrack,
+              let idx = queue.firstIndex(where: { $0.id == current.id }),
+              idx + 1 < queue.count else {
+            return
+        }
+        let nextTrack = queue[idx + 1]
+        let fromId = current.id
+        let toId = nextTrack.id
+        let fromDur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(current.durationSec)
+        let fromPos = audioEngine.currentTimeSec
+        let toDur = Double(nextTrack.durationSec)
+        let gen = shadowQueueGeneration
+        let epoch = UInt64(authGeneration)
+
+        let manualInput: ManualTransitionInput? = TransitionStore.shared
+            .rule(contextId: currentContextName, from: fromId, to: toId)
+            .map { rule in
+                let vol: TransitionVolumeProfile = switch rule.volumeCurve {
+                case .smooth: .smooth
+                case .overlap: .overlap
+                case .fade: .fade
+                }
+                let eq: TransitionEqPlanMode = switch rule.eqMode {
+                case .centerBassSwap: .centerBassSwap
+                case .earlyBassSwap: .earlyBassSwap
+                case .lateBassSwap: .lateBassSwap
+                case .none: .none
+                }
+                let flt: TransitionFilterMode = switch rule.effectMode {
+                case .none: .none
+                case .lowPass: .lowPass
+                case .highPass: .highPass
+                }
+                return ManualTransitionInput(
+                    bars: UInt32(max(rule.bars, 1)),
+                    outShiftSec: rule.outShiftSec,
+                    inShiftSec: rule.inShiftSec,
+                    volumeCurve: vol,
+                    eqMode: eq,
+                    filterMode: flt,
+                    bpmSyncEnabled: rule.effectiveBpmMode != .off
+                )
+            }
+
+        let settings = AutoMixSettingsInput(
+            enabled: crossfadeSec > 0 || smartAutoMixEnabled,
+            smartAutomixEnabled: smartAutoMixEnabled,
+            preferredCrossfadeSec: max(crossfadeSec, 2.0),
+            targetLufs: -14.0,
+            preservePitchTempoSync: true,
+            maxTempoShiftRatio: 0.06
+        )
+
+        shadowPlanTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromId)
+            let toAnalysis = core.getCachedAudioAnalysis(trackId: toId)
+            guard !Task.isCancelled else { return }
+
+            let req = TransitionPlanRequest(
+                fromTrackId: fromId,
+                toTrackId: toId,
+                fromAnalysis: fromAnalysis,
+                toAnalysis: toAnalysis,
+                fromDurationSec: fromDur,
+                fromPositionSec: fromPos,
+                toDurationSec: toDur,
+                settings: settings,
+                manualOverride: manualInput,
+                accountEpoch: epoch,
+                queueGeneration: gen
+            )
+            let plan = core.planTransition(req: req)
+            guard !Task.isCancelled else { return }
+
+            await MainActor.run { [weak self] in
+                guard let self, self.shadowQueueGeneration == gen, self.currentTrack?.id == fromId else { return }
+                PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot(
+                    fromTrackId: plan.fromTrackId,
+                    toTrackId: plan.toTrackId,
+                    strategy: Self.strategyLabel(plan.strategy),
+                    fromBpm: plan.fromBpm,
+                    toBpm: plan.toBpm,
+                    targetTempoRatio: plan.targetTempoRatio,
+                    keyCompatibility: Self.keyCompatLabel(plan.keyCompatibility),
+                    fromCamelot: plan.fromCamelot,
+                    toCamelot: plan.toCamelot,
+                    outStartSourceSec: plan.outStartSourceSec,
+                    outEndSourceSec: plan.outEndSourceSec,
+                    inStartSourceSec: plan.inStartSourceSec,
+                    durationSec: plan.durationSec,
+                    durationBars: plan.durationBars,
+                    confidence: plan.confidence,
+                    fallbackReason: plan.fallbackReason,
+                    planningTimeUs: plan.planningTimeUs
+                )
+            }
+        }
+    }
+
+    private static func strategyLabel(_ s: TransitionStrategy) -> String {
+        switch s {
+        case .beatBlend: return "Beat Blend"
+        case .phraseMix: return "Phrase Mix"
+        case .bassSwap: return "Bass Swap"
+        case .energyMatch: return "Energy Match"
+        case .smoothFade: return "Smooth Fade"
+        case .gapless: return "Gapless"
+        case .manual: return "Manual"
+        }
+    }
+
+    private static func keyCompatLabel(_ k: KeyCompatibilityLevel) -> String {
+        switch k {
+        case .harmonicMatch: return "Harmonic"
+        case .energyBoost: return "Energy Boost"
+        case .compatible: return "Compatible"
+        case .clash: return "Clash"
+        case .unknown: return "Unknown"
         }
     }
 

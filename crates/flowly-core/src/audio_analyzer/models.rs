@@ -48,7 +48,8 @@ pub struct AudioAnalysisV2 {
     // Loudness (ITU-R BS.1770 / EBU R128)
     pub integrated_lufs: Option<f64>,
     pub loudness_range_lu: Option<f64>,
-    pub true_peak_db: Option<f64>,
+    #[serde(alias = "true_peak_db")]
+    pub sample_peak_db: Option<f64>,
     pub loudness_reliability: AnalysisReliability,
 
     // Multi-LOD waveform

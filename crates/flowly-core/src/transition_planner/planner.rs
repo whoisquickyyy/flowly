@@ -1,0 +1,470 @@
+use std::time::Instant;
+
+use crate::audio_analyzer::{AnalysisReliability, AudioAnalysisV2};
+
+use super::models::{
+    AutoMixSettingsInput, KeyCompatibilityLevel, TransitionEqPlanMode,
+    TransitionFilterMode, TransitionPlan, TransitionPlanRequest, TransitionStrategy,
+    TransitionVolumeProfile, TRANSITION_PLANNER_VERSION, TRANSITION_PLAN_SCHEMA_VERSION,
+};
+
+fn sanitize_finite(v: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
+pub fn compute_settings_fingerprint(s: &AutoMixSettingsInput) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    mix(&[s.enabled as u8, s.smart_automix_enabled as u8, s.preserve_pitch_tempo_sync as u8]);
+    mix(&sanitize_finite(s.preferred_crossfade_sec, 4.0).to_bits().to_le_bytes());
+    mix(&sanitize_finite(s.target_lufs, -14.0).to_bits().to_le_bytes());
+    mix(&sanitize_finite(s.max_tempo_shift_ratio, 0.06).to_bits().to_le_bytes());
+    h
+}
+
+pub fn evaluate_camelot_compatibility(
+    from_cam: Option<&str>,
+    to_cam: Option<&str>,
+) -> KeyCompatibilityLevel {
+    let (Some(a), Some(b)) = (from_cam, to_cam) else {
+        return KeyCompatibilityLevel::Unknown;
+    };
+    let Some((num_a, let_a)) = parse_camelot(a) else {
+        return KeyCompatibilityLevel::Unknown;
+    };
+    let Some((num_b, let_b)) = parse_camelot(b) else {
+        return KeyCompatibilityLevel::Unknown;
+    };
+
+    if num_a == num_b && let_a == let_b {
+        return KeyCompatibilityLevel::HarmonicMatch;
+    }
+    if num_a == num_b && let_a != let_b {
+        // Relative major/minor
+        return KeyCompatibilityLevel::HarmonicMatch;
+    }
+    let dist = ((num_a as i32 - num_b as i32).rem_euclid(12)).min((num_b as i32 - num_a as i32).rem_euclid(12));
+    if let_a == let_b && dist == 1 {
+        return KeyCompatibilityLevel::HarmonicMatch;
+    }
+    if let_a == let_b && (dist == 2 || dist == 5) {
+        return KeyCompatibilityLevel::EnergyBoost;
+    }
+    if dist <= 2 {
+        return KeyCompatibilityLevel::Compatible;
+    }
+    KeyCompatibilityLevel::Clash
+}
+
+fn parse_camelot(s: &str) -> Option<(u8, char)> {
+    let trimmed = s.trim();
+    if trimmed.len() < 2 {
+        return None;
+    }
+    let (num_str, ch_str) = trimmed.split_at(trimmed.len() - 1);
+    let num: u8 = num_str.parse().ok()?;
+    let ch = ch_str.chars().next()?.to_ascii_uppercase();
+    if (1..=12).contains(&num) && (ch == 'A' || ch == 'B') {
+        Some((num, ch))
+    } else {
+        None
+    }
+}
+
+fn compute_loudness_gain_linear(
+    analysis: Option<&AudioAnalysisV2>,
+    target_lufs: f64,
+    overlap_headroom_db: f64,
+) -> (f64, f64) {
+    let Some(a) = analysis else {
+        return (1.0, overlap_headroom_db);
+    };
+    if a.loudness_reliability == AnalysisReliability::Unavailable {
+        return (1.0, overlap_headroom_db);
+    }
+    let Some(lufs) = a.integrated_lufs else {
+        return (1.0, overlap_headroom_db);
+    };
+    if !lufs.is_finite() {
+        return (1.0, overlap_headroom_db);
+    }
+
+    let mut gain_db = (target_lufs - lufs).clamp(-9.0, 6.0);
+    let mut headroom = overlap_headroom_db;
+    if let Some(peak_db) = a.sample_peak_db {
+        if peak_db.is_finite() {
+            let max_safe_gain_db = (-1.0 - overlap_headroom_db) - peak_db;
+            if gain_db > max_safe_gain_db {
+                gain_db = max_safe_gain_db.clamp(-12.0, 6.0);
+                headroom = (-1.0 - (peak_db + gain_db)).max(0.5);
+            }
+        }
+    }
+    let linear = 10.0f64.powf(gain_db / 20.0).clamp(0.25, 2.0);
+    (
+        (linear * 1000.0).round() / 1000.0,
+        (headroom * 100.0).round() / 100.0,
+    )
+}
+
+fn snap_to_beat_or_downbeat(target_sec: f64, analysis: Option<&AudioAnalysisV2>, max_dist: f64) -> f64 {
+    let Some(a) = analysis else { return target_sec };
+    if a.beat_grid_reliability == AnalysisReliability::Unavailable {
+        return target_sec;
+    }
+    let candidates = if !a.downbeats_sec.is_empty() {
+        &a.downbeats_sec
+    } else {
+        &a.beat_grid_sec
+    };
+    let mut best = target_sec;
+    let mut best_d = max_dist;
+    for &b in candidates {
+        let d = (b - target_sec).abs();
+        if d < best_d {
+            best_d = d;
+            best = b;
+        }
+    }
+    best
+}
+
+fn best_tempo_match(
+    from_bpm: f64,
+    to_bpm: f64,
+    max_shift_ratio: f64,
+) -> Option<(f64, bool)> {
+    if !from_bpm.is_finite() || !to_bpm.is_finite() || from_bpm <= 30.0 || to_bpm <= 30.0 {
+        return None;
+    }
+    let candidates = [
+        (to_bpm, false),
+        (to_bpm * 2.0, true),
+        (to_bpm * 0.5, true),
+    ];
+    let mut best_ratio = 1.0f64;
+    let mut best_delta = f64::INFINITY;
+    let mut matched_hd = false;
+
+    for (cand_bpm, is_hd) in candidates {
+        let ratio = from_bpm / cand_bpm;
+        let delta = (ratio - 1.0).abs();
+        if delta < best_delta {
+            best_delta = delta;
+            best_ratio = ratio;
+            matched_hd = is_hd;
+        }
+    }
+
+    if best_delta <= max_shift_ratio {
+        Some(((best_ratio * 10000.0).round() / 10000.0, matched_hd))
+    } else {
+        None
+    }
+}
+
+pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
+    let start_ts = Instant::now();
+
+    let from_dur = sanitize_finite(req.from_duration_sec, 0.0).max(0.0);
+    let to_dur = sanitize_finite(req.to_duration_sec, 0.0).max(0.0);
+    let from_pos = sanitize_finite(req.from_position_sec, 0.0).clamp(0.0, from_dur);
+    let remaining_sec = (from_dur - from_pos).max(0.0);
+
+    let max_shift = sanitize_finite(req.settings.max_tempo_shift_ratio, 0.06).clamp(0.01, 0.12);
+    let target_lufs = sanitize_finite(req.settings.target_lufs, -14.0).clamp(-24.0, -6.0);
+    let pref_fade = sanitize_finite(req.settings.preferred_crossfade_sec, 4.0).clamp(1.0, 16.0);
+
+    let from_a = req.from_analysis.as_ref();
+    let to_a = req.to_analysis.as_ref();
+
+    let from_bpm = from_a.and_then(|a| {
+        if a.bpm_reliability != AnalysisReliability::Unavailable {
+            a.bpm.filter(|v| v.is_finite() && *v > 30.0)
+        } else {
+            None
+        }
+    });
+    let to_bpm = to_a.and_then(|a| {
+        if a.bpm_reliability != AnalysisReliability::Unavailable {
+            a.bpm.filter(|v| v.is_finite() && *v > 30.0)
+        } else {
+            None
+        }
+    });
+
+    let from_cam = from_a.and_then(|a| {
+        if a.key_reliability != AnalysisReliability::Unavailable {
+            a.camelot_key.clone()
+        } else {
+            None
+        }
+    });
+    let to_cam = to_a.and_then(|a| {
+        if a.key_reliability != AnalysisReliability::Unavailable {
+            a.camelot_key.clone()
+        } else {
+            None
+        }
+    });
+    let key_compat = evaluate_camelot_compatibility(from_cam.as_deref(), to_cam.as_deref());
+
+    let energy_delta = match (from_a, to_a) {
+        (Some(f), Some(t)) if f.average_energy.is_finite() && t.average_energy.is_finite() => {
+            Some(((t.average_energy - f.average_energy) * 100.0).round() / 100.0)
+        }
+        _ => None,
+    };
+
+    let (out_gain, out_hr) = compute_loudness_gain_linear(from_a, target_lufs, 1.5);
+    let (in_gain, in_hr) = compute_loudness_gain_linear(to_a, target_lufs, 1.5);
+    let headroom_db = out_hr.max(in_hr);
+
+    let mut reasons: Vec<String> = Vec::new();
+    let mut fallback_reason: Option<String> = None;
+    let fallback_strategy = TransitionStrategy::SmoothFade;
+
+    let mut strategy = TransitionStrategy::SmoothFade;
+    let mut duration_sec = pref_fade;
+    let mut duration_bars: Option<u32> = None;
+    let mut target_tempo_ratio = 1.0;
+    let mut half_double_matched = false;
+    let mut volume_profile = TransitionVolumeProfile::Smooth;
+    let mut eq_mode = TransitionEqPlanMode::CenterBassSwap;
+    let mut filter_mode = TransitionFilterMode::None;
+    let mut bass_swap_midpoint_ratio = 0.5;
+    let mut confidence = 0.5;
+    let mut in_start_source_sec = 0.0;
+    let mut out_end_source_sec = from_dur;
+
+    // 1. Manual override always takes highest priority
+    if let Some(ref manual) = req.manual_override {
+        strategy = TransitionStrategy::Manual;
+        let ref_bpm = to_bpm.or(from_bpm).unwrap_or(120.0).clamp(60.0, 190.0);
+        let raw_dur = (manual.bars.max(1) as f64 * 4.0 * (60.0 / ref_bpm)).clamp(1.5, 16.0);
+        duration_sec = raw_dur.min(remaining_sec.max(0.0));
+        duration_bars = Some(manual.bars.max(1));
+        in_start_source_sec = sanitize_finite(manual.in_shift_sec, 0.0).clamp(0.0, (to_dur - 1.0).max(0.0));
+        let out_shift = sanitize_finite(manual.out_shift_sec, 0.0).max(0.0);
+        out_end_source_sec = (from_dur - out_shift).clamp(from_pos, from_dur);
+        volume_profile = manual.volume_curve;
+        eq_mode = manual.eq_mode;
+        filter_mode = manual.filter_mode;
+        bass_swap_midpoint_ratio = match eq_mode {
+            TransitionEqPlanMode::EarlyBassSwap => 0.35,
+            TransitionEqPlanMode::LateBassSwap => 0.65,
+            TransitionEqPlanMode::CenterBassSwap => 0.50,
+            TransitionEqPlanMode::None => 0.50,
+        };
+        if manual.bpm_sync_enabled {
+            if let (Some(fb), Some(tb)) = (from_bpm, to_bpm) {
+                if let Some((ratio, hd)) = best_tempo_match(fb, tb, max_shift.max(0.08)) {
+                    target_tempo_ratio = ratio;
+                    half_double_matched = hd;
+                }
+            }
+        }
+        confidence = 1.0;
+        reasons.push("Manual user transition rule applied".to_string());
+    } else if !req.settings.enabled {
+        // 2. AutoMix disabled -> Gapless
+        strategy = TransitionStrategy::Gapless;
+        duration_sec = 0.0;
+        eq_mode = TransitionEqPlanMode::None;
+        volume_profile = TransitionVolumeProfile::Smooth;
+        confidence = 1.0;
+        reasons.push("AutoMix disabled: gapless handoff".to_string());
+    } else if from_dur < 12.0 || to_dur < 12.0 || remaining_sec < 2.0 {
+        // 3. Short track or insufficient remaining time
+        if remaining_sec < 1.5 || to_dur < 6.0 {
+            strategy = TransitionStrategy::Gapless;
+            duration_sec = 0.0;
+            eq_mode = TransitionEqPlanMode::None;
+            fallback_reason = Some("Insufficient remaining time or very short track".to_string());
+        } else {
+            strategy = TransitionStrategy::SmoothFade;
+            duration_sec = (remaining_sec * 0.65).clamp(1.2, pref_fade);
+            eq_mode = TransitionEqPlanMode::None;
+            fallback_reason = Some("Short track or limited remaining time".to_string());
+        }
+        confidence = 0.4;
+        reasons.push("Clamped transition for short/ending track".to_string());
+    } else {
+        // 4. Intelligent AutoMix selection
+        let bpm_reliable = from_a.map(|a| a.bpm_reliability != AnalysisReliability::Unavailable).unwrap_or(false)
+            && to_a.map(|a| a.bpm_reliability != AnalysisReliability::Unavailable).unwrap_or(false);
+        let tempo_stable = from_a.map(|a| a.tempo_stability >= 0.65).unwrap_or(false)
+            && to_a.map(|a| a.tempo_stability >= 0.65).unwrap_or(false);
+        let beatgrid_reliable = from_a.map(|a| a.beat_grid_reliability != AnalysisReliability::Unavailable).unwrap_or(false)
+            && to_a.map(|a| a.beat_grid_reliability != AnalysisReliability::Unavailable).unwrap_or(false);
+
+        if !req.settings.smart_automix_enabled {
+            strategy = TransitionStrategy::SmoothFade;
+            duration_sec = pref_fade.min(remaining_sec * 0.8);
+            eq_mode = TransitionEqPlanMode::None;
+            confidence = 0.75;
+            reasons.push("Standard crossfade mode".to_string());
+        } else if !bpm_reliable || !beatgrid_reliable {
+            strategy = if energy_delta.map(|d| d.abs() < 0.25).unwrap_or(false) {
+                TransitionStrategy::EnergyMatch
+            } else {
+                TransitionStrategy::SmoothFade
+            };
+            duration_sec = pref_fade.min(remaining_sec * 0.8);
+            eq_mode = TransitionEqPlanMode::None;
+            fallback_reason = Some("Low BPM or beat grid reliability: beatmatching skipped".to_string());
+            confidence = 0.45;
+            reasons.push(fallback_reason.clone().unwrap());
+        } else if !tempo_stable {
+            strategy = TransitionStrategy::SmoothFade;
+            duration_sec = pref_fade.min(remaining_sec * 0.8);
+            eq_mode = TransitionEqPlanMode::None;
+            fallback_reason = Some("Unstable tempo detected: safe smooth fade selected".to_string());
+            confidence = 0.50;
+            reasons.push(fallback_reason.clone().unwrap());
+        } else if let (Some(fb), Some(tb)) = (from_bpm, to_bpm) {
+            if let Some((ratio, hd)) = best_tempo_match(fb, tb, max_shift) {
+                target_tempo_ratio = ratio;
+                half_double_matched = hd;
+
+                // Pick bar duration (4 or 8 bars) clamped to remaining time & [2.5, 14.0]
+                let bar_sec = 4.0 * (60.0 / fb);
+                let desired_bars = if key_compat == KeyCompatibilityLevel::HarmonicMatch
+                    && energy_delta.map(|d| d.abs() < 0.22).unwrap_or(true)
+                {
+                    8
+                } else {
+                    4
+                };
+                let candidate_dur = (desired_bars as f64 * bar_sec).clamp(2.5, 14.0);
+                let max_allowed = (remaining_sec * 0.8).max(2.0);
+                if candidate_dur <= max_allowed {
+                    duration_sec = candidate_dur;
+                    duration_bars = Some(desired_bars);
+                } else {
+                    duration_sec = (4.0 * bar_sec).min(max_allowed).max(1.8);
+                    duration_bars = Some(4);
+                }
+
+                // Cue point selection snapped to real beat grid
+                if let Some(ta) = to_a {
+                    let raw_in = ta.head_cue_sec.clamp(0.0, (to_dur * 0.15).min(12.0));
+                    in_start_source_sec = snap_to_beat_or_downbeat(raw_in, Some(ta), 0.75)
+                        .clamp(0.0, (to_dur - duration_sec - 1.0).max(0.0));
+                }
+                if let Some(fa) = from_a {
+                    let raw_end = (fa.tail_cue_sec + duration_sec * 0.5).clamp(from_pos + duration_sec, from_dur);
+                    out_end_source_sec = snap_to_beat_or_downbeat(raw_end, Some(fa), 0.75)
+                        .clamp(from_pos + duration_sec, from_dur);
+                }
+
+                // Strategy choice based on phrase/energy/key
+                let high_energy = from_a.map(|a| a.average_energy >= 0.55).unwrap_or(false)
+                    || to_a.map(|a| a.average_energy >= 0.55).unwrap_or(false);
+                let has_phrases = from_a.map(|a| a.phrases.len() >= 3).unwrap_or(false);
+
+                if key_compat == KeyCompatibilityLevel::Clash {
+                    strategy = TransitionStrategy::BassSwap;
+                    volume_profile = TransitionVolumeProfile::Smooth;
+                    eq_mode = TransitionEqPlanMode::EarlyBassSwap;
+                    bass_swap_midpoint_ratio = 0.35;
+                    duration_sec = duration_sec.min(6.0);
+                    reasons.push("Key clash mitigated with shorter Bass Swap".to_string());
+                } else if has_phrases
+                    && (key_compat == KeyCompatibilityLevel::HarmonicMatch
+                        || key_compat == KeyCompatibilityLevel::Compatible)
+                {
+                    strategy = TransitionStrategy::PhraseMix;
+                    volume_profile = TransitionVolumeProfile::Overlap;
+                    eq_mode = TransitionEqPlanMode::CenterBassSwap;
+                    reasons.push("Harmonic/phrase alignment supports Phrase Mix".to_string());
+                } else if high_energy {
+                    strategy = TransitionStrategy::BassSwap;
+                    volume_profile = TransitionVolumeProfile::Overlap;
+                    eq_mode = TransitionEqPlanMode::CenterBassSwap;
+                    reasons.push("High energy rhythmic tracks suited for Bass Swap".to_string());
+                } else {
+                    strategy = TransitionStrategy::BeatBlend;
+                    volume_profile = TransitionVolumeProfile::Smooth;
+                    eq_mode = TransitionEqPlanMode::CenterBassSwap;
+                    reasons.push("Beat-aligned Beat Blend selected".to_string());
+                }
+
+                let bpm_conf = from_a.map(|a| a.bpm_confidence).unwrap_or(0.5)
+                    .min(to_a.map(|a| a.bpm_confidence).unwrap_or(0.5));
+                confidence = (0.65 + 0.35 * bpm_conf).clamp(0.0, 1.0);
+                if hd {
+                    reasons.push("Half/double tempo relationship matched".to_string());
+                }
+            } else {
+                // Tempo delta exceeds safe pitch-preserving range -> do not force beatmatching
+                strategy = if energy_delta.map(|d| d.abs() < 0.25).unwrap_or(false) {
+                    TransitionStrategy::EnergyMatch
+                } else {
+                    TransitionStrategy::SmoothFade
+                };
+                duration_sec = pref_fade.min(remaining_sec * 0.8);
+                eq_mode = TransitionEqPlanMode::None;
+                fallback_reason = Some("Tempo difference too large for beatmatching".to_string());
+                confidence = 0.55;
+                reasons.push(fallback_reason.clone().unwrap());
+            }
+        }
+    }
+
+    duration_sec = sanitize_finite(duration_sec, 0.0).clamp(0.0, remaining_sec.max(0.0));
+    out_end_source_sec = sanitize_finite(out_end_source_sec, from_dur).clamp(from_pos, from_dur);
+    let out_start_source_sec = (out_end_source_sec - duration_sec).clamp(from_pos, out_end_source_sec);
+    let dsp_latency_compensation_sec = 0.0; // Reserved for Phase 12C TimePitch/reverb compensation
+    let out_start_render_sec = (out_start_source_sec - dsp_latency_compensation_sec).max(0.0);
+
+    TransitionPlan {
+        schema_version: TRANSITION_PLAN_SCHEMA_VERSION,
+        planner_version: TRANSITION_PLANNER_VERSION,
+        from_track_id: req.from_track_id.clone(),
+        to_track_id: req.to_track_id.clone(),
+        from_analysis_version: from_a.map(|a| a.schema_version).unwrap_or(0),
+        to_analysis_version: to_a.map(|a| a.schema_version).unwrap_or(0),
+        strategy,
+        fallback_strategy,
+        fallback_reason,
+        out_start_source_sec: (out_start_source_sec * 1000.0).round() / 1000.0,
+        out_end_source_sec: (out_end_source_sec * 1000.0).round() / 1000.0,
+        in_start_source_sec: (in_start_source_sec * 1000.0).round() / 1000.0,
+        out_start_render_sec: (out_start_render_sec * 1000.0).round() / 1000.0,
+        dsp_latency_compensation_sec,
+        duration_sec: (duration_sec * 1000.0).round() / 1000.0,
+        duration_bars,
+        from_bpm,
+        to_bpm,
+        target_tempo_ratio: sanitize_finite(target_tempo_ratio, 1.0).clamp(0.90, 1.10),
+        preserve_pitch: req.settings.preserve_pitch_tempo_sync,
+        half_double_matched,
+        key_compatibility: key_compat,
+        from_camelot: from_cam,
+        to_camelot: to_cam,
+        energy_delta,
+        volume_profile,
+        eq_mode,
+        filter_mode,
+        bass_swap_midpoint_ratio,
+        outgoing_gain_linear: out_gain,
+        incoming_gain_linear: in_gain,
+        headroom_db,
+        confidence: (sanitize_finite(confidence, 0.5).clamp(0.0, 1.0) * 100.0).round() / 100.0,
+        reasons,
+        planning_time_us: start_ts.elapsed().as_micros() as u64,
+        account_epoch: req.account_epoch,
+        queue_generation: req.queue_generation,
+        settings_fingerprint: compute_settings_fingerprint(&req.settings),
+    }
+}

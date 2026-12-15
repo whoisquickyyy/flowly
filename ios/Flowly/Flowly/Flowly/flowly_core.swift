@@ -748,6 +748,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func clearAudioCache() 
     
+    func clearTransitionPlans() 
+    
     func dataDir()  -> String
     
     func fetchAlbumTracks(albumId: String) throws  -> [FfiTrack]
@@ -770,7 +772,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func getLyricsUserOffsetMs(track: FfiTrack)  -> Int32
     
+    func invalidateTransitionPlans(accountEpoch: UInt64, queueGeneration: UInt64) 
+    
     func isAnalyzingAudio(trackId: String)  -> Bool
+    
+    func planTransition(req: TransitionPlanRequest)  -> TransitionPlan
     
     func pollYandexDeviceAuth(deviceCode: String) throws  -> String?
     
@@ -959,6 +965,12 @@ open func clearAudioCache() {try! rustCall() {
 }
 }
     
+open func clearTransitionPlans() {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_clear_transition_plans(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
 open func dataDir() -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_data_dir(self.uniffiClonePointer(),$0
@@ -1045,10 +1057,26 @@ open func getLyricsUserOffsetMs(track: FfiTrack) -> Int32 {
 })
 }
     
+open func invalidateTransitionPlans(accountEpoch: UInt64, queueGeneration: UInt64) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_invalidate_transition_plans(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(accountEpoch),
+        FfiConverterUInt64.lower(queueGeneration),$0
+    )
+}
+}
+    
 open func isAnalyzingAudio(trackId: String) -> Bool {
     return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_is_analyzing_audio(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+open func planTransition(req: TransitionPlanRequest) -> TransitionPlan {
+    return try!  FfiConverterTypeTransitionPlan.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_plan_transition(self.uniffiClonePointer(),
+        FfiConverterTypeTransitionPlanRequest.lower(req),$0
     )
 })
 }
@@ -1353,7 +1381,7 @@ public struct AudioAnalysisV2 {
     public var keyReliability: AnalysisReliability
     public var integratedLufs: Double?
     public var loudnessRangeLu: Double?
-    public var truePeakDb: Double?
+    public var samplePeakDb: Double?
     public var loudnessReliability: AnalysisReliability
     public var waveformOverview: [Float]
     public var waveformDetail: [Float]
@@ -1371,7 +1399,7 @@ public struct AudioAnalysisV2 {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(schemaVersion: UInt32, trackId: String, durationSec: Double, sampleRateHz: UInt32, channels: UInt16, bpm: Double?, bpmConfidence: Double, bpmReliability: AnalysisReliability, tempoStability: Double, halfDoubleAmbiguous: Bool, beatGridSec: [Double], downbeatsSec: [Double], firstDownbeatSec: Double?, beatGridConfidence: Double, beatGridReliability: AnalysisReliability, keyName: String?, camelotKey: String?, keyConfidence: Double, keyReliability: AnalysisReliability, integratedLufs: Double?, loudnessRangeLu: Double?, truePeakDb: Double?, loudnessReliability: AnalysisReliability, waveformOverview: [Float], waveformDetail: [Float], headPeaks: [Float], tailPeaks: [Float], energyCurve: [Float], averageEnergy: Double, headVocal: Double, tailVocal: Double, phrases: [TrackPhraseSegment], headCueSec: Double, tailCueSec: Double, cueReliability: AnalysisReliability, limitations: [String]) {
+    public init(schemaVersion: UInt32, trackId: String, durationSec: Double, sampleRateHz: UInt32, channels: UInt16, bpm: Double?, bpmConfidence: Double, bpmReliability: AnalysisReliability, tempoStability: Double, halfDoubleAmbiguous: Bool, beatGridSec: [Double], downbeatsSec: [Double], firstDownbeatSec: Double?, beatGridConfidence: Double, beatGridReliability: AnalysisReliability, keyName: String?, camelotKey: String?, keyConfidence: Double, keyReliability: AnalysisReliability, integratedLufs: Double?, loudnessRangeLu: Double?, samplePeakDb: Double?, loudnessReliability: AnalysisReliability, waveformOverview: [Float], waveformDetail: [Float], headPeaks: [Float], tailPeaks: [Float], energyCurve: [Float], averageEnergy: Double, headVocal: Double, tailVocal: Double, phrases: [TrackPhraseSegment], headCueSec: Double, tailCueSec: Double, cueReliability: AnalysisReliability, limitations: [String]) {
         self.schemaVersion = schemaVersion
         self.trackId = trackId
         self.durationSec = durationSec
@@ -1393,7 +1421,7 @@ public struct AudioAnalysisV2 {
         self.keyReliability = keyReliability
         self.integratedLufs = integratedLufs
         self.loudnessRangeLu = loudnessRangeLu
-        self.truePeakDb = truePeakDb
+        self.samplePeakDb = samplePeakDb
         self.loudnessReliability = loudnessReliability
         self.waveformOverview = waveformOverview
         self.waveformDetail = waveformDetail
@@ -1478,7 +1506,7 @@ extension AudioAnalysisV2: Equatable, Hashable {
         if lhs.loudnessRangeLu != rhs.loudnessRangeLu {
             return false
         }
-        if lhs.truePeakDb != rhs.truePeakDb {
+        if lhs.samplePeakDb != rhs.samplePeakDb {
             return false
         }
         if lhs.loudnessReliability != rhs.loudnessReliability {
@@ -1548,7 +1576,7 @@ extension AudioAnalysisV2: Equatable, Hashable {
         hasher.combine(keyReliability)
         hasher.combine(integratedLufs)
         hasher.combine(loudnessRangeLu)
-        hasher.combine(truePeakDb)
+        hasher.combine(samplePeakDb)
         hasher.combine(loudnessReliability)
         hasher.combine(waveformOverview)
         hasher.combine(waveformDetail)
@@ -1595,7 +1623,7 @@ public struct FfiConverterTypeAudioAnalysisV2: FfiConverterRustBuffer {
                 keyReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
                 integratedLufs: FfiConverterOptionDouble.read(from: &buf), 
                 loudnessRangeLu: FfiConverterOptionDouble.read(from: &buf), 
-                truePeakDb: FfiConverterOptionDouble.read(from: &buf), 
+                samplePeakDb: FfiConverterOptionDouble.read(from: &buf), 
                 loudnessReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
                 waveformOverview: FfiConverterSequenceFloat.read(from: &buf), 
                 waveformDetail: FfiConverterSequenceFloat.read(from: &buf), 
@@ -1635,7 +1663,7 @@ public struct FfiConverterTypeAudioAnalysisV2: FfiConverterRustBuffer {
         FfiConverterTypeAnalysisReliability.write(value.keyReliability, into: &buf)
         FfiConverterOptionDouble.write(value.integratedLufs, into: &buf)
         FfiConverterOptionDouble.write(value.loudnessRangeLu, into: &buf)
-        FfiConverterOptionDouble.write(value.truePeakDb, into: &buf)
+        FfiConverterOptionDouble.write(value.samplePeakDb, into: &buf)
         FfiConverterTypeAnalysisReliability.write(value.loudnessReliability, into: &buf)
         FfiConverterSequenceFloat.write(value.waveformOverview, into: &buf)
         FfiConverterSequenceFloat.write(value.waveformDetail, into: &buf)
@@ -1666,6 +1694,104 @@ public func FfiConverterTypeAudioAnalysisV2_lift(_ buf: RustBuffer) throws -> Au
 #endif
 public func FfiConverterTypeAudioAnalysisV2_lower(_ value: AudioAnalysisV2) -> RustBuffer {
     return FfiConverterTypeAudioAnalysisV2.lower(value)
+}
+
+
+public struct AutoMixSettingsInput {
+    public var enabled: Bool
+    public var smartAutomixEnabled: Bool
+    public var preferredCrossfadeSec: Double
+    public var targetLufs: Double
+    public var preservePitchTempoSync: Bool
+    public var maxTempoShiftRatio: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(enabled: Bool, smartAutomixEnabled: Bool, preferredCrossfadeSec: Double, targetLufs: Double, preservePitchTempoSync: Bool, maxTempoShiftRatio: Double) {
+        self.enabled = enabled
+        self.smartAutomixEnabled = smartAutomixEnabled
+        self.preferredCrossfadeSec = preferredCrossfadeSec
+        self.targetLufs = targetLufs
+        self.preservePitchTempoSync = preservePitchTempoSync
+        self.maxTempoShiftRatio = maxTempoShiftRatio
+    }
+}
+
+
+
+extension AutoMixSettingsInput: Equatable, Hashable {
+    public static func ==(lhs: AutoMixSettingsInput, rhs: AutoMixSettingsInput) -> Bool {
+        if lhs.enabled != rhs.enabled {
+            return false
+        }
+        if lhs.smartAutomixEnabled != rhs.smartAutomixEnabled {
+            return false
+        }
+        if lhs.preferredCrossfadeSec != rhs.preferredCrossfadeSec {
+            return false
+        }
+        if lhs.targetLufs != rhs.targetLufs {
+            return false
+        }
+        if lhs.preservePitchTempoSync != rhs.preservePitchTempoSync {
+            return false
+        }
+        if lhs.maxTempoShiftRatio != rhs.maxTempoShiftRatio {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(enabled)
+        hasher.combine(smartAutomixEnabled)
+        hasher.combine(preferredCrossfadeSec)
+        hasher.combine(targetLufs)
+        hasher.combine(preservePitchTempoSync)
+        hasher.combine(maxTempoShiftRatio)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAutoMixSettingsInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AutoMixSettingsInput {
+        return
+            try AutoMixSettingsInput(
+                enabled: FfiConverterBool.read(from: &buf), 
+                smartAutomixEnabled: FfiConverterBool.read(from: &buf), 
+                preferredCrossfadeSec: FfiConverterDouble.read(from: &buf), 
+                targetLufs: FfiConverterDouble.read(from: &buf), 
+                preservePitchTempoSync: FfiConverterBool.read(from: &buf), 
+                maxTempoShiftRatio: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AutoMixSettingsInput, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterBool.write(value.smartAutomixEnabled, into: &buf)
+        FfiConverterDouble.write(value.preferredCrossfadeSec, into: &buf)
+        FfiConverterDouble.write(value.targetLufs, into: &buf)
+        FfiConverterBool.write(value.preservePitchTempoSync, into: &buf)
+        FfiConverterDouble.write(value.maxTempoShiftRatio, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAutoMixSettingsInput_lift(_ buf: RustBuffer) throws -> AutoMixSettingsInput {
+    return try FfiConverterTypeAutoMixSettingsInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAutoMixSettingsInput_lower(_ value: AutoMixSettingsInput) -> RustBuffer {
+    return FfiConverterTypeAutoMixSettingsInput.lower(value)
 }
 
 
@@ -3393,6 +3519,112 @@ public func FfiConverterTypeFfiWaveDiagnostics_lower(_ value: FfiWaveDiagnostics
 }
 
 
+public struct ManualTransitionInput {
+    public var bars: UInt32
+    public var outShiftSec: Double
+    public var inShiftSec: Double
+    public var volumeCurve: TransitionVolumeProfile
+    public var eqMode: TransitionEqPlanMode
+    public var filterMode: TransitionFilterMode
+    public var bpmSyncEnabled: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(bars: UInt32, outShiftSec: Double, inShiftSec: Double, volumeCurve: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, bpmSyncEnabled: Bool) {
+        self.bars = bars
+        self.outShiftSec = outShiftSec
+        self.inShiftSec = inShiftSec
+        self.volumeCurve = volumeCurve
+        self.eqMode = eqMode
+        self.filterMode = filterMode
+        self.bpmSyncEnabled = bpmSyncEnabled
+    }
+}
+
+
+
+extension ManualTransitionInput: Equatable, Hashable {
+    public static func ==(lhs: ManualTransitionInput, rhs: ManualTransitionInput) -> Bool {
+        if lhs.bars != rhs.bars {
+            return false
+        }
+        if lhs.outShiftSec != rhs.outShiftSec {
+            return false
+        }
+        if lhs.inShiftSec != rhs.inShiftSec {
+            return false
+        }
+        if lhs.volumeCurve != rhs.volumeCurve {
+            return false
+        }
+        if lhs.eqMode != rhs.eqMode {
+            return false
+        }
+        if lhs.filterMode != rhs.filterMode {
+            return false
+        }
+        if lhs.bpmSyncEnabled != rhs.bpmSyncEnabled {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(bars)
+        hasher.combine(outShiftSec)
+        hasher.combine(inShiftSec)
+        hasher.combine(volumeCurve)
+        hasher.combine(eqMode)
+        hasher.combine(filterMode)
+        hasher.combine(bpmSyncEnabled)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeManualTransitionInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ManualTransitionInput {
+        return
+            try ManualTransitionInput(
+                bars: FfiConverterUInt32.read(from: &buf), 
+                outShiftSec: FfiConverterDouble.read(from: &buf), 
+                inShiftSec: FfiConverterDouble.read(from: &buf), 
+                volumeCurve: FfiConverterTypeTransitionVolumeProfile.read(from: &buf), 
+                eqMode: FfiConverterTypeTransitionEqPlanMode.read(from: &buf), 
+                filterMode: FfiConverterTypeTransitionFilterMode.read(from: &buf), 
+                bpmSyncEnabled: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ManualTransitionInput, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.bars, into: &buf)
+        FfiConverterDouble.write(value.outShiftSec, into: &buf)
+        FfiConverterDouble.write(value.inShiftSec, into: &buf)
+        FfiConverterTypeTransitionVolumeProfile.write(value.volumeCurve, into: &buf)
+        FfiConverterTypeTransitionEqPlanMode.write(value.eqMode, into: &buf)
+        FfiConverterTypeTransitionFilterMode.write(value.filterMode, into: &buf)
+        FfiConverterBool.write(value.bpmSyncEnabled, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeManualTransitionInput_lift(_ buf: RustBuffer) throws -> ManualTransitionInput {
+    return try FfiConverterTypeManualTransitionInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeManualTransitionInput_lower(_ value: ManualTransitionInput) -> RustBuffer {
+    return FfiConverterTypeManualTransitionInput.lower(value)
+}
+
+
 public struct TrackPhraseSegment {
     public var startSec: Double
     public var endSec: Double
@@ -3472,6 +3704,498 @@ public func FfiConverterTypeTrackPhraseSegment_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeTrackPhraseSegment_lower(_ value: TrackPhraseSegment) -> RustBuffer {
     return FfiConverterTypeTrackPhraseSegment.lower(value)
+}
+
+
+public struct TransitionPlan {
+    public var schemaVersion: UInt32
+    public var plannerVersion: UInt32
+    public var fromTrackId: String
+    public var toTrackId: String
+    public var fromAnalysisVersion: UInt32
+    public var toAnalysisVersion: UInt32
+    public var strategy: TransitionStrategy
+    public var fallbackStrategy: TransitionStrategy
+    public var fallbackReason: String?
+    public var outStartSourceSec: Double
+    public var outEndSourceSec: Double
+    public var inStartSourceSec: Double
+    public var outStartRenderSec: Double
+    public var dspLatencyCompensationSec: Double
+    public var durationSec: Double
+    public var durationBars: UInt32?
+    public var fromBpm: Double?
+    public var toBpm: Double?
+    public var targetTempoRatio: Double
+    public var preservePitch: Bool
+    public var halfDoubleMatched: Bool
+    public var keyCompatibility: KeyCompatibilityLevel
+    public var fromCamelot: String?
+    public var toCamelot: String?
+    public var energyDelta: Double?
+    public var volumeProfile: TransitionVolumeProfile
+    public var eqMode: TransitionEqPlanMode
+    public var filterMode: TransitionFilterMode
+    public var bassSwapMidpointRatio: Double
+    public var outgoingGainLinear: Double
+    public var incomingGainLinear: Double
+    public var headroomDb: Double
+    public var confidence: Double
+    public var reasons: [String]
+    public var planningTimeUs: UInt64
+    public var accountEpoch: UInt64
+    public var queueGeneration: UInt64
+    public var settingsFingerprint: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, confidence: Double, reasons: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
+        self.schemaVersion = schemaVersion
+        self.plannerVersion = plannerVersion
+        self.fromTrackId = fromTrackId
+        self.toTrackId = toTrackId
+        self.fromAnalysisVersion = fromAnalysisVersion
+        self.toAnalysisVersion = toAnalysisVersion
+        self.strategy = strategy
+        self.fallbackStrategy = fallbackStrategy
+        self.fallbackReason = fallbackReason
+        self.outStartSourceSec = outStartSourceSec
+        self.outEndSourceSec = outEndSourceSec
+        self.inStartSourceSec = inStartSourceSec
+        self.outStartRenderSec = outStartRenderSec
+        self.dspLatencyCompensationSec = dspLatencyCompensationSec
+        self.durationSec = durationSec
+        self.durationBars = durationBars
+        self.fromBpm = fromBpm
+        self.toBpm = toBpm
+        self.targetTempoRatio = targetTempoRatio
+        self.preservePitch = preservePitch
+        self.halfDoubleMatched = halfDoubleMatched
+        self.keyCompatibility = keyCompatibility
+        self.fromCamelot = fromCamelot
+        self.toCamelot = toCamelot
+        self.energyDelta = energyDelta
+        self.volumeProfile = volumeProfile
+        self.eqMode = eqMode
+        self.filterMode = filterMode
+        self.bassSwapMidpointRatio = bassSwapMidpointRatio
+        self.outgoingGainLinear = outgoingGainLinear
+        self.incomingGainLinear = incomingGainLinear
+        self.headroomDb = headroomDb
+        self.confidence = confidence
+        self.reasons = reasons
+        self.planningTimeUs = planningTimeUs
+        self.accountEpoch = accountEpoch
+        self.queueGeneration = queueGeneration
+        self.settingsFingerprint = settingsFingerprint
+    }
+}
+
+
+
+extension TransitionPlan: Equatable, Hashable {
+    public static func ==(lhs: TransitionPlan, rhs: TransitionPlan) -> Bool {
+        if lhs.schemaVersion != rhs.schemaVersion {
+            return false
+        }
+        if lhs.plannerVersion != rhs.plannerVersion {
+            return false
+        }
+        if lhs.fromTrackId != rhs.fromTrackId {
+            return false
+        }
+        if lhs.toTrackId != rhs.toTrackId {
+            return false
+        }
+        if lhs.fromAnalysisVersion != rhs.fromAnalysisVersion {
+            return false
+        }
+        if lhs.toAnalysisVersion != rhs.toAnalysisVersion {
+            return false
+        }
+        if lhs.strategy != rhs.strategy {
+            return false
+        }
+        if lhs.fallbackStrategy != rhs.fallbackStrategy {
+            return false
+        }
+        if lhs.fallbackReason != rhs.fallbackReason {
+            return false
+        }
+        if lhs.outStartSourceSec != rhs.outStartSourceSec {
+            return false
+        }
+        if lhs.outEndSourceSec != rhs.outEndSourceSec {
+            return false
+        }
+        if lhs.inStartSourceSec != rhs.inStartSourceSec {
+            return false
+        }
+        if lhs.outStartRenderSec != rhs.outStartRenderSec {
+            return false
+        }
+        if lhs.dspLatencyCompensationSec != rhs.dspLatencyCompensationSec {
+            return false
+        }
+        if lhs.durationSec != rhs.durationSec {
+            return false
+        }
+        if lhs.durationBars != rhs.durationBars {
+            return false
+        }
+        if lhs.fromBpm != rhs.fromBpm {
+            return false
+        }
+        if lhs.toBpm != rhs.toBpm {
+            return false
+        }
+        if lhs.targetTempoRatio != rhs.targetTempoRatio {
+            return false
+        }
+        if lhs.preservePitch != rhs.preservePitch {
+            return false
+        }
+        if lhs.halfDoubleMatched != rhs.halfDoubleMatched {
+            return false
+        }
+        if lhs.keyCompatibility != rhs.keyCompatibility {
+            return false
+        }
+        if lhs.fromCamelot != rhs.fromCamelot {
+            return false
+        }
+        if lhs.toCamelot != rhs.toCamelot {
+            return false
+        }
+        if lhs.energyDelta != rhs.energyDelta {
+            return false
+        }
+        if lhs.volumeProfile != rhs.volumeProfile {
+            return false
+        }
+        if lhs.eqMode != rhs.eqMode {
+            return false
+        }
+        if lhs.filterMode != rhs.filterMode {
+            return false
+        }
+        if lhs.bassSwapMidpointRatio != rhs.bassSwapMidpointRatio {
+            return false
+        }
+        if lhs.outgoingGainLinear != rhs.outgoingGainLinear {
+            return false
+        }
+        if lhs.incomingGainLinear != rhs.incomingGainLinear {
+            return false
+        }
+        if lhs.headroomDb != rhs.headroomDb {
+            return false
+        }
+        if lhs.confidence != rhs.confidence {
+            return false
+        }
+        if lhs.reasons != rhs.reasons {
+            return false
+        }
+        if lhs.planningTimeUs != rhs.planningTimeUs {
+            return false
+        }
+        if lhs.accountEpoch != rhs.accountEpoch {
+            return false
+        }
+        if lhs.queueGeneration != rhs.queueGeneration {
+            return false
+        }
+        if lhs.settingsFingerprint != rhs.settingsFingerprint {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(schemaVersion)
+        hasher.combine(plannerVersion)
+        hasher.combine(fromTrackId)
+        hasher.combine(toTrackId)
+        hasher.combine(fromAnalysisVersion)
+        hasher.combine(toAnalysisVersion)
+        hasher.combine(strategy)
+        hasher.combine(fallbackStrategy)
+        hasher.combine(fallbackReason)
+        hasher.combine(outStartSourceSec)
+        hasher.combine(outEndSourceSec)
+        hasher.combine(inStartSourceSec)
+        hasher.combine(outStartRenderSec)
+        hasher.combine(dspLatencyCompensationSec)
+        hasher.combine(durationSec)
+        hasher.combine(durationBars)
+        hasher.combine(fromBpm)
+        hasher.combine(toBpm)
+        hasher.combine(targetTempoRatio)
+        hasher.combine(preservePitch)
+        hasher.combine(halfDoubleMatched)
+        hasher.combine(keyCompatibility)
+        hasher.combine(fromCamelot)
+        hasher.combine(toCamelot)
+        hasher.combine(energyDelta)
+        hasher.combine(volumeProfile)
+        hasher.combine(eqMode)
+        hasher.combine(filterMode)
+        hasher.combine(bassSwapMidpointRatio)
+        hasher.combine(outgoingGainLinear)
+        hasher.combine(incomingGainLinear)
+        hasher.combine(headroomDb)
+        hasher.combine(confidence)
+        hasher.combine(reasons)
+        hasher.combine(planningTimeUs)
+        hasher.combine(accountEpoch)
+        hasher.combine(queueGeneration)
+        hasher.combine(settingsFingerprint)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionPlan {
+        return
+            try TransitionPlan(
+                schemaVersion: FfiConverterUInt32.read(from: &buf), 
+                plannerVersion: FfiConverterUInt32.read(from: &buf), 
+                fromTrackId: FfiConverterString.read(from: &buf), 
+                toTrackId: FfiConverterString.read(from: &buf), 
+                fromAnalysisVersion: FfiConverterUInt32.read(from: &buf), 
+                toAnalysisVersion: FfiConverterUInt32.read(from: &buf), 
+                strategy: FfiConverterTypeTransitionStrategy.read(from: &buf), 
+                fallbackStrategy: FfiConverterTypeTransitionStrategy.read(from: &buf), 
+                fallbackReason: FfiConverterOptionString.read(from: &buf), 
+                outStartSourceSec: FfiConverterDouble.read(from: &buf), 
+                outEndSourceSec: FfiConverterDouble.read(from: &buf), 
+                inStartSourceSec: FfiConverterDouble.read(from: &buf), 
+                outStartRenderSec: FfiConverterDouble.read(from: &buf), 
+                dspLatencyCompensationSec: FfiConverterDouble.read(from: &buf), 
+                durationSec: FfiConverterDouble.read(from: &buf), 
+                durationBars: FfiConverterOptionUInt32.read(from: &buf), 
+                fromBpm: FfiConverterOptionDouble.read(from: &buf), 
+                toBpm: FfiConverterOptionDouble.read(from: &buf), 
+                targetTempoRatio: FfiConverterDouble.read(from: &buf), 
+                preservePitch: FfiConverterBool.read(from: &buf), 
+                halfDoubleMatched: FfiConverterBool.read(from: &buf), 
+                keyCompatibility: FfiConverterTypeKeyCompatibilityLevel.read(from: &buf), 
+                fromCamelot: FfiConverterOptionString.read(from: &buf), 
+                toCamelot: FfiConverterOptionString.read(from: &buf), 
+                energyDelta: FfiConverterOptionDouble.read(from: &buf), 
+                volumeProfile: FfiConverterTypeTransitionVolumeProfile.read(from: &buf), 
+                eqMode: FfiConverterTypeTransitionEqPlanMode.read(from: &buf), 
+                filterMode: FfiConverterTypeTransitionFilterMode.read(from: &buf), 
+                bassSwapMidpointRatio: FfiConverterDouble.read(from: &buf), 
+                outgoingGainLinear: FfiConverterDouble.read(from: &buf), 
+                incomingGainLinear: FfiConverterDouble.read(from: &buf), 
+                headroomDb: FfiConverterDouble.read(from: &buf), 
+                confidence: FfiConverterDouble.read(from: &buf), 
+                reasons: FfiConverterSequenceString.read(from: &buf), 
+                planningTimeUs: FfiConverterUInt64.read(from: &buf), 
+                accountEpoch: FfiConverterUInt64.read(from: &buf), 
+                queueGeneration: FfiConverterUInt64.read(from: &buf), 
+                settingsFingerprint: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TransitionPlan, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.schemaVersion, into: &buf)
+        FfiConverterUInt32.write(value.plannerVersion, into: &buf)
+        FfiConverterString.write(value.fromTrackId, into: &buf)
+        FfiConverterString.write(value.toTrackId, into: &buf)
+        FfiConverterUInt32.write(value.fromAnalysisVersion, into: &buf)
+        FfiConverterUInt32.write(value.toAnalysisVersion, into: &buf)
+        FfiConverterTypeTransitionStrategy.write(value.strategy, into: &buf)
+        FfiConverterTypeTransitionStrategy.write(value.fallbackStrategy, into: &buf)
+        FfiConverterOptionString.write(value.fallbackReason, into: &buf)
+        FfiConverterDouble.write(value.outStartSourceSec, into: &buf)
+        FfiConverterDouble.write(value.outEndSourceSec, into: &buf)
+        FfiConverterDouble.write(value.inStartSourceSec, into: &buf)
+        FfiConverterDouble.write(value.outStartRenderSec, into: &buf)
+        FfiConverterDouble.write(value.dspLatencyCompensationSec, into: &buf)
+        FfiConverterDouble.write(value.durationSec, into: &buf)
+        FfiConverterOptionUInt32.write(value.durationBars, into: &buf)
+        FfiConverterOptionDouble.write(value.fromBpm, into: &buf)
+        FfiConverterOptionDouble.write(value.toBpm, into: &buf)
+        FfiConverterDouble.write(value.targetTempoRatio, into: &buf)
+        FfiConverterBool.write(value.preservePitch, into: &buf)
+        FfiConverterBool.write(value.halfDoubleMatched, into: &buf)
+        FfiConverterTypeKeyCompatibilityLevel.write(value.keyCompatibility, into: &buf)
+        FfiConverterOptionString.write(value.fromCamelot, into: &buf)
+        FfiConverterOptionString.write(value.toCamelot, into: &buf)
+        FfiConverterOptionDouble.write(value.energyDelta, into: &buf)
+        FfiConverterTypeTransitionVolumeProfile.write(value.volumeProfile, into: &buf)
+        FfiConverterTypeTransitionEqPlanMode.write(value.eqMode, into: &buf)
+        FfiConverterTypeTransitionFilterMode.write(value.filterMode, into: &buf)
+        FfiConverterDouble.write(value.bassSwapMidpointRatio, into: &buf)
+        FfiConverterDouble.write(value.outgoingGainLinear, into: &buf)
+        FfiConverterDouble.write(value.incomingGainLinear, into: &buf)
+        FfiConverterDouble.write(value.headroomDb, into: &buf)
+        FfiConverterDouble.write(value.confidence, into: &buf)
+        FfiConverterSequenceString.write(value.reasons, into: &buf)
+        FfiConverterUInt64.write(value.planningTimeUs, into: &buf)
+        FfiConverterUInt64.write(value.accountEpoch, into: &buf)
+        FfiConverterUInt64.write(value.queueGeneration, into: &buf)
+        FfiConverterUInt64.write(value.settingsFingerprint, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionPlan_lift(_ buf: RustBuffer) throws -> TransitionPlan {
+    return try FfiConverterTypeTransitionPlan.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionPlan_lower(_ value: TransitionPlan) -> RustBuffer {
+    return FfiConverterTypeTransitionPlan.lower(value)
+}
+
+
+public struct TransitionPlanRequest {
+    public var fromTrackId: String
+    public var toTrackId: String
+    public var fromAnalysis: AudioAnalysisV2?
+    public var toAnalysis: AudioAnalysisV2?
+    public var fromDurationSec: Double
+    public var fromPositionSec: Double
+    public var toDurationSec: Double
+    public var settings: AutoMixSettingsInput
+    public var manualOverride: ManualTransitionInput?
+    public var accountEpoch: UInt64
+    public var queueGeneration: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(fromTrackId: String, toTrackId: String, fromAnalysis: AudioAnalysisV2?, toAnalysis: AudioAnalysisV2?, fromDurationSec: Double, fromPositionSec: Double, toDurationSec: Double, settings: AutoMixSettingsInput, manualOverride: ManualTransitionInput?, accountEpoch: UInt64, queueGeneration: UInt64) {
+        self.fromTrackId = fromTrackId
+        self.toTrackId = toTrackId
+        self.fromAnalysis = fromAnalysis
+        self.toAnalysis = toAnalysis
+        self.fromDurationSec = fromDurationSec
+        self.fromPositionSec = fromPositionSec
+        self.toDurationSec = toDurationSec
+        self.settings = settings
+        self.manualOverride = manualOverride
+        self.accountEpoch = accountEpoch
+        self.queueGeneration = queueGeneration
+    }
+}
+
+
+
+extension TransitionPlanRequest: Equatable, Hashable {
+    public static func ==(lhs: TransitionPlanRequest, rhs: TransitionPlanRequest) -> Bool {
+        if lhs.fromTrackId != rhs.fromTrackId {
+            return false
+        }
+        if lhs.toTrackId != rhs.toTrackId {
+            return false
+        }
+        if lhs.fromAnalysis != rhs.fromAnalysis {
+            return false
+        }
+        if lhs.toAnalysis != rhs.toAnalysis {
+            return false
+        }
+        if lhs.fromDurationSec != rhs.fromDurationSec {
+            return false
+        }
+        if lhs.fromPositionSec != rhs.fromPositionSec {
+            return false
+        }
+        if lhs.toDurationSec != rhs.toDurationSec {
+            return false
+        }
+        if lhs.settings != rhs.settings {
+            return false
+        }
+        if lhs.manualOverride != rhs.manualOverride {
+            return false
+        }
+        if lhs.accountEpoch != rhs.accountEpoch {
+            return false
+        }
+        if lhs.queueGeneration != rhs.queueGeneration {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(fromTrackId)
+        hasher.combine(toTrackId)
+        hasher.combine(fromAnalysis)
+        hasher.combine(toAnalysis)
+        hasher.combine(fromDurationSec)
+        hasher.combine(fromPositionSec)
+        hasher.combine(toDurationSec)
+        hasher.combine(settings)
+        hasher.combine(manualOverride)
+        hasher.combine(accountEpoch)
+        hasher.combine(queueGeneration)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionPlanRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionPlanRequest {
+        return
+            try TransitionPlanRequest(
+                fromTrackId: FfiConverterString.read(from: &buf), 
+                toTrackId: FfiConverterString.read(from: &buf), 
+                fromAnalysis: FfiConverterOptionTypeAudioAnalysisV2.read(from: &buf), 
+                toAnalysis: FfiConverterOptionTypeAudioAnalysisV2.read(from: &buf), 
+                fromDurationSec: FfiConverterDouble.read(from: &buf), 
+                fromPositionSec: FfiConverterDouble.read(from: &buf), 
+                toDurationSec: FfiConverterDouble.read(from: &buf), 
+                settings: FfiConverterTypeAutoMixSettingsInput.read(from: &buf), 
+                manualOverride: FfiConverterOptionTypeManualTransitionInput.read(from: &buf), 
+                accountEpoch: FfiConverterUInt64.read(from: &buf), 
+                queueGeneration: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TransitionPlanRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.fromTrackId, into: &buf)
+        FfiConverterString.write(value.toTrackId, into: &buf)
+        FfiConverterOptionTypeAudioAnalysisV2.write(value.fromAnalysis, into: &buf)
+        FfiConverterOptionTypeAudioAnalysisV2.write(value.toAnalysis, into: &buf)
+        FfiConverterDouble.write(value.fromDurationSec, into: &buf)
+        FfiConverterDouble.write(value.fromPositionSec, into: &buf)
+        FfiConverterDouble.write(value.toDurationSec, into: &buf)
+        FfiConverterTypeAutoMixSettingsInput.write(value.settings, into: &buf)
+        FfiConverterOptionTypeManualTransitionInput.write(value.manualOverride, into: &buf)
+        FfiConverterUInt64.write(value.accountEpoch, into: &buf)
+        FfiConverterUInt64.write(value.queueGeneration, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionPlanRequest_lift(_ buf: RustBuffer) throws -> TransitionPlanRequest {
+    return try FfiConverterTypeTransitionPlanRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionPlanRequest_lower(_ value: TransitionPlanRequest) -> RustBuffer {
+    return FfiConverterTypeTransitionPlanRequest.lower(value)
 }
 
 // Note that we don't yet support `indirect` for enums.
@@ -3785,6 +4509,410 @@ extension FlowlyError: Foundation.LocalizedError {
         String(reflecting: self)
     }
 }
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum KeyCompatibilityLevel {
+    
+    case harmonicMatch
+    case energyBoost
+    case compatible
+    case clash
+    case unknown
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeKeyCompatibilityLevel: FfiConverterRustBuffer {
+    typealias SwiftType = KeyCompatibilityLevel
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> KeyCompatibilityLevel {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .harmonicMatch
+        
+        case 2: return .energyBoost
+        
+        case 3: return .compatible
+        
+        case 4: return .clash
+        
+        case 5: return .unknown
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: KeyCompatibilityLevel, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .harmonicMatch:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .energyBoost:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .compatible:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .clash:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeyCompatibilityLevel_lift(_ buf: RustBuffer) throws -> KeyCompatibilityLevel {
+    return try FfiConverterTypeKeyCompatibilityLevel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeKeyCompatibilityLevel_lower(_ value: KeyCompatibilityLevel) -> RustBuffer {
+    return FfiConverterTypeKeyCompatibilityLevel.lower(value)
+}
+
+
+
+extension KeyCompatibilityLevel: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum TransitionEqPlanMode {
+    
+    case centerBassSwap
+    case earlyBassSwap
+    case lateBassSwap
+    case none
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionEqPlanMode: FfiConverterRustBuffer {
+    typealias SwiftType = TransitionEqPlanMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionEqPlanMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .centerBassSwap
+        
+        case 2: return .earlyBassSwap
+        
+        case 3: return .lateBassSwap
+        
+        case 4: return .none
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TransitionEqPlanMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .centerBassSwap:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .earlyBassSwap:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .lateBassSwap:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .none:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionEqPlanMode_lift(_ buf: RustBuffer) throws -> TransitionEqPlanMode {
+    return try FfiConverterTypeTransitionEqPlanMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionEqPlanMode_lower(_ value: TransitionEqPlanMode) -> RustBuffer {
+    return FfiConverterTypeTransitionEqPlanMode.lower(value)
+}
+
+
+
+extension TransitionEqPlanMode: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum TransitionFilterMode {
+    
+    case none
+    case lowPass
+    case highPass
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionFilterMode: FfiConverterRustBuffer {
+    typealias SwiftType = TransitionFilterMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionFilterMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .none
+        
+        case 2: return .lowPass
+        
+        case 3: return .highPass
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TransitionFilterMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .none:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .lowPass:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .highPass:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionFilterMode_lift(_ buf: RustBuffer) throws -> TransitionFilterMode {
+    return try FfiConverterTypeTransitionFilterMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionFilterMode_lower(_ value: TransitionFilterMode) -> RustBuffer {
+    return FfiConverterTypeTransitionFilterMode.lower(value)
+}
+
+
+
+extension TransitionFilterMode: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum TransitionStrategy {
+    
+    case beatBlend
+    case phraseMix
+    case bassSwap
+    case energyMatch
+    case smoothFade
+    case gapless
+    case manual
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionStrategy: FfiConverterRustBuffer {
+    typealias SwiftType = TransitionStrategy
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionStrategy {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .beatBlend
+        
+        case 2: return .phraseMix
+        
+        case 3: return .bassSwap
+        
+        case 4: return .energyMatch
+        
+        case 5: return .smoothFade
+        
+        case 6: return .gapless
+        
+        case 7: return .manual
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TransitionStrategy, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .beatBlend:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .phraseMix:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .bassSwap:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .energyMatch:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .smoothFade:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .gapless:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .manual:
+            writeInt(&buf, Int32(7))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionStrategy_lift(_ buf: RustBuffer) throws -> TransitionStrategy {
+    return try FfiConverterTypeTransitionStrategy.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionStrategy_lower(_ value: TransitionStrategy) -> RustBuffer {
+    return FfiConverterTypeTransitionStrategy.lower(value)
+}
+
+
+
+extension TransitionStrategy: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum TransitionVolumeProfile {
+    
+    case smooth
+    case overlap
+    case fade
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionVolumeProfile: FfiConverterRustBuffer {
+    typealias SwiftType = TransitionVolumeProfile
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionVolumeProfile {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .smooth
+        
+        case 2: return .overlap
+        
+        case 3: return .fade
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TransitionVolumeProfile, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .smooth:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .overlap:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .fade:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionVolumeProfile_lift(_ buf: RustBuffer) throws -> TransitionVolumeProfile {
+    return try FfiConverterTypeTransitionVolumeProfile.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionVolumeProfile_lower(_ value: TransitionVolumeProfile) -> RustBuffer {
+    return FfiConverterTypeTransitionVolumeProfile.lower(value)
+}
+
+
+
+extension TransitionVolumeProfile: Equatable, Hashable {}
+
+
 
 
 
@@ -4267,6 +5395,30 @@ fileprivate struct FfiConverterOptionTypeFfiTrack: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeManualTransitionInput: FfiConverterRustBuffer {
+    typealias SwiftType = ManualTransitionInput?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeManualTransitionInput.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeManualTransitionInput.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionCallbackInterfaceLyricsUpgradeListener: FfiConverterRustBuffer {
     typealias SwiftType = LyricsUpgradeListener?
 
@@ -4663,6 +5815,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_clear_audio_cache() != 7845) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_clear_transition_plans() != 61317) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_data_dir() != 51278) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -4696,7 +5851,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_get_lyrics_user_offset_ms() != 18285) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_invalidate_transition_plans() != 49472) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_is_analyzing_audio() != 30697) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_plan_transition() != 49693) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_poll_yandex_device_auth() != 743) {

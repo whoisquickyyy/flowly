@@ -319,7 +319,7 @@ mod tests {
             "expected LUFS near -14, got {}",
             lufs
         );
-        let peak = r.true_peak_db.expect("peak should be present");
+        let peak = r.sample_peak_db.expect("peak should be present");
         assert!((-15.0..-13.0).contains(&peak), "expected peak ~-14 dBFS, got {}", peak);
         assert_eq!(r.loudness_reliability, AnalysisReliability::Reliable);
         let _ = std::fs::remove_dir_all(&dir);

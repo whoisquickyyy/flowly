@@ -77,6 +77,26 @@ struct WaveDiagnosticsSnapshot: Codable {
     var lastError: String?
 }
 
+struct ShadowTransitionDiagnosticsSnapshot: Codable {
+    var fromTrackId: String?
+    var toTrackId: String?
+    var strategy: String = "—"
+    var fromBpm: Double?
+    var toBpm: Double?
+    var targetTempoRatio: Double = 1.0
+    var keyCompatibility: String = "Unknown"
+    var fromCamelot: String?
+    var toCamelot: String?
+    var outStartSourceSec: Double = 0
+    var outEndSourceSec: Double = 0
+    var inStartSourceSec: Double = 0
+    var durationSec: Double = 0
+    var durationBars: UInt32?
+    var confidence: Double = 0
+    var fallbackReason: String?
+    var planningTimeUs: UInt64 = 0
+}
+
 struct MetricStats: Codable {
     let count: Int
     let min: Double
@@ -162,6 +182,7 @@ final class PerformanceCoordinator {
 
     var startupTimings = StartupTimingsSnapshot()
     var waveDiagnostics = WaveDiagnosticsSnapshot()
+    var shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
 
     // Diagnostic session & bounded ring buffer (200 events max, 3600 samples = 60m max)
     private(set) var isDiagnosticSessionActive: Bool = false

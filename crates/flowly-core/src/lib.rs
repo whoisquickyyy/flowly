@@ -6,6 +6,7 @@ pub mod models;
 pub mod network;
 pub mod providers;
 pub mod track_cache;
+pub mod transition_planner;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ use tokio::sync::RwLock;
 
 use audio_analyzer::{AudioAnalysisV2, AudioAnalyzerEngine, AudioAnalyzerSession};
 use lyrics_v2::engine::{LyricsEngine, LyricsFetchToken};
+use transition_planner::{TransitionPlan, TransitionPlanRequest, TransitionPlannerEngine};
 use lyrics_v2::models::{LyricsDocument, LyricsFetchOptions, LyricsResultState, LyricsSyncType};
 use lyrics_v2::providers_impl::{
     BetterLyricsProvider, BiniLyricsProvider, KugouProvider, LrcRedProvider, LrclibProvider,
@@ -431,6 +433,7 @@ pub struct FlowlyCore {
     lyrics_token: Arc<RwLock<Option<String>>>,
     lyrics_v2: Arc<LyricsEngine>,
     audio_analyzer: Arc<AudioAnalyzerEngine>,
+    transition_planner: Arc<TransitionPlannerEngine>,
 }
 
 #[uniffi::export]
@@ -458,6 +461,7 @@ impl FlowlyCore {
 
         let lyrics_token = Arc::new(RwLock::new(None));
         let audio_analyzer = Arc::new(AudioAnalyzerEngine::new(&cache_path));
+        let transition_planner = Arc::new(TransitionPlannerEngine::new());
         let lyrics_v2 = Arc::new(LyricsEngine::new(
             &data_path,
             &cache_path,
@@ -486,6 +490,7 @@ impl FlowlyCore {
             lyrics_token,
             lyrics_v2,
             audio_analyzer,
+            transition_planner,
         }))
     }
 
@@ -1229,6 +1234,19 @@ impl FlowlyCore {
             .audio_analyzer
             .begin_session(track_id, sample_rate_hz, channels, duration_sec);
         Arc::new(FfiAudioAnalyzerSession { inner })
+    }
+
+    pub fn plan_transition(&self, req: TransitionPlanRequest) -> TransitionPlan {
+        self.transition_planner.plan(&req)
+    }
+
+    pub fn invalidate_transition_plans(&self, account_epoch: u64, queue_generation: u64) {
+        self.transition_planner
+            .invalidate_for_context(account_epoch, queue_generation);
+    }
+
+    pub fn clear_transition_plans(&self) {
+        self.transition_planner.clear();
     }
 }
 

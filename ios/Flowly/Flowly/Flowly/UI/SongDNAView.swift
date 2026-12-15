@@ -160,9 +160,9 @@ struct SongDNAView: View {
                                     dnaRow("Громкость (EBU R128)", value: "Недоступно")
                                 }
 
-                                if let peak = analysis.truePeakDb {
+                                if let peak = analysis.samplePeakDb {
                                     dnaHairline()
-                                    dnaRow("Пиковый уровень", value: String(format: "%.1f dBFS", peak))
+                                    dnaRow("Пиковый уровень (Sample Peak)", value: String(format: "%.1f dBFS", peak))
                                 }
 
                                 if analysis.cueReliability != .unavailable {

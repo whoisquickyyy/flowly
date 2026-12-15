@@ -60,7 +60,7 @@ struct TrackAudioAnalysis: Codable, Sendable {
     // Loudness (EBU R128)
     let integratedLufs: Double?
     let loudnessRangeLu: Double?
-    let truePeakDb: Double?
+    let samplePeakDb: Double?
     let loudnessReliability: TrackAnalysisReliability
 
     // Multi-LOD Waveform
@@ -109,7 +109,7 @@ struct TrackAudioAnalysis: Codable, Sendable {
         self.keyReliability = TrackAnalysisReliability(ffi: ffi.keyReliability)
         self.integratedLufs = ffi.integratedLufs
         self.loudnessRangeLu = ffi.loudnessRangeLu
-        self.truePeakDb = ffi.truePeakDb
+        self.samplePeakDb = ffi.samplePeakDb
         self.loudnessReliability = TrackAnalysisReliability(ffi: ffi.loudnessReliability)
         self.waveformOverview = ffi.waveformOverview
         self.waveformDetail = ffi.waveformDetail

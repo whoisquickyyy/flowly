@@ -321,7 +321,7 @@ impl StreamingAnalyzerState {
         let frame_rate = TARGET_ANALYSIS_SR / ONSET_HOP_SAMPLES as f64;
 
         // Loudness via EBU R128
-        let (integrated_lufs, loudness_range_lu, true_peak_db, loudness_reliability) =
+        let (integrated_lufs, loudness_range_lu, sample_peak_db, loudness_reliability) =
             compute_loudness(&self.ebur, self.channels, actual_duration_sec, &mut limitations);
 
         // Multi-LOD waveforms & energy curve
@@ -402,7 +402,7 @@ impl StreamingAnalyzerState {
             key_reliability,
             integrated_lufs,
             loudness_range_lu,
-            true_peak_db,
+            sample_peak_db,
             loudness_reliability,
             waveform_overview,
             waveform_detail,
