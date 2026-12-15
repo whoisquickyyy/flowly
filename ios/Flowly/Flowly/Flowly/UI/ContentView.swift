@@ -488,6 +488,9 @@ private struct HomeView: View {
     @State private var showLikedDetail = false
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
+    #if DEBUG || FLOWLY_INTERNAL_HUD
+    @State private var showPerformanceLab = false
+    #endif
 
     private let moods: [(title: String, seed: String?, icon: String)] = [
         ("Любое", nil, "sparkles"),
@@ -583,6 +586,11 @@ private struct HomeView: View {
                 LikedTracksDetailView()
             }
             .toolbar(.hidden, for: .navigationBar)
+            #if DEBUG || FLOWLY_INTERNAL_HUD
+            .sheet(isPresented: $showPerformanceLab) {
+                PerformanceLabView()
+            }
+            #endif
         }
     }
 
@@ -688,6 +696,14 @@ private struct HomeView: View {
     private var headerBar: some View {
         HStack(spacing: 10) {
             FlowlyWordmark(fontSize: 22, dotColor: playerStore.effectiveAccentColor)
+            #if DEBUG || FLOWLY_INTERNAL_HUD
+                .contentShape(Rectangle())
+                .onLongPressGesture(minimumDuration: 0.7, maximumDistance: 12) {
+                    guard !showPerformanceLab else { return }
+                    Haptics.light()
+                    showPerformanceLab = true
+                }
+            #endif
 
             Spacer()
 
