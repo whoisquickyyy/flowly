@@ -384,6 +384,8 @@ final class PlayerStore {
     private var analysisTask: Task<Void, Never>?
     var useAutoMixV2Execution: Bool = true
     private var autoMixPrepTask: Task<Void, Never>?
+    private var activePreloadTasks: [String: Task<String?, Never>] = [:]
+    private var recentSkipTimestamps: [CFTimeInterval] = []
     private var shadowPlanTask: Task<Void, Never>?
     private var shadowQueueGeneration: UInt64 = 0
     private var resolvedPathCache: [String: (path: String, isClean: Bool)] = [:]
@@ -679,6 +681,12 @@ final class PlayerStore {
         shadowPlanTask = nil
         autoMixPrepTask?.cancel()
         autoMixPrepTask = nil
+        for (_, t) in activePreloadTasks { t.cancel() }
+        activePreloadTasks.removeAll()
+        recentSkipTimestamps.removeAll()
+        PerformanceCoordinator.shared.isFrequentSkipMode = false
+        PerformanceCoordinator.shared.smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
+        audioEngine.clearPreparedDeck()
         audioEngine.cancelScheduledTransition(reason: "Sign out")
         shadowQueueGeneration &+= 1
         PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
@@ -1106,24 +1114,40 @@ final class PlayerStore {
 
         artworkTask = Task { await loadArtwork(for: track, generation: myArtGen) }
         Task { await checkAi(tracks: [track]) }
-        if videoshotsEnabled && currentVideoshotURL == nil {
+        if videoshotsEnabled && currentVideoshotURL == nil && !PerformanceCoordinator.shared.isFrequentSkipMode {
             videoshotTask = Task { await loadVideoshot(for: track, generation: myArtGen) }
         }
 
         do {
             let resolveStartTs = CFAbsoluteTimeGetCurrent()
             var localPath: String?
+            var waitReason = "cache_hit"
             if let offlinePath = offlineFilePath(for: track.id) {
                 localPath = offlinePath
+                PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
             } else if let cached = resolvedPathCache[track.id] {
                 if FileManager.default.fileExists(atPath: cached.path) {
                     localPath = cached.path
                     uncutStatus = cached.isClean ? .confirmedUncut : .unknownOriginal
+                    PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
                 } else {
                     resolvedPathCache.removeValue(forKey: track.id)
                 }
             }
+            if localPath == nil, let inflight = activePreloadTasks[track.id] {
+                waitReason = "in_flight_preload"
+                if let preloadedPath = await inflight.value,
+                   FileManager.default.fileExists(atPath: preloadedPath) {
+                    localPath = preloadedPath
+                    if let cached = resolvedPathCache[track.id] {
+                        uncutStatus = cached.isClean ? .confirmedUncut : .unknownOriginal
+                    }
+                    PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
+                }
+            }
             if localPath == nil {
+                waitReason = "network_download"
+                PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheMissCount += 1
                 let cleanId = await Task.detached(priority: .userInitiated) {
                     core.resolveCleanTrackId(trackId: track.id)
                 }.value
@@ -1163,9 +1187,12 @@ final class PlayerStore {
                 return
             }
             let url = URL(fileURLWithPath: resolvedPath)
+            let downloadElapsedMs = (CFAbsoluteTimeGetCurrent() - resolveStartTs) * 1000.0
             if playbackContext.isWave {
-                PerformanceCoordinator.shared.waveDiagnostics.lastUrlResolveMs = (CFAbsoluteTimeGetCurrent() - resolveStartTs) * 1000.0
+                PerformanceCoordinator.shared.waveDiagnostics.lastUrlResolveMs = downloadElapsedMs
             }
+            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastDownloadMs = waitReason == "cache_hit" ? 0.0 : downloadElapsedMs
+            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastWaitReason = waitReason
             let prepStartTs = CFAbsoluteTimeGetCurrent()
 
             var startAtSec: Double = startAtOverride ?? 0
@@ -1231,8 +1258,17 @@ final class PlayerStore {
                 eqMode: eqMode,
                 effectMode: effectMode
             )
+            let audioPrepElapsedMs = (CFAbsoluteTimeGetCurrent() - prepStartTs) * 1000.0
+            let skipToAudioElapsedMs = (CFAbsoluteTimeGetCurrent() - resolveStartTs) * 1000.0
+            if audioEngine.lastPlayWasPreparedDeckHit {
+                PerformanceCoordinator.shared.smartPreloadDiagnostics.preparedDeckHitCount += 1
+            } else {
+                PerformanceCoordinator.shared.smartPreloadDiagnostics.preparedDeckMissCount += 1
+            }
+            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
+            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastSkipToAudioMs = skipToAudioElapsedMs
             if playbackContext.isWave {
-                PerformanceCoordinator.shared.waveDiagnostics.lastAudioPrepMs = (CFAbsoluteTimeGetCurrent() - prepStartTs) * 1000.0
+                PerformanceCoordinator.shared.waveDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
             }
             if playbackContext.isWave, isWaveConfirmedActive, queueContext == nil {
                 Task.detached(priority: .utility) {
@@ -1311,6 +1347,9 @@ final class PlayerStore {
             UserDefaults.standard.set(totalListeningSeconds, forKey: "flowly_listening_seconds")
         }
 
+        if !finished {
+            recordSkipAndUpdateFrequentMode()
+        }
         if !finished && prevCtx.isWave {
             recentWaveSkipTimestamps.append(CFAbsoluteTimeGetCurrent())
             if recentWaveSkipTimestamps.count > 12 {
@@ -1391,6 +1430,7 @@ final class PlayerStore {
     }
 
     func playPrevious() async {
+        recordSkipAndUpdateFrequentMode()
         if audioEngine.currentTimeSec > 3 || history.isEmpty {
             audioEngine.seek(to: 0)
             return
@@ -2187,18 +2227,60 @@ final class PlayerStore {
 
     // MARK: - Helpers
 
+    private func recordSkipAndUpdateFrequentMode() {
+        let now = CFAbsoluteTimeGetCurrent()
+        recentSkipTimestamps.append(now)
+        recentSkipTimestamps.removeAll { (now - $0) > 60.0 }
+        let frequent = recentSkipTimestamps.count >= 3
+        PerformanceCoordinator.shared.isFrequentSkipMode = frequent
+        PerformanceCoordinator.shared.smartPreloadDiagnostics.isFrequentSkipMode = frequent
+    }
+
+    private func adaptivePreloadDepth() -> Int {
+        let perf = PerformanceCoordinator.shared
+        if perf.profile != .normal || perf.isLowPowerMode {
+            return 1
+        }
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()),
+           let freeBytes = attrs[.systemFreeSize] as? NSNumber,
+           freeBytes.uint64Value < 2 * 1024 * 1024 * 1024 {
+            return 2
+        }
+        return perf.isFrequentSkipMode ? 4 : 3
+    }
+
     private func preloadNextTrack() {
         preloadTask?.cancel()
         guard PerformanceCoordinator.shared.shouldAllowPrefetch else { return }
         guard let core,
               let currentTrack,
               let idx = queue.firstIndex(where: { $0.id == currentTrack.id }) else { return }
-        let maxOffset = PerformanceCoordinator.shared.profile == .normal ? 2 : 1
-        let upcomingIds = (1...maxOffset).compactMap { offset -> String? in
+
+        let depth = adaptivePreloadDepth()
+        PerformanceCoordinator.shared.smartPreloadDiagnostics.preloadDepth = depth
+
+        let upcomingIds = (1...depth).compactMap { offset -> String? in
             let i = idx + offset
             return i < queue.count ? queue[i].id : nil
         }
-        guard let firstNextId = upcomingIds.first else { return }
+        guard let firstNextId = upcomingIds.first else {
+            if playbackContext.isWave {
+                ensureWavePrefetchIfNeeded(nextIdx: idx, upcomingTrackId: currentTrack.id)
+            }
+            return
+        }
+
+        if playbackContext.isWave, (queue.count - 1 - idx) <= 4 {
+            ensureWavePrefetchIfNeeded(nextIdx: idx + 1, upcomingTrackId: firstNextId)
+        }
+
+        // Keep in-flight preload downloads for tracks that are STILL in the upcoming window!
+        let upcomingSet = Set(upcomingIds)
+        for (tid, task) in activePreloadTasks where !upcomingSet.contains(tid) {
+            task.cancel()
+            activePreloadTasks.removeValue(forKey: tid)
+        }
+
         shadowQueueGeneration &+= 1
         scheduleShadowTransitionPlanIfPossible()
 
@@ -2214,25 +2296,52 @@ final class PlayerStore {
 
         let censorOn = censorBypassEnabled
         let shouldAnalyzeOnPreload = PerformanceCoordinator.shared.profile == .normal
-        preloadTask = Task.detached(priority: .utility) { [weak self] in
-            let preloadTaskId = await MainActor.run {
-                PerformanceCoordinator.shared.beginTrackedTask(category: "Preload", reason: "upcoming_queue_tracks")
+            && !PerformanceCoordinator.shared.isFrequentSkipMode
+
+        // Update ready count & pre-open immediate next track if already cached
+        var readyCount = 0
+        for (offset, id) in upcomingIds.enumerated() {
+            let existingPath = offlineFilePath(for: id) ?? resolvedPathCache[id].flatMap {
+                FileManager.default.fileExists(atPath: $0.path) ? $0.path : nil
             }
-            var wasCancelled = false
-            defer {
-                Task { @MainActor in
-                    PerformanceCoordinator.shared.endTrackedTask(
-                        preloadTaskId,
-                        status: wasCancelled ? "cancelled" : "completed",
-                        cancelReason: wasCancelled ? "track_or_queue_changed" : nil
-                    )
+            if let existingPath {
+                readyCount += 1
+                if offset == 0 {
+                    audioEngine.prepareInactiveDeck(url: URL(fileURLWithPath: existingPath))
                 }
+                continue
             }
-            for (offset, id) in upcomingIds.enumerated() {
+
+            if activePreloadTasks[id] != nil {
+                continue
+            }
+
+            let priority: TaskPriority = (offset == 0) ? .userInitiated : .utility
+            let dlTask = Task.detached(priority: priority) { [weak self] () -> String? in
+                let trackedId = await MainActor.run { () -> UUID in
+                    PerformanceCoordinator.shared.smartPreloadDiagnostics.activeDownloadCount += 1
+                    return PerformanceCoordinator.shared.beginTrackedTask(category: "Preload", reason: "offset_\(offset)")
+                }
+                var wasCancelled = false
+                defer {
+                    Task { @MainActor [weak self] in
+                        PerformanceCoordinator.shared.smartPreloadDiagnostics.activeDownloadCount = max(
+                            0,
+                            PerformanceCoordinator.shared.smartPreloadDiagnostics.activeDownloadCount - 1
+                        )
+                        PerformanceCoordinator.shared.endTrackedTask(
+                            trackedId,
+                            status: wasCancelled ? "cancelled" : "completed",
+                            cancelReason: wasCancelled ? "left_upcoming_window" : nil
+                        )
+                        self?.activePreloadTasks.removeValue(forKey: id)
+                    }
+                }
                 if Task.isCancelled {
                     wasCancelled = true
-                    break
+                    return nil
                 }
+
                 var chosenPath: String?
                 var wasClean = false
                 if censorOn, let cleanId = core.resolveCleanTrackId(trackId: id) {
@@ -2241,12 +2350,22 @@ final class PlayerStore {
                         wasClean = true
                     }
                 }
-                if chosenPath == nil, let path = try? core.resolveAndCacheTrack(trackId: id) {
+                if chosenPath == nil, !Task.isCancelled, let path = try? core.resolveAndCacheTrack(trackId: id) {
                     chosenPath = path
                 }
+                if Task.isCancelled {
+                    wasCancelled = true
+                    return chosenPath
+                }
+
                 if let path = chosenPath {
                     await MainActor.run { [weak self] in
-                        self?.cacheResolvedPath(path, isClean: wasClean, for: id)
+                        guard let self else { return }
+                        self.cacheResolvedPath(path, isClean: wasClean, for: id)
+                        if id == firstNextId {
+                            self.audioEngine.prepareInactiveDeck(url: URL(fileURLWithPath: path))
+                        }
+                        PerformanceCoordinator.shared.smartPreloadDiagnostics.readyTracksCount += 1
                     }
                     if offset == 0 && shouldAnalyzeOnPreload {
                         _ = await TrackAnalyzer.shared.analyze(
@@ -2258,8 +2377,11 @@ final class PlayerStore {
                         }
                     }
                 }
+                return chosenPath
             }
+            activePreloadTasks[id] = dlTask
         }
+        PerformanceCoordinator.shared.smartPreloadDiagnostics.readyTracksCount = readyCount
     }
 
     private func prepareAndScheduleAutoMixV2() async {

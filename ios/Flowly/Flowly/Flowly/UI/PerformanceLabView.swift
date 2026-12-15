@@ -71,6 +71,7 @@ struct DiagnosticExportReport: Codable {
     let waveDiagnostics: WaveDiagnosticsSnapshot
     let shadowTransitionDiagnostics: ShadowTransitionDiagnosticsSnapshot
     let autoMixExecutionDiagnostics: AutoMixExecutionDiagnosticsSnapshot
+    let smartPreloadDiagnostics: SmartPreloadDiagnosticsSnapshot
     let recentTrackedTasks: [TrackedTaskRecord]
     let sessionSummary: DiagnosticSessionSummary?
     let sessionTimeSeries: [DiagnosticSample]
@@ -230,6 +231,21 @@ struct PerformanceLabView: View {
                     }
                 }
 
+                Section("Smart Preload 2.0") {
+                    let sp = perf.smartPreloadDiagnostics
+                    row("Preload Depth / Ready", "\(sp.preloadDepth) / \(sp.readyTracksCount)")
+                    row("Cache Hit / Miss", "\(sp.cacheHitCount) / \(sp.cacheMissCount)")
+                    row("Prepared Deck Hit / Miss", "\(sp.preparedDeckHitCount) / \(sp.preparedDeckMissCount)")
+                    row("Skip-to-Audio", formatMs(sp.lastSkipToAudioMs))
+                    row("Download / Audio Prep", "\(formatMs(sp.lastDownloadMs)) / \(formatMs(sp.lastAudioPrepMs))")
+                    row("Active Downloads", "\(sp.activeDownloadCount)")
+                    row("Frequent Skip Mode", sp.isFrequentSkipMode ? "Active" : "Off")
+                    row("Starvation Count", "\(sp.queueStarvationCount + perf.waveDiagnostics.queueStarvationCount)")
+                    if let reason = sp.lastWaitReason, !reason.isEmpty {
+                        row("Last Wait Reason", reason)
+                    }
+                }
+
                 Section("Кеши") {
                     row("Audio Cache (LRU 1024 MB)", "\(audioCacheMB) MB")
                     row("Artwork Disk Cache (100 MB)", String(format: "%.1f MB", artworkCacheMB))
@@ -375,6 +391,7 @@ struct PerformanceLabView: View {
             waveDiagnostics: perf.waveDiagnostics,
             shadowTransitionDiagnostics: perf.shadowTransitionDiagnostics,
             autoMixExecutionDiagnostics: perf.autoMixExecutionDiagnostics,
+            smartPreloadDiagnostics: perf.smartPreloadDiagnostics,
             recentTrackedTasks: perf.recentTrackedTasks,
             sessionSummary: perf.currentSessionSummary(),
             sessionTimeSeries: perf.sessionTimeSeries,

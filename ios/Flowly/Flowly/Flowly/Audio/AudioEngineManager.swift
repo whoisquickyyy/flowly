@@ -159,6 +159,10 @@ final class AudioEngineManager {
     private var fileB: AVAudioFile?
     private var startFrameA: AVAudioFramePosition = 0
     private var startFrameB: AVAudioFramePosition = 0
+    private var preparedDeckURL: URL?
+    private var preparedDeckFile: AVAudioFile?
+    private var preparedDeckDetails: AudioStreamDetails?
+    private(set) var lastPlayWasPreparedDeckHit: Bool = false
 
     private struct VisualizerTapSample: Sendable {
         var lastTimestamp: CFTimeInterval = 0
@@ -310,6 +314,24 @@ final class AudioEngineManager {
         mixerB.outputVolume = 0.0
     }
 
+    func prepareInactiveDeck(url: URL) {
+        guard !isCrossfading, transitionState != .scheduled, transitionState != .mixing else { return }
+        if preparedDeckURL == url && preparedDeckFile != nil { return }
+        guard let file = try? AVAudioFile(forReading: url),
+              file.processingFormat.sampleRate > 0 else { return }
+        let dur = Double(file.length) / file.processingFormat.sampleRate
+        let details = AudioStreamDetails.inspect(url: url, file: file, durationSec: dur)
+        preparedDeckURL = url
+        preparedDeckFile = file
+        preparedDeckDetails = details
+    }
+
+    func clearPreparedDeck() {
+        preparedDeckURL = nil
+        preparedDeckFile = nil
+        preparedDeckDetails = nil
+    }
+
     func playLocalFile(
         url: URL,
         startAtSec: Double = 0,
@@ -328,14 +350,28 @@ final class AudioEngineManager {
             try engine.start()
         }
 
-        let file = try AVAudioFile(forReading: url)
+        let file: AVAudioFile
+        let inspectedDetails: AudioStreamDetails
+        if preparedDeckURL == url, let preFile = preparedDeckFile, let preDetails = preparedDeckDetails {
+            file = preFile
+            inspectedDetails = preDetails
+            lastPlayWasPreparedDeckHit = true
+            clearPreparedDeck()
+        } else {
+            file = try AVAudioFile(forReading: url)
+            let sr = file.processingFormat.sampleRate
+            let dur = sr > 0 ? Double(file.length) / sr : 0
+            inspectedDetails = AudioStreamDetails.inspect(url: url, file: file, durationSec: dur)
+            lastPlayWasPreparedDeckHit = false
+            clearPreparedDeck()
+        }
         let sampleRate = file.processingFormat.sampleRate
         let totalFrames = file.length
         let startFrame = min(max(AVAudioFramePosition(startAtSec * sampleRate), 0), totalFrames)
         let remainingFrames = AVAudioFrameCount(max(totalFrames - startFrame, 0))
 
         durationSec = Double(totalFrames) / sampleRate
-        activeAudioDetails = AudioStreamDetails.inspect(url: url, file: file, durationSec: durationSec)
+        activeAudioDetails = inspectedDetails
         currentTimeSec = startAtSec
         approachingEndFired = false
         prepTransitionFired = false

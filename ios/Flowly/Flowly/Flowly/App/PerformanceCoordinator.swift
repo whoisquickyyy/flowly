@@ -127,6 +127,23 @@ struct TrackedTaskRecord: Codable, Identifiable {
     let cancelReason: String?
 }
 
+struct SmartPreloadDiagnosticsSnapshot: Codable {
+    var preloadDepth: Int = 2
+    var readyTracksCount: Int = 0
+    var cacheHitCount: Int = 0
+    var cacheMissCount: Int = 0
+    var preparedDeckHitCount: Int = 0
+    var preparedDeckMissCount: Int = 0
+    var lastSkipToAudioMs: Double?
+    var lastUrlResolveMs: Double?
+    var lastDownloadMs: Double?
+    var lastAudioPrepMs: Double?
+    var queueStarvationCount: Int = 0
+    var activeDownloadCount: Int = 0
+    var isFrequentSkipMode: Bool = false
+    var lastWaitReason: String?
+}
+
 struct MetricStats: Codable {
     let count: Int
     let min: Double
@@ -214,7 +231,9 @@ final class PerformanceCoordinator {
     var waveDiagnostics = WaveDiagnosticsSnapshot()
     var shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
     var autoMixExecutionDiagnostics = AutoMixExecutionDiagnosticsSnapshot()
+    var smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
     var isAutoMixCriticalWindow: Bool = false
+    var isFrequentSkipMode: Bool = false
     private(set) var recentTrackedTasks: [TrackedTaskRecord] = []
     private var activeTaskStarts: [UUID: (category: String, reason: String, startTs: CFTimeInterval)] = [:]
 
