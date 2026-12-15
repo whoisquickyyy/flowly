@@ -719,13 +719,29 @@ final class PlayerStore {
         for t in queue {
             if seen.insert(t.id).inserted { ids.append(t.id) }
         }
-        for t in history.suffix(60) {
-            if seen.insert(t.id).inserted { ids.append(t.id) }
-        }
         if let cur = currentTrack, seen.insert(cur.id).inserted {
             ids.append(cur.id)
         }
         return ids
+    }
+
+    private func recordWaveBatchDiagnostics(_ batch: FfiWaveBatch, isPrefetch: Bool, stationType: String) {
+        var diag = PerformanceCoordinator.shared.waveDiagnostics
+        diag.stationType = stationType
+        diag.activeSeeds = batch.diagnostics.usedSeeds
+        diag.sessionMode = batch.diagnostics.sessionMode
+        diag.sessionPrefix = batch.sessionId.isEmpty ? "-" : String(batch.sessionId.prefix(6))
+        diag.batchPrefix = batch.batchId.map { String($0.prefix(6)) } ?? "-"
+        diag.lastRawCount = Int(batch.diagnostics.rawCount)
+        diag.lastAcceptedCount = Int(batch.diagnostics.acceptedCount)
+        diag.lastExcludedQueueCount = Int(batch.diagnostics.excludedQueueCount)
+        diag.lastExcludedHistoryCount = Int(batch.diagnostics.excludedHistoryCount)
+        diag.softHistoryRelaxed = batch.diagnostics.softHistoryRelaxed
+        if isPrefetch {
+            diag.prefetchCount += 1
+        }
+        diag.lastError = nil
+        PerformanceCoordinator.shared.waveDiagnostics = diag
     }
 
     func startWave(seed: String? = nil) async {
@@ -742,7 +758,7 @@ final class PlayerStore {
         let prevWaveActive = isWaveConfirmedActive
         let prevSeed = selectedWaveSeed
         let excludeIds = recentWaveExcludeIds()
-        let currentId = currentTrack?.id
+        let currentId = prevContext.isWave ? prevTrack?.id : nil
 
         selectedWaveSeed = seed
         isLoadingWave = true
@@ -780,8 +796,16 @@ final class PlayerStore {
                 self.unshuffledQueue = uniqueTracks
                 self.isWaveConfirmedActive = true
                 self.waveErrorMessage = nil
+                self.recordWaveBatchDiagnostics(batch, isPrefetch: false, stationType: self.playbackContext.redactedType)
                 Task.detached(priority: .utility) {
-                    core.waveTrackStarted(trackId: first.id)
+                    let ok = core.waveTrackStarted(trackId: first.id)
+                    await MainActor.run {
+                        if ok {
+                            PerformanceCoordinator.shared.waveDiagnostics.feedbackSentCount += 1
+                        } else {
+                            PerformanceCoordinator.shared.waveDiagnostics.feedbackFailedCount += 1
+                        }
+                    }
                 }
                 let rejected = batch.tracks.count - uniqueTracks.count
                 PerformanceCoordinator.shared.recordEvent(
@@ -804,6 +828,8 @@ final class PlayerStore {
             guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
             self.selectedWaveSeed = prevSeed
             self.waveErrorMessage = "Не удалось запустить Мою волну"
+            PerformanceCoordinator.shared.waveDiagnostics.retryOrErrorCount += 1
+            PerformanceCoordinator.shared.waveDiagnostics.lastError = "startWave failed"
             PerformanceCoordinator.shared.recordEvent(
                 category: "Wave",
                 message: "Wave error (req=wave, fallback=false, qGen=\(queueGeneration))"
@@ -843,6 +869,7 @@ final class PlayerStore {
                   self.authGeneration == myAuthGen,
                   self.playbackContext.isWave else { return }
             self.rustWaveGeneration = batch.generation
+            self.recordWaveBatchDiagnostics(batch, isPrefetch: false, stationType: self.playbackContext.redactedType)
             let existing = Set(self.queue.map(\.id))
             let fresh = deduplicatedTracks(batch.tracks).filter { !existing.contains($0.id) }
             guard let nextTrack = fresh.first else {
@@ -857,6 +884,8 @@ final class PlayerStore {
         } catch {
             guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
             self.waveErrorMessage = "Не удалось продолжить Мою волну"
+            PerformanceCoordinator.shared.waveDiagnostics.retryOrErrorCount += 1
+            PerformanceCoordinator.shared.waveDiagnostics.lastError = "continueWave failed"
         }
     }
 
@@ -1050,7 +1079,14 @@ final class PlayerStore {
             )
             if playbackContext.isWave, isWaveConfirmedActive, queueContext == nil {
                 Task.detached(priority: .utility) {
-                    core.waveTrackStarted(trackId: track.id)
+                    let ok = core.waveTrackStarted(trackId: track.id)
+                    await MainActor.run {
+                        if ok {
+                            PerformanceCoordinator.shared.waveDiagnostics.feedbackSentCount += 1
+                        } else {
+                            PerformanceCoordinator.shared.waveDiagnostics.feedbackFailedCount += 1
+                        }
+                    }
                 }
             }
             isLoadingTrack = false
@@ -1129,6 +1165,14 @@ final class PlayerStore {
         if nextIdx < queue.count {
             let upcomingTrack = queue[nextIdx]
             await playTrack(upcomingTrack, useCrossfade: useCrossfade)
+            if prevCtx.isWave, let prevTrack, let core {
+                core.waveQueueFeedback(
+                    kind: finished ? "trackFinished" : "skip",
+                    trackId: prevTrack.id,
+                    playedSec: prevPlayed
+                )
+                PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
+            }
             let shouldPrefetchWave = playbackContext.isWave && (queue.count - nextIdx <= 4) && !isPrefetchingWave
             if shouldPrefetchWave, let core {
                 isPrefetchingWave = true
@@ -1140,13 +1184,6 @@ final class PlayerStore {
                 Task {
                     defer { self.isPrefetchingWave = false }
                     if let batch = try? await Task.detached(priority: .utility, operation: {
-                        if let prevTrack {
-                            core.waveQueueFeedback(
-                                kind: finished ? "trackFinished" : "skip",
-                                trackId: prevTrack.id,
-                                playedSec: prevPlayed
-                            )
-                        }
                         return try core.waveNextBatch(
                             expectedGeneration: expectedRustGen,
                             currentTrackId: upcomingTrack.id,
@@ -1158,6 +1195,7 @@ final class PlayerStore {
                               self.waveGeneration == expectedWaveGen,
                               self.playbackContext.isWave else { return }
                         self.rustWaveGeneration = batch.generation
+                        self.recordWaveBatchDiagnostics(batch, isPrefetch: true, stationType: self.playbackContext.redactedType)
                         let existing = Set(self.queue.map(\.id))
                         let fresh = self.deduplicatedTracks(batch.tracks).filter { !existing.contains($0.id) }
                         if !fresh.isEmpty {
@@ -1165,12 +1203,13 @@ final class PlayerStore {
                             self.unshuffledQueue.append(contentsOf: fresh)
                             await self.checkAi(tracks: fresh)
                         }
+                    } else {
+                        PerformanceCoordinator.shared.waveDiagnostics.retryOrErrorCount += 1
+                        PerformanceCoordinator.shared.waveDiagnostics.lastError = "prefetch failed"
                     }
                 }
-                reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx, skipRotorQueue: true)
-            } else {
-                reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx)
             }
+            reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx, skipRotorQueue: prevCtx.isWave)
         } else if playbackContext.isWave {
             await continueWave(prevTrack: prevTrack, prevPlayed: prevPlayed, finished: finished)
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx, skipRotorQueue: true)

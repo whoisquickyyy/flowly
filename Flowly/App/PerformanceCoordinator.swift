@@ -30,6 +30,25 @@ struct StartupTimingsSnapshot: Codable {
     var authValidationMs: Double?
 }
 
+struct WaveDiagnosticsSnapshot: Codable {
+    var stationType: String = "Idle"
+    var activeSeeds: [String] = []
+    var sessionMode: String = "-"
+    var sessionPrefix: String = "-"
+    var batchPrefix: String = "-"
+    var lastRawCount: Int = 0
+    var lastAcceptedCount: Int = 0
+    var lastExcludedQueueCount: Int = 0
+    var lastExcludedHistoryCount: Int = 0
+    var softHistoryRelaxed: Bool = false
+    var prefetchCount: Int = 0
+    var feedbackQueuedCount: Int = 0
+    var feedbackSentCount: Int = 0
+    var feedbackFailedCount: Int = 0
+    var retryOrErrorCount: Int = 0
+    var lastError: String?
+}
+
 struct MetricStats: Codable {
     let count: Int
     let min: Double
@@ -77,6 +96,7 @@ final class PerformanceCoordinator {
     private(set) var isForeground: Bool = true
 
     var startupTimings = StartupTimingsSnapshot()
+    var waveDiagnostics = WaveDiagnosticsSnapshot()
 
     // Diagnostic session & bounded ring buffer (200 events max, 3600 samples = 60m max)
     private(set) var isDiagnosticSessionActive: Bool = false

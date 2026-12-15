@@ -164,6 +164,20 @@ struct PerformanceLabView: View {
                     row("Audio Underruns", "Unavailable (no public API)")
                 }
 
+                Section("Wave Diagnostics (Rotor 2.0)") {
+                    let wd = perf.waveDiagnostics
+                    row("Station", wd.stationType)
+                    row("Seeds", wd.activeSeeds.isEmpty ? "default" : wd.activeSeeds.joined(separator: ", "))
+                    row("Session", "\(wd.sessionMode) (\(wd.sessionPrefix) / \(wd.batchPrefix))")
+                    row("Last Batch", "raw=\(wd.lastRawCount) -> acc=\(wd.lastAcceptedCount)")
+                    row("Excluded", "queue=\(wd.lastExcludedQueueCount), hist=\(wd.lastExcludedHistoryCount)\(wd.softHistoryRelaxed ? " (relaxed)" : "")")
+                    row("Feedback", "q=\(wd.feedbackQueuedCount) ok=\(wd.feedbackSentCount) fail=\(wd.feedbackFailedCount)")
+                    row("Prefetch / Err", "pref=\(wd.prefetchCount) err=\(wd.retryOrErrorCount)")
+                    if let err = wd.lastError, !err.isEmpty {
+                        row("Last Error", err)
+                    }
+                }
+
                 Section("Кеши") {
                     row("Audio Cache (LRU 1024 MB)", "\(audioCacheMB) MB")
                     row("Artwork Disk Cache (100 MB)", String(format: "%.1f MB", artworkCacheMB))

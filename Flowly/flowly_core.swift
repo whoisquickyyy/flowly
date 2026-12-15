@@ -678,7 +678,7 @@ public protocol FlowlyCoreProtocol : AnyObject {
     /**
      * Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
      */
-    func waveTrackStarted(trackId: String) 
+    func waveTrackStarted(trackId: String)  -> Bool
     
 }
 
@@ -1061,11 +1061,12 @@ open func waveStart(seeds: [String], excludeIds: [String], currentTrackId: Strin
     /**
      * Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
      */
-open func waveTrackStarted(trackId: String) {try! rustCall() {
+open func waveTrackStarted(trackId: String) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_wave_track_started(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
     )
-}
+})
 }
     
 
@@ -2640,14 +2641,16 @@ public struct FfiWaveBatch {
     public var batchId: String?
     public var generation: UInt64
     public var tracks: [FfiTrack]
+    public var diagnostics: FfiWaveDiagnostics
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sessionId: String, batchId: String?, generation: UInt64, tracks: [FfiTrack]) {
+    public init(sessionId: String, batchId: String?, generation: UInt64, tracks: [FfiTrack], diagnostics: FfiWaveDiagnostics) {
         self.sessionId = sessionId
         self.batchId = batchId
         self.generation = generation
         self.tracks = tracks
+        self.diagnostics = diagnostics
     }
 }
 
@@ -2667,6 +2670,9 @@ extension FfiWaveBatch: Equatable, Hashable {
         if lhs.tracks != rhs.tracks {
             return false
         }
+        if lhs.diagnostics != rhs.diagnostics {
+            return false
+        }
         return true
     }
 
@@ -2675,6 +2681,7 @@ extension FfiWaveBatch: Equatable, Hashable {
         hasher.combine(batchId)
         hasher.combine(generation)
         hasher.combine(tracks)
+        hasher.combine(diagnostics)
     }
 }
 
@@ -2689,7 +2696,8 @@ public struct FfiConverterTypeFfiWaveBatch: FfiConverterRustBuffer {
                 sessionId: FfiConverterString.read(from: &buf), 
                 batchId: FfiConverterOptionString.read(from: &buf), 
                 generation: FfiConverterUInt64.read(from: &buf), 
-                tracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf)
+                tracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf), 
+                diagnostics: FfiConverterTypeFfiWaveDiagnostics.read(from: &buf)
         )
     }
 
@@ -2698,6 +2706,7 @@ public struct FfiConverterTypeFfiWaveBatch: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.batchId, into: &buf)
         FfiConverterUInt64.write(value.generation, into: &buf)
         FfiConverterSequenceTypeFfiTrack.write(value.tracks, into: &buf)
+        FfiConverterTypeFfiWaveDiagnostics.write(value.diagnostics, into: &buf)
     }
 }
 
@@ -2714,6 +2723,112 @@ public func FfiConverterTypeFfiWaveBatch_lift(_ buf: RustBuffer) throws -> FfiWa
 #endif
 public func FfiConverterTypeFfiWaveBatch_lower(_ value: FfiWaveBatch) -> RustBuffer {
     return FfiConverterTypeFfiWaveBatch.lower(value)
+}
+
+
+public struct FfiWaveDiagnostics {
+    public var sessionMode: String
+    public var usedSeeds: [String]
+    public var rawCount: UInt32
+    public var acceptedCount: UInt32
+    public var excludedQueueCount: UInt32
+    public var excludedHistoryCount: UInt32
+    public var softHistoryRelaxed: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(sessionMode: String, usedSeeds: [String], rawCount: UInt32, acceptedCount: UInt32, excludedQueueCount: UInt32, excludedHistoryCount: UInt32, softHistoryRelaxed: Bool) {
+        self.sessionMode = sessionMode
+        self.usedSeeds = usedSeeds
+        self.rawCount = rawCount
+        self.acceptedCount = acceptedCount
+        self.excludedQueueCount = excludedQueueCount
+        self.excludedHistoryCount = excludedHistoryCount
+        self.softHistoryRelaxed = softHistoryRelaxed
+    }
+}
+
+
+
+extension FfiWaveDiagnostics: Equatable, Hashable {
+    public static func ==(lhs: FfiWaveDiagnostics, rhs: FfiWaveDiagnostics) -> Bool {
+        if lhs.sessionMode != rhs.sessionMode {
+            return false
+        }
+        if lhs.usedSeeds != rhs.usedSeeds {
+            return false
+        }
+        if lhs.rawCount != rhs.rawCount {
+            return false
+        }
+        if lhs.acceptedCount != rhs.acceptedCount {
+            return false
+        }
+        if lhs.excludedQueueCount != rhs.excludedQueueCount {
+            return false
+        }
+        if lhs.excludedHistoryCount != rhs.excludedHistoryCount {
+            return false
+        }
+        if lhs.softHistoryRelaxed != rhs.softHistoryRelaxed {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sessionMode)
+        hasher.combine(usedSeeds)
+        hasher.combine(rawCount)
+        hasher.combine(acceptedCount)
+        hasher.combine(excludedQueueCount)
+        hasher.combine(excludedHistoryCount)
+        hasher.combine(softHistoryRelaxed)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiWaveDiagnostics: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiWaveDiagnostics {
+        return
+            try FfiWaveDiagnostics(
+                sessionMode: FfiConverterString.read(from: &buf), 
+                usedSeeds: FfiConverterSequenceString.read(from: &buf), 
+                rawCount: FfiConverterUInt32.read(from: &buf), 
+                acceptedCount: FfiConverterUInt32.read(from: &buf), 
+                excludedQueueCount: FfiConverterUInt32.read(from: &buf), 
+                excludedHistoryCount: FfiConverterUInt32.read(from: &buf), 
+                softHistoryRelaxed: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiWaveDiagnostics, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sessionMode, into: &buf)
+        FfiConverterSequenceString.write(value.usedSeeds, into: &buf)
+        FfiConverterUInt32.write(value.rawCount, into: &buf)
+        FfiConverterUInt32.write(value.acceptedCount, into: &buf)
+        FfiConverterUInt32.write(value.excludedQueueCount, into: &buf)
+        FfiConverterUInt32.write(value.excludedHistoryCount, into: &buf)
+        FfiConverterBool.write(value.softHistoryRelaxed, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiWaveDiagnostics_lift(_ buf: RustBuffer) throws -> FfiWaveDiagnostics {
+    return try FfiConverterTypeFfiWaveDiagnostics.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiWaveDiagnostics_lower(_ value: FfiWaveDiagnostics) -> RustBuffer {
+    return FfiConverterTypeFfiWaveDiagnostics.lower(value)
 }
 
 // Note that we don't yet support `indirect` for enums.
@@ -3811,7 +3926,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_wave_start() != 42529) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_flowly_core_checksum_method_flowlycore_wave_track_started() != 51553) {
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_track_started() != 29655) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_constructor_flowlycore_new() != 5479) {
