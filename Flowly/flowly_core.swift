@@ -608,6 +608,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func pollYandexDeviceAuth(deviceCode: String) throws  -> String?
     
+    func reportPlay(trackId: String, playedSec: Double, finished: Bool, context: String, contextItem: String, isWave: Bool) 
+    
     /**
      * Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`
      * is already an `http(s)://` URL from FckCensorData), streams it atomically into the bounded
@@ -630,11 +632,15 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func setTrackDislike(trackId: String) throws 
     
+    func setTrackDislikeWithContext(trackId: String, isWave: Bool) throws 
+    
     func setTrackLike(trackId: String, liked: Bool) throws 
     
     func setWaveSeeds(seeds: [String]) 
     
     func setYandexCredentials(token: String?, accountName: String?, uid: UInt64?) 
+    
+    func similarTracks(trackId: String) throws  -> [FfiTrack]
     
     func startYandexDeviceAuth() throws  -> FfiDeviceAuth
     
@@ -649,7 +655,30 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func waveNext() throws  -> [FfiTrack]
     
+    /**
+     * Продолжает активную Rotor-сессию (prefetch или дозагрузка в конце очереди)
+     * без сброса сессии и без блокировки остальных запросов.
+     */
+    func waveNextBatch(expectedGeneration: UInt64?, currentTrackId: String?, excludeIds: [String]) throws  -> FfiWaveBatch
+    
+    /**
+     * Синхронно кладёт deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
+     * до вызова `wave_next_batch`.
+     */
+    func waveQueueFeedback(kind: String, trackId: String?, playedSec: Double?) 
+    
     func waveReportPlay(trackId: String, playedSec: Double, finished: Bool) 
+    
+    /**
+     * Запускает новую Rotor-сессию с указанными seeds, сохраняя cross-mood историю.
+     * Не удерживает write lock на `yandex` во время сетевых запросов.
+     */
+    func waveStart(seeds: [String], excludeIds: [String], currentTrackId: String?) throws  -> FfiWaveBatch
+    
+    /**
+     * Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
+     */
+    func waveTrackStarted(trackId: String) 
     
 }
 
@@ -826,6 +855,18 @@ open func pollYandexDeviceAuth(deviceCode: String)throws  -> String? {
 })
 }
     
+open func reportPlay(trackId: String, playedSec: Double, finished: Bool, context: String, contextItem: String, isWave: Bool) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_report_play(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),
+        FfiConverterDouble.lower(playedSec),
+        FfiConverterBool.lower(finished),
+        FfiConverterString.lower(context),
+        FfiConverterString.lower(contextItem),
+        FfiConverterBool.lower(isWave),$0
+    )
+}
+}
+    
     /**
      * Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`
      * is already an `http(s)://` URL from FckCensorData), streams it atomically into the bounded
@@ -887,6 +928,14 @@ open func setTrackDislike(trackId: String)throws  {try rustCallWithError(FfiConv
 }
 }
     
+open func setTrackDislikeWithContext(trackId: String, isWave: Bool)throws  {try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_set_track_dislike_with_context(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),
+        FfiConverterBool.lower(isWave),$0
+    )
+}
+}
+    
 open func setTrackLike(trackId: String, liked: Bool)throws  {try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_set_track_like(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),
@@ -909,6 +958,14 @@ open func setYandexCredentials(token: String?, accountName: String?, uid: UInt64
         FfiConverterOptionUInt64.lower(uid),$0
     )
 }
+}
+    
+open func similarTracks(trackId: String)throws  -> [FfiTrack] {
+    return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_similar_tracks(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+})
 }
     
 open func startYandexDeviceAuth()throws  -> FfiDeviceAuth {
@@ -951,11 +1008,62 @@ open func waveNext()throws  -> [FfiTrack] {
 })
 }
     
+    /**
+     * Продолжает активную Rotor-сессию (prefetch или дозагрузка в конце очереди)
+     * без сброса сессии и без блокировки остальных запросов.
+     */
+open func waveNextBatch(expectedGeneration: UInt64?, currentTrackId: String?, excludeIds: [String])throws  -> FfiWaveBatch {
+    return try  FfiConverterTypeFfiWaveBatch.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_wave_next_batch(self.uniffiClonePointer(),
+        FfiConverterOptionUInt64.lower(expectedGeneration),
+        FfiConverterOptionString.lower(currentTrackId),
+        FfiConverterSequenceString.lower(excludeIds),$0
+    )
+})
+}
+    
+    /**
+     * Синхронно кладёт deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
+     * до вызова `wave_next_batch`.
+     */
+open func waveQueueFeedback(kind: String, trackId: String?, playedSec: Double?) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_queue_feedback(self.uniffiClonePointer(),
+        FfiConverterString.lower(kind),
+        FfiConverterOptionString.lower(trackId),
+        FfiConverterOptionDouble.lower(playedSec),$0
+    )
+}
+}
+    
 open func waveReportPlay(trackId: String, playedSec: Double, finished: Bool) {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_wave_report_play(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),
         FfiConverterDouble.lower(playedSec),
         FfiConverterBool.lower(finished),$0
+    )
+}
+}
+    
+    /**
+     * Запускает новую Rotor-сессию с указанными seeds, сохраняя cross-mood историю.
+     * Не удерживает write lock на `yandex` во время сетевых запросов.
+     */
+open func waveStart(seeds: [String], excludeIds: [String], currentTrackId: String?)throws  -> FfiWaveBatch {
+    return try  FfiConverterTypeFfiWaveBatch.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_wave_start(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(seeds),
+        FfiConverterSequenceString.lower(excludeIds),
+        FfiConverterOptionString.lower(currentTrackId),$0
+    )
+})
+}
+    
+    /**
+     * Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
+     */
+open func waveTrackStarted(trackId: String) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_track_started(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
     )
 }
 }
@@ -2526,6 +2634,88 @@ public func FfiConverterTypeFfiTrack_lower(_ value: FfiTrack) -> RustBuffer {
     return FfiConverterTypeFfiTrack.lower(value)
 }
 
+
+public struct FfiWaveBatch {
+    public var sessionId: String
+    public var batchId: String?
+    public var generation: UInt64
+    public var tracks: [FfiTrack]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(sessionId: String, batchId: String?, generation: UInt64, tracks: [FfiTrack]) {
+        self.sessionId = sessionId
+        self.batchId = batchId
+        self.generation = generation
+        self.tracks = tracks
+    }
+}
+
+
+
+extension FfiWaveBatch: Equatable, Hashable {
+    public static func ==(lhs: FfiWaveBatch, rhs: FfiWaveBatch) -> Bool {
+        if lhs.sessionId != rhs.sessionId {
+            return false
+        }
+        if lhs.batchId != rhs.batchId {
+            return false
+        }
+        if lhs.generation != rhs.generation {
+            return false
+        }
+        if lhs.tracks != rhs.tracks {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(sessionId)
+        hasher.combine(batchId)
+        hasher.combine(generation)
+        hasher.combine(tracks)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiWaveBatch: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiWaveBatch {
+        return
+            try FfiWaveBatch(
+                sessionId: FfiConverterString.read(from: &buf), 
+                batchId: FfiConverterOptionString.read(from: &buf), 
+                generation: FfiConverterUInt64.read(from: &buf), 
+                tracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiWaveBatch, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.sessionId, into: &buf)
+        FfiConverterOptionString.write(value.batchId, into: &buf)
+        FfiConverterUInt64.write(value.generation, into: &buf)
+        FfiConverterSequenceTypeFfiTrack.write(value.tracks, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiWaveBatch_lift(_ buf: RustBuffer) throws -> FfiWaveBatch {
+    return try FfiConverterTypeFfiWaveBatch.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiWaveBatch_lower(_ value: FfiWaveBatch) -> RustBuffer {
+    return FfiConverterTypeFfiWaveBatch.lower(value)
+}
+
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
@@ -3555,6 +3745,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_poll_yandex_device_auth() != 743) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_report_play() != 38356) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track() != 54604) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3576,6 +3769,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_set_track_dislike() != 15313) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_set_track_dislike_with_context() != 55384) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_set_track_like() != 38158) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -3583,6 +3779,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_set_yandex_credentials() != 49938) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_similar_tracks() != 43191) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_start_yandex_device_auth() != 7078) {
@@ -3600,7 +3799,19 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_wave_next() != 27588) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_next_batch() != 21523) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_queue_feedback() != 45083) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_wave_report_play() != 40907) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_start() != 42529) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_track_started() != 51553) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_constructor_flowlycore_new() != 5479) {
