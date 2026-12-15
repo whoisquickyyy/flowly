@@ -5,6 +5,7 @@ pub mod lyrics_v2;
 pub mod models;
 pub mod network;
 pub mod providers;
+pub mod smart_queue;
 pub mod track_cache;
 pub mod transition_planner;
 
@@ -16,6 +17,7 @@ use tokio::sync::RwLock;
 
 use audio_analyzer::{AudioAnalysisV2, AudioAnalyzerEngine, AudioAnalyzerSession};
 use lyrics_v2::engine::{LyricsEngine, LyricsFetchToken};
+use smart_queue::{plan_smart_queue, SmartQueueDecision, SmartQueueRequest};
 use transition_planner::{TransitionPlan, TransitionPlanRequest, TransitionPlannerEngine};
 use lyrics_v2::models::{LyricsDocument, LyricsFetchOptions, LyricsResultState, LyricsSyncType};
 use lyrics_v2::providers_impl::{
@@ -1247,6 +1249,10 @@ impl FlowlyCore {
 
     pub fn clear_transition_plans(&self) {
         self.transition_planner.clear();
+    }
+
+    pub fn plan_smart_queue(&self, req: SmartQueueRequest) -> SmartQueueDecision {
+        plan_smart_queue(&req)
     }
 }
 

@@ -122,6 +122,18 @@ final class PlayerStore {
     var smartAutoMixEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_smart_automix") as? Bool ?? true {
         didSet { UserDefaults.standard.set(smartAutoMixEnabled, forKey: "flowly_smart_automix") }
     }
+    var smartMixQueueEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_smart_mix_queue") as? Bool ?? false {
+        didSet {
+            UserDefaults.standard.set(smartMixQueueEnabled, forKey: "flowly_smart_mix_queue")
+            if smartMixQueueEnabled {
+                evaluateSmartQueueIfNeeded()
+            } else {
+                smartQueueTask?.cancel()
+                PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = false
+                PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled"
+            }
+        }
+    }
     var loudnessNormalizationEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_loudness_norm_enabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(loudnessNormalizationEnabled, forKey: "flowly_loudness_norm_enabled") }
     }
@@ -417,7 +429,10 @@ final class PlayerStore {
     private var activePreloadTasks: [String: Task<String?, Never>] = [:]
     private var recentSkipTimestamps: [CFTimeInterval] = []
     private var shadowPlanTask: Task<Void, Never>?
+    private var smartQueueTask: Task<Void, Never>?
     private var shadowQueueGeneration: UInt64 = 0
+    private var manualPinnedTrackIds: Set<String> = []
+    private var deferredTrackCounts: [String: UInt32] = [:]
     private var resolvedPathCache: [String: (path: String, isClean: Bool)] = [:]
 
     init(
@@ -709,6 +724,11 @@ final class PlayerStore {
         analysisTask = nil
         shadowPlanTask?.cancel()
         shadowPlanTask = nil
+        smartQueueTask?.cancel()
+        smartQueueTask = nil
+        manualPinnedTrackIds.removeAll()
+        deferredTrackCounts.removeAll()
+        PerformanceCoordinator.shared.smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot()
         autoMixPrepTask?.cancel()
         autoMixPrepTask = nil
         for (_, t) in activePreloadTasks { t.cancel() }
@@ -1122,6 +1142,8 @@ final class PlayerStore {
         let myArtGen = artworkGeneration
 
         currentTrack = track
+        manualPinnedTrackIds.remove(track.id)
+        deferredTrackCounts.removeValue(forKey: track.id)
         currentArtwork = nil
         currentBpm = nil
         isCurrentLiked = likedTrackIds.contains(track.id)
@@ -1883,6 +1905,7 @@ final class PlayerStore {
             return
         }
         queue.removeAll { $0.id == track.id && $0.id != currentTrack?.id }
+        manualPinnedTrackIds.insert(track.id)
         if let current = currentTrack,
            let idx = queue.firstIndex(where: { $0.id == current.id }) {
             queue.insert(track, at: idx + 1)
@@ -1906,12 +1929,18 @@ final class PlayerStore {
     }
 
     func moveQueue(from source: IndexSet, to destination: Int) {
+        queueGeneration &+= 1
+        smartQueueTask?.cancel()
         queue.move(fromOffsets: source, toOffset: destination)
+        preloadNextTrack()
         saveState()
     }
 
     func removeFromQueue(at offsets: IndexSet) {
+        queueGeneration &+= 1
+        smartQueueTask?.cancel()
         queue.remove(atOffsets: offsets)
+        preloadNextTrack()
         saveState()
     }
 
@@ -2291,6 +2320,13 @@ final class PlayerStore {
               let currentTrack,
               let idx = queue.firstIndex(where: { $0.id == currentTrack.id }) else { return }
 
+        if smartMixQueueEnabled {
+            evaluateSmartQueueIfNeeded()
+        } else {
+            PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = false
+            PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled"
+        }
+
         let depth = adaptivePreloadDepth()
         PerformanceCoordinator.shared.smartPreloadDiagnostics.preloadDepth = depth
 
@@ -2355,6 +2391,9 @@ final class PlayerStore {
                             }
                             await MainActor.run { [weak self] in
                                 self?.scheduleShadowTransitionPlanIfPossible()
+                                if self?.smartMixQueueEnabled == true {
+                                    self?.evaluateSmartQueueIfNeeded()
+                                }
                             }
                         }
                     }
@@ -2558,6 +2597,8 @@ final class PlayerStore {
                 )
 
                 self.currentTrack = nextTrack
+                self.manualPinnedTrackIds.remove(toId)
+                self.deferredTrackCounts.removeValue(forKey: toId)
                 self.currentBpm = toAnalysis?.bpm
                 self.isCurrentLiked = self.likedTrackIds.contains(toId)
                 if self.loudnessNormalizationEnabled {
@@ -2691,6 +2732,152 @@ final class PlayerStore {
             fallbackReason: nil
         )
         return Float(min(max(pow(10.0, gainDb / 20.0), 0.25), 2.0))
+    }
+
+    func evaluateSmartQueueIfNeeded() {
+        smartQueueTask?.cancel()
+        PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = smartMixQueueEnabled
+        guard smartMixQueueEnabled, let core else {
+            PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled"
+            return
+        }
+        let isProtectedAlbum: Bool = {
+            if case .album = playbackContext { return true }
+            return false
+        }()
+        if playbackContext.isWave || isProtectedAlbum {
+            PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Protected"
+            PerformanceCoordinator.shared.smartQueueDiagnostics.fallbackReason = playbackContext.isWave ? "Rotor Wave order preserved" : "Album order preserved"
+            return
+        }
+        guard audioEngine.transitionState != .scheduled && audioEngine.transitionState != .mixing else {
+            return
+        }
+        guard let current = currentTrack,
+              let idx = queue.firstIndex(where: { $0.id == current.id }),
+              idx + 2 < queue.count else {
+            return
+        }
+
+        let perf = PerformanceCoordinator.shared
+        let windowSize: UInt32 = (perf.profile == .normal && !perf.isLowPowerMode) ? 12 : 4
+        let lookahead: UInt32 = (perf.profile == .normal && !perf.isLowPowerMode) ? 2 : 1
+        let tailTracks = Array(queue[(idx + 1)...])
+        let windowCount = min(tailTracks.count, Int(windowSize))
+        let qGen = queueGeneration
+        let epoch = UInt64(authGeneration)
+        let fromId = current.id
+        let fromArtist = current.artist
+        let fromDur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(current.durationSec)
+        let pinned = manualPinnedTrackIds
+        let deferred = deferredTrackCounts
+        let recentArtists = history.suffix(4).map(\.artist)
+        let recentIds = history.suffix(6).map(\.id)
+        let settings = AutoMixSettingsInput(
+            enabled: crossfadeSec > 0 || smartAutoMixEnabled,
+            smartAutomixEnabled: smartAutoMixEnabled,
+            preferredCrossfadeSec: max(crossfadeSec, 2.0),
+            targetLufs: loudnessNormalizationMode.targetLufs,
+            preservePitchTempoSync: true,
+            maxTempoShiftRatio: 0.06
+        )
+
+        smartQueueTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let curAnalysis = core.getCachedAudioAnalysis(trackId: fromId)
+            var candidates: [MixCandidateInput] = []
+            candidates.reserveCapacity(windowCount)
+            for (i, t) in tailTracks.prefix(windowCount).enumerated() {
+                if Task.isCancelled { return }
+                let a = core.getCachedAudioAnalysis(trackId: t.id)
+                candidates.append(MixCandidateInput(
+                    trackId: t.id,
+                    artist: t.artist,
+                    originalIndex: UInt32(i),
+                    analysis: a,
+                    durationSec: a?.durationSec ?? Double(t.durationSec),
+                    isManualPinned: pinned.contains(t.id),
+                    deferredCount: deferred[t.id] ?? 0
+                ))
+            }
+            let req = SmartQueueRequest(
+                currentTrackId: fromId,
+                currentArtist: fromArtist,
+                currentAnalysis: curAnalysis,
+                currentDurationSec: fromDur,
+                candidates: candidates,
+                recentArtists: recentArtists,
+                recentTrackIds: recentIds,
+                settings: settings,
+                weights: nil,
+                windowSize: windowSize,
+                lookaheadDepth: lookahead,
+                accountEpoch: epoch,
+                queueGeneration: qGen,
+                isProtectedContext: false
+            )
+            let decision = core.planSmartQueue(req: req)
+            guard !Task.isCancelled else { return }
+
+            await MainActor.run { [weak self] in
+                guard let self,
+                      self.smartMixQueueEnabled,
+                      self.queueGeneration == qGen,
+                      self.currentTrack?.id == fromId,
+                      self.audioEngine.transitionState != .scheduled,
+                      self.audioEngine.transitionState != .mixing,
+                      let curIdx = self.queue.firstIndex(where: { $0.id == fromId }) else { return }
+
+                if let selectedId = decision.selectedTrackId,
+                   decision.selectedOriginalIndex > 0,
+                   curIdx + 1 < self.queue.count {
+                    let currentNextId = self.queue[curIdx + 1].id
+                    if currentNextId != selectedId && !self.manualPinnedTrackIds.contains(currentNextId) {
+                        self.deferredTrackCounts[currentNextId, default: 0] += 1
+                    }
+                    self.deferredTrackCounts.removeValue(forKey: selectedId)
+
+                    let tail = Array(self.queue[(curIdx + 1)...])
+                    var map: [String: FfiTrack] = [:]
+                    for t in tail { map[t.id] = t }
+                    var newTail: [FfiTrack] = []
+                    newTail.reserveCapacity(tail.count)
+                    for id in decision.reorderedTrackIds {
+                        if let t = map.removeValue(forKey: id) {
+                            newTail.append(t)
+                        }
+                    }
+                    for t in tail where map[t.id] != nil {
+                        newTail.append(t)
+                    }
+                    if newTail.count == tail.count {
+                        self.queue.replaceSubrange((curIdx + 1)..., with: newTail)
+                        self.scheduleShadowTransitionPlanIfPossible()
+                    }
+                }
+
+                let sel = decision.selectedScore
+                let orig = decision.originalNextScore
+                PerformanceCoordinator.shared.smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot(
+                    smartMixEnabled: true,
+                    state: decision.fallbackReason != nil ? "Fallback" : "Active",
+                    candidateCount: Int(decision.candidateCount),
+                    analyzedCandidateCount: Int(decision.analyzedCandidateCount),
+                    selectedCandidatePos: Int(decision.selectedOriginalIndex) + 1,
+                    compatibilityScore: sel?.totalScore,
+                    compatibilityConfidence: sel?.confidence,
+                    tempoScore: sel?.tempoScore,
+                    harmonicScore: sel?.harmonicScore,
+                    energyScore: sel?.energyScore,
+                    originalNextScore: orig?.totalScore,
+                    predictedStrategy: sel.map { Self.strategyLabel($0.predictedStrategy) } ?? "—",
+                    executedStrategy: PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy,
+                    selectionReason: decision.selectionReason,
+                    planningLatencyUs: decision.planningTimeUs,
+                    fallbackReason: decision.fallbackReason
+                )
+            }
+        }
     }
 
     private func buildManualTransitionInput(fromId: String, toId: String) -> ManualTransitionInput? {

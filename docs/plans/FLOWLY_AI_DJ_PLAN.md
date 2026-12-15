@@ -25,7 +25,9 @@
 
 ---
 
-## 3. Контракты в Rust Core и кеширование
+## 3. Контракты в Rust Core, Smart Queue и кеширование
+
+- **Фундамент (Phase 12C.2.1):** `Mix Compatibility Engine` и `Smart Queue Engine` (`crates/flowly-core/src/smart_queue/`) становятся основой будущего AI DJ. В `MixCandidateInput` и `compatibility.rs` зарезервированы точки расширения под будущие параметры `stem_available: bool` и `vocal_activity_confidence: f64` для точного штрафования/разрешения вокальных наложений при наличии стемов.
 
 - **Rust Core (`crates/flowly-core/src/ai_dj/` в будущем):**
   - `StemSeparationRequest`: `track_id`, `window_start_sec`, `window_end_sec`, `context_pad_sec`, `mode` (`TwoStems` / `FourStems`).

@@ -75,6 +75,7 @@ struct DiagnosticExportReport: Codable {
     let transitionHistory: [TransitionHistoryEntry]
     let strategyDistribution: [String: Int]
     let smartPreloadDiagnostics: SmartPreloadDiagnosticsSnapshot
+    let smartQueueDiagnostics: SmartQueueDiagnosticsSnapshot
     let loudnessDiagnostics: LoudnessNormalizationDiagnosticsSnapshot
     let recentTrackedTasks: [TrackedTaskRecord]
     let sessionSummary: DiagnosticSessionSummary?
@@ -256,6 +257,24 @@ struct PerformanceLabView: View {
                     }
                 }
 
+                Section("Smart Queue (12C.2.1)") {
+                    let sq = perf.smartQueueDiagnostics
+                    row("Smart Mix / State", "\(sq.smartMixEnabled ? "On" : "Off") / \(sq.state)")
+                    row("Candidates (Total / Analyzed)", "\(sq.candidateCount) / \(sq.analyzedCandidateCount)")
+                    row("Selected Pos", sq.selectedCandidatePos > 0 ? "#\(sq.selectedCandidatePos)" : "—")
+                    let scoreText = sq.compatibilityScore.map { String(format: "%.1f", $0) } ?? "—"
+                    let origText = sq.originalNextScore.map { String(format: "%.1f", $0) } ?? "—"
+                    let confText = sq.compatibilityConfidence.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
+                    row("Score (Sel / Orig / Conf)", "\(scoreText) / \(origText) / \(confText)")
+                    row("Tempo / Key / Energy", "\(sq.tempoScore.map { String(format: "%.0f", $0) } ?? "—") / \(sq.harmonicScore.map { String(format: "%.0f", $0) } ?? "—") / \(sq.energyScore.map { String(format: "%.0f", $0) } ?? "—")")
+                    row("Strategy (Pred / Exec)", "\(sq.predictedStrategy) / \(sq.executedStrategy)")
+                    row("Planning Latency", "\(sq.planningLatencyUs) µs")
+                    row("Reason", sq.selectionReason)
+                    if let reason = sq.fallbackReason, !reason.isEmpty {
+                        row("Fallback Reason", reason)
+                    }
+                }
+
                 Section("Smart Preload 2.0") {
                     let sp = perf.smartPreloadDiagnostics
                     row("Preload Depth / Ready", "\(sp.preloadDepth) / \(sp.readyTracksCount)")
@@ -431,6 +450,7 @@ struct PerformanceLabView: View {
             transitionHistory: perf.transitionHistory,
             strategyDistribution: perf.strategyDistribution,
             smartPreloadDiagnostics: perf.smartPreloadDiagnostics,
+            smartQueueDiagnostics: perf.smartQueueDiagnostics,
             loudnessDiagnostics: perf.loudnessDiagnostics,
             recentTrackedTasks: perf.recentTrackedTasks,
             sessionSummary: perf.currentSessionSummary(),

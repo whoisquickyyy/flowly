@@ -81,7 +81,7 @@ struct SettingsView: View {
                     }
 
                     // 2. Воспроизведение: качество, AutoMix, DSP
-                    if matchesSearch("Воспроизведение", "Качество", "FLAC", "320", "192", "AutoMix", "DSP", "Эквалайзер", "EQ", "Экономия трафика", "Нормализация", "громкость", "LUFS") {
+                    if matchesSearch("Воспроизведение", "Качество", "FLAC", "320", "192", "AutoMix", "Smart Mix", "Очередь", "DSP", "Эквалайзер", "EQ", "Экономия трафика", "Нормализация", "громкость", "LUFS") {
                         settingsSection("Воспроизведение") {
                             NavigationLink {
                                 PlaybackSettingsView()
@@ -1092,6 +1092,18 @@ private struct PlaybackSettingsView: View {
 
                 Toggle("Умный DJ AutoMix (BPM + Bass Swap)", isOn: $store.smartAutoMixEnabled)
                     .tint(playerStore.effectiveAccentColor)
+
+                Picker("Порядок очереди AutoMix", selection: $store.smartMixQueueEnabled) {
+                    Text("Оригинальный порядок").tag(false)
+                    Text("Smart Mix").tag(true)
+                }
+                .pickerStyle(.navigationLink)
+
+                Text(playerStore.smartMixQueueEnabled
+                     ? "Smart Mix: музыкально совместимая очередь с интеллектуальным подбором следующего трека."
+                     : "Оригинальный порядок: сведение без изменения последовательности композиций.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 VStack(alignment: .leading, spacing: 6) {
                     HStack {

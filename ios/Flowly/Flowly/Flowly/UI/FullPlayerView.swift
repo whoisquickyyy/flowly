@@ -1217,9 +1217,35 @@ private struct TaurusQueueSheet: View {
                         .foregroundStyle(AtmospherePalette.secondaryText)
                         .lineLimit(1)
 
-                    Label(audioEngine.currentOutputDeviceName, systemImage: audioEngine.currentOutputDeviceIcon)
-                        .font(AtmosphereTypography.caption)
-                        .foregroundStyle(playerStore.effectiveAccentColor)
+                    HStack(spacing: 10) {
+                        Label(audioEngine.currentOutputDeviceName, systemImage: audioEngine.currentOutputDeviceIcon)
+                            .font(AtmosphereTypography.caption)
+                            .foregroundStyle(playerStore.effectiveAccentColor)
+
+                        Button {
+                            Haptics.light()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                playerStore.smartMixQueueEnabled.toggle()
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "wand.and.stars")
+                                Text("Smart Mix")
+                            }
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(playerStore.smartMixQueueEnabled ? .white : AtmospherePalette.secondaryText)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(
+                                playerStore.smartMixQueueEnabled
+                                    ? playerStore.effectiveAccentColor.opacity(0.85)
+                                    : Color.white.opacity(0.08),
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Переключить Smart Mix")
+                    }
                 }
 
                 Spacer()

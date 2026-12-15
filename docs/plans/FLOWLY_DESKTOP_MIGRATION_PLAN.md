@@ -4,7 +4,7 @@
 **Статус:** Документация актуальна на момент завершения **Phase 13D.2** (ветка `ios-dev`).  
 **Правило сопровождения:** Кратко обновлять этот документ после каждого следующего этапа разработки.
 
-> **Обновление Phase 12A–12C.2:** в `flowly-core` реализованы переносимые модули `audio_analyzer` (`AudioAnalyzerEngine`, `AudioAnalysisV2`, `schema_version = 2`, `ebur128`, версионированный дисковый кеш) и `transition_planner` (`TransitionPlannerEngine`, `TransitionPlan`, 7 стратегий, многокандидатный выбор раннего выхода/ненулевого входа, Camelot/BPM/half-double/LUFS-планирование, LRU-кеш, инвалидация и offline-рендер верификация). На iOS завершены `AutoMix 2.0` (`AVAudioTime`, `AVAudioUnitTimePitch`, `Smart Preload 2.0`, `Loudness Normalization`, `TransitionHistory`), а также архитектурный план `FLOWLY_AI_DJ_PLAN.md`. Desktop в этапе D5 сможет напрямую использовать `audio_analyzer` и `transition_planner` поверх своего аудио-графа.
+> **Обновление Phase 12A–12C.2.1:** в `flowly-core` реализованы переносимые модули `audio_analyzer` (`AudioAnalyzerEngine`, `AudioAnalysisV2`), `transition_planner` (`TransitionPlannerEngine`, `TransitionPlan`, 7 стратегий, многокандидатный выбор раннего выхода/ненулевого входа, offline-рендер) и `smart_queue` (`Mix Compatibility Engine`, `Smart Queue Engine` с окном `4–16`, lookahead и защитой Rotor/Album). На iOS завершены `AutoMix 2.0`, `Smart Preload 2.0`, `Loudness Normalization`, `Smart Mix` и `TransitionHistory`. Desktop в этапе D5 сможет напрямую использовать эти Rust-модули поверх своего аудио-графа.
 
 ---
 

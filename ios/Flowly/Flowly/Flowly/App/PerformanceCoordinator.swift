@@ -200,6 +200,25 @@ struct LoudnessNormalizationDiagnosticsSnapshot: Codable {
     var fallbackReason: String?
 }
 
+struct SmartQueueDiagnosticsSnapshot: Codable {
+    var smartMixEnabled: Bool = false
+    var state: String = "Disabled"
+    var candidateCount: Int = 0
+    var analyzedCandidateCount: Int = 0
+    var selectedCandidatePos: Int = 0
+    var compatibilityScore: Double?
+    var compatibilityConfidence: Double?
+    var tempoScore: Double?
+    var harmonicScore: Double?
+    var energyScore: Double?
+    var originalNextScore: Double?
+    var predictedStrategy: String = "—"
+    var executedStrategy: String = "—"
+    var selectionReason: String = "—"
+    var planningLatencyUs: UInt64 = 0
+    var fallbackReason: String?
+}
+
 struct MetricStats: Codable {
     let count: Int
     let min: Double
@@ -290,6 +309,7 @@ final class PerformanceCoordinator {
     var autoMixReadiness = AutoMixReadinessSnapshot()
     var smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
     var loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot()
+    var smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot()
     private(set) var transitionHistory: [TransitionHistoryEntry] = []
 
     var strategyDistribution: [String: Int] {

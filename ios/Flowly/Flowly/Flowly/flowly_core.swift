@@ -776,6 +776,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func isAnalyzingAudio(trackId: String)  -> Bool
     
+    func planSmartQueue(req: SmartQueueRequest)  -> SmartQueueDecision
+    
     func planTransition(req: TransitionPlanRequest)  -> TransitionPlan
     
     func pollYandexDeviceAuth(deviceCode: String) throws  -> String?
@@ -1069,6 +1071,14 @@ open func isAnalyzingAudio(trackId: String) -> Bool {
     return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_is_analyzing_audio(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+open func planSmartQueue(req: SmartQueueRequest) -> SmartQueueDecision {
+    return try!  FfiConverterTypeSmartQueueDecision.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_plan_smart_queue(self.uniffiClonePointer(),
+        FfiConverterTypeSmartQueueRequest.lower(req),$0
     )
 })
 }
@@ -1792,6 +1802,96 @@ public func FfiConverterTypeAutoMixSettingsInput_lift(_ buf: RustBuffer) throws 
 #endif
 public func FfiConverterTypeAutoMixSettingsInput_lower(_ value: AutoMixSettingsInput) -> RustBuffer {
     return FfiConverterTypeAutoMixSettingsInput.lower(value)
+}
+
+
+public struct CompatibilityWeights {
+    public var tempoBeatGrid: Double
+    public var harmonic: Double
+    public var energy: Double
+    public var entryExit: Double
+    public var structureVocal: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(tempoBeatGrid: Double, harmonic: Double, energy: Double, entryExit: Double, structureVocal: Double) {
+        self.tempoBeatGrid = tempoBeatGrid
+        self.harmonic = harmonic
+        self.energy = energy
+        self.entryExit = entryExit
+        self.structureVocal = structureVocal
+    }
+}
+
+
+
+extension CompatibilityWeights: Equatable, Hashable {
+    public static func ==(lhs: CompatibilityWeights, rhs: CompatibilityWeights) -> Bool {
+        if lhs.tempoBeatGrid != rhs.tempoBeatGrid {
+            return false
+        }
+        if lhs.harmonic != rhs.harmonic {
+            return false
+        }
+        if lhs.energy != rhs.energy {
+            return false
+        }
+        if lhs.entryExit != rhs.entryExit {
+            return false
+        }
+        if lhs.structureVocal != rhs.structureVocal {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(tempoBeatGrid)
+        hasher.combine(harmonic)
+        hasher.combine(energy)
+        hasher.combine(entryExit)
+        hasher.combine(structureVocal)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCompatibilityWeights: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CompatibilityWeights {
+        return
+            try CompatibilityWeights(
+                tempoBeatGrid: FfiConverterDouble.read(from: &buf), 
+                harmonic: FfiConverterDouble.read(from: &buf), 
+                energy: FfiConverterDouble.read(from: &buf), 
+                entryExit: FfiConverterDouble.read(from: &buf), 
+                structureVocal: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CompatibilityWeights, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.tempoBeatGrid, into: &buf)
+        FfiConverterDouble.write(value.harmonic, into: &buf)
+        FfiConverterDouble.write(value.energy, into: &buf)
+        FfiConverterDouble.write(value.entryExit, into: &buf)
+        FfiConverterDouble.write(value.structureVocal, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCompatibilityWeights_lift(_ buf: RustBuffer) throws -> CompatibilityWeights {
+    return try FfiConverterTypeCompatibilityWeights.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCompatibilityWeights_lower(_ value: CompatibilityWeights) -> RustBuffer {
+    return FfiConverterTypeCompatibilityWeights.lower(value)
 }
 
 
@@ -3625,6 +3725,566 @@ public func FfiConverterTypeManualTransitionInput_lower(_ value: ManualTransitio
 }
 
 
+public struct MixCandidateInput {
+    public var trackId: String
+    public var artist: String
+    public var originalIndex: UInt32
+    public var analysis: AudioAnalysisV2?
+    public var durationSec: Double
+    public var isManualPinned: Bool
+    public var deferredCount: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(trackId: String, artist: String, originalIndex: UInt32, analysis: AudioAnalysisV2?, durationSec: Double, isManualPinned: Bool, deferredCount: UInt32) {
+        self.trackId = trackId
+        self.artist = artist
+        self.originalIndex = originalIndex
+        self.analysis = analysis
+        self.durationSec = durationSec
+        self.isManualPinned = isManualPinned
+        self.deferredCount = deferredCount
+    }
+}
+
+
+
+extension MixCandidateInput: Equatable, Hashable {
+    public static func ==(lhs: MixCandidateInput, rhs: MixCandidateInput) -> Bool {
+        if lhs.trackId != rhs.trackId {
+            return false
+        }
+        if lhs.artist != rhs.artist {
+            return false
+        }
+        if lhs.originalIndex != rhs.originalIndex {
+            return false
+        }
+        if lhs.analysis != rhs.analysis {
+            return false
+        }
+        if lhs.durationSec != rhs.durationSec {
+            return false
+        }
+        if lhs.isManualPinned != rhs.isManualPinned {
+            return false
+        }
+        if lhs.deferredCount != rhs.deferredCount {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(trackId)
+        hasher.combine(artist)
+        hasher.combine(originalIndex)
+        hasher.combine(analysis)
+        hasher.combine(durationSec)
+        hasher.combine(isManualPinned)
+        hasher.combine(deferredCount)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMixCandidateInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MixCandidateInput {
+        return
+            try MixCandidateInput(
+                trackId: FfiConverterString.read(from: &buf), 
+                artist: FfiConverterString.read(from: &buf), 
+                originalIndex: FfiConverterUInt32.read(from: &buf), 
+                analysis: FfiConverterOptionTypeAudioAnalysisV2.read(from: &buf), 
+                durationSec: FfiConverterDouble.read(from: &buf), 
+                isManualPinned: FfiConverterBool.read(from: &buf), 
+                deferredCount: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MixCandidateInput, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.trackId, into: &buf)
+        FfiConverterString.write(value.artist, into: &buf)
+        FfiConverterUInt32.write(value.originalIndex, into: &buf)
+        FfiConverterOptionTypeAudioAnalysisV2.write(value.analysis, into: &buf)
+        FfiConverterDouble.write(value.durationSec, into: &buf)
+        FfiConverterBool.write(value.isManualPinned, into: &buf)
+        FfiConverterUInt32.write(value.deferredCount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMixCandidateInput_lift(_ buf: RustBuffer) throws -> MixCandidateInput {
+    return try FfiConverterTypeMixCandidateInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMixCandidateInput_lower(_ value: MixCandidateInput) -> RustBuffer {
+    return FfiConverterTypeMixCandidateInput.lower(value)
+}
+
+
+public struct MixCompatibilityScore {
+    public var trackId: String
+    public var totalScore: Double
+    public var confidence: Double
+    public var tempoScore: Double
+    public var harmonicScore: Double
+    public var energyScore: Double
+    public var entryExitScore: Double
+    public var structureVocalScore: Double
+    public var predictedStrategy: TransitionStrategy
+    public var halfDoubleMatched: Bool
+    public var hasAnalysis: Bool
+    public var selectionReason: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(trackId: String, totalScore: Double, confidence: Double, tempoScore: Double, harmonicScore: Double, energyScore: Double, entryExitScore: Double, structureVocalScore: Double, predictedStrategy: TransitionStrategy, halfDoubleMatched: Bool, hasAnalysis: Bool, selectionReason: String) {
+        self.trackId = trackId
+        self.totalScore = totalScore
+        self.confidence = confidence
+        self.tempoScore = tempoScore
+        self.harmonicScore = harmonicScore
+        self.energyScore = energyScore
+        self.entryExitScore = entryExitScore
+        self.structureVocalScore = structureVocalScore
+        self.predictedStrategy = predictedStrategy
+        self.halfDoubleMatched = halfDoubleMatched
+        self.hasAnalysis = hasAnalysis
+        self.selectionReason = selectionReason
+    }
+}
+
+
+
+extension MixCompatibilityScore: Equatable, Hashable {
+    public static func ==(lhs: MixCompatibilityScore, rhs: MixCompatibilityScore) -> Bool {
+        if lhs.trackId != rhs.trackId {
+            return false
+        }
+        if lhs.totalScore != rhs.totalScore {
+            return false
+        }
+        if lhs.confidence != rhs.confidence {
+            return false
+        }
+        if lhs.tempoScore != rhs.tempoScore {
+            return false
+        }
+        if lhs.harmonicScore != rhs.harmonicScore {
+            return false
+        }
+        if lhs.energyScore != rhs.energyScore {
+            return false
+        }
+        if lhs.entryExitScore != rhs.entryExitScore {
+            return false
+        }
+        if lhs.structureVocalScore != rhs.structureVocalScore {
+            return false
+        }
+        if lhs.predictedStrategy != rhs.predictedStrategy {
+            return false
+        }
+        if lhs.halfDoubleMatched != rhs.halfDoubleMatched {
+            return false
+        }
+        if lhs.hasAnalysis != rhs.hasAnalysis {
+            return false
+        }
+        if lhs.selectionReason != rhs.selectionReason {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(trackId)
+        hasher.combine(totalScore)
+        hasher.combine(confidence)
+        hasher.combine(tempoScore)
+        hasher.combine(harmonicScore)
+        hasher.combine(energyScore)
+        hasher.combine(entryExitScore)
+        hasher.combine(structureVocalScore)
+        hasher.combine(predictedStrategy)
+        hasher.combine(halfDoubleMatched)
+        hasher.combine(hasAnalysis)
+        hasher.combine(selectionReason)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeMixCompatibilityScore: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> MixCompatibilityScore {
+        return
+            try MixCompatibilityScore(
+                trackId: FfiConverterString.read(from: &buf), 
+                totalScore: FfiConverterDouble.read(from: &buf), 
+                confidence: FfiConverterDouble.read(from: &buf), 
+                tempoScore: FfiConverterDouble.read(from: &buf), 
+                harmonicScore: FfiConverterDouble.read(from: &buf), 
+                energyScore: FfiConverterDouble.read(from: &buf), 
+                entryExitScore: FfiConverterDouble.read(from: &buf), 
+                structureVocalScore: FfiConverterDouble.read(from: &buf), 
+                predictedStrategy: FfiConverterTypeTransitionStrategy.read(from: &buf), 
+                halfDoubleMatched: FfiConverterBool.read(from: &buf), 
+                hasAnalysis: FfiConverterBool.read(from: &buf), 
+                selectionReason: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: MixCompatibilityScore, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.trackId, into: &buf)
+        FfiConverterDouble.write(value.totalScore, into: &buf)
+        FfiConverterDouble.write(value.confidence, into: &buf)
+        FfiConverterDouble.write(value.tempoScore, into: &buf)
+        FfiConverterDouble.write(value.harmonicScore, into: &buf)
+        FfiConverterDouble.write(value.energyScore, into: &buf)
+        FfiConverterDouble.write(value.entryExitScore, into: &buf)
+        FfiConverterDouble.write(value.structureVocalScore, into: &buf)
+        FfiConverterTypeTransitionStrategy.write(value.predictedStrategy, into: &buf)
+        FfiConverterBool.write(value.halfDoubleMatched, into: &buf)
+        FfiConverterBool.write(value.hasAnalysis, into: &buf)
+        FfiConverterString.write(value.selectionReason, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMixCompatibilityScore_lift(_ buf: RustBuffer) throws -> MixCompatibilityScore {
+    return try FfiConverterTypeMixCompatibilityScore.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeMixCompatibilityScore_lower(_ value: MixCompatibilityScore) -> RustBuffer {
+    return FfiConverterTypeMixCompatibilityScore.lower(value)
+}
+
+
+public struct SmartQueueDecision {
+    public var selectedTrackId: String?
+    public var selectedOriginalIndex: UInt32
+    public var reorderedTrackIds: [String]
+    public var candidateCount: UInt32
+    public var analyzedCandidateCount: UInt32
+    public var selectedScore: MixCompatibilityScore?
+    public var originalNextScore: MixCompatibilityScore?
+    public var selectionReason: String
+    public var fallbackReason: String?
+    public var planningTimeUs: UInt64
+    public var accountEpoch: UInt64
+    public var queueGeneration: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(selectedTrackId: String?, selectedOriginalIndex: UInt32, reorderedTrackIds: [String], candidateCount: UInt32, analyzedCandidateCount: UInt32, selectedScore: MixCompatibilityScore?, originalNextScore: MixCompatibilityScore?, selectionReason: String, fallbackReason: String?, planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64) {
+        self.selectedTrackId = selectedTrackId
+        self.selectedOriginalIndex = selectedOriginalIndex
+        self.reorderedTrackIds = reorderedTrackIds
+        self.candidateCount = candidateCount
+        self.analyzedCandidateCount = analyzedCandidateCount
+        self.selectedScore = selectedScore
+        self.originalNextScore = originalNextScore
+        self.selectionReason = selectionReason
+        self.fallbackReason = fallbackReason
+        self.planningTimeUs = planningTimeUs
+        self.accountEpoch = accountEpoch
+        self.queueGeneration = queueGeneration
+    }
+}
+
+
+
+extension SmartQueueDecision: Equatable, Hashable {
+    public static func ==(lhs: SmartQueueDecision, rhs: SmartQueueDecision) -> Bool {
+        if lhs.selectedTrackId != rhs.selectedTrackId {
+            return false
+        }
+        if lhs.selectedOriginalIndex != rhs.selectedOriginalIndex {
+            return false
+        }
+        if lhs.reorderedTrackIds != rhs.reorderedTrackIds {
+            return false
+        }
+        if lhs.candidateCount != rhs.candidateCount {
+            return false
+        }
+        if lhs.analyzedCandidateCount != rhs.analyzedCandidateCount {
+            return false
+        }
+        if lhs.selectedScore != rhs.selectedScore {
+            return false
+        }
+        if lhs.originalNextScore != rhs.originalNextScore {
+            return false
+        }
+        if lhs.selectionReason != rhs.selectionReason {
+            return false
+        }
+        if lhs.fallbackReason != rhs.fallbackReason {
+            return false
+        }
+        if lhs.planningTimeUs != rhs.planningTimeUs {
+            return false
+        }
+        if lhs.accountEpoch != rhs.accountEpoch {
+            return false
+        }
+        if lhs.queueGeneration != rhs.queueGeneration {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(selectedTrackId)
+        hasher.combine(selectedOriginalIndex)
+        hasher.combine(reorderedTrackIds)
+        hasher.combine(candidateCount)
+        hasher.combine(analyzedCandidateCount)
+        hasher.combine(selectedScore)
+        hasher.combine(originalNextScore)
+        hasher.combine(selectionReason)
+        hasher.combine(fallbackReason)
+        hasher.combine(planningTimeUs)
+        hasher.combine(accountEpoch)
+        hasher.combine(queueGeneration)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSmartQueueDecision: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SmartQueueDecision {
+        return
+            try SmartQueueDecision(
+                selectedTrackId: FfiConverterOptionString.read(from: &buf), 
+                selectedOriginalIndex: FfiConverterUInt32.read(from: &buf), 
+                reorderedTrackIds: FfiConverterSequenceString.read(from: &buf), 
+                candidateCount: FfiConverterUInt32.read(from: &buf), 
+                analyzedCandidateCount: FfiConverterUInt32.read(from: &buf), 
+                selectedScore: FfiConverterOptionTypeMixCompatibilityScore.read(from: &buf), 
+                originalNextScore: FfiConverterOptionTypeMixCompatibilityScore.read(from: &buf), 
+                selectionReason: FfiConverterString.read(from: &buf), 
+                fallbackReason: FfiConverterOptionString.read(from: &buf), 
+                planningTimeUs: FfiConverterUInt64.read(from: &buf), 
+                accountEpoch: FfiConverterUInt64.read(from: &buf), 
+                queueGeneration: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SmartQueueDecision, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.selectedTrackId, into: &buf)
+        FfiConverterUInt32.write(value.selectedOriginalIndex, into: &buf)
+        FfiConverterSequenceString.write(value.reorderedTrackIds, into: &buf)
+        FfiConverterUInt32.write(value.candidateCount, into: &buf)
+        FfiConverterUInt32.write(value.analyzedCandidateCount, into: &buf)
+        FfiConverterOptionTypeMixCompatibilityScore.write(value.selectedScore, into: &buf)
+        FfiConverterOptionTypeMixCompatibilityScore.write(value.originalNextScore, into: &buf)
+        FfiConverterString.write(value.selectionReason, into: &buf)
+        FfiConverterOptionString.write(value.fallbackReason, into: &buf)
+        FfiConverterUInt64.write(value.planningTimeUs, into: &buf)
+        FfiConverterUInt64.write(value.accountEpoch, into: &buf)
+        FfiConverterUInt64.write(value.queueGeneration, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSmartQueueDecision_lift(_ buf: RustBuffer) throws -> SmartQueueDecision {
+    return try FfiConverterTypeSmartQueueDecision.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSmartQueueDecision_lower(_ value: SmartQueueDecision) -> RustBuffer {
+    return FfiConverterTypeSmartQueueDecision.lower(value)
+}
+
+
+public struct SmartQueueRequest {
+    public var currentTrackId: String
+    public var currentArtist: String
+    public var currentAnalysis: AudioAnalysisV2?
+    public var currentDurationSec: Double
+    public var candidates: [MixCandidateInput]
+    public var recentArtists: [String]
+    public var recentTrackIds: [String]
+    public var settings: AutoMixSettingsInput
+    public var weights: CompatibilityWeights?
+    public var windowSize: UInt32
+    public var lookaheadDepth: UInt32
+    public var accountEpoch: UInt64
+    public var queueGeneration: UInt64
+    public var isProtectedContext: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(currentTrackId: String, currentArtist: String, currentAnalysis: AudioAnalysisV2?, currentDurationSec: Double, candidates: [MixCandidateInput], recentArtists: [String], recentTrackIds: [String], settings: AutoMixSettingsInput, weights: CompatibilityWeights?, windowSize: UInt32, lookaheadDepth: UInt32, accountEpoch: UInt64, queueGeneration: UInt64, isProtectedContext: Bool) {
+        self.currentTrackId = currentTrackId
+        self.currentArtist = currentArtist
+        self.currentAnalysis = currentAnalysis
+        self.currentDurationSec = currentDurationSec
+        self.candidates = candidates
+        self.recentArtists = recentArtists
+        self.recentTrackIds = recentTrackIds
+        self.settings = settings
+        self.weights = weights
+        self.windowSize = windowSize
+        self.lookaheadDepth = lookaheadDepth
+        self.accountEpoch = accountEpoch
+        self.queueGeneration = queueGeneration
+        self.isProtectedContext = isProtectedContext
+    }
+}
+
+
+
+extension SmartQueueRequest: Equatable, Hashable {
+    public static func ==(lhs: SmartQueueRequest, rhs: SmartQueueRequest) -> Bool {
+        if lhs.currentTrackId != rhs.currentTrackId {
+            return false
+        }
+        if lhs.currentArtist != rhs.currentArtist {
+            return false
+        }
+        if lhs.currentAnalysis != rhs.currentAnalysis {
+            return false
+        }
+        if lhs.currentDurationSec != rhs.currentDurationSec {
+            return false
+        }
+        if lhs.candidates != rhs.candidates {
+            return false
+        }
+        if lhs.recentArtists != rhs.recentArtists {
+            return false
+        }
+        if lhs.recentTrackIds != rhs.recentTrackIds {
+            return false
+        }
+        if lhs.settings != rhs.settings {
+            return false
+        }
+        if lhs.weights != rhs.weights {
+            return false
+        }
+        if lhs.windowSize != rhs.windowSize {
+            return false
+        }
+        if lhs.lookaheadDepth != rhs.lookaheadDepth {
+            return false
+        }
+        if lhs.accountEpoch != rhs.accountEpoch {
+            return false
+        }
+        if lhs.queueGeneration != rhs.queueGeneration {
+            return false
+        }
+        if lhs.isProtectedContext != rhs.isProtectedContext {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(currentTrackId)
+        hasher.combine(currentArtist)
+        hasher.combine(currentAnalysis)
+        hasher.combine(currentDurationSec)
+        hasher.combine(candidates)
+        hasher.combine(recentArtists)
+        hasher.combine(recentTrackIds)
+        hasher.combine(settings)
+        hasher.combine(weights)
+        hasher.combine(windowSize)
+        hasher.combine(lookaheadDepth)
+        hasher.combine(accountEpoch)
+        hasher.combine(queueGeneration)
+        hasher.combine(isProtectedContext)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSmartQueueRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SmartQueueRequest {
+        return
+            try SmartQueueRequest(
+                currentTrackId: FfiConverterString.read(from: &buf), 
+                currentArtist: FfiConverterString.read(from: &buf), 
+                currentAnalysis: FfiConverterOptionTypeAudioAnalysisV2.read(from: &buf), 
+                currentDurationSec: FfiConverterDouble.read(from: &buf), 
+                candidates: FfiConverterSequenceTypeMixCandidateInput.read(from: &buf), 
+                recentArtists: FfiConverterSequenceString.read(from: &buf), 
+                recentTrackIds: FfiConverterSequenceString.read(from: &buf), 
+                settings: FfiConverterTypeAutoMixSettingsInput.read(from: &buf), 
+                weights: FfiConverterOptionTypeCompatibilityWeights.read(from: &buf), 
+                windowSize: FfiConverterUInt32.read(from: &buf), 
+                lookaheadDepth: FfiConverterUInt32.read(from: &buf), 
+                accountEpoch: FfiConverterUInt64.read(from: &buf), 
+                queueGeneration: FfiConverterUInt64.read(from: &buf), 
+                isProtectedContext: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SmartQueueRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.currentTrackId, into: &buf)
+        FfiConverterString.write(value.currentArtist, into: &buf)
+        FfiConverterOptionTypeAudioAnalysisV2.write(value.currentAnalysis, into: &buf)
+        FfiConverterDouble.write(value.currentDurationSec, into: &buf)
+        FfiConverterSequenceTypeMixCandidateInput.write(value.candidates, into: &buf)
+        FfiConverterSequenceString.write(value.recentArtists, into: &buf)
+        FfiConverterSequenceString.write(value.recentTrackIds, into: &buf)
+        FfiConverterTypeAutoMixSettingsInput.write(value.settings, into: &buf)
+        FfiConverterOptionTypeCompatibilityWeights.write(value.weights, into: &buf)
+        FfiConverterUInt32.write(value.windowSize, into: &buf)
+        FfiConverterUInt32.write(value.lookaheadDepth, into: &buf)
+        FfiConverterUInt64.write(value.accountEpoch, into: &buf)
+        FfiConverterUInt64.write(value.queueGeneration, into: &buf)
+        FfiConverterBool.write(value.isProtectedContext, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSmartQueueRequest_lift(_ buf: RustBuffer) throws -> SmartQueueRequest {
+    return try FfiConverterTypeSmartQueueRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSmartQueueRequest_lower(_ value: SmartQueueRequest) -> RustBuffer {
+    return FfiConverterTypeSmartQueueRequest.lower(value)
+}
+
+
 public struct TrackPhraseSegment {
     public var startSec: Double
     public var endSec: Double
@@ -5363,6 +6023,30 @@ fileprivate struct FfiConverterOptionTypeAudioAnalysisV2: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCompatibilityWeights: FfiConverterRustBuffer {
+    typealias SwiftType = CompatibilityWeights?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCompatibilityWeights.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCompatibilityWeights.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiArtistInfo: FfiConverterRustBuffer {
     typealias SwiftType = FfiArtistInfo?
 
@@ -5427,6 +6111,30 @@ fileprivate struct FfiConverterOptionTypeManualTransitionInput: FfiConverterRust
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeManualTransitionInput.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeMixCompatibilityScore: FfiConverterRustBuffer {
+    typealias SwiftType = MixCompatibilityScore?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeMixCompatibilityScore.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeMixCompatibilityScore.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -5758,6 +6466,31 @@ fileprivate struct FfiConverterSequenceTypeFfiTrack: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeMixCandidateInput: FfiConverterRustBuffer {
+    typealias SwiftType = [MixCandidateInput]
+
+    public static func write(_ value: [MixCandidateInput], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeMixCandidateInput.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [MixCandidateInput] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [MixCandidateInput]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeMixCandidateInput.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTrackPhraseSegment: FfiConverterRustBuffer {
     typealias SwiftType = [TrackPhraseSegment]
 
@@ -5871,6 +6604,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_is_analyzing_audio() != 30697) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_plan_smart_queue() != 57468) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_plan_transition() != 49693) {
