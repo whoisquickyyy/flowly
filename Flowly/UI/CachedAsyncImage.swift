@@ -80,6 +80,22 @@ actor ImageDiskCache {
         try? FileManager.default.removeItem(at: scopeDir)
     }
 
+    func totalBytes() -> UInt64 {
+        let fm = FileManager.default
+        guard let enumerator = fm.enumerator(
+            at: baseDirectory,
+            includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: UInt64 = 0
+        for case let fileURL as URL in enumerator {
+            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true else { continue }
+            total += UInt64(values.fileSize ?? 0)
+        }
+        return total
+    }
+
     private func evictIfNeeded() {
         let now = Date()
         guard now.timeIntervalSince(lastEvictionCheck) > 30 else { return }

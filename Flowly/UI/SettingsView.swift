@@ -976,14 +976,34 @@ private struct StorageSettingsView: View {
 }
 
 private struct AboutSettingsView: View {
+    #if DEBUG || FLOWLY_INTERNAL_HUD
+    @State private var versionTapCount = 0
+    @State private var showPerformanceLab = false
+    #endif
+
     var body: some View {
         Form {
             Section("Flowly iOS") {
                 LabeledContent("Версия", value: "2.0 Liquid Glass + Vitrine")
+                #if DEBUG || FLOWLY_INTERNAL_HUD
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        versionTapCount += 1
+                        if versionTapCount >= 7 {
+                            versionTapCount = 0
+                            showPerformanceLab = true
+                        }
+                    }
+                #endif
                 LabeledContent("Аудио-движок", value: "AVAudioEngine + FFmpeg/Rust")
                 LabeledContent("Аккаунт", value: "Flowly ID (Supabase)")
             }
         }
         .navigationTitle("О приложении")
+        #if DEBUG || FLOWLY_INTERNAL_HUD
+        .sheet(isPresented: $showPerformanceLab) {
+            PerformanceLabView()
+        }
+        #endif
     }
 }
