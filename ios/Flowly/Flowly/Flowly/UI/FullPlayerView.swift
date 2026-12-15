@@ -300,6 +300,31 @@ struct FullPlayerView: View {
                             hideChromeForVideo.toggle()
                         }
                     }
+
+                // Compact centered Flowly Audio Identity indicator directly under artwork
+                if audioEngine.hasLoadedAudio {
+                    Button {
+                        Haptics.light()
+                        showSongDNA = true
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "waveform")
+                                .font(.system(size: 11, weight: .semibold))
+                            Text(playerStore.audioIdentityCategory)
+                                .font(AtmosphereTypography.ui(size: 12, weight: .medium))
+                        }
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .opacity(hideChromeForVideo ? 0 : 1)
+                    .allowsHitTesting(!hideChromeForVideo)
+                    .accessibilityLabel("Качество звука: \(playerStore.audioIdentityCategory)")
+                    .accessibilityHint("Открыть Song DNA")
+                }
+
                 trackInfoRow
                     .padding(.horizontal, 24)
                     .opacity(hideChromeForVideo ? 0 : 1)
@@ -809,80 +834,76 @@ struct FullPlayerView: View {
         }
     }
 
+    @ViewBuilder
     private var proStatusRow: some View {
-        HStack(spacing: 8) {
-            ProPill(icon: "waveform", text: playerStore.activeAudioBadge, tint: FlowlyTokens.teal)
-
-            if audioEngine.isCrossfading {
-                ProPill(icon: "waveform.path.ecg", text: "AutoMix", tint: playerStore.effectiveAccentColor)
-            }
-
-            if playerStore.eqEnabled {
-                Button {
-                    showEQ = true
-                } label: {
-                    ProPill(icon: "headphones", text: playerStore.activeEqPresetName)
+        let hasAnyBadge = audioEngine.isCrossfading || playerStore.eqEnabled || playerStore.uncutStatus == .confirmedUncut || playerStore.isCurrentAiTrack
+        if hasAnyBadge {
+            HStack(spacing: 8) {
+                if audioEngine.isCrossfading {
+                    ProPill(icon: "waveform.path.ecg", text: "AutoMix", tint: playerStore.effectiveAccentColor)
                 }
-            } else {
-                ProPill(icon: audioEngine.currentOutputDeviceIcon, text: audioEngine.currentOutputDeviceName)
-            }
 
-            if playerStore.uncutStatus == .confirmedUncut {
-                Button {
-                    Haptics.light()
-                    showUncutInfo = true
-                } label: {
-                    ProPill(
-                        icon: "checkmark.seal.fill",
-                        text: "UNCUT",
-                        tint: playerStore.effectiveAccentColor
-                    )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Flowly Uncut")
-                .accessibilityHint("Показать статус воспроизведения без цензуры")
-                .sheet(isPresented: $showUncutInfo) {
-                    VStack(alignment: .leading, spacing: 14) {
-                        HStack(spacing: 10) {
-                            Image(systemName: "checkmark.seal.fill")
-                                .font(.title2)
-                                .foregroundStyle(playerStore.effectiveAccentColor)
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Flowly Uncut")
-                                    .font(AtmosphereTypography.ui(size: 18, weight: .semibold))
-                                Text("Без цензуры. Как задумано.")
-                                    .font(AtmosphereTypography.ui(size: 13, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Button("Закрыть") {
-                                showUncutInfo = false
-                            }
-                            .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
-                            .foregroundStyle(playerStore.effectiveAccentColor)
-                        }
-
-                        Text(playerStore.uncutStatus.explanationRu)
-                            .font(AtmosphereTypography.ui(size: 14))
-                            .foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
+                if playerStore.eqEnabled {
+                    Button {
+                        showEQ = true
+                    } label: {
+                        ProPill(icon: "headphones", text: playerStore.activeEqPresetName)
                     }
-                    .padding(20)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .presentationDetents([.height(210), .medium])
-                    .presentationDragIndicator(.visible)
-                    .preferredColorScheme(.dark)
+                    .buttonStyle(.plain)
+                }
+
+                if playerStore.uncutStatus == .confirmedUncut {
+                    Button {
+                        Haptics.light()
+                        showUncutInfo = true
+                    } label: {
+                        ProPill(
+                            icon: "checkmark.seal.fill",
+                            text: "UNCUT",
+                            tint: playerStore.effectiveAccentColor
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Flowly Uncut")
+                    .accessibilityHint("Показать статус воспроизведения без цензуры")
+                    .sheet(isPresented: $showUncutInfo) {
+                        VStack(alignment: .leading, spacing: 14) {
+                            HStack(spacing: 10) {
+                                Image(systemName: "checkmark.seal.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(playerStore.effectiveAccentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("Flowly Uncut")
+                                        .font(AtmosphereTypography.ui(size: 18, weight: .semibold))
+                                    Text("Без цензуры. Как задумано.")
+                                        .font(AtmosphereTypography.ui(size: 13, weight: .medium))
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Button("Закрыть") {
+                                    showUncutInfo = false
+                                }
+                                .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                                .foregroundStyle(playerStore.effectiveAccentColor)
+                            }
+
+                            Text(playerStore.uncutStatus.explanationRu)
+                                .font(AtmosphereTypography.ui(size: 14))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(20)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .presentationDetents([.height(210), .medium])
+                        .presentationDragIndicator(.visible)
+                        .preferredColorScheme(.dark)
+                    }
+                }
+
+                if playerStore.isCurrentAiTrack {
+                    ProPill(icon: "sparkles", text: "AI", tint: .orange)
                 }
             }
-
-            if playerStore.isCurrentAiTrack {
-                ProPill(icon: "sparkles", text: "AI", tint: .orange)
-            }
-        }
-        .contentShape(Rectangle())
-        .onTapGesture {
-            Haptics.light()
-            showSongDNA = true
         }
     }
 

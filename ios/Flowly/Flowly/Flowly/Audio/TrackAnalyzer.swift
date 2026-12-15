@@ -22,6 +22,10 @@ actor TrackAnalyzer {
         cache[trackId]
     }
 
+    func isAnalyzing(_ trackId: String) -> Bool {
+        inFlight[trackId] != nil
+    }
+
     func analyze(trackId: String, fileURL: URL) async -> TrackAudioAnalysis? {
         if let hit = cache[trackId] {
             return hit

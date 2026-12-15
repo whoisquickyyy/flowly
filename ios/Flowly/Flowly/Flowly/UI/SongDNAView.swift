@@ -1,14 +1,39 @@
 import SwiftUI
 
 struct SongDNAView: View {
+    @Environment(AudioEngineManager.self) private var audioEngine
     @Environment(PlayerStore.self) private var playerStore
     @Environment(\.dismiss) private var dismiss
 
     @State private var analysis: TrackAudioAnalysis?
+    @State private var isAnalyzing = false
     @State private var showArtist = false
+
+    private enum AnalysisState {
+        case notStarted
+        case running
+        case completed
+        case unavailable
+
+        var label: String {
+            switch self {
+            case .notStarted: return "Не начат"
+            case .running: return "Выполняется"
+            case .completed: return "Завершён"
+            case .unavailable: return "Недоступен"
+            }
+        }
+    }
 
     private var track: FfiTrack? {
         playerStore.currentTrack
+    }
+
+    private var analysisState: AnalysisState {
+        guard audioEngine.hasLoadedAudio else { return .unavailable }
+        if analysis != nil { return .completed }
+        if isAnalyzing { return .running }
+        return .notStarted
     }
 
     private var bpmValue: Int? {
@@ -18,23 +43,16 @@ struct SongDNAView: View {
         return nil
     }
 
-    private var tempoCharacter: String {
-        guard let bpm = bpmValue else { return "Анализируется" }
-        switch bpm {
-        case ..<76: return "Largo · Медленный"
-        case 76..<100: return "Andante · Спокойный"
-        case 100..<124: return "Moderato · Качёвый"
-        case 124..<145: return "Allegro · Танцевальный"
-        default: return "Presto · Быстрый"
-        }
+    private var streamDetails: AudioStreamDetails? {
+        audioEngine.activeAudioDetails
     }
 
     var body: some View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
                 if let track {
-                    VStack(alignment: .leading, spacing: 20) {
-                        // Track Hero Header
+                    VStack(alignment: .leading, spacing: 24) {
+                        // Compact Atmosphere Track Header
                         HStack(spacing: 14) {
                             Group {
                                 if let art = playerStore.currentArtwork {
@@ -42,173 +60,112 @@ struct SongDNAView: View {
                                         .resizable()
                                         .scaledToFill()
                                 } else {
-                                    CachedAsyncImage(url: URL(string: track.artworkUrl), targetSize: CGSize(width: 72, height: 72)) {
-                                        Color.white.opacity(0.1)
+                                    CachedAsyncImage(url: URL(string: track.artworkUrl), targetSize: CGSize(width: 68, height: 68)) {
+                                        AtmospherePalette.surface
                                     }
                                 }
                             }
-                            .frame(width: 72, height: 72)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            .frame(width: 68, height: 68)
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                             VStack(alignment: .leading, spacing: 4) {
-                                Text("SONG DNA")
-                                    .font(.caption2.weight(.black))
-                                    .tracking(1.2)
-                                    .foregroundStyle(playerStore.effectiveAccentColor)
-
                                 Text(track.title)
-                                    .font(.title3.bold())
-                                    .foregroundStyle(.white)
+                                    .font(AtmosphereTypography.editorialSerif(size: 20, weight: .regular))
+                                    .foregroundStyle(AtmospherePalette.primaryText)
                                     .lineLimit(2)
 
                                 Text(track.artist)
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white.opacity(0.7))
+                                    .font(AtmosphereTypography.ui(size: 14, weight: .regular))
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
                                     .lineLimit(1)
-                            }
-                            Spacer()
-                        }
-                        .padding(16)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                                .stroke(.white.opacity(0.16), lineWidth: 0.7)
-                        }
 
-                        // 2-Column DNA Metrics Grid
-                        let columns = [
-                            GridItem(.flexible(), spacing: 10),
-                            GridItem(.flexible(), spacing: 10)
-                        ]
-
-                        LazyVGrid(columns: columns, spacing: 10) {
-                            dnaMetricCard(
-                                icon: "gauge.with.needle",
-                                title: "Темп (BPM)",
-                                value: bpmValue.map { "\($0) BPM" } ?? "—",
-                                detail: tempoCharacter
-                            )
-
-                            dnaMetricCard(
-                                icon: "waveform",
-                                title: "Качество потока",
-                                value: playerStore.activeAudioBadge,
-                                detail: "Локальный кэш"
-                            )
-
-                            dnaMetricCard(
-                                icon: "music.note",
-                                title: "Жанр",
-                                value: track.genre?.capitalized ?? "Не указан",
-                                detail: track.releaseYear.map { "\($0) год" } ?? "Яндекс Музыка"
-                            )
-
-                            dnaMetricCard(
-                                icon: "clock",
-                                title: "Длительность",
-                                value: formatDuration(track.durationSec),
-                                detail: analysis.map { String(format: "Интро %.1fс", $0.headCueSec) } ?? "Полный трек"
-                            )
-                        }
-
-                        // Vocal & Energy DNA
-                        if let analysis {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("Структура и вокал")
-                                    .font(.system(size: 13, weight: .bold))
-                                    .foregroundStyle(.white)
-
-                                dnaProgressRow(
-                                    label: "Вокал в начале (интро)",
-                                    fraction: min(max(analysis.headVocal, 0), 1)
-                                )
-                                dnaProgressRow(
-                                    label: "Вокал в конце (аутро)",
-                                    fraction: min(max(analysis.tailVocal, 0), 1)
-                                )
-                            }
-                            .padding(14)
-                            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .stroke(.white.opacity(0.12), lineWidth: 0.6)
-                            }
-                        }
-
-                        // Album, Flags & Actions
-                        VStack(spacing: 10) {
-                            if !track.album.isEmpty {
-                                HStack {
-                                    Label("Альбом", systemImage: "square.stack")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.white.opacity(0.7))
-                                    Spacer()
+                                if !track.album.isEmpty {
                                     Text(track.album)
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.white)
+                                        .font(AtmosphereTypography.metadata)
+                                        .foregroundStyle(AtmospherePalette.mutedText)
                                         .lineLimit(1)
                                 }
                             }
+                            Spacer()
+                        }
 
+                        // Technical Audio Stream Section
+                        dnaSection("Аудиопоток") {
+                            dnaRow("Категория", value: playerStore.audioIdentityCategory, accent: true)
+                            if let d = streamDetails {
+                                dnaHairline()
+                                dnaRow("Кодек", value: d.codec)
+                                if d.sampleRateHz > 0 {
+                                    dnaHairline()
+                                    let khz = Double(d.sampleRateHz) / 1000.0
+                                    let srText = khz.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(khz)) кГц" : String(format: "%.1f кГц", khz)
+                                    dnaRow("Частота дискретизации", value: srText)
+                                }
+                                if let bitDepth = d.bitDepth, d.isLossless {
+                                    dnaHairline()
+                                    dnaRow("Разрядность", value: "\(bitDepth) бит")
+                                }
+                                if let bitrate = d.bitrateKbps, !d.isLossless {
+                                    dnaHairline()
+                                    dnaRow("Битрейт", value: "\(bitrate) kbps")
+                                }
+                                dnaHairline()
+                                dnaRow("Каналы", value: d.channelCount == 2 ? "Стерео (2 ch)" : "\(d.channelCount) ch")
+                            }
+                        }
+
+                        // Track & Analysis Section
+                        dnaSection("Параметры трека") {
+                            dnaRow("Анализ аудио", value: analysisState.label)
+                            if let bpmValue {
+                                dnaHairline()
+                                dnaRow("Темп (BPM)", value: "\(bpmValue)")
+                            }
+                            if let analysis {
+                                dnaHairline()
+                                dnaRow("Точка входа", value: String(format: "%.1f с", analysis.headCueSec))
+                                dnaHairline()
+                                dnaRow("Вокал (начало / финал)", value: "\(Int((analysis.headVocal * 100).rounded()))% / \(Int((analysis.tailVocal * 100).rounded()))%")
+                            }
+                            dnaHairline()
+                            dnaRow("Длительность", value: formatDuration(track.durationSec))
+                            if let genre = track.genre, !genre.isEmpty {
+                                dnaHairline()
+                                dnaRow("Жанр", value: genre.capitalized)
+                            }
+                            if let year = track.releaseYear {
+                                dnaHairline()
+                                dnaRow("Год", value: "\(year)")
+                            }
+                            dnaHairline()
+                            dnaRow("Flowly Uncut", value: playerStore.uncutStatus.shortBadge)
+                        }
+
+                        // Artist Action
+                        Button {
+                            showArtist = true
+                        } label: {
                             HStack {
-                                Label("Версия трека", systemImage: "checkmark.shield")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.white.opacity(0.7))
+                                Label("Открыть страницу артиста", systemImage: "person.crop.circle")
+                                    .font(AtmosphereTypography.ui(size: 14, weight: .medium))
                                 Spacer()
-                                Text(playerStore.uncutStatus == .confirmedUncut ? "Flowly Uncut (без цензуры)" : playerStore.uncutStatus.titleRu)
-                                    .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(playerStore.uncutStatus == .confirmedUncut ? playerStore.effectiveAccentColor : .white)
+                                Image(systemName: "chevron.right")
+                                    .font(.system(size: 11, weight: .semibold))
                             }
-
-                            if playerStore.isCurrentAiTrack {
-                                HStack {
-                                    Label("AI-проверка (slopless)", systemImage: "exclamationmark.triangle")
-                                        .font(.subheadline)
-                                        .foregroundStyle(.orange)
-                                    Spacer()
-                                    Text("Обнаружен AI")
-                                        .font(.subheadline.weight(.semibold))
-                                        .foregroundStyle(.orange)
-                                }
-                            }
-
-                            Divider().overlay(.white.opacity(0.1))
-
-                            Button {
-                                showArtist = true
-                            } label: {
-                                HStack {
-                                    Label("Открыть страницу артиста", systemImage: "person.crop.circle")
-                                        .font(.subheadline.weight(.semibold))
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.bold())
-                                }
-                                .foregroundStyle(playerStore.effectiveAccentColor)
-                            }
+                            .foregroundStyle(playerStore.effectiveAccentColor)
+                            .padding(.vertical, 6)
                         }
-                        .padding(14)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(.white.opacity(0.12), lineWidth: 0.6)
-                        }
+                        .buttonStyle(.plain)
+
+                        Text("Расширенный спектральный и гармонический анализ появится в Phase 12A.")
+                            .font(AtmosphereTypography.metadata)
+                            .foregroundStyle(AtmospherePalette.mutedText)
                     }
-                    .padding(.horizontal, FlowlyTokens.pageMargin)
-                    .padding(.vertical, 12)
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                    .padding(.vertical, 14)
                 }
             }
-            .background {
-                AtmosphereBackground(
-                    mode: .cover,
-                    intensity: .medium,
-                    coverPalette: playerStore.coverPalette,
-                    accent: playerStore.effectiveAccentColor,
-                    oledEnabled: playerStore.oledModeEnabled,
-                    grainEnabled: playerStore.atmosphereGrainEnabled,
-                    showWaves: false
-                )
-            }
+            .background(AtmospherePalette.oledBlack.ignoresSafeArea())
             .navigationTitle("Song DNA")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -221,63 +178,52 @@ struct SongDNAView: View {
                     ArtistDetailView(artistName: artist)
                 }
             }
-            .task {
-                if let id = track?.id {
-                    analysis = await TrackAnalyzer.shared.cached(id)
+            .task(id: track?.id) {
+                // Read cached analysis & in-flight state only; never launch heavy analysis on open.
+                guard let id = track?.id else {
+                    analysis = nil
+                    isAnalyzing = false
+                    return
                 }
+                analysis = await TrackAnalyzer.shared.cached(id)
+                isAnalyzing = await TrackAnalyzer.shared.isAnalyzing(id)
             }
         }
+        .preferredColorScheme(.dark)
     }
 
-    private func dnaMetricCard(icon: String, title: String, value: String, detail: String) -> some View {
+    @ViewBuilder
+    private func dnaSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: icon)
-                    .font(.caption.bold())
-                    .foregroundStyle(playerStore.effectiveAccentColor)
-                Text(title)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.62))
+            Text(title)
+                .font(AtmosphereTypography.editorialSerif(size: 18, weight: .regular))
+                .foregroundStyle(AtmospherePalette.primaryText)
+                .padding(.bottom, 2)
+
+            VStack(spacing: 0) {
+                content()
             }
-            Text(value)
-                .font(.headline.bold())
-                .foregroundStyle(.white)
-                .lineLimit(1)
-            Text(detail)
-                .font(.system(size: 11))
-                .foregroundStyle(.white.opacity(0.5))
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(.white.opacity(0.12), lineWidth: 0.6)
         }
     }
 
-    private func dnaProgressRow(label: String, fraction: Double) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(label)
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.75))
-                Spacer()
-                Text("\(Int((fraction * 100).rounded()))%")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.white)
-            }
-            GeometryReader { geo in
-                ZStack(alignment: .leading) {
-                    Capsule().fill(.white.opacity(0.12))
-                    Capsule()
-                        .fill(playerStore.effectiveAccentColor)
-                        .frame(width: geo.size.width * CGFloat(fraction))
-                }
-            }
-            .frame(height: 6)
+    private func dnaRow(_ label: String, value: String, accent: Bool = false) -> some View {
+        HStack {
+            Text(label)
+                .font(AtmosphereTypography.ui(size: 14, weight: .regular))
+                .foregroundStyle(AtmospherePalette.secondaryText)
+            Spacer()
+            Text(value)
+                .font(AtmosphereTypography.ui(size: 14, weight: .medium))
+                .foregroundStyle(accent ? playerStore.effectiveAccentColor : AtmospherePalette.primaryText)
+                .multilineTextAlignment(.trailing)
         }
+        .padding(.vertical, 10)
+    }
+
+    private func dnaHairline() -> some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.08))
+            .frame(height: 0.5)
     }
 
     private func formatDuration(_ sec: UInt32) -> String {

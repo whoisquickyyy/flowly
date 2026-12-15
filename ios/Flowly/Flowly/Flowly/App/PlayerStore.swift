@@ -229,7 +229,10 @@ final class PlayerStore {
     }
     private(set) var activeEqPresetName = "Flat"
     private(set) var eqBands: [Float] = Array(repeating: 0, count: 10)
-    private(set) var activeAudioBadge = "320 AAC"
+    private(set) var activeAudioBadge = "Standard"
+    var audioIdentityCategory: String {
+        audioEngine.activeAudioDetails?.categoryLabel ?? activeAudioBadge
+    }
     private(set) var selectedWaveSeed: String? = nil
 
     // Vitrine AudioEffects DSP
@@ -1233,12 +1236,14 @@ final class PlayerStore {
                 }
             }
 
-            if resolvedPath.hasSuffix(".flac") {
-                activeAudioBadge = "FLAC Lossless"
+            if let details = audioEngine.activeAudioDetails {
+                activeAudioBadge = details.categoryLabel
+            } else if resolvedPath.hasSuffix(".flac") {
+                activeAudioBadge = "Lossless"
             } else if resolvedPath.hasSuffix(".m4a") {
-                activeAudioBadge = "AAC"
+                activeAudioBadge = "Standard"
             } else {
-                activeAudioBadge = "MP3 320"
+                activeAudioBadge = "High Quality"
             }
 
             nowPlaying.update(

@@ -17,6 +17,107 @@ final class AudioVisualizerState {
 
 @MainActor
 @Observable
+struct AudioStreamDetails: Equatable {
+    let codec: String
+    let sampleRateHz: Int
+    let channelCount: Int
+    let bitDepth: Int?
+    let bitrateKbps: Int?
+    let isLossless: Bool
+
+    var categoryLabel: String {
+        if isLossless {
+            if sampleRateHz > 48_000 || (bitDepth ?? 16) > 16 {
+                return "Hi-Res Lossless"
+            }
+            return "Lossless"
+        }
+        if let bitrateKbps {
+            if bitrateKbps >= 256 { return "High Quality" }
+            if bitrateKbps >= 192 { return "Standard" }
+            return "Data Saver"
+        }
+        return "Standard"
+    }
+
+    var technicalSummary: String {
+        var parts: [String] = [codec]
+        if let bitDepth, isLossless {
+            parts.append("\(bitDepth)-bit")
+        }
+        if sampleRateHz > 0 {
+            let khz = Double(sampleRateHz) / 1000.0
+            parts.append(khz.truncatingRemainder(dividingBy: 1) == 0 ? "\(Int(khz)) kHz" : String(format: "%.1f kHz", khz))
+        }
+        if let bitrateKbps, !isLossless {
+            parts.append("\(bitrateKbps) kbps")
+        }
+        return parts.joined(separator: " • ")
+    }
+
+    static func inspect(url: URL, file: AVAudioFile, durationSec: Double) -> AudioStreamDetails {
+        let ext = url.pathExtension.lowercased()
+        let formatId = file.fileFormat.settings[AVFormatIDKey] as? UInt32
+        let isLossless: Bool
+        let codec: String
+        switch ext {
+        case "flac":
+            codec = "FLAC"
+            isLossless = true
+        case "alac":
+            codec = "ALAC"
+            isLossless = true
+        case "wav", "aiff":
+            codec = ext.uppercased()
+            isLossless = true
+        case "m4a":
+            if formatId == kAudioFormatAppleLossless {
+                codec = "ALAC"
+                isLossless = true
+            } else {
+                codec = "AAC"
+                isLossless = false
+            }
+        case "mp3":
+            codec = "MP3"
+            isLossless = false
+        default:
+            codec = ext.isEmpty ? "Audio" : ext.uppercased()
+            isLossless = formatId == kAudioFormatFLAC || formatId == kAudioFormatAppleLossless
+        }
+
+        let sr = Int(file.fileFormat.sampleRate > 0 ? file.fileFormat.sampleRate : file.processingFormat.sampleRate)
+        let ch = Int(file.processingFormat.channelCount)
+        let bitDepth = (file.fileFormat.settings[AVLinearPCMBitDepthKey] as? Int)
+            .filter { $0 > 0 }
+
+        var bitrateKbps: Int? = nil
+        if !isLossless,
+           durationSec > 5.0,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = attrs[.size] as? NSNumber {
+            let rawKbps = Int((Double(size.int64Value) * 8.0 / durationSec / 1000.0).rounded())
+            if rawKbps >= 32 && rawKbps <= 512 {
+                // Snap common CBR MP3/AAC bitrates cleanly
+                if abs(rawKbps - 320) <= 18 { bitrateKbps = 320 }
+                else if abs(rawKbps - 256) <= 16 { bitrateKbps = 256 }
+                else if abs(rawKbps - 192) <= 16 { bitrateKbps = 192 }
+                else if abs(rawKbps - 128) <= 14 { bitrateKbps = 128 }
+                else { bitrateKbps = rawKbps }
+            }
+        }
+
+        return AudioStreamDetails(
+            codec: codec,
+            sampleRateHz: sr,
+            channelCount: ch,
+            bitDepth: bitDepth,
+            bitrateKbps: bitrateKbps,
+            isLossless: isLossless
+        )
+    }
+}
+
 final class AudioEngineManager {
     private let engine = AVAudioEngine()
     private let deckA = AVAudioPlayerNode()
@@ -67,6 +168,7 @@ final class AudioEngineManager {
     private(set) var isCrossfading = false
     private(set) var interruptionCount: Int = 0
     private(set) var currentOutputDeviceIcon: String = "speaker.wave.2.fill"
+    private(set) var activeAudioDetails: AudioStreamDetails?
     var hasLoadedAudio: Bool {
         (activeDeck == .a ? fileA : fileB) != nil
     }
@@ -208,6 +310,7 @@ final class AudioEngineManager {
         let remainingFrames = AVAudioFrameCount(max(totalFrames - startFrame, 0))
 
         durationSec = Double(totalFrames) / sampleRate
+        activeAudioDetails = AudioStreamDetails.inspect(url: url, file: file, durationSec: durationSec)
         currentTimeSec = startAtSec
         approachingEndFired = false
         wasPlayingBeforeInterruption = false

@@ -41,7 +41,19 @@
 
 ---
 
-## 4. Что проверить на устройстве
+## 4. Flowly Audio Identity & Song DNA Atmosphere
+
+1. **Индикатор качества под обложкой ([`FullPlayerView.swift`](../../ios/Flowly/Flowly/Flowly/UI/FullPlayerView.swift), [`AudioEngineManager.swift`](../../ios/Flowly/Flowly/Flowly/Audio/AudioEngineManager.swift)):**
+   - Массивная плашка формата и дублирующая кнопка динамика убраны из-под кнопок воспроизведения (выбор аудиовыхода уже присутствует в нижней панели).
+   - Под обложкой по центру размещён компактный монохромный индикатор `waveform` + категория (`Hi-Res Lossless`, `Lossless`, `High Quality`, `Standard`, `Data Saver`), определяемая строго по фактическому файлу (`AudioStreamDetails.inspect`) без маркировки AAC/MP3 как Lossless.
+   - Убран общий `onTapGesture` с `proStatusRow`: нажатие на индикатор качества открывает `Song DNA`, нажатие на `UNCUT` — объяснение Flowly Uncut.
+2. **Song DNA ([`SongDNAView.swift`](../../ios/Flowly/Flowly/Flowly/UI/SongDNAView.swift), [`TrackAnalyzer.swift`](../../ios/Flowly/Flowly/Flowly/Audio/TrackAnalyzer.swift)):**
+   - Переведён на стиль Flowly Atmosphere (OLED Black, editorial serif, тонкие разделители без рамок и повторяющихся заголовков).
+   - Отображает фактические параметры потока (категория, кодек, частота дискретизации, разрядность/битрейт при наличии) и 4 состояния анализа (`Не начат`, `Выполняется`, `Завершён`, `Недоступен`) без запуска тяжёлого анализа при открытии.
+
+---
+
+## 5. Что проверить на устройстве
 
 1. Запустить «Мою волну» и прослушать/пролистать 10+ треков — в Performance Lab `sessionPrefix` не пустой (`!= "-"`), `sessionMode` после первого батча становится `continued`, а `feedbackSentCount` растёт.
 2. Сделать серию из 5 быстрых горизонтальных свайпов — без пика CPU `190%` и просадки кадров; после остановки на треке 3+ сек появляется motion-обложка на экране блокировки (в профиле `Normal`).
