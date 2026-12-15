@@ -1,0 +1,1251 @@
+import SwiftUI
+
+extension View {
+    @ViewBuilder
+    func flowlyGlass<S: Shape>(in shape: S, interactive: Bool = false) -> some View {
+        if #available(iOS 26.0, *) {
+            if interactive {
+                self.glassEffect(.regular.interactive(), in: shape)
+            } else {
+                self.glassEffect(.regular, in: shape)
+            }
+        } else {
+            self.background(.ultraThinMaterial, in: shape)
+        }
+    }
+
+    @ViewBuilder
+    func flowlyGlassContainer(spacing: CGFloat = 10) -> some View {
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { self }
+        } else {
+            self
+        }
+    }
+}
+
+struct FullPlayerView: View {
+    @Environment(AudioEngineManager.self) private var audioEngine
+    @Environment(PlayerStore.self) private var playerStore
+    @Environment(\.dismiss) private var dismiss
+
+    var playerNamespace: Namespace.ID? = nil
+    var onDismiss: (() -> Void)? = nil
+
+    @State private var showLyrics = false
+    @State private var showQueueSheet = false
+    @State private var showEQ = false
+    @State private var showConnect = false
+    @State private var coverDragX: CGFloat = 0
+    @State private var showDoubleTapHeart = false
+    @State private var hideChromeForVideo = false
+    @State private var showSettings = false
+    @State private var showArtistSheet = false
+    @State private var selectedArtistToOpen: String?
+    @State private var showSongDNA = false
+    @State private var showUncutInfo = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var dismissDragY: CGFloat = 0
+    @State private var gesturePhase: PlayerGesturePhase = .idle
+    @GestureState private var isGestureActive: Bool = false
+    @State private var isMotionVideoReady = false
+
+    private enum PlayerGesturePhase: Equatable {
+        case idle
+        case undecided
+        case horizontalDragging
+        case verticalDismissing
+        case committingTransition
+        case returningToOrigin
+    }
+
+    private enum HorizontalSwipeDirection {
+        case next
+        case previous
+    }
+
+    private func resetGestureState(animated: Bool) {
+        let shouldAnimate = animated && !reduceMotion
+        gesturePhase = .returningToOrigin
+        if shouldAnimate {
+            withAnimation(AtmosphereMotion.snappy) {
+                coverDragX = 0
+                dismissDragY = 0
+            }
+        } else {
+            coverDragX = 0
+            dismissDragY = 0
+        }
+        gesturePhase = .idle
+    }
+
+    private func commitHorizontalTrackTransition(direction: HorizontalSwipeDirection) {
+        gesturePhase = .committingTransition
+        Haptics.medium()
+
+        // Fire track change independently so visual artwork recovery NEVER waits on network/audio loading.
+        Task { @MainActor in
+            switch direction {
+            case .next:
+                await playerStore.playNext(finished: false)
+            case .previous:
+                await playerStore.playPrevious()
+            }
+        }
+
+        PerformanceCoordinator.shared.recordEvent(
+            category: "Gesture",
+            message: "Horizontal swipe committed -> \(direction == .next ? "next" : "previous")"
+        )
+
+        if reduceMotion {
+            coverDragX = 0
+            dismissDragY = 0
+            gesturePhase = .idle
+            return
+        }
+
+        let targetOffset: CGFloat = (direction == .next) ? -320 : 320
+        withAnimation(.easeOut(duration: 0.14)) {
+            coverDragX = targetOffset
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(145))
+            withAnimation(AtmosphereMotion.snappy) {
+                coverDragX = 0
+                dismissDragY = 0
+            }
+            gesturePhase = .idle
+        }
+    }
+
+    private func closePlayer() {
+        if let onDismiss {
+            onDismiss()
+        } else {
+            dismiss()
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Top Bar
+            HStack {
+                Button {
+                    Haptics.light()
+                    closePlayer()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(AtmospherePalette.primaryText)
+                        .frame(width: 36, height: 36)
+                        .flowlyGlass(in: Circle(), interactive: true)
+                }
+
+                Spacer()
+
+                Menu {
+                    Section {
+                        if let track = playerStore.currentTrack {
+                            Button {
+                                Task { await playerStore.startWave(seed: "track:\(track.id)") }
+                            } label: {
+                                Label("Волна по этому треку", systemImage: "waveform")
+                            }
+
+                            Button {
+                                Task {
+                                    if playerStore.isDownloadedOffline(track.id) {
+                                        playerStore.removeOfflineTrack(track.id)
+                                    } else {
+                                        _ = await playerStore.downloadTrackOffline(track)
+                                    }
+                                }
+                            } label: {
+                                Label(
+                                    playerStore.isDownloadedOffline(track.id) ? "Удалить из оффлайн" : "Скачать оффлайн",
+                                    systemImage: playerStore.isDownloadedOffline(track.id) ? "checkmark.circle.fill" : "arrow.down.circle"
+                                )
+                            }
+                        }
+
+                        let artists = splitArtists(playerStore.currentTrack?.artist ?? "")
+                        if artists.count > 1 {
+                            Menu {
+                                ForEach(artists, id: \.self) { artist in
+                                    Button {
+                                        selectedArtistToOpen = artist
+                                        showArtistSheet = true
+                                    } label: {
+                                        Label(artist, systemImage: "person.fill")
+                                    }
+                                }
+                            } label: {
+                                Label("Перейти к артисту", systemImage: "person.wave.2")
+                            }
+                        } else {
+                            Button {
+                                selectedArtistToOpen = artists.first
+                                showArtistSheet = true
+                            } label: {
+                                Label("Перейти к артисту", systemImage: "person.wave.2")
+                            }
+                        }
+
+                        Button {
+                            showSongDNA = true
+                        } label: {
+                            Label("Song DNA", systemImage: "waveform.path.ecg")
+                        }
+                    }
+
+                    Section {
+                        Button {
+                            showEQ = true
+                        } label: {
+                            Label("Эквалайзер и DSP", systemImage: "slider.vertical.3")
+                        }
+
+                        Button {
+                            Haptics.light()
+                            playerStore.videoshotsEnabled.toggle()
+                        } label: {
+                            Label(
+                                playerStore.videoshotsEnabled ? "Выключить видеообложки" : "Включить видеообложки",
+                                systemImage: playerStore.videoshotsEnabled ? "play.rectangle.fill" : "play.rectangle"
+                            )
+                        }
+
+                        Button {
+                            showSettings = true
+                        } label: {
+                            Label("Настройки Flowly", systemImage: "gearshape")
+                        }
+                    }
+
+                    Section {
+                        Button(role: .destructive) {
+                            Task { await playerStore.dislikeAndSkipCurrent() }
+                        } label: {
+                            Label("Не нравится (пропустить)", systemImage: "hand.thumbsdown")
+                        }
+                    }
+                } label: {
+                    Image(systemName: "ellipsis")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(AtmospherePalette.primaryText)
+                        .frame(width: 36, height: 36)
+                        .flowlyGlass(in: Circle(), interactive: true)
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
+            .opacity(hideChromeForVideo ? 0 : 1)
+            .allowsHitTesting(!hideChromeForVideo)
+
+            if showLyrics {
+                compactHeader
+                    .padding(.horizontal, 24)
+                    .padding(.bottom, 10)
+                LyricsView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                Color.clear
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .overlay {
+                        let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
+                        if !showingMotionVideo {
+                            artworkCard
+                                .padding(.horizontal, 28)
+                                .offset(x: coverDragX)
+                                .rotationEffect(.degrees(Double(coverDragX) / 28.0))
+                                .opacity(1.0 - min(abs(Double(coverDragX)) / 360.0, 0.45))
+                                .transition(.opacity)
+                        }
+                    }
+                    .overlay {
+                        if showDoubleTapHeart {
+                            Image(systemName: playerStore.isCurrentLiked ? "heart.fill" : "heart.slash.fill")
+                                .font(.system(size: 72, weight: .bold))
+                                .foregroundStyle(.white)
+                                .shadow(color: .black.opacity(0.45), radius: 18)
+                                .transition(.scale(scale: 0.4).combined(with: .opacity))
+                        }
+                    }
+                    .onTapGesture(count: 2) {
+                        Haptics.success()
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
+                            showDoubleTapHeart = true
+                        }
+                        Task { await playerStore.toggleLikeCurrent() }
+                        Task {
+                            try? await Task.sleep(for: .milliseconds(750))
+                            withAnimation(.easeOut(duration: 0.25)) {
+                                showDoubleTapHeart = false
+                            }
+                        }
+                    }
+                    .onTapGesture(count: 1) {
+                        guard !showLyrics, playerStore.videoshotsEnabled, playerStore.currentVideoshotURL != nil, isMotionVideoReady else { return }
+                        Haptics.light()
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            hideChromeForVideo.toggle()
+                        }
+                    }
+                trackInfoRow
+                    .padding(.horizontal, 24)
+                    .opacity(hideChromeForVideo ? 0 : 1)
+                    .allowsHitTesting(!hideChromeForVideo)
+            }
+
+            PlayerScrubberSection()
+                .padding(.horizontal, 24)
+                .padding(.top, 14)
+                .opacity(hideChromeForVideo ? 0 : 1)
+                .allowsHitTesting(!hideChromeForVideo)
+
+            transportControls
+                .padding(.horizontal, 24)
+                .padding(.top, 16)
+                .opacity(hideChromeForVideo ? 0 : 1)
+                .allowsHitTesting(!hideChromeForVideo)
+
+            proStatusRow
+                .padding(.horizontal, 24)
+                .padding(.top, 14)
+                .opacity(hideChromeForVideo ? 0 : 1)
+                .allowsHitTesting(!hideChromeForVideo)
+
+            bottomActionBar
+                .padding(.horizontal, 36)
+                .padding(.top, 22)
+                .padding(.bottom, 8)
+                .opacity(hideChromeForVideo ? 0 : 1)
+                .allowsHitTesting(!hideChromeForVideo)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay {
+            if hideChromeForVideo {
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        Haptics.light()
+                        withAnimation(.easeInOut(duration: 0.22)) {
+                            hideChromeForVideo = false
+                        }
+                    }
+            }
+        }
+        .onChange(of: playerStore.currentTrack?.id) { _, _ in
+            hideChromeForVideo = false
+            isMotionVideoReady = false
+        }
+        .onChange(of: playerStore.videoshotsEnabled) { _, enabled in
+            if !enabled {
+                hideChromeForVideo = false
+                isMotionVideoReady = false
+            }
+        }
+        .onChange(of: showLyrics) { _, isLyrics in
+            if isLyrics { hideChromeForVideo = false }
+        }
+        .background {
+            ZStack {
+                AtmospherePalette.oledBlack.ignoresSafeArea()
+
+                // Unified Atmosphere Artwork Layer (also seamless fallback while Motion loads)
+                AtmosphereBackground(
+                    mode: .cover,
+                    intensity: .high,
+                    coverPalette: playerStore.coverPalette,
+                    accent: playerStore.effectiveAccentColor,
+                    artworkSource: playerStore.currentArtwork.map { .uiImage($0) } ?? .none,
+                    oledEnabled: playerStore.oledModeEnabled,
+                    grainEnabled: playerStore.atmosphereGrainEnabled,
+                    showWaves: true
+                )
+
+                // Unified Atmosphere Motion Layer (muted looped video over Atmosphere base)
+                if !showLyrics, playerStore.videoshotsEnabled, let videoURL = playerStore.currentVideoshotURL {
+                    VideoshotBackgroundView(
+                        videoURL: videoURL,
+                        isPlaying: audioEngine.isPlaying,
+                        hideScrim: hideChromeForVideo,
+                        onVideoReadyChanged: { ready in
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                isMotionVideoReady = ready
+                            }
+                        }
+                    )
+                }
+
+                if showLyrics {
+                    Color.black.opacity(0.36).ignoresSafeArea()
+                }
+            }
+        }
+        .scaleEffect(max(0.93, 1.0 - dismissDragY / 1800.0))
+        .offset(y: max(0, dismissDragY))
+        .gesture(
+            DragGesture(minimumDistance: 20)
+                .updating($isGestureActive) { _, state, _ in
+                    state = true
+                }
+                .onChanged { val in
+                    guard !showLyrics else { return }
+                    guard gesturePhase != .committingTransition else { return }
+                    let dx = val.translation.width
+                    let dy = val.translation.height
+
+                    if gesturePhase == .idle || gesturePhase == .returningToOrigin {
+                        gesturePhase = .undecided
+                    }
+
+                    if gesturePhase == .undecided {
+                        guard abs(dx) >= 14 || abs(dy) >= 14 else { return }
+                        if abs(dx) > abs(dy) * 1.25 {
+                            gesturePhase = .horizontalDragging
+                            PerformanceCoordinator.shared.recordEvent(
+                                category: "Gesture",
+                                message: "Swipe locked -> horizontal"
+                            )
+                        } else if dy > 0 && dy > abs(dx) * 1.35 {
+                            gesturePhase = .verticalDismissing
+                            PerformanceCoordinator.shared.recordEvent(
+                                category: "Gesture",
+                                message: "Swipe locked -> vertical"
+                            )
+                        } else {
+                            return
+                        }
+                    }
+
+                    switch gesturePhase {
+                    case .horizontalDragging:
+                        coverDragX = min(max(dx * 0.85, -340), 340)
+                        dismissDragY = 0
+                    case .verticalDismissing:
+                        dismissDragY = min(max(dy, 0), 600)
+                        coverDragX = 0
+                    default:
+                        break
+                    }
+                }
+                .onEnded { val in
+                    let phase = gesturePhase
+                    guard !showLyrics else {
+                        resetGestureState(animated: true)
+                        return
+                    }
+
+                    switch phase {
+                    case .horizontalDragging:
+                        let dx = val.translation.width
+                        let predDx = val.predictedEndTranslation.width
+                        if dx < -65 || predDx < -140 {
+                            commitHorizontalTrackTransition(direction: .next)
+                        } else if dx > 65 || predDx > 140 {
+                            commitHorizontalTrackTransition(direction: .previous)
+                        } else {
+                            PerformanceCoordinator.shared.recordEvent(
+                                category: "Gesture",
+                                message: "Horizontal swipe cancelled -> return to origin"
+                            )
+                            resetGestureState(animated: true)
+                        }
+
+                    case .verticalDismissing:
+                        if dismissDragY > 110 || val.predictedEndTranslation.height > 190 {
+                            gesturePhase = .committingTransition
+                            PerformanceCoordinator.shared.recordEvent(
+                                category: "Gesture",
+                                message: "Vertical dismiss committed"
+                            )
+                            Haptics.light()
+                            closePlayer()
+                            resetGestureState(animated: false)
+                        } else {
+                            resetGestureState(animated: true)
+                        }
+
+                    default:
+                        resetGestureState(animated: true)
+                    }
+                }
+        )
+        .onChange(of: isGestureActive) { _, active in
+            if !active && (gesturePhase == .undecided || gesturePhase == .horizontalDragging || gesturePhase == .verticalDismissing) {
+                resetGestureState(animated: true)
+            }
+        }
+        .onChange(of: playerStore.currentTrack?.id) { _, _ in
+            resetGestureState(animated: !reduceMotion)
+        }
+        .preferredColorScheme(.dark)
+        .sheet(isPresented: $showQueueSheet) {
+            TaurusQueueSheet()
+                .presentationDetents([.medium, .large])
+                .presentationDragIndicator(.visible)
+                .presentationBackground(.ultraThinMaterial)
+        }
+        .sheet(isPresented: $showEQ) {
+            EqualizerSheet()
+        }
+        .sheet(isPresented: $showSettings) {
+            SettingsView()
+        }
+        .sheet(isPresented: $showArtistSheet) {
+            if let target = selectedArtistToOpen ?? splitArtists(playerStore.currentTrack?.artist ?? "").first {
+                NavigationStack {
+                    ArtistDetailView(artistName: target)
+                }
+            }
+        }
+        .sheet(isPresented: $showConnect) {
+            ConnectDevicesSheet()
+                .presentationDetents([.medium, .large])
+        }
+        .sheet(isPresented: $showSongDNA) {
+            SongDNAView()
+        }
+        .task(id: playerStore.currentTrack?.id) {
+            await playerStore.loadLyricsForCurrentTrack()
+        }
+    }
+
+    private var compactHeader: some View {
+        HStack(spacing: 12) {
+            Group {
+                if let art = playerStore.currentArtwork {
+                    Image(uiImage: art).resizable().scaledToFill()
+                } else {
+                    Color.white.opacity(0.12)
+                        .overlay { Image(systemName: "music.note").foregroundStyle(.secondary) }
+                }
+            }
+            .frame(width: 48, height: 48)
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(playerStore.currentTrack?.title ?? "Нет трека")
+                    .font(.headline)
+                    .lineLimit(1)
+                Text(playerStore.currentTrack?.artist ?? "")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            Spacer()
+
+            HStack(spacing: 10) {
+                Button {
+                    Haptics.light()
+                    Task { await playerStore.toggleLyricsTranslation() }
+                } label: {
+                    Group {
+                        if playerStore.isTranslatingLyrics {
+                            ProgressView().controlSize(.small).tint(.white)
+                        } else {
+                            Image(systemName: "globe")
+                                .font(.subheadline.weight(.semibold))
+                        }
+                    }
+                    .foregroundStyle(playerStore.showLyricsTranslation ? playerStore.effectiveAccentColor : .white)
+                    .frame(width: 38, height: 38)
+                    .flowlyGlass(in: Circle(), interactive: true)
+                }
+
+                Button {
+                    withAnimation(.spring(response: 0.35)) { showLyrics = false }
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 38, height: 38)
+                        .flowlyGlass(in: Circle(), interactive: true)
+                }
+            }
+            .flowlyGlassContainer(spacing: 10)
+        }
+    }
+
+    @ViewBuilder
+    private var artworkCard: some View {
+        let baseCard = ZStack {
+            if let prev = playerStore.previousArtwork {
+                Image(uiImage: prev)
+                    .resizable()
+                    .scaledToFill()
+                    .opacity(0.0)
+            }
+            if let art = playerStore.currentArtwork {
+                Image(uiImage: art)
+                    .resizable()
+                    .scaledToFill()
+                    .id(playerStore.currentTrack?.id ?? "art")
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
+            } else {
+                RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
+                    .fill(AtmospherePalette.surface)
+                    .overlay {
+                        Image(systemName: "music.note")
+                            .font(.system(size: 64))
+                            .foregroundStyle(AtmospherePalette.mutedText)
+                    }
+            }
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .frame(maxWidth: .infinity)
+        .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
+                .stroke(.white.opacity(0.12), lineWidth: 0.6)
+        }
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
+                    .fill(playerStore.effectiveAccentColor.opacity(0.32))
+                    .blur(radius: 44)
+                    .scaleEffect(0.98)
+                    .offset(y: 12)
+
+                RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
+                    .fill((playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(0.22))
+                    .blur(radius: 62)
+                    .scaleEffect(1.08)
+            }
+        }
+        .shadow(color: .black.opacity(0.55), radius: 30, y: 16)
+        .scaleEffect(audioEngine.isPlaying ? 1.0 : 0.90)
+        .animation(.spring(response: 0.45, dampingFraction: 0.76), value: audioEngine.isPlaying)
+        .animation(.easeInOut(duration: 0.65), value: playerStore.currentTrack?.id)
+        .animation(.easeInOut(duration: 0.65), value: playerStore.currentArtwork)
+
+        if let playerNamespace {
+            baseCard
+                .matchedGeometryEffect(id: "playerArtwork", in: playerNamespace, isSource: true)
+        } else {
+            baseCard
+        }
+    }
+
+    private var trackInfoRow: some View {
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(playerStore.currentTrack?.title ?? "Нет активного трека")
+                    .font(AtmosphereTypography.editorialSerif(size: 25, weight: .regular, italic: false))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.76)
+
+                let artists = splitArtists(playerStore.currentTrack?.artist ?? "")
+                if artists.count > 1 {
+                    Menu {
+                        ForEach(artists, id: \.self) { artist in
+                            Button {
+                                Haptics.light()
+                                selectedArtistToOpen = artist
+                                showArtistSheet = true
+                            } label: {
+                                Label(artist, systemImage: "person.fill")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(playerStore.currentTrack?.artist ?? "Яндекс Музыка")
+                            Image(systemName: "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        .font(AtmosphereTypography.ui(size: 16, weight: .regular))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                        .lineLimit(1)
+                    }
+                } else {
+                    Button {
+                        if let only = artists.first {
+                            Haptics.light()
+                            selectedArtistToOpen = only
+                            showArtistSheet = true
+                        }
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text(playerStore.currentTrack?.artist ?? "Яндекс Музыка")
+                            if !artists.isEmpty {
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2.weight(.semibold))
+                            }
+                        }
+                        .font(AtmosphereTypography.ui(size: 16, weight: .regular))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                        .lineLimit(1)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            Spacer()
+
+            Button {
+                Haptics.light()
+                Task { await playerStore.toggleLikeCurrent() }
+            } label: {
+                Image(systemName: playerStore.isCurrentLiked ? "heart.fill" : "heart")
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(playerStore.isCurrentLiked ? playerStore.effectiveAccentColor : AtmospherePalette.primaryText.opacity(0.85))
+                    .frame(width: 38, height: 38)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private var transportControls: some View {
+        HStack(spacing: 24) {
+            Button {
+                Haptics.light()
+                playerStore.toggleShuffleQueue()
+            } label: {
+                Image(systemName: "shuffle")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(playerStore.shuffleEnabled ? playerStore.effectiveAccentColor : .white.opacity(0.55))
+                    .frame(width: 40, height: 40)
+            }
+            .accessibilityLabel("Перемешать")
+
+            Button {
+                Haptics.light()
+                Task { await playerStore.playPrevious() }
+            } label: {
+                Image(systemName: "backward.fill")
+                    .font(.system(size: 26, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 46, height: 46)
+            }
+
+            Button {
+                Haptics.medium()
+                playerStore.togglePlayPause()
+            } label: {
+                ZStack {
+                    Circle()
+                        .fill(.white)
+                        .frame(width: 64, height: 64)
+                        .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
+                    if playerStore.isLoadingTrack {
+                        ProgressView()
+                            .tint(.black)
+                    } else {
+                        Image(systemName: audioEngine.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.system(size: 26, weight: .bold))
+                            .foregroundStyle(.black)
+                            .offset(x: audioEngine.isPlaying ? 0 : 2)
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                }
+            }
+
+            Button {
+                Haptics.light()
+                Task { await playerStore.playNext(finished: false) }
+            } label: {
+                Image(systemName: "forward.fill")
+                    .font(.system(size: 26, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .frame(width: 46, height: 46)
+            }
+
+            Button {
+                Haptics.light()
+                playerStore.cycleRepeatMode()
+            } label: {
+                Image(systemName: playerStore.repeatMode == .one ? "repeat.1" : "repeat")
+                    .font(.system(size: 18, weight: .semibold))
+                    .foregroundStyle(playerStore.repeatMode != .off ? playerStore.effectiveAccentColor : .white.opacity(0.55))
+                    .frame(width: 40, height: 40)
+            }
+            .accessibilityLabel("Повтор")
+        }
+    }
+
+    private var proStatusRow: some View {
+        HStack(spacing: 8) {
+            ProPill(icon: "waveform", text: playerStore.activeAudioBadge, tint: FlowlyTokens.teal)
+
+            if audioEngine.isCrossfading {
+                ProPill(icon: "waveform.path.ecg", text: "AutoMix", tint: playerStore.effectiveAccentColor)
+            }
+
+            if playerStore.eqEnabled {
+                Button {
+                    showEQ = true
+                } label: {
+                    ProPill(icon: "headphones", text: playerStore.activeEqPresetName)
+                }
+            } else {
+                ProPill(icon: audioEngine.currentOutputDeviceIcon, text: audioEngine.currentOutputDeviceName)
+            }
+
+            if playerStore.uncutStatus == .confirmedUncut {
+                Button {
+                    Haptics.light()
+                    showUncutInfo = true
+                } label: {
+                    ProPill(
+                        icon: "checkmark.seal.fill",
+                        text: "UNCUT",
+                        tint: playerStore.effectiveAccentColor
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Flowly Uncut")
+                .accessibilityHint("Показать статус воспроизведения без цензуры")
+                .sheet(isPresented: $showUncutInfo) {
+                    VStack(alignment: .leading, spacing: 14) {
+                        HStack(spacing: 10) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .font(.title2)
+                                .foregroundStyle(playerStore.effectiveAccentColor)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Flowly Uncut")
+                                    .font(AtmosphereTypography.ui(size: 18, weight: .semibold))
+                                Text("Без цензуры. Как задумано.")
+                                    .font(AtmosphereTypography.ui(size: 13, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button("Закрыть") {
+                                showUncutInfo = false
+                            }
+                            .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                            .foregroundStyle(playerStore.effectiveAccentColor)
+                        }
+
+                        Text(playerStore.uncutStatus.explanationRu)
+                            .font(AtmosphereTypography.ui(size: 14))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(20)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .presentationDetents([.height(210), .medium])
+                    .presentationDragIndicator(.visible)
+                    .preferredColorScheme(.dark)
+                }
+            }
+
+            if playerStore.isCurrentAiTrack {
+                ProPill(icon: "sparkles", text: "AI", tint: .orange)
+            }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            Haptics.light()
+            showSongDNA = true
+        }
+    }
+
+    private var bottomActionBar: some View {
+        HStack {
+            Button {
+                Haptics.light()
+                withAnimation(.spring(response: 0.35)) {
+                    showLyrics.toggle()
+                }
+            } label: {
+                Image(systemName: showLyrics ? "quote.bubble.fill" : "quote.bubble")
+                    .font(.title3)
+                    .foregroundStyle(showLyrics ? playerStore.effectiveAccentColor : .white.opacity(0.8))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+
+            Spacer()
+
+            Button {
+                Haptics.light()
+                showConnect = true
+            } label: {
+                Image(systemName: "hifispeaker.2")
+                    .font(.title3)
+                    .foregroundStyle(.white.opacity(0.8))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+
+            Spacer()
+
+            Button {
+                Haptics.light()
+                showQueueSheet = true
+            } label: {
+                Image(systemName: "list.bullet")
+                    .font(.title3)
+                    .foregroundStyle(.white.opacity(0.8))
+                    .frame(width: 44, height: 44)
+                    .contentShape(Rectangle())
+            }
+        }
+    }
+}
+
+private struct PlayerScrubberSection: View {
+    @Environment(AudioEngineManager.self) private var audioEngine
+    @Environment(PlayerStore.self) private var playerStore
+
+    @State private var isDraggingScrubber = false
+    @State private var scrubPosition: Double = 0
+    @State private var showTotalDuration = false
+
+    var body: some View {
+        let progress = audioEngine.progress
+        let duration = max(progress.durationSec, 1)
+        let displayed = isDraggingScrubber ? scrubPosition : progress.currentTimeSec
+        let ratio = min(max(displayed / duration, 0), 1)
+
+        VStack(spacing: 8) {
+            GeometryReader { geo in
+                let width = max(geo.size.width, 1)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(.white.opacity(0.22))
+                        .frame(height: isDraggingScrubber ? 8 : 5)
+
+                    Capsule()
+                        .fill(isDraggingScrubber ? playerStore.effectiveAccentColor : .white.opacity(0.92))
+                        .frame(width: width * ratio, height: isDraggingScrubber ? 8 : 5)
+                }
+                .frame(maxHeight: .infinity)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { val in
+                            if !isDraggingScrubber {
+                                Haptics.light()
+                                isDraggingScrubber = true
+                            }
+                            let clamped = min(max(val.location.x / width, 0), 1)
+                            scrubPosition = clamped * duration
+                        }
+                        .onEnded { _ in
+                            isDraggingScrubber = false
+                            playerStore.seek(to: scrubPosition)
+                        }
+                )
+                .animation(.spring(response: 0.25, dampingFraction: 0.8), value: isDraggingScrubber)
+            }
+            .frame(height: 24)
+
+            HStack {
+                Text(formatTime(displayed))
+                Spacer()
+                Text(showTotalDuration ? formatTime(duration) : "-\(formatTime(max(duration - displayed, 0)))")
+                    .onTapGesture {
+                        Haptics.light()
+                        showTotalDuration.toggle()
+                    }
+            }
+            .font(.caption2.monospacedDigit())
+            .foregroundStyle(.white.opacity(0.65))
+        }
+    }
+
+    private func formatTime(_ sec: Double) -> String {
+        let total = max(Int(sec.rounded()), 0)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+}
+
+private func splitArtists(_ raw: String) -> [String] {
+    let separators = [", ", " & ", " feat. ", " ft. ", " x ", " × "]
+    var parts = [raw]
+    for sep in separators {
+        parts = parts.flatMap { $0.components(separatedBy: sep) }
+    }
+    return parts
+        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+        .filter { !$0.isEmpty }
+}
+
+// MARK: - Taurus Queue Sheet (1-in-1)
+
+private struct TaurusQueueSheet: View {
+    @Environment(AudioEngineManager.self) private var audioEngine
+    @Environment(PlayerStore.self) private var playerStore
+    @State private var isEditing = false
+    @State private var showTimerMenu = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            // Header
+            HStack(alignment: .top) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("Очередь")
+                        .font(AtmosphereTypography.editorialSerif(size: 26, weight: .regular, italic: false))
+                        .foregroundStyle(AtmospherePalette.primaryText)
+
+                    Text("Играет «\(playerStore.currentContextName)»")
+                        .font(AtmosphereTypography.metadata)
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                        .lineLimit(1)
+
+                    Label(audioEngine.currentOutputDeviceName, systemImage: audioEngine.currentOutputDeviceIcon)
+                        .font(AtmosphereTypography.caption)
+                        .foregroundStyle(playerStore.effectiveAccentColor)
+                }
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    if !isEditing && playerStore.queue.count > 2 {
+                        Button {
+                            Haptics.light()
+                            withAnimation { playerStore.reshuffleUpcoming() }
+                        } label: {
+                            Image(systemName: "shuffle")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.88))
+                                .frame(width: 34, height: 34)
+                                .background(.white.opacity(0.1), in: Circle())
+                        }
+                        .accessibilityLabel("Перемешать снова")
+                    }
+
+                    if !isEditing {
+                        Button {
+                            Haptics.light()
+                            Task { await playerStore.appendSimilarToQueue() }
+                        } label: {
+                            Image(systemName: playerStore.isAppendingSimilar ? "hourglass" : "sparkles")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .frame(width: 34, height: 34)
+                                .background(.white.opacity(0.1), in: Circle())
+                        }
+                        .accessibilityLabel("Добавить похожие")
+                    }
+
+                    if !isEditing && playerStore.queue.count > 1 {
+                        Button {
+                            Haptics.light()
+                            withAnimation { playerStore.clearQueue() }
+                        } label: {
+                            Image(systemName: "trash")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .frame(width: 34, height: 34)
+                                .background(.white.opacity(0.1), in: Circle())
+                        }
+                        .accessibilityLabel("Очистить очередь")
+                    }
+
+                    Button {
+                        withAnimation { isEditing.toggle() }
+                    } label: {
+                        Text(isEditing ? "Готово" : "Изменить")
+                            .font(.subheadline.weight(.semibold))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 7)
+                            .flowlyGlass(in: Capsule())
+                    }
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+            .padding(.bottom, 12)
+
+            // Queue List
+            List {
+                ForEach(Array(playerStore.queue.enumerated()), id: \.element.id) { index, track in
+                    let isCurrent = (track.id == playerStore.currentTrack?.id)
+                    HStack(spacing: 12) {
+                        CachedAsyncImage(url: URL(string: track.artworkUrl), targetSize: CGSize(width: 44, height: 44)) {
+                            Color.white.opacity(0.1)
+                        }
+                        .frame(width: 44, height: 44)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(track.title)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(isCurrent ? playerStore.effectiveAccentColor : .white)
+                                .lineLimit(1)
+                            Text(track.artist)
+                                .font(.caption)
+                                .foregroundStyle(.white.opacity(0.65))
+                                .lineLimit(1)
+                        }
+
+                        Spacer()
+
+                        if isCurrent {
+                            Button {
+                                playerStore.togglePlayPause()
+                            } label: {
+                                Image(systemName: audioEngine.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                    .font(.title)
+                                    .foregroundStyle(.white)
+                            }
+                            .buttonStyle(.plain)
+                        } else if !isEditing {
+                            Menu {
+                                Button {
+                                    Task {
+                                        await playerStore.playTrack(
+                                            track,
+                                            queueContext: playerStore.queue,
+                                            contextName: playerStore.currentContextName
+                                        )
+                                    }
+                                } label: {
+                                    Label("Играть сейчас", systemImage: "play.fill")
+                                }
+                                Button(role: .destructive) {
+                                    withAnimation {
+                                        playerStore.removeFromQueue(at: IndexSet(integer: index))
+                                    }
+                                } label: {
+                                    Label("Удалить из очереди", systemImage: "trash")
+                                }
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.subheadline)
+                                    .foregroundStyle(.white.opacity(0.55))
+                                    .frame(width: 30, height: 30)
+                                    .contentShape(Rectangle())
+                            }
+                        }
+                    }
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        guard !isEditing else { return }
+                        Task {
+                            await playerStore.playTrack(
+                                track,
+                                queueContext: playerStore.queue,
+                                contextName: playerStore.currentContextName
+                            )
+                        }
+                    }
+                    .listRowInsets(EdgeInsets(top: 4, leading: 18, bottom: 4, trailing: 18))
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+                .onMove { src, dst in
+                    playerStore.moveQueue(from: src, to: dst)
+                }
+                .onDelete { offsets in
+                    playerStore.removeFromQueue(at: offsets)
+                }
+            }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
+            .environment(\.defaultMinListRowHeight, 52)
+            .clipped()
+            .environment(\.editMode, .constant(isEditing ? .active : .inactive))
+
+            // Bottom 3 Action Tiles (Перемешать, Повторять, Таймер)
+            HStack(spacing: 10) {
+                QueueActionTile(
+                    icon: "shuffle",
+                    title: "Перемешать",
+                    isActive: playerStore.shuffleEnabled,
+                    accent: playerStore.effectiveAccentColor
+                ) {
+                    playerStore.toggleShuffleQueue()
+                }
+
+                QueueActionTile(
+                    icon: playerStore.repeatMode == .one ? "repeat.1" : "repeat",
+                    title: playerStore.repeatMode == .one ? "Один трек" : (playerStore.repeatMode == .all ? "Повтор" : "Повторять"),
+                    isActive: playerStore.repeatMode != .off,
+                    accent: playerStore.effectiveAccentColor
+                ) {
+                    playerStore.cycleRepeatMode()
+                }
+
+                Menu {
+                    Button("15 минут") { playerStore.setSleepTimer(minutes: 15) }
+                    Button("30 минут") { playerStore.setSleepTimer(minutes: 30) }
+                    Button("45 минут") { playerStore.setSleepTimer(minutes: 45) }
+                    Button("60 минут") { playerStore.setSleepTimer(minutes: 60) }
+                    if playerStore.sleepTimerEndDate != nil {
+                        Button("Выключить таймер", role: .destructive) {
+                            playerStore.setSleepTimer(minutes: nil)
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: "timer")
+                            .font(.title3)
+                        Text(playerStore.sleepTimerEndDate != nil ? "Таймер вкл" : "Таймер")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundStyle(playerStore.sleepTimerEndDate != nil ? playerStore.effectiveAccentColor : .white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 16)
+        }
+    }
+}
+
+private struct QueueActionTile: View {
+    let icon: String
+    let title: String
+    let isActive: Bool
+    var accent: Color = .flowlySpotifyGreen
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.title3)
+                Text(title)
+                    .font(.caption.weight(.medium))
+            }
+            .foregroundStyle(isActive ? accent : .white)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 12)
+            .background(.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+private struct ProPill: View {
+    let icon: String
+    let text: String
+    var tint: Color = .white.opacity(0.85)
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Image(systemName: icon)
+                .font(.caption2)
+            Text(text)
+                .font(.caption2.weight(.semibold))
+        }
+        .foregroundStyle(tint)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .background(.white.opacity(0.12), in: Capsule())
+    }
+}
+
+#Preview {
+    let engine = AudioEngineManager()
+    let store = PlayerStore(audioEngine: engine)
+    return FullPlayerView()
+        .environment(engine)
+        .environment(store)
+        .environment(FlowlyConnectService())
+        .preferredColorScheme(.dark)
+}
