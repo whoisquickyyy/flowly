@@ -43,6 +43,7 @@ struct FullPlayerView: View {
     @State private var showArtistSheet = false
     @State private var selectedArtistToOpen: String?
     @State private var showSongDNA = false
+    @State private var showUncutInfo = false
     @State private var dismissDragY: CGFloat = 0
     @State private var activeSwipeAxis: SwipeAxis?
     @State private var isMotionVideoReady = false
@@ -710,8 +711,37 @@ struct FullPlayerView: View {
                 ProPill(icon: audioEngine.currentOutputDeviceIcon, text: audioEngine.currentOutputDeviceName)
             }
 
-            if playerStore.isCurrentCleanReplaced {
-                ProPill(icon: "checkmark.shield.fill", text: "Clean", tint: .green)
+            if playerStore.uncutStatus == .confirmedUncut {
+                Button {
+                    Haptics.light()
+                    showUncutInfo = true
+                } label: {
+                    ProPill(
+                        icon: "checkmark.seal.fill",
+                        text: "UNCUT",
+                        tint: playerStore.effectiveAccentColor
+                    )
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Flowly Uncut")
+                .accessibilityHint("Показать статус воспроизведения без цензуры")
+                .popover(isPresented: $showUncutInfo, arrowEdge: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.seal.fill")
+                                .foregroundStyle(playerStore.effectiveAccentColor)
+                            Text(playerStore.uncutStatus.titleRu)
+                                .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                        }
+                        Text(playerStore.uncutStatus.explanationRu)
+                            .font(AtmosphereTypography.ui(size: 13))
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(14)
+                    .frame(maxWidth: 280, alignment: .leading)
+                    .presentationCompactAdaptation(.popover)
+                }
             }
 
             if playerStore.isCurrentAiTrack {

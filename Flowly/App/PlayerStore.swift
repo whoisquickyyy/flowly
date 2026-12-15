@@ -170,11 +170,41 @@ final class PlayerStore {
         followCoverAccentEnabled ? coverAccentColor : Color.flowlySpotifyGreen
     }
 
+    enum UncutPlaybackStatus: Equatable {
+        case unknownOriginal
+        case confirmedUncut
+        case censoredBySetting
+        case uncutUnavailable
+
+        var titleRu: String {
+            switch self {
+            case .confirmedUncut: return "Flowly Uncut"
+            case .censoredBySetting: return "Версия с цензурой"
+            case .uncutUnavailable: return "Uncut недоступен"
+            case .unknownOriginal: return "Оригинал"
+            }
+        }
+
+        var explanationRu: String {
+            switch self {
+            case .confirmedUncut:
+                return "Воспроизводится подтверждённая версия без цензуры вместо изменённой версии в каталоге."
+            case .censoredBySetting:
+                return "Для трека найдена версия без цензуры, но обход цензуры отключён в настройках."
+            case .uncutUnavailable:
+                return "Для трека найдена запись обхода цензуры, но источник без цензуры сейчас недоступен — играет оригинал."
+            case .unknownOriginal:
+                return "Воспроизводится оригинальная версия каталога (статус цензуры неизвестен)."
+            }
+        }
+    }
+
     // Censor & AI
     var censorBypassEnabled = true {
         didSet { saveState() }
     }
-    private(set) var isCurrentCleanReplaced = false
+    private(set) var uncutStatus: UncutPlaybackStatus = .unknownOriginal
+    var isCurrentCleanReplaced: Bool { uncutStatus == .confirmedUncut }
     private(set) var aiTrackIds: Set<String> = []
     var isCurrentAiTrack: Bool {
         guard aiTagsEnabled, let id = currentTrack?.id else { return false }
@@ -671,7 +701,7 @@ final class PlayerStore {
         currentArtwork = nil
         currentBpm = nil
         isCurrentLiked = likedTrackIds.contains(track.id)
-        isCurrentCleanReplaced = false
+        uncutStatus = .unknownOriginal
         lyricsTask?.cancel()
         lyricsGeneration &+= 1
         currentLyricsDocument = nil
@@ -701,25 +731,30 @@ final class PlayerStore {
             } else if let cached = resolvedPathCache[track.id] {
                 if FileManager.default.fileExists(atPath: cached.path) {
                     localPath = cached.path
-                    isCurrentCleanReplaced = cached.isClean
+                    uncutStatus = cached.isClean ? .confirmedUncut : .unknownOriginal
                 } else {
                     resolvedPathCache.removeValue(forKey: track.id)
                 }
             }
             if localPath == nil {
-                if censorBypassEnabled {
-                    let cleanId = await Task.detached(priority: .userInitiated) {
-                        core.resolveCleanTrackId(trackId: track.id)
-                    }.value
-                    guard trackLoadGeneration == myGen else { return }
-                    if let cleanId {
+                let cleanId = await Task.detached(priority: .userInitiated) {
+                    core.resolveCleanTrackId(trackId: track.id)
+                }.value
+                guard trackLoadGeneration == myGen else { return }
+
+                if let cleanId {
+                    if censorBypassEnabled {
                         if let cleanPath = try? await Task.detached(priority: .userInitiated, operation: {
                             try core.resolveAndCacheTrack(trackId: cleanId)
                         }).value {
                             localPath = cleanPath
-                            isCurrentCleanReplaced = true
+                            uncutStatus = .confirmedUncut
                             resolvedPathCache[track.id] = (cleanPath, true)
+                        } else {
+                            uncutStatus = .uncutUnavailable
                         }
+                    } else {
+                        uncutStatus = .censoredBySetting
                     }
                 }
 

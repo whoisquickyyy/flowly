@@ -155,9 +155,9 @@ struct SongDNAView: View {
                                     .font(.subheadline)
                                     .foregroundStyle(.white.opacity(0.7))
                                 Spacer()
-                                Text(playerStore.isCurrentCleanReplaced ? "Обход цензуры (Clean)" : "Оригинал")
+                                Text(playerStore.uncutStatus == .confirmedUncut ? "Flowly Uncut (без цензуры)" : playerStore.uncutStatus.titleRu)
                                     .font(.subheadline.weight(.semibold))
-                                    .foregroundStyle(playerStore.isCurrentCleanReplaced ? FlowlyTokens.teal : .white)
+                                    .foregroundStyle(playerStore.uncutStatus == .confirmedUncut ? playerStore.effectiveAccentColor : .white)
                             }
 
                             if playerStore.isCurrentAiTrack {
