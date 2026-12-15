@@ -1007,26 +1007,29 @@ struct FullPlayerView: View {
     @ViewBuilder
     private var proStatusRow: some View {
         let hasAnyBadge = audioEngine.isCrossfading || playerStore.eqEnabled || playerStore.isCurrentAiTrack
-        if hasAnyBadge {
-            HStack(spacing: 8) {
-                if audioEngine.isCrossfading {
-                    ProPill(icon: "waveform.path.ecg", text: "AutoMix", tint: playerStore.effectiveAccentColor)
-                }
+        HStack(spacing: 8) {
+            if audioEngine.isCrossfading {
+                ProPill(icon: "waveform.path.ecg", text: "AutoMix", tint: playerStore.effectiveAccentColor)
+                    .transition(.opacity)
+            }
 
-                if playerStore.eqEnabled {
-                    Button {
-                        showEQ = true
-                    } label: {
-                        ProPill(icon: "headphones", text: playerStore.activeEqPresetName)
-                    }
-                    .buttonStyle(.plain)
+            if playerStore.eqEnabled {
+                Button {
+                    showEQ = true
+                } label: {
+                    ProPill(icon: "headphones", text: playerStore.activeEqPresetName)
                 }
+                .buttonStyle(.plain)
+            }
 
-                if playerStore.isCurrentAiTrack {
-                    ProPill(icon: "sparkles", text: "AI", tint: .orange)
-                }
+            if playerStore.isCurrentAiTrack {
+                ProPill(icon: "sparkles", text: "AI", tint: .orange)
             }
         }
+        .frame(height: 22)
+        .opacity(hasAnyBadge ? 1 : 0)
+        .allowsHitTesting(hasAnyBadge)
+        .animation(.easeInOut(duration: 0.2), value: audioEngine.isCrossfading)
     }
 
     private var bottomActionBar: some View {
