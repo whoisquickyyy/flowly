@@ -16,7 +16,7 @@ final class PlayerStore {
     private var core: FlowlyCore?
     private var authPollTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
-    private var searchTask: Task<Void, Never>?
+    private var searchTask: Task<[FfiTrack], Error>?
 
     private(set) var authState: AuthSessionState = .guest
     var isAuthorized: Bool { authState.isAuthorizedForUI }

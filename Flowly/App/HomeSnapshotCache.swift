@@ -80,19 +80,15 @@ struct PersistedTrack: Codable {
 
 struct PersistedPlaylist: Codable {
     let id: String
-    let kind: UInt64
-    let ownerUid: UInt64
     let title: String
-    let trackCount: UInt32
+    let description: String?
     let artworkUrl: String?
     let tracks: [PersistedTrack]
 
     init(_ p: FfiPlaylist) {
         self.id = p.id
-        self.kind = p.kind
-        self.ownerUid = p.ownerUid
         self.title = p.title
-        self.trackCount = p.trackCount
+        self.description = p.description
         self.artworkUrl = p.artworkUrl
         self.tracks = Array(p.tracks.prefix(40)).map(PersistedTrack.init)
     }
@@ -100,10 +96,8 @@ struct PersistedPlaylist: Codable {
     func toFfi() -> FfiPlaylist {
         FfiPlaylist(
             id: id,
-            kind: kind,
-            ownerUid: ownerUid,
             title: title,
-            trackCount: trackCount,
+            description: description,
             artworkUrl: artworkUrl,
             tracks: tracks.map { $0.toFfi() }
         )
