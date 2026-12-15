@@ -72,6 +72,7 @@ struct DiagnosticExportReport: Codable {
     let shadowTransitionDiagnostics: ShadowTransitionDiagnosticsSnapshot
     let autoMixExecutionDiagnostics: AutoMixExecutionDiagnosticsSnapshot
     let smartPreloadDiagnostics: SmartPreloadDiagnosticsSnapshot
+    let loudnessDiagnostics: LoudnessNormalizationDiagnosticsSnapshot
     let recentTrackedTasks: [TrackedTaskRecord]
     let sessionSummary: DiagnosticSessionSummary?
     let sessionTimeSeries: [DiagnosticSample]
@@ -246,6 +247,17 @@ struct PerformanceLabView: View {
                     }
                 }
 
+                Section("Loudness Normalization") {
+                    let ln = perf.loudnessDiagnostics
+                    row("State", ln.normalizationState)
+                    row("Integrated / Target", "\(ln.integratedLufs.map { String(format: "%.1f LUFS", $0) } ?? "—") / \(String(format: "%.0f LUFS", ln.targetLufs))")
+                    row("Applied Gain", String(format: "%+.1f dB", ln.appliedGainDb))
+                    row("Peak Headroom", ln.peakHeadroomDb.map { String(format: "%.1f dB", $0) } ?? "—")
+                    if let reason = ln.fallbackReason, !reason.isEmpty {
+                        row("Fallback Reason", reason)
+                    }
+                }
+
                 Section("Кеши") {
                     row("Audio Cache (LRU 1024 MB)", "\(audioCacheMB) MB")
                     row("Artwork Disk Cache (100 MB)", String(format: "%.1f MB", artworkCacheMB))
@@ -392,6 +404,7 @@ struct PerformanceLabView: View {
             shadowTransitionDiagnostics: perf.shadowTransitionDiagnostics,
             autoMixExecutionDiagnostics: perf.autoMixExecutionDiagnostics,
             smartPreloadDiagnostics: perf.smartPreloadDiagnostics,
+            loudnessDiagnostics: perf.loudnessDiagnostics,
             recentTrackedTasks: perf.recentTrackedTasks,
             sessionSummary: perf.currentSessionSummary(),
             sessionTimeSeries: perf.sessionTimeSeries,

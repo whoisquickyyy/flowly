@@ -144,6 +144,15 @@ struct SmartPreloadDiagnosticsSnapshot: Codable {
     var lastWaitReason: String?
 }
 
+struct LoudnessNormalizationDiagnosticsSnapshot: Codable {
+    var integratedLufs: Double?
+    var targetLufs: Double = -14.0
+    var appliedGainDb: Double = 0.0
+    var peakHeadroomDb: Double?
+    var normalizationState: String = "Idle"
+    var fallbackReason: String?
+}
+
 struct MetricStats: Codable {
     let count: Int
     let min: Double
@@ -232,6 +241,7 @@ final class PerformanceCoordinator {
     var shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
     var autoMixExecutionDiagnostics = AutoMixExecutionDiagnosticsSnapshot()
     var smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
+    var loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot()
     var isAutoMixCriticalWindow: Bool = false
     var isFrequentSkipMode: Bool = false
     private(set) var recentTrackedTasks: [TrackedTaskRecord] = []

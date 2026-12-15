@@ -81,7 +81,7 @@ struct SettingsView: View {
                     }
 
                     // 2. Воспроизведение: качество, AutoMix, DSP
-                    if matchesSearch("Воспроизведение", "Качество", "FLAC", "320", "192", "AutoMix", "DSP", "Эквалайзер", "EQ", "Экономия трафика") {
+                    if matchesSearch("Воспроизведение", "Качество", "FLAC", "320", "192", "AutoMix", "DSP", "Эквалайзер", "EQ", "Экономия трафика", "Нормализация", "громкость", "LUFS") {
                         settingsSection("Воспроизведение") {
                             NavigationLink {
                                 PlaybackSettingsView()
@@ -1103,6 +1103,24 @@ private struct PlaybackSettingsView: View {
                     Slider(value: $store.crossfadeSec, in: 0...8, step: 1)
                         .tint(playerStore.effectiveAccentColor)
                 }
+            }
+
+            Section {
+                Toggle("Нормализация громкости", isOn: $store.loudnessNormalizationEnabled)
+                    .tint(playerStore.effectiveAccentColor)
+
+                if store.loudnessNormalizationEnabled {
+                    Picker("Уровень громкости", selection: $store.loudnessNormalizationMode) {
+                        ForEach(LoudnessNormalizationMode.allCases) { mode in
+                            Text("\(mode.title) (\(Int(mode.targetLufs)) LUFS)").tag(mode)
+                        }
+                    }
+                    .pickerStyle(.navigationLink)
+                }
+            } header: {
+                Text("Нормализация громкости")
+            } footer: {
+                Text("Выравнивание громкости по стандарту EBU R128 (BS.1770) с сохранением динамики и запаса по пиковому уровню.")
             }
         }
         .navigationTitle("Аудио и Эффекты")

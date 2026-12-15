@@ -5,6 +5,30 @@ import SwiftUI
 import UIKit
 import AVFAudio
 
+enum LoudnessNormalizationMode: String, CaseIterable, Codable, Identifiable {
+    case quiet = "quiet"
+    case normal = "normal"
+    case loud = "loud"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .quiet: return "Тихий"
+        case .normal: return "Обычный"
+        case .loud: return "Громкий"
+        }
+    }
+
+    var targetLufs: Double {
+        switch self {
+        case .quiet: return -19.0
+        case .normal: return -14.0
+        case .loud: return -11.0
+        }
+    }
+}
+
 @Observable
 @MainActor
 final class PlayerStore {
@@ -97,6 +121,12 @@ final class PlayerStore {
     }
     var smartAutoMixEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_smart_automix") as? Bool ?? true {
         didSet { UserDefaults.standard.set(smartAutoMixEnabled, forKey: "flowly_smart_automix") }
+    }
+    var loudnessNormalizationEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_loudness_norm_enabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(loudnessNormalizationEnabled, forKey: "flowly_loudness_norm_enabled") }
+    }
+    var loudnessNormalizationMode: LoudnessNormalizationMode = LoudnessNormalizationMode(rawValue: UserDefaults.standard.string(forKey: "flowly_loudness_norm_mode") ?? "") ?? .normal {
+        didSet { UserDefaults.standard.set(loudnessNormalizationMode.rawValue, forKey: "flowly_loudness_norm_mode") }
     }
     var lyricsFontSize: Double = UserDefaults.standard.object(forKey: "flowly_lyrics_font_size") as? Double ?? 24.0 {
         didSet { UserDefaults.standard.set(lyricsFontSize, forKey: "flowly_lyrics_font_size") }
@@ -1247,9 +1277,12 @@ final class PlayerStore {
                 }
             }
 
+            let normGain = await resolveCachedNormalizationGain(for: track.id)
+
             try audioEngine.playLocalFile(
                 url: url,
                 startAtSec: startAtSec,
+                normalizationGain: normGain,
                 crossfadeSec: fadeSec,
                 bassSwap: smartAutoMixEnabled || effectMode != .none || eqMode != .none,
                 tempoMatchRate: tempoRate,
@@ -2447,7 +2480,7 @@ final class PlayerStore {
                 enabled: self.crossfadeSec > 0 || self.smartAutoMixEnabled,
                 smartAutomixEnabled: self.smartAutoMixEnabled,
                 preferredCrossfadeSec: max(self.crossfadeSec, 2.0),
-                targetLufs: -14.0,
+                targetLufs: self.loudnessNormalizationMode.targetLufs,
                 preservePitchTempoSync: true,
                 maxTempoShiftRatio: 0.06
             )
@@ -2470,7 +2503,8 @@ final class PlayerStore {
             let scheduled = self.audioEngine.scheduleAutoMixTransition(
                 url: nextURL,
                 plan: plan,
-                outgoingBeatGridSec: fromAnalysis?.beatGridSec ?? []
+                outgoingBeatGridSec: fromAnalysis?.beatGridSec ?? [],
+                applyLoudnessNormalization: self.loudnessNormalizationEnabled
             ) { [weak self] in
                 guard let self,
                       self.trackLoadGeneration == startGen,
@@ -2498,6 +2532,27 @@ final class PlayerStore {
                 self.currentTrack = nextTrack
                 self.currentBpm = toAnalysis?.bpm ?? toAnalysisSwift?.detectedBpm
                 self.isCurrentLiked = self.likedTrackIds.contains(toId)
+                if self.loudnessNormalizationEnabled {
+                    let gainDb = (20.0 * log10(max(plan.incomingGainLinear, 1e-4)) * 10.0).rounded() / 10.0
+                    let headroom = toAnalysis?.samplePeakDb.map { (-($0 + gainDb) * 10.0).rounded() / 10.0 }
+                    PerformanceCoordinator.shared.loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot(
+                        integratedLufs: toAnalysis?.integratedLufs,
+                        targetLufs: self.loudnessNormalizationMode.targetLufs,
+                        appliedGainDb: gainDb,
+                        peakHeadroomDb: headroom,
+                        normalizationState: toAnalysis?.integratedLufs != nil ? "Applied (AutoMix)" : "Fallback",
+                        fallbackReason: toAnalysis?.integratedLufs == nil ? "Loudness not cached" : nil
+                    )
+                } else {
+                    PerformanceCoordinator.shared.loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot(
+                        integratedLufs: toAnalysis?.integratedLufs,
+                        targetLufs: self.loudnessNormalizationMode.targetLufs,
+                        appliedGainDb: 0.0,
+                        peakHeadroomDb: toAnalysis?.samplePeakDb.map { -$0 },
+                        normalizationState: "Disabled",
+                        fallbackReason: nil
+                    )
+                }
                 if let details = self.audioEngine.activeAudioDetails {
                     self.activeAudioBadge = details.categoryLabel
                 }
@@ -2560,6 +2615,56 @@ final class PlayerStore {
         await task.value
     }
 
+    private func resolveCachedNormalizationGain(for trackId: String) async -> Float {
+        let targetLufs = loudnessNormalizationMode.targetLufs
+        let cached = await TrackAnalyzer.shared.cached(trackId)
+        guard loudnessNormalizationEnabled else {
+            PerformanceCoordinator.shared.loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot(
+                integratedLufs: cached?.integratedLufs,
+                targetLufs: targetLufs,
+                appliedGainDb: 0.0,
+                peakHeadroomDb: cached?.samplePeakDb.map { -$0 },
+                normalizationState: "Disabled",
+                fallbackReason: nil
+            )
+            return 1.0
+        }
+
+        guard let analysis = cached,
+              analysis.loudnessReliability != .unavailable,
+              let lufs = analysis.integratedLufs,
+              lufs.isFinite else {
+            PerformanceCoordinator.shared.loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot(
+                integratedLufs: nil,
+                targetLufs: targetLufs,
+                appliedGainDb: 0.0,
+                peakHeadroomDb: nil,
+                normalizationState: "Fallback",
+                fallbackReason: cached == nil ? "Analysis not yet cached" : "Loudness unavailable"
+            )
+            return 1.0
+        }
+
+        var gainDb = min(max(targetLufs - lufs, -10.0), 6.0)
+        if let peakDb = analysis.samplePeakDb, peakDb.isFinite {
+            let maxSafeGainDb = -1.0 - peakDb
+            if gainDb > maxSafeGainDb {
+                gainDb = min(max(maxSafeGainDb, -12.0), 6.0)
+            }
+        }
+        let roundedDb = (gainDb * 10.0).rounded() / 10.0
+        let headroom = analysis.samplePeakDb.map { ((-($0 + roundedDb)) * 10.0).rounded() / 10.0 }
+        PerformanceCoordinator.shared.loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot(
+            integratedLufs: lufs,
+            targetLufs: targetLufs,
+            appliedGainDb: roundedDb,
+            peakHeadroomDb: headroom,
+            normalizationState: "Applied",
+            fallbackReason: nil
+        )
+        return Float(min(max(pow(10.0, gainDb / 20.0), 0.25), 2.0))
+    }
+
     private func buildManualTransitionInput(fromId: String, toId: String) -> ManualTransitionInput? {
         TransitionStore.shared
             .rule(contextId: currentContextName, from: fromId, to: toId)
@@ -2615,7 +2720,7 @@ final class PlayerStore {
             enabled: crossfadeSec > 0 || smartAutoMixEnabled,
             smartAutomixEnabled: smartAutoMixEnabled,
             preferredCrossfadeSec: max(crossfadeSec, 2.0),
-            targetLufs: -14.0,
+            targetLufs: loudnessNormalizationMode.targetLufs,
             preservePitchTempoSync: true,
             maxTempoShiftRatio: 0.06
         )

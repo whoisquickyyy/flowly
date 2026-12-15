@@ -155,6 +155,7 @@ final class AudioEngineManager {
     private let eqFrequencies: [Float] = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000]
 
     private var activeDeck: Deck = .a
+    private var activeTrackNormalizationGain: Float = 1.0
     private var fileA: AVAudioFile?
     private var fileB: AVAudioFile?
     private var startFrameA: AVAudioFramePosition = 0
@@ -421,7 +422,9 @@ final class AudioEngineManager {
         }
 
         let effectiveEqMode: TransitionEqMode = bassSwap ? eqMode : .none
-        mixer.outputVolume = shouldCrossfade ? 0.0 : normalizationGain
+        let safeNormGain = min(max(normalizationGain, 0.25), 2.0)
+        activeTrackNormalizationGain = safeNormGain
+        mixer.outputVolume = shouldCrossfade ? 0.0 : safeNormGain
         deckEq.bands[0].gain = (shouldCrossfade && effectiveEqMode != .none) ? -18.0 : 0.0
         deckEq.bands[1].bypass = true
         outgoingEq.bands[1].bypass = true
@@ -505,7 +508,7 @@ final class AudioEngineManager {
                 }
 
                 outgoingMixer.outputVolume = Float(outFactor) * initialOutVol
-                mixer.outputVolume = Float(inFactor) * normalizationGain
+                mixer.outputVolume = Float(inFactor) * safeNormGain
 
                 switch effectiveEqMode {
                 case .centerBassSwap:
@@ -626,6 +629,7 @@ final class AudioEngineManager {
         url: URL,
         plan: TransitionPlan,
         outgoingBeatGridSec: [Double] = [],
+        applyLoudnessNormalization: Bool = true,
         onTransitionStart: @escaping () -> Void
     ) -> Bool {
         ensureGraphConfigured()
@@ -837,7 +841,10 @@ final class AudioEngineManager {
                 self.prepTransitionFired = false
                 onTransitionStart()
 
-                let inGain = Float(min(max(plan.incomingGainLinear, 0.25), 1.5))
+                let inGain: Float = applyLoudnessNormalization
+                    ? Float(min(max(plan.incomingGainLinear, 0.25), 1.5))
+                    : 1.0
+                self.activeTrackNormalizationGain = inGain
                 if plan.durationSec <= 0.15 {
                     outgoingNode.stop()
                     outgoingMixer.outputVolume = 0.0
@@ -862,7 +869,8 @@ final class AudioEngineManager {
 
                 let mixStartDate = Date()
                 let mixDur = plan.durationSec
-                let initialOutVol = outgoingMixer.outputVolume * Float(min(max(plan.outgoingGainLinear, 0.25), 1.5))
+                // Outgoing mixer already holds its own normalization gain; do NOT multiply again (no double normalization).
+                let initialOutVol = outgoingMixer.outputVolume
                 let mixTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] tmr in
                     MainActor.assumeIsolated {
                         guard let self, self.transitionGeneration == transGen else {
@@ -1050,7 +1058,7 @@ final class AudioEngineManager {
 
         let activeMixer = activeDeck == .a ? mixerA : mixerB
         let activeEq = activeDeck == .a ? deckEqA : deckEqB
-        if activeMixer.outputVolume < 0.01 { activeMixer.outputVolume = 1.0 }
+        if activeMixer.outputVolume < 0.01 { activeMixer.outputVolume = activeTrackNormalizationGain }
         activeEq.bands[0].gain = 0.0
         activeEq.bands[1].bypass = true
 
