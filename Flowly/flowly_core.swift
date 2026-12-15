@@ -610,8 +610,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     /**
      * Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`
-     * is already an `http(s)://` URL from FckCensorData), caches it with magic-bytes extension,
-     * and returns the local file path.
+     * is already an `http(s)://` URL from FckCensorData), streams it atomically into the bounded
+     * LRU `AudioCacheV2` with per-key deduplication and account/quality isolation, and returns the local file path.
      */
     func resolveAndCacheTrack(trackId: String) throws  -> String
     
@@ -828,8 +828,8 @@ open func pollYandexDeviceAuth(deviceCode: String)throws  -> String? {
     
     /**
      * Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`
-     * is already an `http(s)://` URL from FckCensorData), caches it with magic-bytes extension,
-     * and returns the local file path.
+     * is already an `http(s)://` URL from FckCensorData), streams it atomically into the bounded
+     * LRU `AudioCacheV2` with per-key deduplication and account/quality isolation, and returns the local file path.
      */
 open func resolveAndCacheTrack(trackId: String)throws  -> String {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
@@ -3555,7 +3555,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_poll_yandex_device_auth() != 743) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track() != 24031) {
+    if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track() != 54604) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_clean_track_id() != 54946) {
