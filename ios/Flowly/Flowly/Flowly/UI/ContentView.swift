@@ -38,6 +38,7 @@ struct ContentView: View {
         var id: String { rawValue }
     }
 
+    @State private var coordinator = PerformanceCoordinator.shared
     @State private var selectedTab: FlowlyTab = .home
     @State private var activeSheet: ActiveSheet?
     @State private var showFullPlayer = false
@@ -73,15 +74,16 @@ struct ContentView: View {
     }
 
     var body: some View {
+        let effectiveStyle = coordinator.effectiveVisualStyle
         Group {
-            if #available(iOS 26.0, *) {
+            if #available(iOS 26.0, *), effectiveStyle == .glass {
                 nativeTabRoot
             } else {
                 legacyTabRoot
             }
         }
         .environment(\.atmosphereAnimationsPaused, showFullPlayer)
-        .environment(\.flowlyVisualStyle, PerformanceCoordinator.shared.effectiveVisualStyle)
+        .environment(\.flowlyVisualStyle, effectiveStyle)
         .fullScreenCover(isPresented: $showFullPlayer) {
             FullPlayerView(
                 onDismiss: {
@@ -217,8 +219,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private var tabContent: some View {
-        switch selectedTab {
-        case .home:
+        ZStack {
             HomeView(
                 showConnectSheet: showConnectBinding,
                 showLoginSheet: showLoginBinding,
@@ -231,12 +232,25 @@ struct ContentView: View {
                     }
                 }
             )
-        case .trends:
+            .environment(\.atmosphereAnimationsPaused, showFullPlayer || selectedTab != .home)
+            .opacity(selectedTab == .home ? 1 : 0)
+            .allowsHitTesting(selectedTab == .home)
+            .accessibilityHidden(selectedTab != .home)
+
             TrendsView()
-        case .search:
+                .opacity(selectedTab == .trends ? 1 : 0)
+                .allowsHitTesting(selectedTab == .trends)
+                .accessibilityHidden(selectedTab != .trends)
+
             SearchView()
-        case .library:
+                .opacity(selectedTab == .search ? 1 : 0)
+                .allowsHitTesting(selectedTab == .search)
+                .accessibilityHidden(selectedTab != .search)
+
             LibraryView(showLoginSheet: showLoginBinding)
+                .opacity(selectedTab == .library ? 1 : 0)
+                .allowsHitTesting(selectedTab == .library)
+                .accessibilityHidden(selectedTab != .library)
         }
     }
 }
@@ -1250,7 +1264,7 @@ private struct QuickTileButton: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .flowlySurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(.white.opacity(0.12), lineWidth: 0.6)
@@ -1288,7 +1302,7 @@ private struct QuickPlaylistTile: View {
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+            .flowlySurface(in: RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .stroke(.white.opacity(0.12), lineWidth: 0.6)
@@ -1498,7 +1512,7 @@ private struct ChartEditorialSection: View {
                                         .font(.caption2.weight(.bold))
                                         .padding(.horizontal, 8)
                                         .padding(.vertical, 3)
-                                        .background(.ultraThinMaterial, in: Capsule())
+                                        .flowlySurface(in: Capsule())
                                         .foregroundStyle(.white)
                                     Spacer()
                                     Text(track.title)
@@ -1624,7 +1638,7 @@ private struct TrackCarouselSection: View {
                             .font(.caption.bold())
                             .foregroundStyle(.white)
                             .frame(width: 30, height: 30)
-                            .background(.ultraThinMaterial, in: Circle())
+                            .flowlySurface(in: Circle())
                             .overlay { Circle().stroke(.white.opacity(0.16), lineWidth: 0.6) }
                     }
 
@@ -1639,7 +1653,7 @@ private struct TrackCarouselSection: View {
                             .font(.caption.bold())
                             .foregroundStyle(.white)
                             .frame(width: 30, height: 30)
-                            .background(.ultraThinMaterial, in: Circle())
+                            .flowlySurface(in: Circle())
                             .overlay { Circle().stroke(.white.opacity(0.16), lineWidth: 0.6) }
                     }
                 }

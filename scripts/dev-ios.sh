@@ -384,7 +384,7 @@ echo "==> Detecting connected physical iPhone..."
 DEVICES_JSON="$(mktemp)"
 trap 'rm -f "$DEVICES_JSON"' EXIT
 
-if ! xcrun devicectl list devices --json-output "$DEVICES_JSON" >/dev/null 2>&1; then
+if ! xcrun devicectl list devices --timeout 5 --json-output "$DEVICES_JSON" >/dev/null 2>&1; then
   echo "Error: 'xcrun devicectl list devices' failed." >&2
   echo "If you are running inside a sandboxed environment, run ./scripts/dev-ios.sh from macOS Terminal." >&2
   exit 1
@@ -470,6 +470,10 @@ else:
         else:
             print("ERR|NONE|")
         sys.exit(0)
+    available.sort(key=lambda x: (
+        0 if x["transport"] == "wired" else (1 if x["transport"] == "localNetwork" else 2),
+        0 if x["conn_state"] in ("connected", "available") else 1,
+    ))
     chosen = available[0]
 
 if chosen["conn_state"] in ("unavailable", ""):
@@ -480,7 +484,8 @@ if chosen["dev_mode"] == "disabled":
     print(f"ERR|DEV_MODE|{chosen['name']}")
     sys.exit(0)
 
-label_state = chosen["transport"] or chosen["conn_state"]
+transport_map = {"wired": "USB", "localNetwork": "Wi-Fi"}
+label_state = transport_map.get(chosen["transport"], chosen["transport"] or chosen["conn_state"])
 print(f"OK|{chosen['core_id']}|{chosen['udid']}|{chosen['name']}|{chosen['model']}|{label_state}")
 PYEOF
 )"

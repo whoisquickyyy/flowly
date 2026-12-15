@@ -248,7 +248,7 @@ struct LyricsView: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 12)
                             .padding(.vertical, 7)
-                            .background(.ultraThinMaterial, in: Capsule())
+                            .flowlySurface(in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .padding(.bottom, 10)

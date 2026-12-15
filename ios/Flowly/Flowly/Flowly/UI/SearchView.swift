@@ -58,7 +58,7 @@ struct SearchView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .flowlySurface(in: Capsule())
                     .overlay {
                         Capsule().stroke(.white.opacity(0.22), lineWidth: 0.75)
                     }
@@ -410,7 +410,7 @@ struct SearchView: View {
                 .buttonStyle(.plain)
             }
             .padding(14)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: FlowlyTokens.radiusLg, style: .continuous))
+            .flowlySurface(in: RoundedRectangle(cornerRadius: FlowlyTokens.radiusLg, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: FlowlyTokens.radiusLg, style: .continuous)
                     .stroke(.white.opacity(0.16), lineWidth: 0.7)

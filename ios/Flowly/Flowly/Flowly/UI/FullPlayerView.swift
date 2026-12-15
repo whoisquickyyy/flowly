@@ -58,6 +58,43 @@ extension View {
     func flowlyGlassContainer(spacing: CGFloat = 10) -> some View {
         modifier(FlowlyGlassContainerModifier(spacing: spacing))
     }
+
+    func flowlySurface<S: Shape>(in shape: S) -> some View {
+        modifier(FlowlySurfaceModifier(shape: shape))
+    }
+
+    func flowlySheetBackground() -> some View {
+        modifier(FlowlySheetBackgroundModifier())
+    }
+}
+
+private struct FlowlySurfaceModifier<S: Shape>: ViewModifier {
+    @Environment(\.flowlyVisualStyle) private var visualStyle
+    let shape: S
+
+    func body(content: Content) -> some View {
+        if visualStyle == .classic {
+            content
+                .background(AtmospherePalette.surface.opacity(0.94), in: shape)
+        } else {
+            content
+                .background(.ultraThinMaterial, in: shape)
+        }
+    }
+}
+
+private struct FlowlySheetBackgroundModifier: ViewModifier {
+    @Environment(\.flowlyVisualStyle) private var visualStyle
+
+    func body(content: Content) -> some View {
+        if visualStyle == .classic {
+            content
+                .presentationBackground(AtmospherePalette.oledBlack)
+        } else {
+            content
+                .presentationBackground(.ultraThinMaterial)
+        }
+    }
 }
 
 struct FullPlayerView: View {
@@ -293,11 +330,11 @@ struct FullPlayerView: View {
                 LyricsView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                Color.clear
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .contentShape(Rectangle())
-                    .overlay {
-                        let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
+                VStack(spacing: 14) {
+                    Spacer(minLength: 4)
+
+                    let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
+                    ZStack {
                         if !showingMotionVideo {
                             artworkCard
                                 .padding(.horizontal, 28)
@@ -305,9 +342,12 @@ struct FullPlayerView: View {
                                 .rotationEffect(.degrees(Double(coverDragX) / 28.0))
                                 .opacity(1.0 - min(abs(Double(coverDragX)) / 360.0, 0.45))
                                 .transition(.opacity)
+                        } else {
+                            Color.clear
+                                .aspectRatio(1, contentMode: .fit)
+                                .padding(.horizontal, 28)
                         }
-                    }
-                    .overlay {
+
                         if showDoubleTapHeart {
                             Image(systemName: playerStore.isCurrentLiked ? "heart.fill" : "heart.slash.fill")
                                 .font(.system(size: 72, weight: .bold))
@@ -316,6 +356,7 @@ struct FullPlayerView: View {
                                 .transition(.scale(scale: 0.4).combined(with: .opacity))
                         }
                     }
+                    .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
                         Haptics.success()
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
@@ -337,8 +378,7 @@ struct FullPlayerView: View {
                         }
                     }
 
-                // Compact centered Flowly Audio Identity indicator directly under artwork
-                if audioEngine.hasLoadedAudio {
+                    // Compact centered Flowly Audio Identity indicator grouped directly below artwork
                     Button {
                         Haptics.light()
                         showSongDNA = true
@@ -351,18 +391,23 @@ struct FullPlayerView: View {
                         }
                         .foregroundStyle(AtmospherePalette.secondaryText)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 5)
+                        .padding(.vertical, 4)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .opacity(hideChromeForVideo ? 0 : 1)
-                    .allowsHitTesting(!hideChromeForVideo)
+                    .frame(height: 24)
+                    .opacity(hideChromeForVideo || !audioEngine.hasLoadedAudio ? 0 : 1)
+                    .allowsHitTesting(!hideChromeForVideo && audioEngine.hasLoadedAudio)
                     .accessibilityLabel("Качество звука: \(playerStore.audioIdentityCategory)")
                     .accessibilityHint("Открыть Song DNA")
+
+                    Spacer(minLength: 4)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 trackInfoRow
                     .padding(.horizontal, 24)
+                    .padding(.top, 10)
                     .opacity(hideChromeForVideo ? 0 : 1)
                     .allowsHitTesting(!hideChromeForVideo)
             }
@@ -563,7 +608,7 @@ struct FullPlayerView: View {
             TaurusQueueSheet()
                 .presentationDetents([.medium, .large])
                 .presentationDragIndicator(.visible)
-                .presentationBackground(.ultraThinMaterial)
+                .flowlySheetBackground()
         }
         .sheet(isPresented: $showEQ) {
             EqualizerSheet()

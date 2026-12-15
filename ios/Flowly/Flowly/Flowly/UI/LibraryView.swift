@@ -168,7 +168,7 @@ struct LibraryView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .flowlySurface(in: Capsule())
                     .overlay {
                         Capsule().stroke(.white.opacity(0.22), lineWidth: 0.75)
                     }
@@ -320,7 +320,7 @@ struct LibraryView: View {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            .background(.ultraThinMaterial)
+            .flowlySurface(in: RoundedRectangle(cornerRadius: FlowlyTokens.radiusXl, style: .continuous))
         }
         .clipShape(RoundedRectangle(cornerRadius: FlowlyTokens.radiusXl, style: .continuous))
         .overlay {
@@ -964,7 +964,7 @@ private struct PlaylistDetailView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-                .background(.ultraThinMaterial, in: Capsule())
+                .flowlySurface(in: Capsule())
                 .padding(.top, 10)
                 .transition(.move(edge: .top).combined(with: .opacity))
             }

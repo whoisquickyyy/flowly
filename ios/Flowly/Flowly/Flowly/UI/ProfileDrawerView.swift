@@ -66,31 +66,45 @@ struct FlowlyAvatarView: View {
     }
 }
 
-// MARK: - Left Slide-In Profile Drawer (Screenshot 2)
+// MARK: - Flowly Sidebar 2.0
 
 struct ProfileDrawerView: View {
     @Environment(PlayerStore.self) private var playerStore
     @Environment(FlowlyAccountService.self) private var flowlyAccount
+    @Environment(AudioEngineManager.self) private var audioEngine
+    @Environment(FlowlyConnectService.self) private var connectService
+    @Environment(\.flowlyVisualStyle) private var visualStyle
 
     @Binding var isPresented: Bool
     @Binding var showSettings: Bool
     @Binding var showLoginSheet: Bool
 
+    @State private var coordinator = PerformanceCoordinator.shared
     @State private var showProfile = false
     @State private var showStats = false
     @State private var showRecent = false
+    @State private var showLiked = false
+    @State private var showDownloads = false
+    @State private var showConnect = false
     @State private var showFlowlyAuth = false
-    @State private var showPlanSheet = false
     @State private var showEQ = false
     @State private var selectedFriend: FlowlyFriendEntry?
     @State private var dragX: CGFloat = 0
 
+    private var filteredFriends: [FlowlyFriendEntry] {
+        let selfId = flowlyAccount.profile?.id
+        return flowlyAccount.friends.filter { entry in
+            guard let selfId, !selfId.isEmpty else { return true }
+            return entry.profile.id != selfId
+        }
+    }
+
     var body: some View {
         GeometryReader { geo in
-            let drawerWidth = min(geo.size.width * 0.84, 340)
+            let drawerWidth = min(geo.size.width * 0.84, 336)
 
             ZStack(alignment: .leading) {
-                Color.black.opacity(0.55)
+                Color.black.opacity(visualStyle == .classic ? 0.68 : 0.56)
                     .ignoresSafeArea()
                     .onTapGesture {
                         closeDrawer()
@@ -98,104 +112,187 @@ struct ProfileDrawerView: View {
 
                 VStack(alignment: .leading, spacing: 0) {
                     ScrollView(showsIndicators: false) {
-                        VStack(alignment: .leading, spacing: 20) {
-                            // Top Profile Card
-                            Button {
-                                Haptics.light()
-                                showProfile = true
-                            } label: {
-                                HStack(spacing: 14) {
-                                    FlowlyAvatarView(size: 52)
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(flowlyAccount.isSignedIn ? flowlyAccount.displayUsername : (playerStore.accountName ?? "Гость Flowly"))
-                                            .font(.title3.bold())
-                                            .foregroundStyle(.white)
-                                            .lineLimit(1)
-                                        Text("Мой профиль")
-                                            .font(.caption.weight(.medium))
-                                            .foregroundStyle(.white.opacity(0.62))
-                                    }
-                                    Spacer()
-                                    Image(systemName: "chevron.right")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(.white.opacity(0.45))
-                                }
-                                .padding(14)
-                                .background(.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                        .stroke(.white.opacity(0.12), lineWidth: 0.6)
-                                }
-                            }
-                            .buttonStyle(.plain)
+                        VStack(alignment: .leading, spacing: 22) {
+                            profileHeaderCard
 
-                            if !flowlyAccount.isSignedIn {
-                                Button {
-                                    Haptics.light()
-                                    showFlowlyAuth = true
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        Image(systemName: "person.badge.plus")
-                                            .font(.body.weight(.semibold))
-                                            .foregroundStyle(playerStore.effectiveAccentColor)
-                                            .frame(width: 36, height: 36)
-                                            .background(.white.opacity(0.08), in: Circle())
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("Войти в аккаунт Flowly")
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.white)
-                                            Text("Аватар, профиль, друзья и статистика")
-                                                .font(.caption)
-                                                .foregroundStyle(.white.opacity(0.55))
-                                        }
-                                        Spacer()
-                                    }
-                                    .padding(12)
-                                    .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                }
-                                .buttonStyle(.plain)
-                            }
-
-                            // Plan / Status Row
-                            Button {
-                                Haptics.light()
-                                showPlanSheet = true
-                            } label: {
-                                HStack(spacing: 12) {
-                                    Image(systemName: "sparkles")
-                                        .font(.body.weight(.semibold))
-                                        .foregroundStyle(flowlyAccount.roleBadge?.color ?? playerStore.effectiveAccentColor)
-                                        .frame(width: 28)
-
-                                    Text("Мой план")
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.white)
-
-                                    Spacer()
-
-                                    Text(flowlyAccount.roleBadge?.label ?? (playerStore.isAuthorized ? "Яндекс Музыка" : "Гость"))
-                                        .font(.caption.weight(.semibold))
-                                        .padding(.horizontal, 10)
-                                        .padding(.vertical, 5)
-                                        .background(.white.opacity(0.14), in: Capsule())
-                                        .foregroundStyle(.white)
-                                }
-                                .padding(.vertical, 6)
-                            }
-                            .buttonStyle(.plain)
-
-                            // Menu Items
-                            VStack(spacing: 6) {
-                                drawerRow(icon: "chart.line.uptrend.xyaxis", title: "Статистика прослушивания") {
-                                    showStats = true
-                                }
-                                drawerRow(icon: "clock.arrow.circlepath", title: "Недавние") {
+                            sidebarSection("Моя музыка") {
+                                sidebarRow(
+                                    icon: "clock.arrow.circlepath",
+                                    title: "Недавние",
+                                    trailing: playerStore.history.isEmpty ? nil : "\(playerStore.history.count)"
+                                ) {
                                     showRecent = true
                                 }
-                                drawerRow(icon: "slider.vertical.3", title: "Эквалайзер и DSP") {
+                                hairlineDivider
+                                sidebarRow(
+                                    icon: "heart",
+                                    title: "Любимые треки",
+                                    trailing: playerStore.displayedLikedCount > 0 ? "\(playerStore.displayedLikedCount)" : nil
+                                ) {
+                                    showLiked = true
+                                }
+                                hairlineDivider
+                                sidebarRow(
+                                    icon: "arrow.down.circle",
+                                    title: "Загрузки",
+                                    trailing: playerStore.offlineTrackPaths.isEmpty
+                                        ? "0"
+                                        : "\(playerStore.offlineTrackPaths.count) · \(playerStore.getOfflineDownloadsMb()) МБ"
+                                ) {
+                                    showDownloads = true
+                                }
+                                hairlineDivider
+                                sidebarRow(
+                                    icon: "chart.line.uptrend.xyaxis",
+                                    title: "Статистика прослушивания",
+                                    trailing: nil
+                                ) {
+                                    showStats = true
+                                }
+                            }
+
+                            sidebarSection("Быстрые настройки") {
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "sparkles.rectangle.stack")
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(playerStore.brandAccentColor)
+                                            .frame(width: 24)
+                                        Text("Оформление")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(AtmospherePalette.primaryText)
+                                        Spacer()
+                                        Text(coordinator.effectiveVisualStyle == .classic ? "Classic" : "Glass")
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(AtmospherePalette.secondaryText)
+                                    }
+
+                                    HStack(spacing: 6) {
+                                        ForEach(FlowlyVisualMode.allCases) { mode in
+                                            let isSelected = coordinator.visualMode == mode
+                                            Button {
+                                                Haptics.light()
+                                                coordinator.visualMode = mode
+                                            } label: {
+                                                Text(shortModeLabel(mode))
+                                                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                                                    .foregroundStyle(isSelected ? .white : AtmospherePalette.secondaryText)
+                                                    .frame(maxWidth: .infinity)
+                                                    .padding(.vertical, 7)
+                                                    .background(
+                                                        isSelected
+                                                            ? playerStore.brandAccentColor.opacity(0.28)
+                                                            : Color.white.opacity(0.05),
+                                                        in: Capsule()
+                                                    )
+                                                    .overlay {
+                                                        Capsule().stroke(
+                                                            isSelected ? playerStore.brandAccentColor.opacity(0.6) : Color.white.opacity(0.09),
+                                                            lineWidth: 0.6
+                                                        )
+                                                    }
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                    }
+                                }
+                                .padding(.vertical, 10)
+
+                                hairlineDivider
+
+                                sidebarRow(
+                                    icon: "slider.vertical.3",
+                                    title: "Эквалайзер и DSP",
+                                    trailing: playerStore.eqEnabled ? "Вкл" : "Выкл"
+                                ) {
                                     showEQ = true
                                 }
-                                drawerRow(icon: "gearshape", title: "Настройки и конфиденциальность") {
+
+                                hairlineDivider
+
+                                Toggle(isOn: Binding(
+                                    get: { playerStore.censorBypassEnabled },
+                                    set: { _ in
+                                        Haptics.light()
+                                        playerStore.toggleCensorBypass()
+                                    }
+                                )) {
+                                    HStack(spacing: 12) {
+                                        Image(systemName: "checkmark.shield")
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(playerStore.censorBypassEnabled ? playerStore.brandAccentColor : AtmospherePalette.secondaryText)
+                                            .frame(width: 24)
+                                        Text("Flowly Uncut")
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundStyle(AtmospherePalette.primaryText)
+                                    }
+                                }
+                                .tint(playerStore.brandAccentColor)
+                                .padding(.vertical, 8)
+                            }
+
+                            sidebarSection("Flowly Connect") {
+                                sidebarRow(
+                                    icon: connectService.connectedDeviceName != nil ? "hifispeaker.2.fill" : "speaker.wave.2",
+                                    title: connectService.connectedDeviceName ?? audioEngine.currentOutputDeviceName,
+                                    trailing: connectService.connectedDeviceName != nil ? "Подключено" : "Устройства"
+                                ) {
+                                    showConnect = true
+                                }
+
+                                if !filteredFriends.isEmpty {
+                                    hairlineDivider
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        Text("Друзья и активность")
+                                            .font(.caption.weight(.medium))
+                                            .foregroundStyle(AtmospherePalette.secondaryText)
+
+                                        ScrollView(.horizontal, showsIndicators: false) {
+                                            HStack(spacing: 14) {
+                                                ForEach(filteredFriends) { entry in
+                                                    Button {
+                                                        selectedFriend = entry
+                                                    } label: {
+                                                        VStack(spacing: 6) {
+                                                            ZStack(alignment: .bottomTrailing) {
+                                                                AsyncImage(url: URL(string: entry.profile.avatarUrl)) { phase in
+                                                                    if let img = phase.image {
+                                                                        img.resizable().scaledToFill()
+                                                                    } else {
+                                                                        Circle()
+                                                                            .fill(Color.white.opacity(0.08))
+                                                                            .overlay {
+                                                                                Text(String(entry.profile.username.prefix(1).uppercased()))
+                                                                                    .font(.subheadline.bold())
+                                                                                    .foregroundStyle(.white)
+                                                                            }
+                                                                    }
+                                                                }
+                                                                .frame(width: 46, height: 46)
+                                                                .clipShape(Circle())
+
+                                                                if let np = entry.profile.nowPlaying {
+                                                                    miniArtworkBadge(np.artwork)
+                                                                }
+                                                            }
+                                                            Text(entry.profile.username)
+                                                                .font(.caption2.weight(.medium))
+                                                                .foregroundStyle(AtmospherePalette.primaryText.opacity(0.85))
+                                                                .lineLimit(1)
+                                                        }
+                                                        .frame(width: 58)
+                                                    }
+                                                    .buttonStyle(.plain)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    .padding(.vertical, 8)
+                                }
+                            }
+
+                            VStack(spacing: 0) {
+                                sidebarRow(icon: "gearshape", title: "Настройки", trailing: nil) {
                                     closeDrawer()
                                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                                         showSettings = true
@@ -203,129 +300,50 @@ struct ProfileDrawerView: View {
                                 }
                             }
 
-                            // Quick Tools Cards (OLED + Offline)
-                            HStack(spacing: 10) {
-                                Button {
-                                    Haptics.light()
-                                    playerStore.oledModeEnabled.toggle()
-                                } label: {
-                                    VStack(alignment: .leading, spacing: 6) {
-                                        Image(systemName: playerStore.oledModeEnabled ? "moon.fill" : "moon")
-                                            .font(.headline)
-                                            .foregroundStyle(playerStore.oledModeEnabled ? Color.flowlySpotifyGreen : .white)
-                                        Text("OLED")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundStyle(.white)
-                                        Text(playerStore.oledModeEnabled ? "Вкл" : "Выкл")
-                                            .font(.caption2)
-                                            .foregroundStyle(.white.opacity(0.55))
-                                    }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                    .padding(12)
-                                    .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            // Branded Atmosphere Footer
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 0) {
+                                    Text("flowly")
+                                        .font(.system(size: 18, weight: .bold))
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                    Text(".")
+                                        .font(.system(size: 18, weight: .bold))
+                                        .foregroundStyle(playerStore.brandAccentColor)
                                 }
-                                .buttonStyle(.plain)
-
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Image(systemName: "arrow.down.circle.fill")
-                                        .font(.headline)
-                                        .foregroundStyle(playerStore.effectiveAccentColor)
-                                    Text("Офлайн")
-                                        .font(.caption.weight(.bold))
-                                        .foregroundStyle(.white)
-                                    Text("\(playerStore.offlineTrackPaths.count) тр. • \(playerStore.getOfflineDownloadsMb()) МБ")
-                                        .font(.caption2)
-                                        .foregroundStyle(.white.opacity(0.55))
-                                        .lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(12)
-                                .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                Text("Music is a feeling.")
+                                    .font(AtmosphereTypography.editorialSerif(size: 14, weight: .regular, italic: true))
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
                             }
-
-                            Divider().overlay(.white.opacity(0.12))
-
-                            // Friends / Activity Strip
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("Друзья и активность")
-                                    .font(.subheadline.weight(.bold))
-                                    .foregroundStyle(.white)
-
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 14) {
-                                        // Self
-                                        Button {
-                                            showProfile = true
-                                        } label: {
-                                            VStack(spacing: 6) {
-                                                ZStack(alignment: .bottomTrailing) {
-                                                    FlowlyAvatarView(size: 54)
-                                                    if let track = playerStore.currentTrack {
-                                                        miniArtworkBadge(track.artworkUrl)
-                                                    }
-                                                }
-                                                Text(flowlyAccount.privateMode ? "Приватно" : "Вы")
-                                                    .font(.caption2.weight(.semibold))
-                                                    .foregroundStyle(.white)
-                                                    .lineLimit(1)
-                                            }
-                                            .frame(width: 62)
-                                        }
-                                        .buttonStyle(.plain)
-
-                                        ForEach(flowlyAccount.friends) { entry in
-                                            Button {
-                                                selectedFriend = entry
-                                            } label: {
-                                                VStack(spacing: 6) {
-                                                    ZStack(alignment: .bottomTrailing) {
-                                                        AsyncImage(url: URL(string: entry.profile.avatarUrl)) { phase in
-                                                            if let img = phase.image {
-                                                                img.resizable().scaledToFill()
-                                                            } else {
-                                                                Circle()
-                                                                    .fill(.white.opacity(0.12))
-                                                                    .overlay {
-                                                                        Text(String(entry.profile.username.prefix(1).uppercased()))
-                                                                            .font(.headline.bold())
-                                                                            .foregroundStyle(.white)
-                                                                    }
-                                                            }
-                                                        }
-                                                        .frame(width: 54, height: 54)
-                                                        .clipShape(Circle())
-
-                                                        if let np = entry.profile.nowPlaying {
-                                                            miniArtworkBadge(np.artwork)
-                                                        }
-                                                    }
-                                                    Text(entry.profile.username)
-                                                        .font(.caption2.weight(.medium))
-                                                        .foregroundStyle(.white.opacity(0.85))
-                                                        .lineLimit(1)
-                                                }
-                                                .frame(width: 62)
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
-                                }
-                            }
+                            .padding(.top, 4)
+                            .padding(.bottom, 12)
                         }
                         .padding(.horizontal, 18)
-                        .padding(.top, 18)
-                        .padding(.bottom, 40)
+                        .padding(.top, 16)
+                        .padding(.bottom, 36)
                     }
                 }
                 .frame(width: drawerWidth)
                 .frame(maxHeight: .infinity)
                 .background {
-                    (playerStore.oledModeEnabled ? Color.black : Color(red: 0.08, green: 0.08, blue: 0.10))
-                        .ignoresSafeArea()
+                    ZStack(alignment: .topLeading) {
+                        AtmospherePalette.oledBlack
+                        if visualStyle == .glass {
+                            RadialGradient(
+                                colors: [
+                                    playerStore.brandAccentColor.opacity(0.14),
+                                    Color.clear
+                                ],
+                                center: .topLeading,
+                                startRadius: 10,
+                                endRadius: 280
+                            )
+                        }
+                    }
+                    .ignoresSafeArea()
                 }
                 .overlay(alignment: .trailing) {
                     Rectangle()
-                        .fill(.white.opacity(0.08))
+                        .fill(Color.white.opacity(0.09))
                         .frame(width: 0.6)
                         .ignoresSafeArea()
                 }
@@ -358,12 +376,20 @@ struct ProfileDrawerView: View {
         .sheet(isPresented: $showRecent) {
             RecentHistoryView()
         }
+        .sheet(isPresented: $showLiked) {
+            NavigationStack {
+                LikedTracksDetailView()
+            }
+        }
+        .sheet(isPresented: $showDownloads) {
+            SidebarDownloadsSheet()
+        }
+        .sheet(isPresented: $showConnect) {
+            ConnectDevicesSheet()
+                .presentationDetents([.medium, .large])
+        }
         .sheet(isPresented: $showFlowlyAuth) {
             FlowlyAuthSheet()
-        }
-        .sheet(isPresented: $showPlanSheet) {
-            PlanStatusSheet(showFlowlyAuth: $showFlowlyAuth, showLoginSheet: $showLoginSheet)
-                .presentationDetents([.medium])
         }
         .sheet(isPresented: $showEQ) {
             EqualizerSheet()
@@ -374,28 +400,141 @@ struct ProfileDrawerView: View {
         }
     }
 
+    @ViewBuilder
+    private var profileHeaderCard: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Button {
+                Haptics.light()
+                showProfile = true
+            } label: {
+                HStack(spacing: 12) {
+                    FlowlyAvatarView(size: 48)
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 6) {
+                            Text(flowlyAccount.isSignedIn ? flowlyAccount.displayUsername : (playerStore.accountName ?? "Гость Flowly"))
+                                .font(AtmosphereTypography.editorialSerif(size: 20, weight: .regular, italic: true))
+                                .foregroundStyle(AtmospherePalette.primaryText)
+                                .lineLimit(1)
+
+                            if let badge = flowlyAccount.roleBadge {
+                                Text(badge.label)
+                                    .font(.caption2.weight(.bold))
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 2)
+                                    .background(badge.color.opacity(0.2), in: Capsule())
+                                    .foregroundStyle(badge.color)
+                            }
+                        }
+
+                        if let tag = flowlyAccount.profile?.tag, !tag.isEmpty {
+                            Text("@\(tag)")
+                                .font(.caption)
+                                .foregroundStyle(AtmospherePalette.secondaryText)
+                                .lineLimit(1)
+                        } else {
+                            Text("Открыть профиль")
+                                .font(.caption)
+                                .foregroundStyle(AtmospherePalette.secondaryText)
+                        }
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                }
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if !flowlyAccount.isSignedIn {
+                Button {
+                    Haptics.light()
+                    showFlowlyAuth = true
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: "person.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(playerStore.brandAccentColor)
+                        Text("Войти в Flowly ID")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AtmospherePalette.primaryText)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AtmospherePalette.secondaryText)
+                    }
+                    .padding(.vertical, 8)
+                    .padding(.horizontal, 12)
+                    .background(AtmospherePalette.surface.opacity(0.8), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.white.opacity(0.09), lineWidth: 0.6)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    private func sidebarSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(AtmosphereTypography.editorialSerif(size: 18, weight: .regular, italic: true))
+                .foregroundStyle(AtmospherePalette.primaryText)
+
+            VStack(spacing: 0) {
+                content()
+            }
+        }
+    }
+
+    private var hairlineDivider: some View {
+        Rectangle()
+            .fill(Color.white.opacity(0.09))
+            .frame(height: 0.5)
+    }
+
+    private func shortModeLabel(_ mode: FlowlyVisualMode) -> String {
+        switch mode {
+        case .adaptive: return "Adaptive"
+        case .glass: return "Glass"
+        case .classic: return "Classic"
+        }
+    }
+
     private func closeDrawer() {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
             isPresented = false
         }
     }
 
-    private func drawerRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+    private func sidebarRow(icon: String, title: String, trailing: String?, action: @escaping () -> Void) -> some View {
         Button {
             Haptics.light()
             action()
         } label: {
-            HStack(spacing: 14) {
+            HStack(spacing: 12) {
                 Image(systemName: icon)
-                    .font(.body)
-                    .foregroundStyle(.white.opacity(0.85))
-                    .frame(width: 28)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(AtmospherePalette.primaryText.opacity(0.82))
+                    .frame(width: 24)
                 Text(title)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(.white)
+                    .font(.subheadline.weight(.medium))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                    .lineLimit(1)
                 Spacer()
+                if let trailing {
+                    Text(trailing)
+                        .font(.caption)
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                        .lineLimit(1)
+                }
+                Image(systemName: "chevron.right")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(AtmospherePalette.secondaryText.opacity(0.7))
             }
-            .padding(.vertical, 10)
+            .padding(.vertical, 11)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -409,12 +548,85 @@ struct ProfileDrawerView: View {
                 Color.black
             }
         }
-        .frame(width: 20, height: 20)
-        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+        .frame(width: 18, height: 18)
+        .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 5, style: .continuous)
+            RoundedRectangle(cornerRadius: 4, style: .continuous)
                 .stroke(.black, lineWidth: 1.5)
         }
+    }
+}
+
+private struct SidebarDownloadsSheet: View {
+    @Environment(PlayerStore.self) private var playerStore
+    @Environment(\.dismiss) private var dismiss
+
+    private var downloadedTracks: [FfiTrack] {
+        let offlineIds = Set(playerStore.offlineTrackPaths.keys)
+        var seen = Set<String>()
+        return (playerStore.likedTracks + playerStore.history).filter { track in
+            offlineIds.contains(track.id) && seen.insert(track.id).inserted
+        }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack {
+                        Text("Загружено треков")
+                            .foregroundStyle(AtmospherePalette.primaryText)
+                        Spacer()
+                        Text("\(playerStore.offlineTrackPaths.count) · \(playerStore.getOfflineDownloadsMb()) МБ")
+                            .foregroundStyle(AtmospherePalette.secondaryText)
+                    }
+                    .listRowBackground(AtmospherePalette.surface)
+                }
+
+                if downloadedTracks.isEmpty {
+                    Section {
+                        Text("Загруженные офлайн-треки появятся здесь.")
+                            .font(.subheadline)
+                            .foregroundStyle(AtmospherePalette.secondaryText)
+                            .listRowBackground(AtmospherePalette.surface)
+                    }
+                } else {
+                    Section("Офлайн-треки") {
+                        ForEach(downloadedTracks, id: \.id) { track in
+                            Button {
+                                Task {
+                                    await playerStore.playTrack(track, queueContext: downloadedTracks, contextName: "Загрузки")
+                                }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(track.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                        .lineLimit(1)
+                                    Text(track.artist)
+                                        .font(.caption)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                        .lineLimit(1)
+                                }
+                            }
+                            .listRowBackground(AtmospherePalette.surface)
+                        }
+                    }
+                }
+            }
+            .scrollContentBackground(.hidden)
+            .background(AtmospherePalette.oledBlack)
+            .navigationTitle("Загрузки")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Готово") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
     }
 }
 

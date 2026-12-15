@@ -1,0 +1,74 @@
+import SwiftUI
+import AVFoundation
+
+@main
+struct FlowlyApp: App {
+    @State private var audioEngine: AudioEngineManager
+    @State private var playerStore: PlayerStore
+    @State private var connectService = FlowlyConnectService()
+    @State private var flowlyAccount = FlowlyAccountService()
+    @AppStorage("flowly_onboarding_done") private var onboardingDone = false
+    @State private var showSplash = true
+    @Environment(\.scenePhase) private var scenePhase
+
+    init() {
+        let engine = AudioEngineManager()
+        _audioEngine = State(initialValue: engine)
+        _playerStore = State(initialValue: PlayerStore(audioEngine: engine))
+    }
+
+    var body: some Scene {
+        WindowGroup {
+            ZStack {
+                if showSplash {
+                    LaunchSplashView()
+                        .transition(.opacity)
+                        .zIndex(2)
+                } else if !onboardingDone && !playerStore.isAuthorized && !flowlyAccount.isSignedIn {
+                    OnboardingAuthView {
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            onboardingDone = true
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(1)
+                } else {
+                    ContentView()
+                        .transition(.opacity)
+                }
+            }
+            .environment(audioEngine)
+            .environment(playerStore)
+            .environment(connectService)
+            .environment(flowlyAccount)
+            .preferredColorScheme(.dark)
+            .task {
+                try? await Task.sleep(for: .seconds(1.25))
+                withAnimation(.easeOut(duration: 0.35)) {
+                    showSplash = false
+                }
+            }
+            .onAppear {
+                configureAudioSession()
+                connectService.startBrowsing()
+            }
+            .onChange(of: scenePhase) { _, newPhase in
+                if newPhase == .active {
+                    connectService.resyncIfNeeded()
+                } else if newPhase == .background || newPhase == .inactive {
+                    playerStore.saveState()
+                }
+            }
+        }
+    }
+
+    private func configureAudioSession() {
+        let session = AVAudioSession.sharedInstance()
+        do {
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+        } catch {
+            print("AVAudioSession setup error: \(error)")
+        }
+    }
+}

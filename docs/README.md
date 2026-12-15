@@ -38,3 +38,4 @@
 - [Phase 13C — Wave Intelligence & Personalization](reports/FLOWLY_PHASE_13C_FINAL_REPORT.md)
 - [Phase 13D — Wave UX & Seamless Continuation](reports/FLOWLY_PHASE_13D_FINAL_REPORT.md)
 - [Phase 13D.1 — Wave Feedback & CPU Hotfix](reports/FLOWLY_PHASE_13D_1_FINAL_REPORT.md)
+- [Phase 13D.2 — Atmosphere Final Polish & Classic Mode](reports/FLOWLY_PHASE_13D_2_FINAL_REPORT.md)

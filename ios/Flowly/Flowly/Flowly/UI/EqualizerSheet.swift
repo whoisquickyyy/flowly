@@ -56,7 +56,7 @@ struct EqualizerSheet: View {
                             .tint(playerStore.effectiveAccentColor)
                     }
                     .padding(14)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .flowlySurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .stroke(.white.opacity(0.14), lineWidth: 0.7)
@@ -257,7 +257,7 @@ struct EqualizerSheet: View {
                             .foregroundStyle(.white.opacity(0.5))
                     }
                     .padding(14)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                    .flowlySurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                     .overlay {
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .stroke(.white.opacity(0.12), lineWidth: 0.6)
@@ -358,7 +358,7 @@ private struct VitrineEffectCard<Content: View>: View {
             }
         }
         .padding(14)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .flowlySurface(in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .stroke(isOn ? accent.opacity(0.45) : .white.opacity(0.12), lineWidth: isOn ? 0.9 : 0.6)

@@ -110,7 +110,7 @@ struct TrendsView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.vertical, 10)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .flowlySurface(in: Capsule())
                     .overlay {
                         Capsule().stroke(.white.opacity(0.22), lineWidth: 0.75)
                     }
