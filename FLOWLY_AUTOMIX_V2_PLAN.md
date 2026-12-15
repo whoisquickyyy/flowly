@@ -1,0 +1,75 @@
+# Технический план Flowly AutoMix 2.0 и Mix Studio (`FLOWLY_AUTOMIX_V2_PLAN.md`)
+
+**Дата:** 2026-12-15  
+**База:** Стабилизированный dual-deck движок `AudioEngineManager` (Phase 11A, коммит `3b6fa0c`)  
+**Цель:** Автоматические переходы уровня Apple Music AutoMix (Phase 12A–12C), затем ручной редактор миксов в духе Spotify Mix (Phase 12D). Реализация опирается на нативные фреймворки (`AVFoundation`, `Accelerate`/`vDSP`) без лишних внешних зависимостей и без предположений о проприетарных алгоритмах Apple/Spotify.
+
+---
+
+## 1. Аудит текущих возможностей AutoMix
+
+| Возможность | Статус | Текущее состояние и ссылки на код |
+| :--- | :---: | :--- |
+| **Аудио-граф и Dual-Deck** | **Implemented** | `AudioEngineManager.swift:100-158`: независимые `deckA/B` → `deckEqA/B` (2 полосы) → `varispeedA/B` → `pitchA/B` → `mixerA/B` → `preamp` → `eq` (10 полос) → `reverb` → `limiter` → `mainMixerNode`. Исправления Phase 11A устранили рассинхрон sample rate и «осиротевшие» деки. |
+| **Точность определения BPM** | **Broken / Partial** | `TrackAnalyzer.swift:61, 147-193`: анализируются только первые 24с (`headMono`), автокорреляция `vDSP_dotpr` не нормирована на длину окна `frameCount - lag`, что смещает оценку к высоким BPM (ближе к 175). |
+| **Beat grid и Downbeat** | **Missing** | В `TrackAudioAnalysis` (`TrackAnalyzer.swift:5-13`) нет массива долей/тактов (`beatGridSec`, `downbeatsSec`) и фазы. |
+| **Музыкальные фразы** | **Missing** | Нет детекции 8/16/32-тактовых границ фраз. |
+| **Гармонический ключ (Key/Camelot)** | **Missing** | Нет анализа хромы / тональности и совместимости по кругу Камелота. |
+| **Анализ энергии и вокала** | **Partial** | `TrackAnalyzer.swift:195-226`: `estimateVocalRatio` (однополюсный bandpass 300–3400 Гц, шаг 4). Отдельной метрики энергии (`energyCurve` / LUFS) нет, есть только нормированные пики `headPeaks`/`tailPeaks` (`88-111`). |
+| **Детекция Intro и Outro** | **Partial** | `TrackAnalyzer.swift:127-145`: `estimateHeadCueSec` ищет порог `0.022` RMS до 8с. Детекции **Outro (`tailCueSec`)** нет. |
+| **Синхронизация темпа (Tempo sync)** | **Partial** | `TransitionStore.swift:91-97` (`computeBeatmatchRatio`, зажато `0.92...1.08`), `AudioEngineManager.swift:231-242, 322-337`: работает через `AVAudioUnitVarispeed` (меняет высоту тона при сдвиге темпа) и управляется 60 Гц UI-таймером. |
+| **Pitch-preserving time stretch** | **Missing (в AutoMix)** | `AVAudioUnitTimePitch` (`pitchA/B`, `overlap = 32.0`) подключён в граф (`AudioEngineManager.swift:29-30, 131-134`), но в кроссфейде зафиксирован `rate = 1.0` (`245-248`) и используется только для ручного `pitchCents`. |
+| **Sample-accurate планирование** | **Missing** | `scheduleSegment(..., at: nil)` стартует немедленно по опросу 250 мс таймера `positionTimer` (`AudioEngineManager.swift:451, 535-542`), без `AVAudioTime(sampleTime:atRate:)`. |
+| **Динамический EQ и Bass Swap** | **Partial** | `deckEqA/B` имеют 2 полосы (`120 Hz` LowShelf + `20 kHz` LPF/HPF) с жёсткими кривыми (`centerBassSwap`, `earlyBassSwap`, `lateBassSwap`, `AudioEngineManager.swift:291-320`). Средних частот для вокального кроссовера нет. |
+| **Автоматизация громкости и нормализация** | **Partial** | Кривые `smooth` (cos/sin), `overlap`, `fade` (`AudioEngineManager.swift:276-286`). Параметр `normalizationGain` есть в сигнатуре `playLocalFile` (`163`), но фактически всегда передаётся `1.0` (LUFS-нормализация не подключена). |
+| **Limiter и защита от клиппинга** | **Unverified / Partial** | `limiter` (`kAudioUnitSubType_DynamicsProcessor`, `AudioEngineManager.swift:34-40`) подключён с дефолтными параметрами (порог ~ -20 dBFS), не настроен как brickwall-лимитер `-0.5 dB`. |
+| **Gapless playback** | **Missing** | Нет предпланирования следующего файла на неактивной деке до завершения текущего трека. |
+| **Персистентный кеш анализа** | **Missing** | `TrackAudioAnalysis` (`TrackAnalyzer.swift:5, 18, 34-36`) является `Codable`, но хранится только в RAM (до 200 записей со случайным удалением `cache.keys.first`). |
+| **Синхронизация Lyrics V2 в переходах** | **Partial** | `FullPlayerView.swift:410` реагирует на `playerStore.currentTrack?.id`. При кроссфейде `currentTrack` сразу переключается на входящий трек, а `AudioEngineManager` сбрасывает часы на новую деку. |
+
+---
+
+## 2. Портативная архитектура (Core Algorithms vs Platform Audio)
+
+Чтобы переиспользовать логику анализа и планирования на **Desktop** и **Android** в будущем:
+- **Портативный слой (Rust Core / кросс-платформенные модели):**
+  - Модели `TrackAnalysisV2`, `BeatGrid`, `TransitionPlan`, правила `TransitionStore` (перенос из `UserDefaults` в JSON/SQLite), алгоритмы подбора пар и кривых (`AutoMixPlanner`), расчёт LUFS (в `Cargo.toml` уже подключён `ebur128`, который сейчас помечен как `unused_dependency`!).
+- **Платформенный слой iOS (`Accelerate`/`vDSP` + `AVAudioEngine`):**
+  - Декодирование PCM через `AVAudioFile` + быстрое вычисление спектра/онсетов на `vDSP` (Metal/Accelerate без новых зависимостей).
+  - Выполнение переходов на `AVAudioEngine` (dual-deck `AVAudioTime` scheduling, `AVAudioUnitTimePitch`, 3-band `AVAudioUnitEQ`).
+
+---
+
+## 3. Дорожная карта реализации (Phase 12A–12D)
+
+### Phase 12A — Track Analyzer 2.0
+- **Задачи:**
+  - Исправить `estimateBpm` (нормировка автокорреляции `vDSP_dotpr` на длину окна, анализ среднего участка 30–60с при тихом интро), добавить **half-time / double-time resolution** и **метрики достоверности (`bpmConfidence`, `beatGridConfidence`, `keyConfidence`)**.
+  - Добавить извлечение `beatGridSec` / фазы первого такта, **детекцию музыкальных фраз (`phrasesSec`)**, `tailCueSec` (outro), integrated loudness (LUFS / RMS) и хрома/тональности (12-bin PCP через `vDSP_fft_zrip`).
+  - Внедрить **версионированный дисковый кеш `TrackAnalysisV2`** (`Caches/flowly_analysis/` с `schemaVersion` и LRU-лимитом), **ограничение параллельности анализа** и **отмену устаревших задач** при быстрых скипах.
+  - Покрыть **детерминированными аудиофикстурами** (синтетические WAV/PCM ритм-паттерны).
+- **Зависимости:** Phase 11A (готово). | **Риск регрессий:** Низкий (изолировано в `TrackAnalyzer`).
+
+### Phase 12B — Transition Intelligence
+- **Задачи:**
+  - Реализовать **confidence-aware `AutoMixPlanner`**: выбор оптимальной пары `outCueSec` / `inCueSec`, совместимости BPM и вокального конфликта с **безопасным fallback-переходом** (простой плавный crossfade при низкой уверенности BPM/ключа).
+  - **Приоритет ручных переопределений (`TransitionStore`)** поверх автопланировщика с сохранением всех существующих пользовательских переходов.
+  - Настроить `limiter` на `kAudioUnitSubType_PeakLimiter` (`-0.5 dB` ceiling) и подключить реальный `normalizationGain` по LUFS.
+  - Перенести `TransitionStore` из синхронного `UserDefaults` в асинхронное файловое хранилище.
+- **Зависимости:** Phase 12A. | **Риск регрессий:** Низкий–Средний.
+
+### Phase 12C — AutoMix 2.0 (Apple Music-уровень переходов)
+- **Задачи:**
+  - Sample-accurate предпланирование неактивной деки через `AVAudioTime(sampleTime:atRate:)` с **компенсацией задержки DSP (`DSP latency compensation`)** (учёт `AVAudioUnitTimePitch` `overlap = 32.0` и `reverb`) для true gapless и фазового выравнивания долей.
+  - **Pitch-preserving tempo sync** через `AVAudioUnitTimePitch.rate` (`pitch = 0`) с плавной S-кривой возврата к `1.0x`.
+  - Расширение `deckEqA/B` до 3 полос (Low Shelf, Mid Peaking для вокала, High/Sweep LPF/HPF), **согласованность превью и реального перехода (`preview consistency`)**.
+- **Зависимости:** Phase 11A + 12A + 12B. | **Риск регрессий:** Высокий (требует тщательного тестирования на Bluetooth/44.1/48 кГц).
+
+### Phase 12D — Mix Studio (ручной режим в духе Spotify Mix)
+- **Инвентаризация существующего `TransitionEditorView.swift` + `TransitionStore.swift` (база для Phase 12D):**
+  - **Подключено к реальному аудио-движку (`AudioEngineManager`):** выбор пресетов (`Auto` / `Fade` / `Rise` / `Blend`), длительность `2 / 4 / 8 / 16` тактов, кривые громкости (`TransitionVolumeCurve`), режимы EQ / бас-свап (`TransitionEqMode`), эффекты (`TransitionEffectMode`), режим `Auto BPM` (`computeBeatmatchRatio` через `AVAudioUnitVarispeed`), точки входа/выхода (`inShiftSec` / `outShiftSec`), превью и сохранение правил по паре треков.
+  - **Использует оценочные данные (`TrackAnalyzer`):** отображаемый BPM (завышен из-за ненормированной автокорреляции первых 24с) и пики формы волны (`headPeaks`/`tailPeaks` без сетки тактов).
+  - **Только презентация (пока без DSP-поддержки):** сетка тактов (2/4/8/16 bars строятся равномерно от оценённого BPM без реального `beatGridSec` / downbeat), визуальная кривая без 3-полосного вокального кроссовера и pitch-preserving `TimePitch`.
+- **Задачи Phase 12D:**
+  - Доработка `TransitionEditorView`: визуализация реального `beatGridSec` на волновых формах, привязка точек входа/выхода к тактам (snap-to-beat), ручные кривые громкости и 3-полосного EQ.
+- **Зависимости:** Phase 12C. | **Риск регрессий:** Средний (UI + playback preview).

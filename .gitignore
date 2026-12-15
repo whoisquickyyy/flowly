@@ -7,10 +7,24 @@ dist-ssr/
 # Rust / Tauri build artifacts
 src-tauri/target/
 src-tauri/gen/
+crates/flowly-core/target/
+
+# iOS build artifacts & caches
+ios/Flowly/build/
+ios/Flowly/Generated/
+ios/Flowly/Frameworks/
+ios/Flowly/Flowly/Flowly/FlowlyCore.xcframework/
+*.ipa
+*.xcarchive
+xcuserdata/
+DerivedData/
 
 # Signing keys & secrets
 *.key
 *.key.pub
+*.p12
+*.mobileprovision
+*.cer
 .env
 .env.*
 .impeccable/
