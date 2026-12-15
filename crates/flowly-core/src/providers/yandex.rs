@@ -106,6 +106,8 @@ pub struct RotorBatchDiagnostics {
     pub excluded_queue_count: u32,
     pub excluded_history_count: u32,
     pub soft_history_relaxed: bool,
+    pub deferred_sent_count: u32,
+    pub radio_started_sent: bool,
 }
 
 /// Снимок состояния Rotor для выполнения сетевых запросов без удержания блокировки.
@@ -809,6 +811,17 @@ impl YandexMusicProvider {
         Self::rotor_post_with_client(&self.client, token, &self.device_header(), url, body).await
     }
 
+    fn parse_rotor_session_id(v: &Value) -> Option<String> {
+        v["result"]["radioSessionId"]
+            .as_str()
+            .or_else(|| v["radioSessionId"].as_str())
+            .or_else(|| v["result"]["sessionId"].as_str())
+            .or_else(|| v["sessionId"].as_str())
+            .or_else(|| v["result"]["id"].as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+
     fn parse_rotor_batch(v: &Value) -> Option<(String, Vec<Track>)> {
         let batch_id = v["result"]["batchId"]
             .as_str()
@@ -1089,7 +1102,20 @@ impl YandexMusicProvider {
                         seeds = cleaned;
                     } else {
                         seeds.push("user:onyourwave".to_string());
-                        seeds.extend(cleaned);
+                        seeds.extend(cleaned.iter().cloned());
+                        // Наследуем неконфликтующие настройки аккаунта (язык/разнообразие) из rotor/wave/last
+                        let has_energy = cleaned.iter().any(|s| s.starts_with("settingEnergy:"));
+                        let has_mood = cleaned.iter().any(|s| s.starts_with("settingMood:"));
+                        for s in &settings {
+                            if (has_energy && s.starts_with("settingEnergy:"))
+                                || (has_mood && s.starts_with("settingMood:"))
+                            {
+                                continue;
+                            }
+                            if !seeds.contains(s) {
+                                seeds.push(s.clone());
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -1148,16 +1174,14 @@ impl YandexMusicProvider {
                 Err(e) => return Err(e),
             };
 
-            let sid = v["result"]["radioSessionId"]
-                .as_str()
-                .filter(|s| !s.is_empty())
-                .map(String::from);
+            let sid = Self::parse_rotor_session_id(&v);
             active_session = sid;
             created_new_session = active_session.is_some();
             Self::parse_rotor_batch(&v)
                 .ok_or_else(|| ProviderError::Api("Rotor returned empty sequence".into()))?
         };
 
+        let mut radio_started_sent = false;
         if created_new_session {
             if let Some(ref sid) = active_session {
                 let mut fb_event = serde_json::json!({
@@ -1175,14 +1199,15 @@ impl YandexMusicProvider {
                     "event": fb_event,
                     "from": "desktop-wave_landing_screen-my_wave-radio-default"
                 });
-                let _ = Self::rotor_post_with_client(
+                radio_started_sent = Self::rotor_post_with_client(
                     &snapshot.client,
                     &snapshot.token,
                     &snapshot.device_header,
                     &format!("{base}/rotor/session/{sid}/feedback/"),
                     &fb_body,
                 )
-                .await;
+                .await
+                .is_ok();
             }
         }
 
@@ -1251,6 +1276,8 @@ impl YandexMusicProvider {
             excluded_queue_count,
             excluded_history_count,
             soft_history_relaxed,
+            deferred_sent_count: deferred_consumed as u32,
+            radio_started_sent,
         };
 
         Ok(RotorFetchOutcome {
@@ -1345,18 +1372,18 @@ impl YandexMusicProvider {
     }
 
     /// Синхронно ставит deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
-    /// и обновляет `wave_recent_history`. Гарантирует, что фидбек уедет в следующем `/tracks`.
+    /// и обновляет `wave_recent_history`. Возвращает `true`, если фидбек поставлен в активную сессию.
     pub fn queue_rotor_feedback(
         &mut self,
         kind: &str,
         track_id: Option<&str>,
         played_sec: Option<f64>,
-    ) {
+    ) -> bool {
         if let Some(t) = track_id {
             self.record_wave_history(t);
         }
         if self.rotor_session.is_none() {
-            return;
+            return false;
         }
         let body = Self::build_rotor_feedback_body(
             kind,
@@ -1369,6 +1396,7 @@ impl YandexMusicProvider {
             self.rotor_deferred.drain(0..overflow);
         }
         self.rotor_deferred.push(body);
+        true
     }
 
     /// Подготавливает данные для отправки `trackStarted` без удержания блокировки.

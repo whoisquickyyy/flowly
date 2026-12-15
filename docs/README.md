@@ -37,3 +37,4 @@
 - [Phase 13B — Rotor Session Engine 2.0](reports/FLOWLY_PHASE_13B_FINAL_REPORT.md)
 - [Phase 13C — Wave Intelligence & Personalization](reports/FLOWLY_PHASE_13C_FINAL_REPORT.md)
 - [Phase 13D — Wave UX & Seamless Continuation](reports/FLOWLY_PHASE_13D_FINAL_REPORT.md)
+- [Phase 13D.1 — Wave Feedback & CPU Hotfix](reports/FLOWLY_PHASE_13D_1_FINAL_REPORT.md)

@@ -164,7 +164,14 @@ final class NowPlayingService {
         let cacheDir = motionCacheDir
 
         motionTask = Task.detached(priority: .utility) { [weak self] in
-            guard let self else { return }
+            // Debounce rapid track swipes so we don't encode MP4s for skipped tracks
+            try? await Task.sleep(for: .seconds(2.5))
+            guard !Task.isCancelled, let self else { return }
+            let stillAllowed = await MainActor.run { PerformanceCoordinator.shared.shouldPlayVideoArtwork }
+            guard stillAllowed else { return }
+            await MainActor.run { PerformanceCoordinator.shared.beginTrackedTask() }
+            defer { Task { @MainActor in PerformanceCoordinator.shared.endTrackedTask() } }
+
             let clipURL: URL?
             var preview: UIImage? = coverImage
 

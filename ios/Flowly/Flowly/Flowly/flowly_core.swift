@@ -665,7 +665,7 @@ public protocol FlowlyCoreProtocol : AnyObject {
      * Синхронно кладёт deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
      * до вызова `wave_next_batch`.
      */
-    func waveQueueFeedback(kind: String, trackId: String?, playedSec: Double?) 
+    func waveQueueFeedback(kind: String, trackId: String?, playedSec: Double?)  -> Bool
     
     func waveReportPlay(trackId: String, playedSec: Double, finished: Bool) 
     
@@ -1026,13 +1026,14 @@ open func waveNextBatch(expectedGeneration: UInt64?, currentTrackId: String?, ex
      * Синхронно кладёт deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
      * до вызова `wave_next_batch`.
      */
-open func waveQueueFeedback(kind: String, trackId: String?, playedSec: Double?) {try! rustCall() {
+open func waveQueueFeedback(kind: String, trackId: String?, playedSec: Double?) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_wave_queue_feedback(self.uniffiClonePointer(),
         FfiConverterString.lower(kind),
         FfiConverterOptionString.lower(trackId),
         FfiConverterOptionDouble.lower(playedSec),$0
     )
-}
+})
 }
     
 open func waveReportPlay(trackId: String, playedSec: Double, finished: Bool) {try! rustCall() {
@@ -2734,10 +2735,12 @@ public struct FfiWaveDiagnostics {
     public var excludedQueueCount: UInt32
     public var excludedHistoryCount: UInt32
     public var softHistoryRelaxed: Bool
+    public var deferredSentCount: UInt32
+    public var radioStartedSent: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sessionMode: String, usedSeeds: [String], rawCount: UInt32, acceptedCount: UInt32, excludedQueueCount: UInt32, excludedHistoryCount: UInt32, softHistoryRelaxed: Bool) {
+    public init(sessionMode: String, usedSeeds: [String], rawCount: UInt32, acceptedCount: UInt32, excludedQueueCount: UInt32, excludedHistoryCount: UInt32, softHistoryRelaxed: Bool, deferredSentCount: UInt32, radioStartedSent: Bool) {
         self.sessionMode = sessionMode
         self.usedSeeds = usedSeeds
         self.rawCount = rawCount
@@ -2745,6 +2748,8 @@ public struct FfiWaveDiagnostics {
         self.excludedQueueCount = excludedQueueCount
         self.excludedHistoryCount = excludedHistoryCount
         self.softHistoryRelaxed = softHistoryRelaxed
+        self.deferredSentCount = deferredSentCount
+        self.radioStartedSent = radioStartedSent
     }
 }
 
@@ -2773,6 +2778,12 @@ extension FfiWaveDiagnostics: Equatable, Hashable {
         if lhs.softHistoryRelaxed != rhs.softHistoryRelaxed {
             return false
         }
+        if lhs.deferredSentCount != rhs.deferredSentCount {
+            return false
+        }
+        if lhs.radioStartedSent != rhs.radioStartedSent {
+            return false
+        }
         return true
     }
 
@@ -2784,6 +2795,8 @@ extension FfiWaveDiagnostics: Equatable, Hashable {
         hasher.combine(excludedQueueCount)
         hasher.combine(excludedHistoryCount)
         hasher.combine(softHistoryRelaxed)
+        hasher.combine(deferredSentCount)
+        hasher.combine(radioStartedSent)
     }
 }
 
@@ -2801,7 +2814,9 @@ public struct FfiConverterTypeFfiWaveDiagnostics: FfiConverterRustBuffer {
                 acceptedCount: FfiConverterUInt32.read(from: &buf), 
                 excludedQueueCount: FfiConverterUInt32.read(from: &buf), 
                 excludedHistoryCount: FfiConverterUInt32.read(from: &buf), 
-                softHistoryRelaxed: FfiConverterBool.read(from: &buf)
+                softHistoryRelaxed: FfiConverterBool.read(from: &buf), 
+                deferredSentCount: FfiConverterUInt32.read(from: &buf), 
+                radioStartedSent: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -2813,6 +2828,8 @@ public struct FfiConverterTypeFfiWaveDiagnostics: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.excludedQueueCount, into: &buf)
         FfiConverterUInt32.write(value.excludedHistoryCount, into: &buf)
         FfiConverterBool.write(value.softHistoryRelaxed, into: &buf)
+        FfiConverterUInt32.write(value.deferredSentCount, into: &buf)
+        FfiConverterBool.write(value.radioStartedSent, into: &buf)
     }
 }
 
@@ -3917,7 +3934,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_wave_next_batch() != 21523) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_flowly_core_checksum_method_flowlycore_wave_queue_feedback() != 45083) {
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_queue_feedback() != 13390) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_wave_report_play() != 40907) {

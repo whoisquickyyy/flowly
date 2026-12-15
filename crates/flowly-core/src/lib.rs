@@ -401,6 +401,8 @@ pub struct FfiWaveDiagnostics {
     pub excluded_queue_count: u32,
     pub excluded_history_count: u32,
     pub soft_history_relaxed: bool,
+    pub deferred_sent_count: u32,
+    pub radio_started_sent: bool,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -616,6 +618,8 @@ impl FlowlyCore {
                     excluded_queue_count: batch.diagnostics.excluded_queue_count,
                     excluded_history_count: batch.diagnostics.excluded_history_count,
                     soft_history_relaxed: batch.diagnostics.soft_history_relaxed,
+                    deferred_sent_count: batch.diagnostics.deferred_sent_count,
+                    radio_started_sent: batch.diagnostics.radio_started_sent,
                 },
             })
         })
@@ -657,6 +661,8 @@ impl FlowlyCore {
                     excluded_queue_count: batch.diagnostics.excluded_queue_count,
                     excluded_history_count: batch.diagnostics.excluded_history_count,
                     soft_history_relaxed: batch.diagnostics.soft_history_relaxed,
+                    deferred_sent_count: batch.diagnostics.deferred_sent_count,
+                    radio_started_sent: batch.diagnostics.radio_started_sent,
                 },
             })
         })
@@ -698,9 +704,9 @@ impl FlowlyCore {
         kind: String,
         track_id: Option<String>,
         played_sec: Option<f64>,
-    ) {
+    ) -> bool {
         let mut ym = self.yandex.blocking_write();
-        ym.queue_rotor_feedback(&kind, track_id.as_deref(), played_sec);
+        ym.queue_rotor_feedback(&kind, track_id.as_deref(), played_sec)
     }
 
     pub fn wave_next(&self) -> Result<Vec<FfiTrack>, FlowlyError> {

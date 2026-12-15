@@ -32,6 +32,8 @@ actor TrackAnalyzer {
 
         let task = Task.detached(priority: .utility) { () -> TrackAudioAnalysis? in
             guard !Task.isCancelled else { return nil }
+            await MainActor.run { PerformanceCoordinator.shared.beginTrackedTask() }
+            defer { Task { @MainActor in PerformanceCoordinator.shared.endTrackedTask() } }
             return Self.runAnalysis(trackId: trackId, url: fileURL)
         }
         inFlight[trackId] = task

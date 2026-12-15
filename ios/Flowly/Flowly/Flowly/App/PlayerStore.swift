@@ -746,6 +746,7 @@ final class PlayerStore {
         if isPrefetch {
             diag.prefetchCount += 1
         }
+        diag.feedbackSentCount += Int(batch.diagnostics.deferredSentCount) + (batch.diagnostics.radioStartedSent ? 1 : 0)
         diag.lastError = nil
         PerformanceCoordinator.shared.waveDiagnostics = diag
     }
@@ -782,6 +783,8 @@ final class PlayerStore {
         let startTs = CFAbsoluteTimeGetCurrent()
 
         wavePrefetchTask = Task { [weak self] () -> FfiWaveBatch? in
+            PerformanceCoordinator.shared.beginTrackedTask()
+            defer { PerformanceCoordinator.shared.endTrackedTask() }
             let batch = try? await Task.detached(priority: .utility) {
                 try core.waveNextBatch(
                     expectedGeneration: expectedRustGen,
@@ -929,12 +932,13 @@ final class PlayerStore {
         PerformanceCoordinator.shared.waveDiagnostics.queueStarvationCount += 1
 
         if !skipRotorFeedback, let prevTrack {
-            core.waveQueueFeedback(
+            if core.waveQueueFeedback(
                 kind: finished ? "trackFinished" : "skip",
                 trackId: prevTrack.id,
                 playedSec: prevPlayed
-            )
-            PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
+            ) {
+                PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
+            }
         }
 
         // Coalesce with any in-flight prefetch instead of issuing a duplicate Rotor request.
@@ -1296,12 +1300,13 @@ final class PlayerStore {
         if nextIdx < queue.count {
             let upcomingTrack = queue[nextIdx]
             if prevCtx.isWave, !skipRotorFeedback, let prevTrack, let core {
-                core.waveQueueFeedback(
+                if core.waveQueueFeedback(
                     kind: finished ? "trackFinished" : "skip",
                     trackId: prevTrack.id,
                     playedSec: prevPlayed
-                )
-                PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
+                ) {
+                    PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
+                }
             }
             if playbackContext.isWave {
                 PerformanceCoordinator.shared.waveDiagnostics.prefetchHitCount += 1
@@ -1459,8 +1464,9 @@ final class PlayerStore {
         let isWave = playbackContext.isWave
         let played = audioEngine.currentTimeSec
         if isWave {
-            core.waveQueueFeedback(kind: "dislike", trackId: track.id, playedSec: played)
-            PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
+            if core.waveQueueFeedback(kind: "dislike", trackId: track.id, playedSec: played) {
+                PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
+            }
         }
         Task.detached {
             // Rotor dislike is already queued with sessionId/batchId/playedSec via waveQueueFeedback;
@@ -2161,7 +2167,10 @@ final class PlayerStore {
         }
 
         let censorOn = censorBypassEnabled
+        let shouldAnalyzeOnPreload = PerformanceCoordinator.shared.profile == .normal
         preloadTask = Task.detached(priority: .utility) { [weak self] in
+            await MainActor.run { PerformanceCoordinator.shared.beginTrackedTask() }
+            defer { Task { @MainActor in PerformanceCoordinator.shared.endTrackedTask() } }
             for (offset, id) in upcomingIds.enumerated() {
                 if Task.isCancelled { break }
                 var chosenPath: String?
@@ -2179,7 +2188,7 @@ final class PlayerStore {
                     await MainActor.run { [weak self] in
                         self?.cacheResolvedPath(path, isClean: wasClean, for: id)
                     }
-                    if offset == 0 {
+                    if offset == 0 && shouldAnalyzeOnPreload {
                         _ = await TrackAnalyzer.shared.analyze(
                             trackId: id,
                             fileURL: URL(fileURLWithPath: path)
