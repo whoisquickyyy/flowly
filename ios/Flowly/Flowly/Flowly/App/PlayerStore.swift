@@ -506,6 +506,7 @@ final class PlayerStore {
 
             instance.setAudioQuality(quality: audioQuality)
             self.core = instance
+            Task { await TrackAnalyzer.shared.configure(core: instance) }
             Task.detached(priority: .utility) {
                 instance.warmCensorCache()
             }
@@ -1155,11 +1156,11 @@ final class PlayerStore {
             if useCrossfade,
                let prevTrackId,
                let customRule = TransitionStore.shared.rule(contextId: currentContextName, from: prevTrackId, to: track.id) {
-                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url)
+                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url, priorityTrack: true)
                 guard trackLoadGeneration == myGen else { return }
                 let bpm = nextAnalysis?.bpm ?? currentBpm ?? 120
                 if currentTrack?.id == track.id {
-                    currentBpm = nextAnalysis?.bpm
+                    currentBpm = nextAnalysis?.detectedBpm
                 }
                 fadeSec = customRule.durationSec(bpm: bpm)
                 startAtSec = max(0, customRule.inShiftSec)
@@ -1176,10 +1177,10 @@ final class PlayerStore {
                     }
                 }
             } else if useCrossfade && smartAutoMixEnabled {
-                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url)
+                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url, priorityTrack: true)
                 guard trackLoadGeneration == myGen else { return }
                 if currentTrack?.id == track.id {
-                    currentBpm = nextAnalysis?.bpm
+                    currentBpm = nextAnalysis?.detectedBpm
                 }
                 if let nextAnalysis {
                     startAtSec = nextAnalysis.headCueSec
@@ -1224,14 +1225,14 @@ final class PlayerStore {
             }
             isLoadingTrack = false
 
-            if !useCrossfade && smartAutoMixEnabled && !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
+            if !useCrossfade && !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
                 let tid = track.id
                 analysisTask?.cancel()
                 analysisTask = Task { [weak self] in
-                    let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, fileURL: url)
+                    let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, fileURL: url, priorityTrack: true)
                     guard !Task.isCancelled else { return }
                     if self?.currentTrack?.id == tid {
-                        self?.currentBpm = analysis?.bpm
+                        self?.currentBpm = analysis?.detectedBpm
                     }
                 }
             }
@@ -2155,7 +2156,7 @@ final class PlayerStore {
             try core.resolveAndCacheTrack(trackId: targetId)
         }).value else { return nil }
         let url = URL(fileURLWithPath: path)
-        let analysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url)
+        let analysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url, priorityTrack: true)
         return (url, analysis)
     }
 

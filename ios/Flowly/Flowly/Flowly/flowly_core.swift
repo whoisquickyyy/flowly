@@ -576,13 +576,175 @@ fileprivate struct FfiConverterString: FfiConverter {
 
 
 
+public protocol FfiAudioAnalyzerSessionProtocol : AnyObject {
+    
+    func cancel() 
+    
+    func finish()  -> AudioAnalysisV2?
+    
+    func isCancelled()  -> Bool
+    
+    func pushInterleavedF32(samples: [Float]) 
+    
+    func pushPlanarF32(left: [Float], right: [Float]?) 
+    
+}
+
+open class FfiAudioAnalyzerSession:
+    FfiAudioAnalyzerSessionProtocol {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_flowly_core_fn_clone_ffiaudioanalyzersession(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_flowly_core_fn_free_ffiaudioanalyzersession(pointer, $0) }
+    }
+
+    
+
+    
+open func cancel() {try! rustCall() {
+    uniffi_flowly_core_fn_method_ffiaudioanalyzersession_cancel(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+open func finish() -> AudioAnalysisV2? {
+    return try!  FfiConverterOptionTypeAudioAnalysisV2.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_ffiaudioanalyzersession_finish(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func isCancelled() -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_ffiaudioanalyzersession_is_cancelled(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func pushInterleavedF32(samples: [Float]) {try! rustCall() {
+    uniffi_flowly_core_fn_method_ffiaudioanalyzersession_push_interleaved_f32(self.uniffiClonePointer(),
+        FfiConverterSequenceFloat.lower(samples),$0
+    )
+}
+}
+    
+open func pushPlanarF32(left: [Float], right: [Float]?) {try! rustCall() {
+    uniffi_flowly_core_fn_method_ffiaudioanalyzersession_push_planar_f32(self.uniffiClonePointer(),
+        FfiConverterSequenceFloat.lower(left),
+        FfiConverterOptionSequenceFloat.lower(right),$0
+    )
+}
+}
+    
+
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAudioAnalyzerSession: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = FfiAudioAnalyzerSession
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> FfiAudioAnalyzerSession {
+        return FfiAudioAnalyzerSession(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: FfiAudioAnalyzerSession) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAudioAnalyzerSession {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: FfiAudioAnalyzerSession, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAudioAnalyzerSession_lift(_ pointer: UnsafeMutableRawPointer) throws -> FfiAudioAnalyzerSession {
+    return try FfiConverterTypeFfiAudioAnalyzerSession.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAudioAnalyzerSession_lower(_ value: FfiAudioAnalyzerSession) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeFfiAudioAnalyzerSession.lower(value)
+}
+
+
+
+
 public protocol FlowlyCoreProtocol : AnyObject {
     
     func audioCacheMb()  -> UInt64
     
+    func beginAudioAnalysis(trackId: String, sampleRateHz: UInt32, channels: UInt16, durationSec: Double)  -> FfiAudioAnalyzerSession
+    
     func cacheDir()  -> String
     
+    func cancelAudioAnalysis(trackId: String) 
+    
     func checkAiTracks(ids: [String])  -> [FfiAiResult]
+    
+    func clearAudioAnalysisCache() 
     
     func clearAudioCache() 
     
@@ -604,7 +766,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func fetchTrackVideoshot(trackId: String)  -> String?
     
+    func getCachedAudioAnalysis(trackId: String)  -> AudioAnalysisV2?
+    
     func getLyricsUserOffsetMs(track: FfiTrack)  -> Int32
+    
+    func isAnalyzingAudio(trackId: String)  -> Bool
     
     func pollYandexDeviceAuth(deviceCode: String) throws  -> String?
     
@@ -748,11 +914,29 @@ open func audioCacheMb() -> UInt64 {
 })
 }
     
+open func beginAudioAnalysis(trackId: String, sampleRateHz: UInt32, channels: UInt16, durationSec: Double) -> FfiAudioAnalyzerSession {
+    return try!  FfiConverterTypeFfiAudioAnalyzerSession.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_begin_audio_analysis(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),
+        FfiConverterUInt32.lower(sampleRateHz),
+        FfiConverterUInt16.lower(channels),
+        FfiConverterDouble.lower(durationSec),$0
+    )
+})
+}
+    
 open func cacheDir() -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_cache_dir(self.uniffiClonePointer(),$0
     )
 })
+}
+    
+open func cancelAudioAnalysis(trackId: String) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_cancel_audio_analysis(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+}
 }
     
 open func checkAiTracks(ids: [String]) -> [FfiAiResult] {
@@ -761,6 +945,12 @@ open func checkAiTracks(ids: [String]) -> [FfiAiResult] {
         FfiConverterSequenceString.lower(ids),$0
     )
 })
+}
+    
+open func clearAudioAnalysisCache() {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_clear_audio_analysis_cache(self.uniffiClonePointer(),$0
+    )
+}
 }
     
 open func clearAudioCache() {try! rustCall() {
@@ -839,10 +1029,26 @@ open func fetchTrackVideoshot(trackId: String) -> String? {
 })
 }
     
+open func getCachedAudioAnalysis(trackId: String) -> AudioAnalysisV2? {
+    return try!  FfiConverterOptionTypeAudioAnalysisV2.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_get_cached_audio_analysis(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
 open func getLyricsUserOffsetMs(track: FfiTrack) -> Int32 {
     return try!  FfiConverterInt32.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_get_lyrics_user_offset_ms(self.uniffiClonePointer(),
         FfiConverterTypeFfiTrack.lower(track),$0
+    )
+})
+}
+    
+open func isAnalyzingAudio(trackId: String) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_is_analyzing_audio(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
     )
 })
 }
@@ -1122,6 +1328,344 @@ public func FfiConverterTypeFlowlyCore_lift(_ pointer: UnsafeMutableRawPointer) 
 #endif
 public func FfiConverterTypeFlowlyCore_lower(_ value: FlowlyCore) -> UnsafeMutableRawPointer {
     return FfiConverterTypeFlowlyCore.lower(value)
+}
+
+
+public struct AudioAnalysisV2 {
+    public var schemaVersion: UInt32
+    public var trackId: String
+    public var durationSec: Double
+    public var sampleRateHz: UInt32
+    public var channels: UInt16
+    public var bpm: Double?
+    public var bpmConfidence: Double
+    public var bpmReliability: AnalysisReliability
+    public var tempoStability: Double
+    public var halfDoubleAmbiguous: Bool
+    public var beatGridSec: [Double]
+    public var downbeatsSec: [Double]
+    public var firstDownbeatSec: Double?
+    public var beatGridConfidence: Double
+    public var beatGridReliability: AnalysisReliability
+    public var keyName: String?
+    public var camelotKey: String?
+    public var keyConfidence: Double
+    public var keyReliability: AnalysisReliability
+    public var integratedLufs: Double?
+    public var loudnessRangeLu: Double?
+    public var truePeakDb: Double?
+    public var loudnessReliability: AnalysisReliability
+    public var waveformOverview: [Float]
+    public var waveformDetail: [Float]
+    public var headPeaks: [Float]
+    public var tailPeaks: [Float]
+    public var energyCurve: [Float]
+    public var averageEnergy: Double
+    public var headVocal: Double
+    public var tailVocal: Double
+    public var phrases: [TrackPhraseSegment]
+    public var headCueSec: Double
+    public var tailCueSec: Double
+    public var cueReliability: AnalysisReliability
+    public var limitations: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(schemaVersion: UInt32, trackId: String, durationSec: Double, sampleRateHz: UInt32, channels: UInt16, bpm: Double?, bpmConfidence: Double, bpmReliability: AnalysisReliability, tempoStability: Double, halfDoubleAmbiguous: Bool, beatGridSec: [Double], downbeatsSec: [Double], firstDownbeatSec: Double?, beatGridConfidence: Double, beatGridReliability: AnalysisReliability, keyName: String?, camelotKey: String?, keyConfidence: Double, keyReliability: AnalysisReliability, integratedLufs: Double?, loudnessRangeLu: Double?, truePeakDb: Double?, loudnessReliability: AnalysisReliability, waveformOverview: [Float], waveformDetail: [Float], headPeaks: [Float], tailPeaks: [Float], energyCurve: [Float], averageEnergy: Double, headVocal: Double, tailVocal: Double, phrases: [TrackPhraseSegment], headCueSec: Double, tailCueSec: Double, cueReliability: AnalysisReliability, limitations: [String]) {
+        self.schemaVersion = schemaVersion
+        self.trackId = trackId
+        self.durationSec = durationSec
+        self.sampleRateHz = sampleRateHz
+        self.channels = channels
+        self.bpm = bpm
+        self.bpmConfidence = bpmConfidence
+        self.bpmReliability = bpmReliability
+        self.tempoStability = tempoStability
+        self.halfDoubleAmbiguous = halfDoubleAmbiguous
+        self.beatGridSec = beatGridSec
+        self.downbeatsSec = downbeatsSec
+        self.firstDownbeatSec = firstDownbeatSec
+        self.beatGridConfidence = beatGridConfidence
+        self.beatGridReliability = beatGridReliability
+        self.keyName = keyName
+        self.camelotKey = camelotKey
+        self.keyConfidence = keyConfidence
+        self.keyReliability = keyReliability
+        self.integratedLufs = integratedLufs
+        self.loudnessRangeLu = loudnessRangeLu
+        self.truePeakDb = truePeakDb
+        self.loudnessReliability = loudnessReliability
+        self.waveformOverview = waveformOverview
+        self.waveformDetail = waveformDetail
+        self.headPeaks = headPeaks
+        self.tailPeaks = tailPeaks
+        self.energyCurve = energyCurve
+        self.averageEnergy = averageEnergy
+        self.headVocal = headVocal
+        self.tailVocal = tailVocal
+        self.phrases = phrases
+        self.headCueSec = headCueSec
+        self.tailCueSec = tailCueSec
+        self.cueReliability = cueReliability
+        self.limitations = limitations
+    }
+}
+
+
+
+extension AudioAnalysisV2: Equatable, Hashable {
+    public static func ==(lhs: AudioAnalysisV2, rhs: AudioAnalysisV2) -> Bool {
+        if lhs.schemaVersion != rhs.schemaVersion {
+            return false
+        }
+        if lhs.trackId != rhs.trackId {
+            return false
+        }
+        if lhs.durationSec != rhs.durationSec {
+            return false
+        }
+        if lhs.sampleRateHz != rhs.sampleRateHz {
+            return false
+        }
+        if lhs.channels != rhs.channels {
+            return false
+        }
+        if lhs.bpm != rhs.bpm {
+            return false
+        }
+        if lhs.bpmConfidence != rhs.bpmConfidence {
+            return false
+        }
+        if lhs.bpmReliability != rhs.bpmReliability {
+            return false
+        }
+        if lhs.tempoStability != rhs.tempoStability {
+            return false
+        }
+        if lhs.halfDoubleAmbiguous != rhs.halfDoubleAmbiguous {
+            return false
+        }
+        if lhs.beatGridSec != rhs.beatGridSec {
+            return false
+        }
+        if lhs.downbeatsSec != rhs.downbeatsSec {
+            return false
+        }
+        if lhs.firstDownbeatSec != rhs.firstDownbeatSec {
+            return false
+        }
+        if lhs.beatGridConfidence != rhs.beatGridConfidence {
+            return false
+        }
+        if lhs.beatGridReliability != rhs.beatGridReliability {
+            return false
+        }
+        if lhs.keyName != rhs.keyName {
+            return false
+        }
+        if lhs.camelotKey != rhs.camelotKey {
+            return false
+        }
+        if lhs.keyConfidence != rhs.keyConfidence {
+            return false
+        }
+        if lhs.keyReliability != rhs.keyReliability {
+            return false
+        }
+        if lhs.integratedLufs != rhs.integratedLufs {
+            return false
+        }
+        if lhs.loudnessRangeLu != rhs.loudnessRangeLu {
+            return false
+        }
+        if lhs.truePeakDb != rhs.truePeakDb {
+            return false
+        }
+        if lhs.loudnessReliability != rhs.loudnessReliability {
+            return false
+        }
+        if lhs.waveformOverview != rhs.waveformOverview {
+            return false
+        }
+        if lhs.waveformDetail != rhs.waveformDetail {
+            return false
+        }
+        if lhs.headPeaks != rhs.headPeaks {
+            return false
+        }
+        if lhs.tailPeaks != rhs.tailPeaks {
+            return false
+        }
+        if lhs.energyCurve != rhs.energyCurve {
+            return false
+        }
+        if lhs.averageEnergy != rhs.averageEnergy {
+            return false
+        }
+        if lhs.headVocal != rhs.headVocal {
+            return false
+        }
+        if lhs.tailVocal != rhs.tailVocal {
+            return false
+        }
+        if lhs.phrases != rhs.phrases {
+            return false
+        }
+        if lhs.headCueSec != rhs.headCueSec {
+            return false
+        }
+        if lhs.tailCueSec != rhs.tailCueSec {
+            return false
+        }
+        if lhs.cueReliability != rhs.cueReliability {
+            return false
+        }
+        if lhs.limitations != rhs.limitations {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(schemaVersion)
+        hasher.combine(trackId)
+        hasher.combine(durationSec)
+        hasher.combine(sampleRateHz)
+        hasher.combine(channels)
+        hasher.combine(bpm)
+        hasher.combine(bpmConfidence)
+        hasher.combine(bpmReliability)
+        hasher.combine(tempoStability)
+        hasher.combine(halfDoubleAmbiguous)
+        hasher.combine(beatGridSec)
+        hasher.combine(downbeatsSec)
+        hasher.combine(firstDownbeatSec)
+        hasher.combine(beatGridConfidence)
+        hasher.combine(beatGridReliability)
+        hasher.combine(keyName)
+        hasher.combine(camelotKey)
+        hasher.combine(keyConfidence)
+        hasher.combine(keyReliability)
+        hasher.combine(integratedLufs)
+        hasher.combine(loudnessRangeLu)
+        hasher.combine(truePeakDb)
+        hasher.combine(loudnessReliability)
+        hasher.combine(waveformOverview)
+        hasher.combine(waveformDetail)
+        hasher.combine(headPeaks)
+        hasher.combine(tailPeaks)
+        hasher.combine(energyCurve)
+        hasher.combine(averageEnergy)
+        hasher.combine(headVocal)
+        hasher.combine(tailVocal)
+        hasher.combine(phrases)
+        hasher.combine(headCueSec)
+        hasher.combine(tailCueSec)
+        hasher.combine(cueReliability)
+        hasher.combine(limitations)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAudioAnalysisV2: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AudioAnalysisV2 {
+        return
+            try AudioAnalysisV2(
+                schemaVersion: FfiConverterUInt32.read(from: &buf), 
+                trackId: FfiConverterString.read(from: &buf), 
+                durationSec: FfiConverterDouble.read(from: &buf), 
+                sampleRateHz: FfiConverterUInt32.read(from: &buf), 
+                channels: FfiConverterUInt16.read(from: &buf), 
+                bpm: FfiConverterOptionDouble.read(from: &buf), 
+                bpmConfidence: FfiConverterDouble.read(from: &buf), 
+                bpmReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
+                tempoStability: FfiConverterDouble.read(from: &buf), 
+                halfDoubleAmbiguous: FfiConverterBool.read(from: &buf), 
+                beatGridSec: FfiConverterSequenceDouble.read(from: &buf), 
+                downbeatsSec: FfiConverterSequenceDouble.read(from: &buf), 
+                firstDownbeatSec: FfiConverterOptionDouble.read(from: &buf), 
+                beatGridConfidence: FfiConverterDouble.read(from: &buf), 
+                beatGridReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
+                keyName: FfiConverterOptionString.read(from: &buf), 
+                camelotKey: FfiConverterOptionString.read(from: &buf), 
+                keyConfidence: FfiConverterDouble.read(from: &buf), 
+                keyReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
+                integratedLufs: FfiConverterOptionDouble.read(from: &buf), 
+                loudnessRangeLu: FfiConverterOptionDouble.read(from: &buf), 
+                truePeakDb: FfiConverterOptionDouble.read(from: &buf), 
+                loudnessReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
+                waveformOverview: FfiConverterSequenceFloat.read(from: &buf), 
+                waveformDetail: FfiConverterSequenceFloat.read(from: &buf), 
+                headPeaks: FfiConverterSequenceFloat.read(from: &buf), 
+                tailPeaks: FfiConverterSequenceFloat.read(from: &buf), 
+                energyCurve: FfiConverterSequenceFloat.read(from: &buf), 
+                averageEnergy: FfiConverterDouble.read(from: &buf), 
+                headVocal: FfiConverterDouble.read(from: &buf), 
+                tailVocal: FfiConverterDouble.read(from: &buf), 
+                phrases: FfiConverterSequenceTypeTrackPhraseSegment.read(from: &buf), 
+                headCueSec: FfiConverterDouble.read(from: &buf), 
+                tailCueSec: FfiConverterDouble.read(from: &buf), 
+                cueReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
+                limitations: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AudioAnalysisV2, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.schemaVersion, into: &buf)
+        FfiConverterString.write(value.trackId, into: &buf)
+        FfiConverterDouble.write(value.durationSec, into: &buf)
+        FfiConverterUInt32.write(value.sampleRateHz, into: &buf)
+        FfiConverterUInt16.write(value.channels, into: &buf)
+        FfiConverterOptionDouble.write(value.bpm, into: &buf)
+        FfiConverterDouble.write(value.bpmConfidence, into: &buf)
+        FfiConverterTypeAnalysisReliability.write(value.bpmReliability, into: &buf)
+        FfiConverterDouble.write(value.tempoStability, into: &buf)
+        FfiConverterBool.write(value.halfDoubleAmbiguous, into: &buf)
+        FfiConverterSequenceDouble.write(value.beatGridSec, into: &buf)
+        FfiConverterSequenceDouble.write(value.downbeatsSec, into: &buf)
+        FfiConverterOptionDouble.write(value.firstDownbeatSec, into: &buf)
+        FfiConverterDouble.write(value.beatGridConfidence, into: &buf)
+        FfiConverterTypeAnalysisReliability.write(value.beatGridReliability, into: &buf)
+        FfiConverterOptionString.write(value.keyName, into: &buf)
+        FfiConverterOptionString.write(value.camelotKey, into: &buf)
+        FfiConverterDouble.write(value.keyConfidence, into: &buf)
+        FfiConverterTypeAnalysisReliability.write(value.keyReliability, into: &buf)
+        FfiConverterOptionDouble.write(value.integratedLufs, into: &buf)
+        FfiConverterOptionDouble.write(value.loudnessRangeLu, into: &buf)
+        FfiConverterOptionDouble.write(value.truePeakDb, into: &buf)
+        FfiConverterTypeAnalysisReliability.write(value.loudnessReliability, into: &buf)
+        FfiConverterSequenceFloat.write(value.waveformOverview, into: &buf)
+        FfiConverterSequenceFloat.write(value.waveformDetail, into: &buf)
+        FfiConverterSequenceFloat.write(value.headPeaks, into: &buf)
+        FfiConverterSequenceFloat.write(value.tailPeaks, into: &buf)
+        FfiConverterSequenceFloat.write(value.energyCurve, into: &buf)
+        FfiConverterDouble.write(value.averageEnergy, into: &buf)
+        FfiConverterDouble.write(value.headVocal, into: &buf)
+        FfiConverterDouble.write(value.tailVocal, into: &buf)
+        FfiConverterSequenceTypeTrackPhraseSegment.write(value.phrases, into: &buf)
+        FfiConverterDouble.write(value.headCueSec, into: &buf)
+        FfiConverterDouble.write(value.tailCueSec, into: &buf)
+        FfiConverterTypeAnalysisReliability.write(value.cueReliability, into: &buf)
+        FfiConverterSequenceString.write(value.limitations, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAudioAnalysisV2_lift(_ buf: RustBuffer) throws -> AudioAnalysisV2 {
+    return try FfiConverterTypeAudioAnalysisV2.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAudioAnalysisV2_lower(_ value: AudioAnalysisV2) -> RustBuffer {
+    return FfiConverterTypeAudioAnalysisV2.lower(value)
 }
 
 
@@ -2848,6 +3392,159 @@ public func FfiConverterTypeFfiWaveDiagnostics_lower(_ value: FfiWaveDiagnostics
     return FfiConverterTypeFfiWaveDiagnostics.lower(value)
 }
 
+
+public struct TrackPhraseSegment {
+    public var startSec: Double
+    public var endSec: Double
+    public var energy: Float
+    public var label: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(startSec: Double, endSec: Double, energy: Float, label: String) {
+        self.startSec = startSec
+        self.endSec = endSec
+        self.energy = energy
+        self.label = label
+    }
+}
+
+
+
+extension TrackPhraseSegment: Equatable, Hashable {
+    public static func ==(lhs: TrackPhraseSegment, rhs: TrackPhraseSegment) -> Bool {
+        if lhs.startSec != rhs.startSec {
+            return false
+        }
+        if lhs.endSec != rhs.endSec {
+            return false
+        }
+        if lhs.energy != rhs.energy {
+            return false
+        }
+        if lhs.label != rhs.label {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(startSec)
+        hasher.combine(endSec)
+        hasher.combine(energy)
+        hasher.combine(label)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTrackPhraseSegment: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TrackPhraseSegment {
+        return
+            try TrackPhraseSegment(
+                startSec: FfiConverterDouble.read(from: &buf), 
+                endSec: FfiConverterDouble.read(from: &buf), 
+                energy: FfiConverterFloat.read(from: &buf), 
+                label: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TrackPhraseSegment, into buf: inout [UInt8]) {
+        FfiConverterDouble.write(value.startSec, into: &buf)
+        FfiConverterDouble.write(value.endSec, into: &buf)
+        FfiConverterFloat.write(value.energy, into: &buf)
+        FfiConverterString.write(value.label, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrackPhraseSegment_lift(_ buf: RustBuffer) throws -> TrackPhraseSegment {
+    return try FfiConverterTypeTrackPhraseSegment.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTrackPhraseSegment_lower(_ value: TrackPhraseSegment) -> RustBuffer {
+    return FfiConverterTypeTrackPhraseSegment.lower(value)
+}
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum AnalysisReliability {
+    
+    case reliable
+    case lowConfidence
+    case unavailable
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAnalysisReliability: FfiConverterRustBuffer {
+    typealias SwiftType = AnalysisReliability
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AnalysisReliability {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .reliable
+        
+        case 2: return .lowConfidence
+        
+        case 3: return .unavailable
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AnalysisReliability, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .reliable:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .lowConfidence:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .unavailable:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAnalysisReliability_lift(_ buf: RustBuffer) throws -> AnalysisReliability {
+    return try FfiConverterTypeAnalysisReliability.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAnalysisReliability_lower(_ value: AnalysisReliability) -> RustBuffer {
+    return FfiConverterTypeAnalysisReliability.lower(value)
+}
+
+
+
+extension AnalysisReliability: Equatable, Hashable {}
+
+
+
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
@@ -3498,6 +4195,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeAudioAnalysisV2: FfiConverterRustBuffer {
+    typealias SwiftType = AudioAnalysisV2?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeAudioAnalysisV2.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeAudioAnalysisV2.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiArtistInfo: FfiConverterRustBuffer {
     typealias SwiftType = FfiArtistInfo?
 
@@ -3570,6 +4291,30 @@ fileprivate struct FfiConverterOptionCallbackInterfaceLyricsUpgradeListener: Ffi
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionSequenceFloat: FfiConverterRustBuffer {
+    typealias SwiftType = [Float]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceFloat.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceFloat.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceFloat: FfiConverterRustBuffer {
     typealias SwiftType = [Float]
 
@@ -3587,6 +4332,31 @@ fileprivate struct FfiConverterSequenceFloat: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterFloat.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceDouble: FfiConverterRustBuffer {
+    typealias SwiftType = [Double]
+
+    public static func write(_ value: [Double], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterDouble.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Double] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Double]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterDouble.read(from: &buf))
         }
         return seq
     }
@@ -3817,6 +4587,31 @@ fileprivate struct FfiConverterSequenceTypeFfiTrack: FfiConverterRustBuffer {
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeTrackPhraseSegment: FfiConverterRustBuffer {
+    typealias SwiftType = [TrackPhraseSegment]
+
+    public static func write(_ value: [TrackPhraseSegment], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeTrackPhraseSegment.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [TrackPhraseSegment] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [TrackPhraseSegment]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeTrackPhraseSegment.read(from: &buf))
+        }
+        return seq
+    }
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -3832,13 +4627,37 @@ private var initializationResult: InitializationResult = {
     if bindings_contract_version != scaffolding_contract_version {
         return InitializationResult.contractVersionMismatch
     }
+    if (uniffi_flowly_core_checksum_method_ffiaudioanalyzersession_cancel() != 20421) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_ffiaudioanalyzersession_finish() != 33396) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_ffiaudioanalyzersession_is_cancelled() != 63956) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_ffiaudioanalyzersession_push_interleaved_f32() != 50418) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_ffiaudioanalyzersession_push_planar_f32() != 30415) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_audio_cache_mb() != 22188) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_begin_audio_analysis() != 5531) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_cache_dir() != 47055) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_cancel_audio_analysis() != 16975) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_check_ai_tracks() != 15354) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_clear_audio_analysis_cache() != 28032) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_clear_audio_cache() != 7845) {
@@ -3871,7 +4690,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_track_videoshot() != 32937) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_get_cached_audio_analysis() != 49275) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_get_lyrics_user_offset_ms() != 18285) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_is_analyzing_audio() != 30697) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_poll_yandex_device_auth() != 743) {

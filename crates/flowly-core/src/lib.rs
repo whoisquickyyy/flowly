@@ -1,4 +1,5 @@
 pub mod ai;
+pub mod audio_analyzer;
 pub mod lyrics;
 pub mod lyrics_v2;
 pub mod models;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tokio::sync::RwLock;
 
+use audio_analyzer::{AudioAnalysisV2, AudioAnalyzerEngine, AudioAnalyzerSession};
 use lyrics_v2::engine::{LyricsEngine, LyricsFetchToken};
 use lyrics_v2::models::{LyricsDocument, LyricsFetchOptions, LyricsResultState, LyricsSyncType};
 use lyrics_v2::providers_impl::{
@@ -428,6 +430,7 @@ pub struct FlowlyCore {
     listener: Arc<RwLock<Option<Box<dyn FlowlyEventListener>>>>,
     lyrics_token: Arc<RwLock<Option<String>>>,
     lyrics_v2: Arc<LyricsEngine>,
+    audio_analyzer: Arc<AudioAnalyzerEngine>,
 }
 
 #[uniffi::export]
@@ -454,6 +457,7 @@ impl FlowlyCore {
         yandex.set_quality(1);
 
         let lyrics_token = Arc::new(RwLock::new(None));
+        let audio_analyzer = Arc::new(AudioAnalyzerEngine::new(&cache_path));
         let lyrics_v2 = Arc::new(LyricsEngine::new(
             &data_path,
             &cache_path,
@@ -481,6 +485,7 @@ impl FlowlyCore {
             listener: Arc::new(RwLock::new(None)),
             lyrics_token,
             lyrics_v2,
+            audio_analyzer,
         }))
     }
 
@@ -1195,6 +1200,63 @@ impl FlowlyCore {
 
             Ok(path_str)
         })
+    }
+
+    pub fn get_cached_audio_analysis(&self, track_id: String) -> Option<AudioAnalysisV2> {
+        self.audio_analyzer.get_cached(&track_id)
+    }
+
+    pub fn is_analyzing_audio(&self, track_id: String) -> bool {
+        self.audio_analyzer.is_analyzing(&track_id)
+    }
+
+    pub fn cancel_audio_analysis(&self, track_id: String) {
+        self.audio_analyzer.cancel(&track_id);
+    }
+
+    pub fn clear_audio_analysis_cache(&self) {
+        self.audio_analyzer.clear_cache();
+    }
+
+    pub fn begin_audio_analysis(
+        &self,
+        track_id: String,
+        sample_rate_hz: u32,
+        channels: u16,
+        duration_sec: f64,
+    ) -> Arc<FfiAudioAnalyzerSession> {
+        let inner = self
+            .audio_analyzer
+            .begin_session(track_id, sample_rate_hz, channels, duration_sec);
+        Arc::new(FfiAudioAnalyzerSession { inner })
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiAudioAnalyzerSession {
+    inner: AudioAnalyzerSession,
+}
+
+#[uniffi::export]
+impl FfiAudioAnalyzerSession {
+    pub fn push_planar_f32(&self, left: Vec<f32>, right: Option<Vec<f32>>) {
+        self.inner.push_planar_f32(&left, right.as_deref());
+    }
+
+    pub fn push_interleaved_f32(&self, samples: Vec<f32>) {
+        self.inner.push_interleaved_f32(&samples);
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    pub fn finish(&self) -> Option<AudioAnalysisV2> {
+        self.inner.finish()
     }
 }
 

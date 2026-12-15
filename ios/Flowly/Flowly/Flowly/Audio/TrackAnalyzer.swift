@@ -1,245 +1,326 @@
 import Foundation
 import AVFoundation
-import Accelerate
+
+enum TrackAnalysisReliability: String, Codable, Sendable {
+    case reliable
+    case lowConfidence
+    case unavailable
+
+    init(ffi: AnalysisReliability) {
+        switch ffi {
+        case .reliable: self = .reliable
+        case .lowConfidence: self = .lowConfidence
+        case .unavailable: self = .unavailable
+        }
+    }
+
+    var russianLabel: String {
+        switch self {
+        case .reliable: return "Высокая"
+        case .lowConfidence: return "Низкая"
+        case .unavailable: return "Ненадёжно"
+        }
+    }
+}
+
+struct TrackPhraseInfo: Codable, Sendable, Equatable {
+    let startSec: Double
+    let endSec: Double
+    let energy: Float
+    let label: String
+}
 
 struct TrackAudioAnalysis: Codable, Sendable {
+    let schemaVersion: UInt32
     let trackId: String
-    let bpm: Double
-    let headCueSec: Double
-    let headVocal: Double
-    let tailVocal: Double
+    let durationSec: Double
+    let sampleRateHz: UInt32
+    let channels: UInt16
+
+    // BPM & Tempo
+    let detectedBpm: Double?
+    let bpmConfidence: Double
+    let bpmReliability: TrackAnalysisReliability
+    let tempoStability: Double
+    let halfDoubleAmbiguous: Bool
+
+    // Beat Grid & Downbeats
+    let beatGridSec: [Double]
+    let downbeatsSec: [Double]
+    let firstDownbeatSec: Double?
+    let beatGridConfidence: Double
+    let beatGridReliability: TrackAnalysisReliability
+
+    // Harmonic Key & Camelot
+    let keyName: String?
+    let camelotKey: String?
+    let keyConfidence: Double
+    let keyReliability: TrackAnalysisReliability
+
+    // Loudness (EBU R128)
+    let integratedLufs: Double?
+    let loudnessRangeLu: Double?
+    let truePeakDb: Double?
+    let loudnessReliability: TrackAnalysisReliability
+
+    // Multi-LOD Waveform
+    let waveformOverview: [Float]
+    let waveformDetail: [Float]
     let headPeaks: [Float]
     let tailPeaks: [Float]
+
+    // Energy, Vocal & Structure
+    let energyCurve: [Float]
+    let averageEnergy: Double
+    let headVocal: Double
+    let tailVocal: Double
+    let phrases: [TrackPhraseInfo]
+
+    // Cue Points
+    let headCueSec: Double
+    let tailCueSec: Double
+    let cueReliability: TrackAnalysisReliability
+
+    // Limitations / Diagnostics
+    let limitations: [String]
+
+    /// Legacy compatibility accessor for existing TransitionStore/AutoMix code until Phase 12B.
+    var bpm: Double { detectedBpm ?? 120.0 }
+
+    init(ffi: AudioAnalysisV2) {
+        self.schemaVersion = ffi.schemaVersion
+        self.trackId = ffi.trackId
+        self.durationSec = ffi.durationSec
+        self.sampleRateHz = ffi.sampleRateHz
+        self.channels = ffi.channels
+        self.detectedBpm = ffi.bpm
+        self.bpmConfidence = ffi.bpmConfidence
+        self.bpmReliability = TrackAnalysisReliability(ffi: ffi.bpmReliability)
+        self.tempoStability = ffi.tempoStability
+        self.halfDoubleAmbiguous = ffi.halfDoubleAmbiguous
+        self.beatGridSec = ffi.beatGridSec
+        self.downbeatsSec = ffi.downbeatsSec
+        self.firstDownbeatSec = ffi.firstDownbeatSec
+        self.beatGridConfidence = ffi.beatGridConfidence
+        self.beatGridReliability = TrackAnalysisReliability(ffi: ffi.beatGridReliability)
+        self.keyName = ffi.keyName
+        self.camelotKey = ffi.camelotKey
+        self.keyConfidence = ffi.keyConfidence
+        self.keyReliability = TrackAnalysisReliability(ffi: ffi.keyReliability)
+        self.integratedLufs = ffi.integratedLufs
+        self.loudnessRangeLu = ffi.loudnessRangeLu
+        self.truePeakDb = ffi.truePeakDb
+        self.loudnessReliability = TrackAnalysisReliability(ffi: ffi.loudnessReliability)
+        self.waveformOverview = ffi.waveformOverview
+        self.waveformDetail = ffi.waveformDetail
+        self.headPeaks = ffi.headPeaks
+        self.tailPeaks = ffi.tailPeaks
+        self.energyCurve = ffi.energyCurve
+        self.averageEnergy = ffi.averageEnergy
+        self.headVocal = ffi.headVocal
+        self.tailVocal = ffi.tailVocal
+        self.phrases = ffi.phrases.map {
+            TrackPhraseInfo(startSec: $0.startSec, endSec: $0.endSec, energy: $0.energy, label: $0.label)
+        }
+        self.headCueSec = ffi.headCueSec
+        self.tailCueSec = ffi.tailCueSec
+        self.cueReliability = TrackAnalysisReliability(ffi: ffi.cueReliability)
+        self.limitations = ffi.limitations
+    }
 }
 
 actor TrackAnalyzer {
     static let shared = TrackAnalyzer()
 
-    private var cache: [String: TrackAudioAnalysis] = [:]
-    private var inFlight: [String: Task<TrackAudioAnalysis?, Never>] = [:]
+    private var core: FlowlyCore?
+    private var ramCache: [String: TrackAudioAnalysis] = [:]
+    private var ramOrder: [String] = []
+    private var inFlight: [String: (isPriority: Bool, task: Task<TrackAudioAnalysis?, Never>)] = [:]
+    private var activeWorkers = 0
+    private var waiters: [(id: UUID, isPriority: Bool, continuation: CheckedContinuation<Void, Never>)] = []
+
+    private let maxRamEntries = 120
+
+    func configure(core: FlowlyCore?) {
+        self.core = core
+    }
 
     func cached(_ trackId: String) -> TrackAudioAnalysis? {
-        cache[trackId]
+        if let hit = ramCache[trackId] {
+            touchRam(trackId)
+            return hit
+        }
+        if let ffi = core?.getCachedAudioAnalysis(trackId: trackId) {
+            let mapped = TrackAudioAnalysis(ffi: ffi)
+            insertRam(mapped)
+            return mapped
+        }
+        return nil
     }
 
     func isAnalyzing(_ trackId: String) -> Bool {
         inFlight[trackId] != nil
     }
 
-    func analyze(trackId: String, fileURL: URL) async -> TrackAudioAnalysis? {
-        if let hit = cache[trackId] {
+    func cancelBackgroundAnalysis(except priorityTrackId: String? = nil) {
+        for (tid, entry) in inFlight where !entry.isPriority && tid != priorityTrackId {
+            entry.task.cancel()
+            core?.cancelAudioAnalysis(trackId: tid)
+        }
+    }
+
+    func analyze(trackId: String, fileURL: URL, priorityTrack: Bool = false) async -> TrackAudioAnalysis? {
+        if let hit = cached(trackId) {
             return hit
         }
         if let existing = inFlight[trackId] {
-            return await existing.value
+            return await existing.task.value
         }
 
-        let task = Task.detached(priority: .utility) { () -> TrackAudioAnalysis? in
+        let shouldDefer = await MainActor.run {
+            PerformanceCoordinator.shared.shouldDeferHeavyAnalysis
+        }
+        if shouldDefer && !priorityTrack {
+            return nil
+        }
+
+        if priorityTrack {
+            cancelBackgroundAnalysis(except: trackId)
+        }
+
+        let coreRef = self.core
+        let task = Task.detached(priority: priorityTrack ? .userInitiated : .utility) { () -> TrackAudioAnalysis? in
             guard !Task.isCancelled else { return nil }
+            await self.acquireWorkerSlot(isPriority: priorityTrack)
+            defer { Task { await self.releaseWorkerSlot() } }
+            guard !Task.isCancelled, let coreRef else { return nil }
+
             await MainActor.run { PerformanceCoordinator.shared.beginTrackedTask() }
             defer { Task { @MainActor in PerformanceCoordinator.shared.endTrackedTask() } }
-            return Self.runAnalysis(trackId: trackId, url: fileURL)
+
+            return Self.runStreamingAnalysis(core: coreRef, trackId: trackId, url: fileURL)
         }
-        inFlight[trackId] = task
+
+        inFlight[trackId] = (priorityTrack, task)
         let result = await task.value
         inFlight[trackId] = nil
 
         if let result {
-            if cache.count > 200, let firstKey = cache.keys.first {
-                cache.removeValue(forKey: firstKey)
-            }
-            cache[trackId] = result
+            insertRam(result)
         }
         return result
     }
 
-    private static func runAnalysis(trackId: String, url: URL) -> TrackAudioAnalysis? {
+    private func acquireWorkerSlot(isPriority: Bool) async {
+        let maxConcurrent = await MainActor.run {
+            let perf = PerformanceCoordinator.shared
+            return (perf.profile == .normal && !perf.isLowPowerMode) ? 2 : 1
+        }
+        if activeWorkers < maxConcurrent {
+            activeWorkers += 1
+            return
+        }
+        let waiterId = UUID()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if isPriority {
+                waiters.insert((waiterId, true, cont), at: 0)
+            } else {
+                waiters.append((waiterId, false, cont))
+            }
+        }
+        activeWorkers += 1
+    }
+
+    private func releaseWorkerSlot() {
+        activeWorkers = max(0, activeWorkers - 1)
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume()
+        }
+    }
+
+    private func touchRam(_ trackId: String) {
+        if let idx = ramOrder.firstIndex(of: trackId) {
+            ramOrder.remove(at: idx)
+        }
+        ramOrder.append(trackId)
+    }
+
+    private func insertRam(_ analysis: TrackAudioAnalysis) {
+        if ramCache[analysis.trackId] == nil {
+            while ramOrder.count >= maxRamEntries {
+                let oldest = ramOrder.removeFirst()
+                ramCache.removeValue(forKey: oldest)
+            }
+        }
+        ramCache[analysis.trackId] = analysis
+        touchRam(analysis.trackId)
+    }
+
+    /// Streams decoded Float32 PCM in bounded 16,384-frame buffers through AVAudioFile into Rust Core.
+    /// Never holds an entire decoded FLAC/AAC file in memory.
+    private static func runStreamingAnalysis(
+        core: FlowlyCore,
+        trackId: String,
+        url: URL
+    ) -> TrackAudioAnalysis? {
         guard !Task.isCancelled,
-              let file = try? AVAudioFile(forReading: url) else { return nil }
-        let format = file.processingFormat
-        let sampleRate = format.sampleRate
-        let totalFrames = file.length
-        guard sampleRate > 0, totalFrames > AVAudioFramePosition(sampleRate * 8) else { return nil }
-
-        let windowSec = 24.0
-        let windowFrames = AVAudioFrameCount(min(AVAudioFramePosition(sampleRate * windowSec), totalFrames))
-
-        // 1. Read head segment
-        file.framePosition = 0
-        guard let headBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: windowFrames),
-              (try? file.read(into: headBuf, frameCount: windowFrames)) != nil else {
+              let file = try? AVAudioFile(forReading: url) else {
             return nil
         }
 
-        let headMono = extractMono(headBuf)
-        guard !Task.isCancelled else { return nil }
-        let headCueSec = estimateHeadCueSec(mono: headMono, sampleRate: sampleRate)
-        let bpm = estimateBpm(mono: headMono, sampleRate: sampleRate)
-        guard !Task.isCancelled else { return nil }
-        let headVocal = estimateVocalRatio(mono: headMono, sampleRate: sampleRate)
-        let headPeaks = extractWaveformPeaks(mono: headMono, bins: 80)
+        let format = file.processingFormat
+        let sampleRate = format.sampleRate
+        let channels = UInt16(min(max(format.channelCount, 1), 2))
+        let totalFrames = file.length
+        guard sampleRate > 0, totalFrames > 0 else { return nil }
 
-        // 2. Read tail segment
-        guard !Task.isCancelled else { return nil }
-        let tailStart = max(totalFrames - AVAudioFramePosition(windowFrames), 0)
-        file.framePosition = tailStart
-        var tailVocal = 0.4
-        var tailPeaks = [Float](repeating: 0.35, count: 80)
-        if let tailBuf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: windowFrames),
-           (try? file.read(into: tailBuf, frameCount: windowFrames)) != nil {
-            let tailMono = extractMono(tailBuf)
-            tailVocal = estimateVocalRatio(mono: tailMono, sampleRate: sampleRate)
-            tailPeaks = extractWaveformPeaks(mono: tailMono, bins: 80)
-        }
-
-        return TrackAudioAnalysis(
+        let durationSec = Double(totalFrames) / sampleRate
+        let session = core.beginAudioAnalysis(
             trackId: trackId,
-            bpm: bpm,
-            headCueSec: headCueSec,
-            headVocal: headVocal,
-            tailVocal: tailVocal,
-            headPeaks: headPeaks,
-            tailPeaks: tailPeaks
+            sampleRateHz: UInt32(sampleRate.rounded()),
+            channels: channels,
+            durationSec: durationSec
         )
-    }
 
-    private static func extractWaveformPeaks(mono: [Float], bins: Int) -> [Float] {
-        guard !mono.isEmpty, bins > 0 else { return [Float](repeating: 0.3, count: bins) }
-        let chunk = max(mono.count / bins, 1)
-        var peaks: [Float] = []
-        peaks.reserveCapacity(bins)
-        var maxPeak: Float = 0.001
-        for i in 0..<bins {
-            let start = i * chunk
-            if start >= mono.count {
-                peaks.append(0.1)
-                continue
-            }
-            let end = min(start + chunk, mono.count)
-            var rms: Float = 0
-            mono.withUnsafeBufferPointer { ptr in
-                if let base = ptr.baseAddress {
-                    vDSP_rmsqv(base + start, 1, &rms, vDSP_Length(end - start))
-                }
-            }
-            if rms > maxPeak { maxPeak = rms }
-            peaks.append(rms)
+        let chunkCapacity: AVAudioFrameCount = 16_384
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCapacity) else {
+            session.cancel()
+            return nil
         }
-        return peaks.map { min(max($0 / maxPeak, 0.08), 1.0) }
-    }
 
-    private static func extractMono(_ buffer: AVAudioPCMBuffer) -> [Float] {
-        let count = Int(buffer.frameLength)
-        guard count > 0, let channels = buffer.floatChannelData else { return [] }
-        let chCount = Int(buffer.format.channelCount)
-        if chCount == 1 {
-            return Array(UnsafeBufferPointer(start: channels[0], count: count))
-        }
-        var mono = [Float](repeating: 0, count: count)
-        vDSP_vadd(channels[0], 1, channels[1], 1, &mono, 1, vDSP_Length(count))
-        var half: Float = 0.5
-        vDSP_vsmul(mono, 1, &half, &mono, 1, vDSP_Length(count))
-        return mono
-    }
-
-    private static func estimateHeadCueSec(mono: [Float], sampleRate: Double) -> Double {
-        let hop = max(Int(sampleRate * 0.05), 256)
-        let threshold: Float = 0.022 // ~ -33 dBFS
-        let maxSkip = Int(sampleRate * 8.0)
-        var idx = 0
-        while idx + hop < min(mono.count, maxSkip) {
-            var rms: Float = 0
-            mono.withUnsafeBufferPointer { ptr in
-                if let base = ptr.baseAddress {
-                    vDSP_rmsqv(base.advanced(by: idx), 1, &rms, vDSP_Length(hop))
-                }
+        file.framePosition = 0
+        while file.framePosition < totalFrames {
+            if Task.isCancelled {
+                session.cancel()
+                return nil
             }
-            if rms >= threshold {
-                return max(Double(idx) / sampleRate - 0.1, 0)
+            buffer.frameLength = 0
+            do {
+                try file.read(into: buffer, frameCount: chunkCapacity)
+            } catch {
+                break
             }
-            idx += hop
-        }
-        return 0
-    }
+            let framesRead = Int(buffer.frameLength)
+            if framesRead == 0 { break }
 
-    private static func estimateBpm(mono: [Float], sampleRate: Double) -> Double {
-        let hop = max(Int(sampleRate * 0.01), 256) // 10 ms frames
-        let frameCount = mono.count / hop
-        guard frameCount > 200 else { return 120 }
-
-        var energies = [Float](repeating: 0, count: frameCount)
-        mono.withUnsafeBufferPointer { ptr in
-            guard let base = ptr.baseAddress else { return }
-            for i in 0..<frameCount {
-                var rms: Float = 0
-                vDSP_rmsqv(base.advanced(by: i * hop), 1, &rms, vDSP_Length(hop))
-                energies[i] = rms
+            if let channelData = buffer.floatChannelData {
+                let left = Array(UnsafeBufferPointer(start: channelData[0], count: framesRead))
+                let right: [Float]? = format.channelCount >= 2
+                    ? Array(UnsafeBufferPointer(start: channelData[1], count: framesRead))
+                    : nil
+                session.pushPlanarF32(left: left, right: right)
             }
         }
 
-        // Onset flux (positive energy delta)
-        var flux = [Float](repeating: 0, count: frameCount)
-        for i in 1..<frameCount {
-            flux[i] = max(energies[i] - energies[i - 1], 0)
+        if Task.isCancelled {
+            session.cancel()
+            return nil
         }
 
-        let framesPerSec = sampleRate / Double(hop)
-        let minLag = max(Int(framesPerSec * 60.0 / 175.0), 1)
-        let maxLag = min(Int(framesPerSec * 60.0 / 70.0), frameCount / 2)
-        guard minLag < maxLag else { return 120 }
-
-        var bestLag = minLag
-        var bestScore: Float = -1
-
-        for lag in minLag...maxLag {
-            var score: Float = 0
-            let len = vDSP_Length(frameCount - lag)
-            flux.withUnsafeBufferPointer { ptr in
-                guard let base = ptr.baseAddress else { return }
-                vDSP_dotpr(base, 1, base.advanced(by: lag), 1, &score, len)
-            }
-            if score > bestScore {
-                bestScore = score
-                bestLag = lag
-            }
+        guard let ffiResult = session.finish() else {
+            return nil
         }
-
-        var bpm = 60.0 * framesPerSec / Double(bestLag)
-        while bpm < 75 { bpm *= 2 }
-        while bpm > 170 { bpm /= 2 }
-        return (bpm * 10).rounded() / 10
-    }
-
-    private static func estimateVocalRatio(mono: [Float], sampleRate: Double) -> Double {
-        guard mono.count > 2048 else { return 0.3 }
-        // Simple 1-pole high-pass (~300 Hz) and low-pass (~3400 Hz) energy ratio
-        let rcHigh = 1.0 / (2.0 * .pi * 300.0)
-        let dt = 1.0 / sampleRate
-        let alphaHigh = Float(rcHigh / (rcHigh + dt))
-        let rcLow = 1.0 / (2.0 * .pi * 3400.0)
-        let alphaLow = Float(dt / (rcLow + dt))
-
-        var prevIn: Float = 0
-        var prevHp: Float = 0
-        var prevLp: Float = 0
-        var totalSq: Double = 0
-        var vocalSq: Double = 0
-
-        let step = 4
-        var i = 0
-        while i < mono.count {
-            let x = mono[i]
-            let hp = alphaHigh * (prevHp + x - prevIn)
-            let bp = prevLp + alphaLow * (hp - prevLp)
-            prevIn = x
-            prevHp = hp
-            prevLp = bp
-            totalSq += Double(x * x)
-            vocalSq += Double(bp * bp)
-            i += step
-        }
-
-        guard totalSq > 1e-6 else { return 0.1 }
-        return min(max(vocalSq / totalSq, 0), 1)
+        return TrackAudioAnalysis(ffi: ffiResult)
     }
 }

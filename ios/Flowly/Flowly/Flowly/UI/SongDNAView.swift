@@ -10,17 +10,17 @@ struct SongDNAView: View {
     @State private var showArtist = false
 
     private enum AnalysisState {
-        case notStarted
-        case running
-        case completed
+        case pending
+        case analyzing
+        case ready
         case unavailable
 
         var label: String {
             switch self {
-            case .notStarted: return "Не начат"
-            case .running: return "Выполняется"
-            case .completed: return "Завершён"
-            case .unavailable: return "Недоступен"
+            case .pending: return "Ожидает анализа"
+            case .analyzing: return "Анализируется"
+            case .ready: return "Готово"
+            case .unavailable: return "Недоступно"
             }
         }
     }
@@ -31,16 +31,14 @@ struct SongDNAView: View {
 
     private var analysisState: AnalysisState {
         guard audioEngine.hasLoadedAudio else { return .unavailable }
-        if analysis != nil { return .completed }
-        if isAnalyzing { return .running }
-        return .notStarted
+        if analysis != nil { return .ready }
+        if isAnalyzing { return .analyzing }
+        return .pending
     }
 
-    private var bpmValue: Int? {
-        if let bpm = analysis?.bpm ?? playerStore.currentBpm {
-            return Int(bpm.rounded())
-        }
-        return nil
+    private var reliableBpm: Double? {
+        guard let analysis, analysis.bpmReliability != .unavailable else { return nil }
+        return analysis.detectedBpm
     }
 
     private var uncutStatusLabel: String {
@@ -124,17 +122,85 @@ struct SongDNAView: View {
                         }
 
                         // Track & Analysis Section
-                        dnaSection("Параметры трека") {
-                            dnaRow("Анализ аудио", value: analysisState.label)
-                            if let bpmValue {
-                                dnaHairline()
-                                dnaRow("Темп (BPM)", value: "\(bpmValue)")
-                            }
+                        dnaSection("Анализ и структура") {
+                            dnaRow("Статус анализа", value: analysisState.label, accent: analysisState == .ready)
                             if let analysis {
                                 dnaHairline()
-                                dnaRow("Точка входа", value: String(format: "%.1f с", analysis.headCueSec))
+                                if let bpm = reliableBpm {
+                                    let confPct = Int((analysis.bpmConfidence * 100).rounded())
+                                    let bpmText = String(format: "%.1f BPM · %@ (%d%%)", bpm, analysis.bpmReliability.russianLabel, confPct)
+                                    dnaRow("Темп (BPM)", value: bpmText)
+                                } else {
+                                    dnaRow("Темп (BPM)", value: "Недоступно")
+                                }
+
+                                dnaHairline()
+                                if analysis.beatGridReliability != .unavailable && !analysis.beatGridSec.isEmpty {
+                                    dnaRow("Сетка долей", value: "\(analysis.beatGridSec.count) долей · \(analysis.downbeatsSec.count) тактов")
+                                } else {
+                                    dnaRow("Сетка долей", value: "Недоступно")
+                                }
+
+                                dnaHairline()
+                                if analysis.keyReliability != .unavailable,
+                                   let keyName = analysis.keyName {
+                                    let camelot = analysis.camelotKey.map { " (\($0))" } ?? ""
+                                    let confPct = Int((analysis.keyConfidence * 100).rounded())
+                                    dnaRow("Тональность", value: "\(keyName)\(camelot) · \(confPct)%")
+                                } else {
+                                    dnaRow("Тональность", value: "Недоступно")
+                                }
+
+                                dnaHairline()
+                                if analysis.loudnessReliability != .unavailable,
+                                   let lufs = analysis.integratedLufs {
+                                    let lraText = analysis.loudnessRangeLu.map { String(format: " · LRA %.1f LU", $0) } ?? ""
+                                    dnaRow("Громкость (EBU R128)", value: String(format: "%.1f LUFS%@", lufs, lraText))
+                                } else {
+                                    dnaRow("Громкость (EBU R128)", value: "Недоступно")
+                                }
+
+                                if let peak = analysis.truePeakDb {
+                                    dnaHairline()
+                                    dnaRow("Пиковый уровень", value: String(format: "%.1f dBFS", peak))
+                                }
+
+                                if analysis.cueReliability != .unavailable {
+                                    dnaHairline()
+                                    dnaRow("Точки входа / выхода", value: String(format: "%.1f с / %.1f с", analysis.headCueSec, analysis.tailCueSec))
+                                }
+
+                                dnaHairline()
+                                dnaRow("Энергия трека", value: "\(Int((analysis.averageEnergy * 100).rounded()))%")
+
                                 dnaHairline()
                                 dnaRow("Вокал (начало / финал)", value: "\(Int((analysis.headVocal * 100).rounded()))% / \(Int((analysis.tailVocal * 100).rounded()))%")
+
+                                if !analysis.waveformOverview.isEmpty {
+                                    dnaHairline()
+                                    VStack(alignment: .leading, spacing: 8) {
+                                        Text("Форма волны")
+                                            .font(AtmosphereTypography.ui(size: 13, weight: .regular))
+                                            .foregroundStyle(AtmospherePalette.secondaryText)
+                                        dnaWaveformStrip(analysis.waveformOverview)
+                                    }
+                                    .padding(.vertical, 10)
+                                }
+
+                                if !analysis.limitations.isEmpty {
+                                    dnaHairline()
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text("Ограничения анализа")
+                                            .font(AtmosphereTypography.ui(size: 12, weight: .medium))
+                                            .foregroundStyle(AtmospherePalette.mutedText)
+                                        ForEach(analysis.limitations, id: \.self) { note in
+                                            Text("• \(note)")
+                                                .font(AtmosphereTypography.metadata)
+                                                .foregroundStyle(AtmospherePalette.mutedText)
+                                        }
+                                    }
+                                    .padding(.vertical, 8)
+                                }
                             }
                             dnaHairline()
                             dnaRow("Длительность", value: formatDuration(track.durationSec))
@@ -165,10 +231,6 @@ struct SongDNAView: View {
                             .padding(.vertical, 6)
                         }
                         .buttonStyle(.plain)
-
-                        Text("Расширенный спектральный и гармонический анализ появится в Phase 12A.")
-                            .font(AtmosphereTypography.metadata)
-                            .foregroundStyle(AtmospherePalette.mutedText)
                     }
                     .padding(.horizontal, AtmosphereSpacing.pageMargin)
                     .padding(.vertical, 14)
@@ -196,6 +258,12 @@ struct SongDNAView: View {
                 }
                 analysis = await TrackAnalyzer.shared.cached(id)
                 isAnalyzing = await TrackAnalyzer.shared.isAnalyzing(id)
+                while analysis == nil && isAnalyzing && !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(350))
+                    if Task.isCancelled { break }
+                    analysis = await TrackAnalyzer.shared.cached(id)
+                    isAnalyzing = await TrackAnalyzer.shared.isAnalyzing(id)
+                }
             }
         }
         .preferredColorScheme(.dark)
@@ -237,5 +305,17 @@ struct SongDNAView: View {
 
     private func formatDuration(_ sec: UInt32) -> String {
         String(format: "%d:%02d", sec / 60, sec % 60)
+    }
+
+    private func dnaWaveformStrip(_ samples: [Float]) -> some View {
+        HStack(alignment: .center, spacing: 2) {
+            ForEach(Array(samples.enumerated()), id: \.offset) { _, value in
+                Capsule(style: .continuous)
+                    .fill(playerStore.effectiveAccentColor.opacity(0.85))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: max(3, CGFloat(value) * 28))
+            }
+        }
+        .frame(height: 30)
     }
 }

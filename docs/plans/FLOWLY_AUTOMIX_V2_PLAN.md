@@ -42,13 +42,14 @@
 
 ## 3. Дорожная карта реализации (Phase 12A–12D)
 
-### Phase 12A — Track Analyzer 2.0
-- **Задачи:**
-  - Исправить `estimateBpm` (нормировка автокорреляции `vDSP_dotpr` на длину окна, анализ среднего участка 30–60с при тихом интро), добавить **half-time / double-time resolution** и **метрики достоверности (`bpmConfidence`, `beatGridConfidence`, `keyConfidence`)**.
-  - Добавить извлечение `beatGridSec` / фазы первого такта, **детекцию музыкальных фраз (`phrasesSec`)**, `tailCueSec` (outro), integrated loudness (LUFS / RMS) и хрома/тональности (12-bin PCP через `vDSP_fft_zrip`).
-  - Внедрить **версионированный дисковый кеш `TrackAnalysisV2`** (`Caches/flowly_analysis/` с `schemaVersion` и LRU-лимитом), **ограничение параллельности анализа** и **отмену устаревших задач** при быстрых скипах.
-  - Покрыть **детерминированными аудиофикстурами** (синтетические WAV/PCM ритм-паттерны).
-- **Зависимости:** Phase 11A (готово). | **Риск регрессий:** Низкий (изолировано в `TrackAnalyzer`).
+### Phase 12A — Track Analyzer 2.0 *(Выполнена в коде, на физической верификации)*
+- **Реализовано (`crates/flowly-core/src/audio_analyzer/` + `TrackAnalyzer.swift` + `SongDNAView.swift`):**
+  - Переносимый движок анализа в Rust Core (`AudioAnalysisV2`, `schema_version = 2`) с потоковым приёмом ограниченных PCM-буферов из `AVAudioFile` (16 384 фрейма) без загрузки целого FLAC в память.
+  - Нормированная по длине окна автокорреляция BPM (55–195 BPM) с half/double-time разрешением, оценкой `tempo_stability` и `AnalysisReliability` (`Reliable` / `LowConfidence` / `Unavailable`).
+  - Beat grid (`beat_grid_sec`), определение первой доли такта (`downbeats_sec`, `first_downbeat_sec`), тональность + Camelot Key (4096-pt FFT + Krumhansl-Schmuckler), громкость через `ebur128` (`integrated_lufs`, `loudness_range_lu`, `true_peak_db`), multi-LOD waveform, сегменты структуры и точки входа/выхода (`head_cue_sec`, `tail_cue_sec`).
+  - Версионированный дисковый кеш `audio_analysis_v2/`, дедупликация задач, приоритет текущего трека, отмена фоновых задач и учёт `PerformanceCoordinator`.
+  - Подключено к `SongDNAView` без фиктивных значений; добавлено 10 детерминированных Rust-тестов (всего `47/47` пройдено).
+- **Отчёт:** [FLOWLY_PHASE_12A_FINAL_REPORT.md](../reports/FLOWLY_PHASE_12A_FINAL_REPORT.md).
 
 ### Phase 12B — Transition Intelligence
 - **Задачи:**
