@@ -1,0 +1,1519 @@
+import Foundation
+import Observation
+import SwiftUI
+import UIKit
+import AVFAudio
+
+@Observable
+@MainActor
+final class PlayerStore {
+    private static let tokenKey = "yandex_oauth_token"
+
+    let audioEngine: AudioEngineManager
+    let nowPlaying: NowPlayingService
+
+    private var core: FlowlyCore?
+    private var authPollTask: Task<Void, Never>?
+    private var preloadTask: Task<Void, Never>?
+
+    private(set) var isAuthorized = false
+    private(set) var accountName: String?
+    private(set) var queue: [FfiTrack] = []
+    private(set) var history: [FfiTrack] = []
+    private(set) var currentTrack: FfiTrack?
+    private(set) var currentArtwork: UIImage?
+    private(set) var previousArtwork: UIImage?
+    private(set) var isCurrentLiked = false
+    private(set) var isLoadingWave = false
+    private(set) var isLoadingTrack = false
+    private(set) var errorMessage: String?
+
+    // Auth
+    private(set) var deviceAuth: FfiDeviceAuth?
+    private(set) var isPollingAuth = false
+
+    // Lyrics
+    private(set) var currentLyrics: FfiLyricsResponse?
+    private(set) var isLoadingLyrics = false
+
+    // Settings & Preferences (persisted)
+    var videoshotsEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_videoshots") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(videoshotsEnabled, forKey: "flowly_videoshots") }
+    }
+    var followCoverAccentEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_follow_cover") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(followCoverAccentEnabled, forKey: "flowly_follow_cover") }
+    }
+    var aiTagsEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_ai_tags") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(aiTagsEnabled, forKey: "flowly_ai_tags") }
+    }
+    var audioQuality: UInt8 = UInt8(UserDefaults.standard.object(forKey: "flowly_quality") as? Int ?? 1) {
+        didSet {
+            UserDefaults.standard.set(Int(audioQuality), forKey: "flowly_quality")
+            core?.setAudioQuality(quality: audioQuality)
+        }
+    }
+    var preferredBackdropStyle: String = UserDefaults.standard.string(forKey: "flowly_backdrop") ?? "fill" {
+        didSet { UserDefaults.standard.set(preferredBackdropStyle, forKey: "flowly_backdrop") }
+    }
+    var crossfadeSec: Double = UserDefaults.standard.object(forKey: "flowly_crossfade") as? Double ?? 4.0 {
+        didSet {
+            UserDefaults.standard.set(crossfadeSec, forKey: "flowly_crossfade")
+            audioEngine.crossfadeLeadSec = crossfadeSec
+        }
+    }
+    var smartAutoMixEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_smart_automix") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(smartAutoMixEnabled, forKey: "flowly_smart_automix") }
+    }
+    var lyricsFontSize: Double = UserDefaults.standard.object(forKey: "flowly_lyrics_font_size") as? Double ?? 24.0 {
+        didSet { UserDefaults.standard.set(lyricsFontSize, forKey: "flowly_lyrics_font_size") }
+    }
+    var lyricsDimOpacity: Double = UserDefaults.standard.object(forKey: "flowly_lyrics_dim_opacity") as? Double ?? 0.30 {
+        didSet { UserDefaults.standard.set(lyricsDimOpacity, forKey: "flowly_lyrics_dim_opacity") }
+    }
+    var lyricsGlowEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_lyrics_glow") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(lyricsGlowEnabled, forKey: "flowly_lyrics_glow") }
+    }
+    var lyricsWaveLift: Double = UserDefaults.standard.object(forKey: "flowly_lyrics_wave_lift") as? Double ?? 2.5 {
+        didSet { UserDefaults.standard.set(lyricsWaveLift, forKey: "flowly_lyrics_wave_lift") }
+    }
+    var hapticsEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_haptics_enabled") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(hapticsEnabled, forKey: "flowly_haptics_enabled") }
+    }
+    var showTabLabels: Bool = UserDefaults.standard.object(forKey: "flowly_tab_labels") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(showTabLabels, forKey: "flowly_tab_labels") }
+    }
+    var miniPlayerProgressBar: Bool = UserDefaults.standard.object(forKey: "flowly_miniplayer_progress") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(miniPlayerProgressBar, forKey: "flowly_miniplayer_progress") }
+    }
+    var videoshotSourceOrder: String = UserDefaults.standard.string(forKey: "flowly_videoshot_source") ?? "ym_apple" {
+        didSet { UserDefaults.standard.set(videoshotSourceOrder, forKey: "flowly_videoshot_source") }
+    }
+    var oledModeEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_oled_mode") as? Bool ?? false {
+        didSet { UserDefaults.standard.set(oledModeEnabled, forKey: "flowly_oled_mode") }
+    }
+    var atmosphereModeRaw: String = UserDefaults.standard.string(forKey: "flowly_atmosphere_mode") ?? AtmosphereMode.auto.rawValue {
+        didSet { UserDefaults.standard.set(atmosphereModeRaw, forKey: "flowly_atmosphere_mode") }
+    }
+    var atmosphereIntensityRaw: String = UserDefaults.standard.string(forKey: "flowly_atmosphere_intensity") ?? AtmosphereIntensity.high.rawValue {
+        didSet { UserDefaults.standard.set(atmosphereIntensityRaw, forKey: "flowly_atmosphere_intensity") }
+    }
+    var atmosphereGrainEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_atmosphere_grain") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(atmosphereGrainEnabled, forKey: "flowly_atmosphere_grain") }
+    }
+    var atmosphereManualTimeRaw: String = UserDefaults.standard.string(forKey: "flowly_atmosphere_manual_time") ?? AtmosphereTimeOfDay.night.rawValue {
+        didSet { UserDefaults.standard.set(atmosphereManualTimeRaw, forKey: "flowly_atmosphere_manual_time") }
+    }
+
+    var atmosphereMode: AtmosphereMode {
+        get { AtmosphereMode(rawValue: atmosphereModeRaw) ?? .auto }
+        set { atmosphereModeRaw = newValue.rawValue }
+    }
+    var atmosphereIntensity: AtmosphereIntensity {
+        get { AtmosphereIntensity(rawValue: atmosphereIntensityRaw) ?? .high }
+        set { atmosphereIntensityRaw = newValue.rawValue }
+    }
+    var atmosphereManualTime: AtmosphereTimeOfDay {
+        get { AtmosphereTimeOfDay(rawValue: atmosphereManualTimeRaw) ?? .night }
+        set { atmosphereManualTimeRaw = newValue.rawValue }
+    }
+    var atmosphereTheme: AtmosphereTheme {
+        AtmosphereTheme(oledEnabled: oledModeEnabled, accent: effectiveAccentColor)
+    }
+    // Offline Downloads (persistent in Documents/flowly_offline)
+    private(set) var offlineTrackPaths: [String: String] = UserDefaults.standard.dictionary(forKey: "flowly_offline_tracks") as? [String: String] ?? [:] {
+        didSet { UserDefaults.standard.set(offlineTrackPaths, forKey: "flowly_offline_tracks") }
+    }
+    private(set) var isDownloadingOffline = false
+    private(set) var offlineDownloadProgress: String?
+    private(set) var isAppendingSimilar = false
+
+    private(set) var currentBpm: Double?
+
+    // Lyrics Translation
+    private(set) var translatedLines: [String] = []
+    var showLyricsTranslation = false
+    private(set) var isTranslatingLyrics = false
+
+    // Videoshot & Follow the Cover
+    private(set) var currentVideoshotURL: URL?
+    private(set) var coverAccentColor: Color = Color(red: 0.98, green: 0.176, blue: 0.282)
+    private(set) var coverPalette: [Color] = ArtworkColorExtractor.defaultPalette
+    var effectiveAccentColor: Color {
+        followCoverAccentEnabled ? coverAccentColor : Color.flowlySpotifyGreen
+    }
+
+    // Censor & AI
+    var censorBypassEnabled = true {
+        didSet { saveState() }
+    }
+    private(set) var isCurrentCleanReplaced = false
+    private(set) var aiTrackIds: Set<String> = []
+    var isCurrentAiTrack: Bool {
+        guard aiTagsEnabled, let id = currentTrack?.id else { return false }
+        return aiTrackIds.contains(id)
+    }
+
+    // Audio / EQ (Pro status)
+    var eqEnabled = false {
+        didSet {
+            syncEQToEngine()
+            saveState()
+        }
+    }
+    private(set) var activeEqPresetName = "Flat"
+    private(set) var eqBands: [Float] = Array(repeating: 0, count: 10)
+    private(set) var activeAudioBadge = "320 AAC"
+    private(set) var selectedWaveSeed: String? = nil
+
+    // Vitrine AudioEffects DSP
+    var dspMasterEnabled = false {
+        didSet { syncEQToEngine() }
+    }
+    var bassBoostEnabled = false {
+        didSet { syncEQToEngine() }
+    }
+    var bassBoostDb: Float = 8.0 {
+        didSet { syncEQToEngine() }
+    }
+    var reverbEnabled = false {
+        didSet { syncEQToEngine() }
+    }
+    var reverbMix: Float = 35.0 {
+        didSet { syncEQToEngine() }
+    }
+    var reverbPresetIndex: Int = 2 { // 0: Small Room, 1: Medium Hall, 2: Large Hall, 3: Cathedral
+        didSet { syncEQToEngine() }
+    }
+    var speedEnabled = false {
+        didSet { syncEQToEngine() }
+    }
+    var speedRate: Float = 1.0 {
+        didSet { syncEQToEngine() }
+    }
+    var pitchCents: Float = 0.0 {
+        didSet { syncEQToEngine() }
+    }
+    var preampDb: Float = 0.0 {
+        didSet { syncEQToEngine() }
+    }
+    var stereoPan: Float = 0.0 {
+        didSet { syncEQToEngine() }
+    }
+    private(set) var activeDspPresetName: String? = nil
+
+    // Trends, Search, Library
+    private(set) var chartTracks: [FfiTrack] = []
+    private(set) var isLoadingTrends = false
+    private(set) var searchResults: [FfiTrack] = []
+    private(set) var isSearching = false
+    private(set) var likedTracks: [FfiTrack] = []
+    private(set) var likedTrackIds: Set<String> = []
+    private(set) var playlists: [FfiPlaylist] = []
+    private(set) var isLoadingLibrary = false
+
+    // Queue & Sleep Timer
+    enum RepeatMode: String { case off, all, one }
+    private(set) var shuffleEnabled = false
+    private(set) var repeatMode: RepeatMode = .all
+    private(set) var sleepTimerEndDate: Date?
+    private var sleepTimerTask: Task<Void, Never>?
+    private(set) var currentContextName = "Моя волна"
+    private var unshuffledQueue: [FfiTrack] = []
+    private var trackLoadGeneration = 0
+    private var resolvedPathCache: [String: (path: String, isClean: Bool)] = [:]
+
+    init(audioEngine: AudioEngineManager, nowPlaying: NowPlayingService? = nil) {
+        self.audioEngine = audioEngine
+        self.nowPlaying = nowPlaying ?? NowPlayingService()
+        configureRemoteCommands()
+        audioEngine.crossfadeLeadSec = crossfadeSec
+        audioEngine.onTrackFinished = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.playNext(finished: true, useCrossfade: false)
+            }
+        }
+        audioEngine.onApproachingEnd = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.audioEngine.markApproachingTransitionStarted()
+                await self.playNext(finished: true, useCrossfade: true)
+            }
+        }
+        restoreState()
+        Task {
+            await setupCoreAsync()
+        }
+    }
+
+    private func setupCoreAsync() async {
+        let fm = FileManager.default
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dataDir = appSupport.appendingPathComponent("flowly", isDirectory: true).path
+        let cacheDir = caches.appendingPathComponent("flowly", isDirectory: true).path
+
+        do {
+            let instance = try await Task.detached(priority: .userInitiated) {
+                try FlowlyCore(dataDir: dataDir, cacheDir: cacheDir)
+            }.value
+            instance.setAudioQuality(quality: audioQuality)
+            self.core = instance
+            Task.detached(priority: .utility) {
+                instance.warmCensorCache()
+            }
+
+            if let savedToken = KeychainHelper.load(key: Self.tokenKey) {
+                await verifyAndSignIn(token: savedToken)
+            }
+        } catch {
+            self.errorMessage = "Не удалось инициализировать ядро: \(error.localizedDescription)"
+        }
+    }
+
+    // MARK: - Auth
+
+    func startDeviceAuth() async {
+        guard let core else { return }
+        cancelDeviceAuth()
+        errorMessage = nil
+
+        do {
+            let auth = try await Task.detached {
+                try core.startYandexDeviceAuth()
+            }.value
+            self.deviceAuth = auth
+            self.isPollingAuth = true
+
+            authPollTask = Task { [weak self] in
+                let interval = max(auth.intervalSec, 2)
+                while !Task.isCancelled {
+                    try? await Task.sleep(for: .seconds(interval))
+                    if Task.isCancelled { break }
+                    do {
+                        let token = try await Task.detached {
+                            try core.pollYandexDeviceAuth(deviceCode: auth.deviceCode)
+                        }.value
+                        if let token {
+                            await self?.verifyAndSignIn(token: token)
+                            await MainActor.run {
+                                self?.isPollingAuth = false
+                                self?.deviceAuth = nil
+                            }
+                            break
+                        }
+                    } catch {
+                        // Keep polling unless cancelled
+                    }
+                }
+            }
+        } catch {
+            self.errorMessage = error.localizedDescription
+            self.isPollingAuth = false
+        }
+    }
+
+    func cancelDeviceAuth() {
+        authPollTask?.cancel()
+        authPollTask = nil
+        isPollingAuth = false
+        deviceAuth = nil
+    }
+
+    func verifyAndSignIn(token: String) async {
+        guard let core else { return }
+        do {
+            let info = try await Task.detached {
+                try core.verifyYandexToken(token: token)
+            }.value
+            KeychainHelper.save(key: Self.tokenKey, value: token)
+            self.accountName = info.accountName
+            self.isAuthorized = true
+            self.errorMessage = nil
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func signOut() {
+        KeychainHelper.delete(key: Self.tokenKey)
+        core?.setYandexCredentials(token: nil, accountName: nil, uid: nil)
+        isAuthorized = false
+        accountName = nil
+        queue = []
+        currentTrack = nil
+        currentArtwork = nil
+        currentLyrics = nil
+        likedTracks = []
+        playlists = []
+    }
+
+    // MARK: - Wave & Playback
+
+    func startWave(seed: String? = nil) async {
+        guard let core else { return }
+        selectedWaveSeed = seed
+        isLoadingWave = true
+        errorMessage = nil
+        defer { isLoadingWave = false }
+
+        do {
+            let tracks = try await Task.detached {
+                if let seed {
+                    core.setWaveSeeds(seeds: [seed])
+                } else {
+                    core.setWaveSeeds(seeds: [])
+                }
+                return try core.waveNext()
+            }.value
+            self.currentContextName = "Моя волна"
+            self.shuffleEnabled = false
+            self.unshuffledQueue = tracks
+            self.queue = tracks
+            Task { await checkAi(tracks: tracks) }
+            if let first = tracks.first {
+                await playTrack(first, queueContext: tracks, contextName: "Моя волна")
+            }
+        } catch {
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func playTrack(
+        _ track: FfiTrack,
+        queueContext: [FfiTrack]? = nil,
+        contextName: String? = nil,
+        useCrossfade: Bool = false,
+        startAtOverride: Double? = nil
+    ) async {
+        guard let core else { return }
+        if let contextName {
+            self.currentContextName = contextName
+        }
+        if let queueContext, !queueContext.isEmpty {
+            self.queue = queueContext
+        }
+        if let prev = currentTrack, prev.id != track.id {
+            history.append(prev)
+            if history.count > 50 { history.removeFirst() }
+        }
+
+        let prevTrackId = currentTrack?.id
+        trackLoadGeneration += 1
+        let myGen = trackLoadGeneration
+        currentTrack = track
+        currentBpm = nil
+        isCurrentLiked = likedTrackIds.contains(track.id)
+        isCurrentCleanReplaced = false
+        currentLyrics = nil
+        translatedLines = []
+        showLyricsTranslation = false
+        currentVideoshotURL = track.backgroundVideoUrl.flatMap(URL.init(string:))
+        isLoadingTrack = true
+        errorMessage = nil
+
+        if !useCrossfade {
+            audioEngine.stopForTrackSwitch()
+        }
+
+        Task { await loadArtwork(for: track) }
+        Task { await checkAi(tracks: [track]) }
+        if videoshotsEnabled && currentVideoshotURL == nil {
+            Task { await loadVideoshot(for: track) }
+        }
+
+        do {
+            var localPath: String?
+            if let offlinePath = offlineFilePath(for: track.id) {
+                localPath = offlinePath
+            } else if let cached = resolvedPathCache[track.id],
+               FileManager.default.fileExists(atPath: cached.path) {
+                localPath = cached.path
+                isCurrentCleanReplaced = cached.isClean
+            } else {
+                if censorBypassEnabled {
+                    let cleanId = await Task.detached(priority: .userInitiated) {
+                        core.resolveCleanTrackId(trackId: track.id)
+                    }.value
+                    guard trackLoadGeneration == myGen else { return }
+                    if let cleanId {
+                        if let cleanPath = try? await Task.detached(priority: .userInitiated, operation: {
+                            try core.resolveAndCacheTrack(trackId: cleanId)
+                        }).value {
+                            localPath = cleanPath
+                            isCurrentCleanReplaced = true
+                            resolvedPathCache[track.id] = (cleanPath, true)
+                        }
+                    }
+                }
+
+                guard trackLoadGeneration == myGen else { return }
+                if localPath == nil {
+                    localPath = try await Task.detached(priority: .userInitiated) {
+                        try core.resolveAndCacheTrack(trackId: track.id)
+                    }.value
+                    if let localPath {
+                        resolvedPathCache[track.id] = (localPath, false)
+                    }
+                }
+            }
+
+            guard trackLoadGeneration == myGen,
+                  let resolvedPath = localPath,
+                  currentTrack?.id == track.id else {
+                if trackLoadGeneration == myGen { isLoadingTrack = false }
+                return
+            }
+            let url = URL(fileURLWithPath: resolvedPath)
+
+            var startAtSec: Double = startAtOverride ?? 0
+            var fadeSec: Double = useCrossfade ? crossfadeSec : 0
+            var tempoRate: Float = 1.0
+            var outgoingRampRate: Float = 1.0
+            var volumeCurve: TransitionVolumeCurve = .smooth
+            var eqMode: TransitionEqMode = .centerBassSwap
+            var effectMode: TransitionEffectMode = .none
+
+            if useCrossfade,
+               let prevTrackId,
+               let customRule = TransitionStore.shared.rule(contextId: currentContextName, from: prevTrackId, to: track.id) {
+                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url)
+                guard trackLoadGeneration == myGen else { return }
+                let bpm = nextAnalysis?.bpm ?? currentBpm ?? 120
+                if currentTrack?.id == track.id {
+                    currentBpm = nextAnalysis?.bpm
+                }
+                fadeSec = customRule.durationSec(bpm: bpm)
+                startAtSec = max(0, customRule.inShiftSec)
+                volumeCurve = customRule.volumeCurve
+                eqMode = customRule.eqMode
+                effectMode = customRule.effectMode
+                if customRule.effectiveBpmMode != .off,
+                   let nextAnalysis,
+                   let prevAnalysis = await TrackAnalyzer.shared.cached(prevTrackId) {
+                    let ratio = TransitionRule.computeBeatmatchRatio(fromBpm: prevAnalysis.bpm, toBpm: nextAnalysis.bpm)
+                    tempoRate = ratio
+                    if customRule.effectiveBpmMode == .ramp {
+                        outgoingRampRate = 1.0 + (1.0 / ratio - 1.0) * 0.45
+                    }
+                }
+            } else if useCrossfade && smartAutoMixEnabled {
+                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url)
+                guard trackLoadGeneration == myGen else { return }
+                if currentTrack?.id == track.id {
+                    currentBpm = nextAnalysis?.bpm
+                }
+                if let nextAnalysis {
+                    startAtSec = nextAnalysis.headCueSec
+                    if let prevTrackId,
+                       let prevAnalysis = await TrackAnalyzer.shared.cached(prevTrackId) {
+                        let vocalClash = prevAnalysis.tailVocal + nextAnalysis.headVocal
+                        if vocalClash > 0.95 {
+                            fadeSec = min(fadeSec, 2.5)
+                        } else if vocalClash < 0.45 {
+                            fadeSec = max(fadeSec, 5.5)
+                        }
+                        tempoRate = TransitionRule.computeBeatmatchRatio(fromBpm: prevAnalysis.bpm, toBpm: nextAnalysis.bpm)
+                    }
+                }
+            }
+
+            try audioEngine.playLocalFile(
+                url: url,
+                startAtSec: startAtSec,
+                crossfadeSec: fadeSec,
+                bassSwap: smartAutoMixEnabled || effectMode != .none || eqMode != .none,
+                tempoMatchRate: tempoRate,
+                outgoingRampRate: outgoingRampRate,
+                volumeCurve: volumeCurve,
+                eqMode: eqMode,
+                effectMode: effectMode
+            )
+            isLoadingTrack = false
+
+            if !useCrossfade && smartAutoMixEnabled {
+                let tid = track.id
+                Task {
+                    let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, fileURL: url)
+                    if self.currentTrack?.id == tid {
+                        self.currentBpm = analysis?.bpm
+                    }
+                }
+            }
+
+            if resolvedPath.hasSuffix(".flac") {
+                activeAudioBadge = "FLAC Lossless"
+            } else if resolvedPath.hasSuffix(".m4a") {
+                activeAudioBadge = "AAC"
+            } else {
+                activeAudioBadge = "MP3 320"
+            }
+
+            nowPlaying.update(
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                duration: audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(track.durationSec),
+                elapsed: 0,
+                isPlaying: true,
+                artwork: currentArtwork,
+                isLiked: isLiked(track.id)
+            )
+            nowPlaying.updateAnimatedArtwork(
+                trackId: track.id,
+                videoshotURL: videoshotsEnabled ? currentVideoshotURL : nil,
+                coverImage: currentArtwork
+            )
+
+            preloadNextTrack()
+            saveState()
+        } catch {
+            isLoadingTrack = false
+            self.errorMessage = error.localizedDescription
+        }
+    }
+
+    func playNext(finished: Bool = false, useCrossfade: Bool = false) async {
+        let prevTrack = currentTrack
+        let prevPlayed = audioEngine.currentTimeSec
+
+        if repeatMode == .one, finished, let currentTrack {
+            await playTrack(currentTrack, useCrossfade: useCrossfade)
+            reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
+            return
+        }
+
+        guard let currentTrack,
+              let idx = queue.firstIndex(where: { $0.id == currentTrack.id }) else {
+            await startWave(seed: selectedWaveSeed)
+            reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
+            return
+        }
+        let nextIdx = idx + 1
+        if nextIdx < queue.count {
+            await playTrack(queue[nextIdx], useCrossfade: useCrossfade)
+            reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
+            if queue.count - nextIdx <= 2, let core {
+                Task {
+                    if let more = try? await Task.detached(priority: .utility, operation: {
+                        try core.waveNext()
+                    }).value {
+                        let existing = Set(self.queue.map(\.id))
+                        let fresh = more.filter { !existing.contains($0.id) }
+                        self.queue.append(contentsOf: fresh)
+                        await self.checkAi(tracks: fresh)
+                    }
+                }
+            }
+        } else {
+            await startWave(seed: selectedWaveSeed)
+            reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished)
+        }
+    }
+
+    private func reportPlayInBackground(track: FfiTrack?, playedSec: Double, finished: Bool) {
+        guard let core, let track else { return }
+        Task.detached(priority: .background) {
+            core.waveReportPlay(trackId: track.id, playedSec: playedSec, finished: finished)
+        }
+    }
+
+    func playPrevious() async {
+        if audioEngine.currentTimeSec > 3 || history.isEmpty {
+            audioEngine.seek(to: 0)
+            return
+        }
+        let prev = history.removeLast()
+        await playTrack(prev)
+    }
+
+    func togglePlayPause() {
+        if currentTrack == nil {
+            if isAuthorized && !isLoadingWave {
+                Task { await startWave(seed: selectedWaveSeed) }
+            }
+            return
+        }
+        if !audioEngine.hasLoadedAudio, let track = currentTrack {
+            let resumeSec = audioEngine.currentTimeSec > 1 ? audioEngine.currentTimeSec : 0
+            Task { await playTrack(track, startAtOverride: resumeSec) }
+            return
+        }
+        audioEngine.togglePlayPause()
+        saveState()
+        if let track = currentTrack {
+            nowPlaying.update(
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                duration: audioEngine.durationSec,
+                elapsed: audioEngine.currentTimeSec,
+                isPlaying: audioEngine.isPlaying,
+                artwork: currentArtwork,
+                isLiked: isLiked(track.id)
+            )
+        }
+    }
+
+    func seek(to seconds: Double) {
+        audioEngine.seek(to: seconds)
+        if let track = currentTrack {
+            nowPlaying.update(
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                duration: audioEngine.durationSec,
+                elapsed: seconds,
+                isPlaying: audioEngine.isPlaying,
+                artwork: currentArtwork,
+                isLiked: isLiked(track.id)
+            )
+        }
+    }
+
+    func isLiked(_ trackId: String) -> Bool {
+        likedTrackIds.contains(trackId)
+    }
+
+    func toggleLikeCurrent() async {
+        guard let track = currentTrack else { return }
+        await toggleLike(track: track)
+    }
+
+    func toggleLike(track: FfiTrack) async {
+        guard let core else { return }
+        Haptics.success()
+        let nextLiked = !likedTrackIds.contains(track.id)
+        if nextLiked {
+            likedTrackIds.insert(track.id)
+            if !likedTracks.contains(where: { $0.id == track.id }) {
+                likedTracks.insert(track, at: 0)
+            }
+        } else {
+            likedTrackIds.remove(track.id)
+            likedTracks.removeAll { $0.id == track.id }
+        }
+        if currentTrack?.id == track.id {
+            isCurrentLiked = nextLiked
+            nowPlaying.updateLikeStatus(nextLiked)
+        }
+        do {
+            try await Task.detached {
+                try core.setTrackLike(trackId: track.id, liked: nextLiked)
+            }.value
+        } catch {
+            // Rollback on failure
+            if !nextLiked {
+                likedTrackIds.insert(track.id)
+                if !likedTracks.contains(where: { $0.id == track.id }) {
+                    likedTracks.insert(track, at: 0)
+                }
+            } else {
+                likedTrackIds.remove(track.id)
+                likedTracks.removeAll { $0.id == track.id }
+            }
+            if currentTrack?.id == track.id {
+                isCurrentLiked = !nextLiked
+            }
+        }
+    }
+
+    func dislikeAndSkipCurrent() async {
+        guard let core, let track = currentTrack else { return }
+        Task.detached {
+            try? core.setTrackDislike(trackId: track.id)
+        }
+        await playNext(finished: false)
+    }
+
+    func toggleCensorBypass() {
+        censorBypassEnabled.toggle()
+        if let track = currentTrack {
+            let pos = audioEngine.currentTimeSec
+            Task {
+                await playTrack(track)
+                seek(to: pos)
+            }
+        }
+    }
+
+    // MARK: - Lyrics & AI
+
+    func loadLyricsForCurrentTrack() async {
+        guard let core, let track = currentTrack else {
+            currentLyrics = nil
+            return
+        }
+        isLoadingLyrics = true
+        defer { isLoadingLyrics = false }
+
+        let resp = await Task.detached {
+            core.fetchLyrics(track: track)
+        }.value
+        if currentTrack?.id == track.id {
+            currentLyrics = resp
+        }
+    }
+
+    private func checkAi(tracks: [FfiTrack]) async {
+        guard let core, !tracks.isEmpty else { return }
+        let ids = tracks.map(\.id)
+        let results = await Task.detached(priority: .utility) {
+            core.checkAiTracks(ids: ids)
+        }.value
+        for res in results where res.isAi {
+            aiTrackIds.insert(res.id)
+        }
+    }
+
+    // MARK: - EQ
+
+    func applyEqPreset(name: String, bands: [Float]) {
+        activeEqPresetName = name
+        eqBands = bands
+        eqEnabled = (name != "Flat")
+        syncEQToEngine()
+        saveState()
+    }
+
+    func updateEqBand(index: Int, db: Float) {
+        guard index >= 0 && index < 10 else { return }
+        eqBands[index] = db
+        activeEqPresetName = "Custom"
+        if !eqEnabled { eqEnabled = true }
+        syncEQToEngine()
+        saveState()
+    }
+
+    private func syncEQToEngine() {
+        var effectiveBands = eqBands
+        let eqActive = eqEnabled || (dspMasterEnabled && bassBoostEnabled)
+        if dspMasterEnabled && bassBoostEnabled {
+            effectiveBands[0] = min(effectiveBands[0] + bassBoostDb, 14)
+            effectiveBands[1] = min(effectiveBands[1] + bassBoostDb * 0.75, 14)
+            effectiveBands[2] = min(effectiveBands[2] + bassBoostDb * 0.4, 14)
+        }
+        let effPreamp = dspMasterEnabled ? preampDb : 0
+        audioEngine.applyEQ(bandsDb: effectiveBands, preampDb: effPreamp, enabled: eqActive)
+
+        let reverbPreset: AVAudioUnitReverbPreset = {
+            switch reverbPresetIndex {
+            case 0: return .smallRoom
+            case 1: return .mediumHall
+            case 3: return .cathedral
+            default: return .largeHall
+            }
+        }()
+        audioEngine.applyVitrineDSP(
+            reverbMix: (dspMasterEnabled && reverbEnabled) ? reverbMix : 0,
+            reverbPreset: reverbPreset,
+            speedRate: (dspMasterEnabled && speedEnabled) ? speedRate : 1.0,
+            pitchCents: (dspMasterEnabled && speedEnabled) ? pitchCents : 0,
+            pan: dspMasterEnabled ? stereoPan : 0
+        )
+    }
+
+    func applyVitrinePreset(_ name: String) {
+        dspMasterEnabled = true
+        activeDspPresetName = name
+        bassBoostEnabled = false
+        reverbEnabled = false
+        speedEnabled = false
+        speedRate = 1.0
+        pitchCents = 0
+        preampDb = 0
+        stereoPan = 0
+
+        switch name {
+        case "Slowed + Reverb":
+            speedEnabled = true
+            speedRate = 0.86
+            pitchCents = 0
+            reverbEnabled = true
+            reverbMix = 26
+            reverbPresetIndex = 1
+        case "Nightcore":
+            speedEnabled = true
+            speedRate = 1.18
+            pitchCents = 0
+        case "Bass boost":
+            bassBoostEnabled = true
+            bassBoostDb = 8
+        case "Concert hall":
+            reverbEnabled = true
+            reverbMix = 40
+            reverbPresetIndex = 2
+        case "Vocal clarity":
+            applyEqPreset(name: "Vocal", bands: [-2, -1, 0, 1, 3, 4, 3, 2, 1, 0])
+        case "Late night":
+            applyEqPreset(name: "Late Night", bands: [-6, -5, -3, -1, 0, 0, 0, 0, -1, -2])
+            preampDb = 2.0
+        case "Warm analog":
+            applyEqPreset(name: "Warm", bands: [3, 2, 1, 0, 0, -1, -1, -2, -2, -3])
+        default:
+            break
+        }
+        syncEQToEngine()
+    }
+
+    func resetVitrineDSP() {
+        dspMasterEnabled = false
+        activeDspPresetName = nil
+        bassBoostEnabled = false
+        reverbEnabled = false
+        speedEnabled = false
+        speedRate = 1.0
+        pitchCents = 0
+        preampDb = 0
+        stereoPan = 0
+        applyEqPreset(name: "Flat", bands: Array(repeating: 0, count: 10))
+        syncEQToEngine()
+    }
+
+    // MARK: - Trends, Search, Library
+
+    func loadTrends() async {
+        guard let core, chartTracks.isEmpty else { return }
+        isLoadingTrends = true
+        defer { isLoadingTrends = false }
+        do {
+            let tracks = try await Task.detached {
+                try core.fetchChartTracks()
+            }.value
+            chartTracks = tracks
+            Task { await checkAi(tracks: tracks) }
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func search(query: String) async {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let core, !trimmed.isEmpty else {
+            searchResults = []
+            return
+        }
+        isSearching = true
+        defer { isSearching = false }
+        do {
+            let tracks = try await Task.detached {
+                try core.searchTracks(query: trimmed)
+            }.value
+            searchResults = tracks
+        } catch {
+            errorMessage = error.localizedDescription
+        }
+    }
+
+    func loadLibrary() async {
+        guard let core, isAuthorized else { return }
+        isLoadingLibrary = true
+        defer { isLoadingLibrary = false }
+        async let liked = Task.detached { try? core.fetchLikedTracks() }.value
+        async let pls = Task.detached { try? core.fetchPlaylists() }.value
+        if let likedTracks = await liked {
+            self.likedTracks = likedTracks
+            self.likedTrackIds = Set(likedTracks.map(\.id))
+            if let current = currentTrack {
+                self.isCurrentLiked = self.likedTrackIds.contains(current.id)
+            }
+        }
+        if let playlists = await pls {
+            self.playlists = playlists
+        }
+    }
+
+    func playNextInQueue(_ track: FfiTrack) {
+        Haptics.light()
+        if currentTrack == nil {
+            Task { await playTrack(track, queueContext: [track]) }
+            return
+        }
+        queue.removeAll { $0.id == track.id && $0.id != currentTrack?.id }
+        if let current = currentTrack,
+           let idx = queue.firstIndex(where: { $0.id == current.id }) {
+            queue.insert(track, at: idx + 1)
+        } else {
+            queue.insert(track, at: 0)
+        }
+        preloadNextTrack()
+        saveState()
+    }
+
+    func appendToQueue(_ track: FfiTrack) {
+        Haptics.light()
+        if currentTrack == nil {
+            Task { await playTrack(track, queueContext: [track]) }
+            return
+        }
+        if !queue.contains(where: { $0.id == track.id }) {
+            queue.append(track)
+            saveState()
+        }
+    }
+
+    func moveQueue(from source: IndexSet, to destination: Int) {
+        queue.move(fromOffsets: source, toOffset: destination)
+        saveState()
+    }
+
+    func removeFromQueue(at offsets: IndexSet) {
+        queue.remove(atOffsets: offsets)
+        saveState()
+    }
+
+    func appendSimilarToQueue() async {
+        guard let core, !isAppendingSimilar else { return }
+        isAppendingSimilar = true
+        defer { isAppendingSimilar = false }
+        let existing = Set(queue.map(\.id))
+        if let tracks = try? await Task.detached(priority: .userInitiated, operation: {
+            try core.waveNext()
+        }).value {
+            let fresh = tracks.filter { !existing.contains($0.id) }.prefix(8)
+            if !fresh.isEmpty {
+                queue.append(contentsOf: fresh)
+                saveState()
+                Haptics.success()
+            }
+        }
+    }
+
+    // MARK: - Offline Storage
+
+    private var offlineDirectory: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = docs.appendingPathComponent("flowly_offline", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    func offlineFilePath(for trackId: String) -> String? {
+        guard let path = offlineTrackPaths[trackId],
+              FileManager.default.fileExists(atPath: path) else { return nil }
+        return path
+    }
+
+    func isDownloadedOffline(_ trackId: String) -> Bool {
+        offlineFilePath(for: trackId) != nil
+    }
+
+    func removeOfflineTrack(_ trackId: String) {
+        if let path = offlineTrackPaths[trackId] {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+        offlineTrackPaths.removeValue(forKey: trackId)
+    }
+
+    func downloadTrackOffline(_ track: FfiTrack) async -> Bool {
+        if isDownloadedOffline(track.id) { return true }
+        guard let core else { return false }
+        let targetId: String
+        if censorBypassEnabled,
+           let clean = await Task.detached(priority: .utility, operation: { core.resolveCleanTrackId(trackId: track.id) }).value {
+            targetId = clean
+        } else {
+            targetId = track.id
+        }
+        guard let tempPath = try? await Task.detached(priority: .utility, operation: {
+            try core.resolveAndCacheTrack(trackId: targetId)
+        }).value else { return false }
+
+        let srcURL = URL(fileURLWithPath: tempPath)
+        let ext = srcURL.pathExtension.isEmpty ? "mp3" : srcURL.pathExtension
+        let safeId = track.id.replacingOccurrences(of: "/", with: "_")
+        let dstURL = offlineDirectory.appendingPathComponent("\(safeId).\(ext)")
+        try? FileManager.default.removeItem(at: dstURL)
+        do {
+            try FileManager.default.copyItem(at: srcURL, to: dstURL)
+            offlineTrackPaths[track.id] = dstURL.path
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func downloadTracksOffline(_ tracks: [FfiTrack]) async {
+        guard !isDownloadingOffline, !tracks.isEmpty else { return }
+        isDownloadingOffline = true
+        let pending = tracks.filter { !isDownloadedOffline($0.id) }
+        if pending.isEmpty {
+            isDownloadingOffline = false
+            offlineDownloadProgress = nil
+            Haptics.success()
+            return
+        }
+        var doneCount = 0
+        for track in pending {
+            offlineDownloadProgress = "\(doneCount) / \(pending.count)"
+            _ = await downloadTrackOffline(track)
+            doneCount += 1
+        }
+        offlineDownloadProgress = nil
+        isDownloadingOffline = false
+        Haptics.success()
+    }
+
+    func clearQueue() {
+        if let currentTrack {
+            queue = [currentTrack]
+        } else {
+            queue = []
+        }
+    }
+
+    func reshuffleUpcoming() {
+        guard let current = currentTrack,
+              let idx = queue.firstIndex(where: { $0.id == current.id }) else {
+            queue.shuffle()
+            return
+        }
+        let prefix = Array(queue[...idx])
+        var upcoming = Array(queue[(idx + 1)...])
+        upcoming.shuffle()
+        queue = prefix + upcoming
+    }
+
+    func getAudioCacheMb() -> UInt64 {
+        core?.audioCacheMb() ?? 0
+    }
+
+    func clearAudioCache() {
+        core?.clearAudioCache()
+    }
+
+    func getOfflineDownloadsMb() -> UInt64 {
+        Self.directorySizeMb(offlineDirectory)
+    }
+
+    func clearOfflineDownloads() {
+        try? FileManager.default.removeItem(at: offlineDirectory)
+        offlineTrackPaths.removeAll()
+    }
+
+    func getLockMotionCacheMb() -> UInt64 {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("flowly_lock_motion", isDirectory: true)
+        return Self.directorySizeMb(dir)
+    }
+
+    func clearLockMotionCache() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("flowly_lock_motion", isDirectory: true)
+        try? FileManager.default.removeItem(at: dir)
+    }
+
+    private static func directorySizeMb(_ dir: URL) -> UInt64 {
+        guard let enumerator = FileManager.default.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else { return 0 }
+        var total: UInt64 = 0
+        for case let fileURL as URL in enumerator {
+            if let size = (try? fileURL.resourceValues(forKeys: [.fileSizeKey]))?.fileSize {
+                total += UInt64(max(size, 0))
+            }
+        }
+        return total / (1024 * 1024)
+    }
+
+    func toggleShuffleQueue() {
+        shuffleEnabled.toggle()
+        if shuffleEnabled {
+            unshuffledQueue = queue
+            if let current = currentTrack,
+               let idx = queue.firstIndex(where: { $0.id == current.id }) {
+                let prefix = Array(queue[...idx])
+                var upcoming = Array(queue[(idx + 1)...])
+                upcoming.shuffle()
+                queue = prefix + upcoming
+            } else {
+                queue.shuffle()
+            }
+        } else if !unshuffledQueue.isEmpty {
+            if let current = currentTrack,
+               let idx = unshuffledQueue.firstIndex(where: { $0.id == current.id }) {
+                queue = Array(unshuffledQueue[idx...]) + Array(unshuffledQueue[..<idx])
+            } else {
+                queue = unshuffledQueue
+            }
+        }
+        preloadNextTrack()
+        saveState()
+    }
+
+    func cycleRepeatMode() {
+        switch repeatMode {
+        case .off: repeatMode = .all
+        case .all: repeatMode = .one
+        case .one: repeatMode = .off
+        }
+        saveState()
+    }
+
+    func setSleepTimer(minutes: Int?) {
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        guard let minutes, minutes > 0 else {
+            sleepTimerEndDate = nil
+            return
+        }
+        let target = Date().addingTimeInterval(TimeInterval(minutes * 60))
+        sleepTimerEndDate = target
+        sleepTimerTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(minutes * 60))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if self?.audioEngine.isPlaying == true {
+                    self?.togglePlayPause()
+                }
+                self?.sleepTimerEndDate = nil
+            }
+        }
+    }
+
+    func toggleLyricsTranslation() async {
+        if showLyricsTranslation {
+            showLyricsTranslation = false
+            return
+        }
+        guard let core, let lyrics = currentLyrics, !lyrics.lines.isEmpty else { return }
+        if translatedLines.count == lyrics.lines.count {
+            showLyricsTranslation = true
+            return
+        }
+        isTranslatingLyrics = true
+        defer { isTranslatingLyrics = false }
+        let texts = lyrics.lines.map(\.text)
+        let translated = await Task.detached(priority: .userInitiated) {
+            core.translateLines(lines: texts, targetLang: "ru")
+        }.value
+        if !translated.isEmpty {
+            translatedLines = translated
+            showLyricsTranslation = true
+        }
+    }
+
+    func loadArtistInfo(name: String) async -> FfiArtistInfo? {
+        guard let core else { return nil }
+        return try? await Task.detached {
+            try core.fetchArtistInfo(artistName: name)
+        }.value
+    }
+
+    func loadAlbumTracks(albumId: String) async -> [FfiTrack] {
+        guard let core else { return [] }
+        return (try? await Task.detached {
+            try core.fetchAlbumTracks(albumId: albumId)
+        }.value) ?? []
+    }
+
+    func resolveTrackForTransition(_ track: FfiTrack) async -> (url: URL, analysis: TrackAudioAnalysis?)? {
+        guard let core else { return nil }
+        let targetId: String
+        if censorBypassEnabled,
+           let clean = await Task.detached(priority: .utility, operation: { core.resolveCleanTrackId(trackId: track.id) }).value {
+            targetId = clean
+        } else {
+            targetId = track.id
+        }
+        guard let path = try? await Task.detached(priority: .userInitiated, operation: {
+            try core.resolveAndCacheTrack(trackId: targetId)
+        }).value else { return nil }
+        let url = URL(fileURLWithPath: path)
+        let analysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url)
+        return (url, analysis)
+    }
+
+    // MARK: - Helpers
+
+    private func preloadNextTrack() {
+        preloadTask?.cancel()
+        guard let core,
+              let currentTrack,
+              let idx = queue.firstIndex(where: { $0.id == currentTrack.id }) else { return }
+        let upcomingIds = (1...2).compactMap { offset -> String? in
+            let i = idx + offset
+            return i < queue.count ? queue[i].id : nil
+        }
+        guard let firstNextId = upcomingIds.first else { return }
+
+        // Dynamically set crossfade lead time for the upcoming transition
+        if let custom = TransitionStore.shared.rule(contextId: currentContextName, from: currentTrack.id, to: firstNextId) {
+            let lead = custom.durationSec(bpm: currentBpm ?? 124) - custom.outShiftSec + 0.35
+            audioEngine.crossfadeLeadSec = min(max(lead, 1.5), 16.0)
+        } else if smartAutoMixEnabled {
+            audioEngine.crossfadeLeadSec = max(crossfadeSec, 4.0)
+        } else {
+            audioEngine.crossfadeLeadSec = crossfadeSec
+        }
+
+        let censorOn = censorBypassEnabled
+        preloadTask = Task.detached(priority: .utility) { [weak self] in
+            for (offset, id) in upcomingIds.enumerated() {
+                if Task.isCancelled { break }
+                var chosenPath: String?
+                var wasClean = false
+                if censorOn, let cleanId = core.resolveCleanTrackId(trackId: id) {
+                    if let path = try? core.resolveAndCacheTrack(trackId: cleanId) {
+                        chosenPath = path
+                        wasClean = true
+                    }
+                }
+                if chosenPath == nil, let path = try? core.resolveAndCacheTrack(trackId: id) {
+                    chosenPath = path
+                }
+                if let path = chosenPath {
+                    await MainActor.run { [weak self] in
+                        self?.resolvedPathCache[id] = (path, wasClean)
+                    }
+                    if offset == 0 {
+                        _ = await TrackAnalyzer.shared.analyze(
+                            trackId: id,
+                            fileURL: URL(fileURLWithPath: path)
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private func loadVideoshot(for track: FfiTrack) async {
+        guard let core else { return }
+        var resolvedURL: URL?
+
+        switch videoshotSourceOrder {
+        case "ym_only":
+            if let urlStr = await Task.detached(priority: .utility, operation: { core.fetchTrackVideoshot(trackId: track.id) }).value {
+                resolvedURL = URL(string: urlStr)
+            }
+        case "apple_only":
+            resolvedURL = await AppleMusicMotionService.shared.fetchMotionURL(artist: track.artist, album: track.album)
+        case "apple_ym":
+            if let appleURL = await AppleMusicMotionService.shared.fetchMotionURL(artist: track.artist, album: track.album) {
+                resolvedURL = appleURL
+            } else if let urlStr = await Task.detached(priority: .utility, operation: { core.fetchTrackVideoshot(trackId: track.id) }).value {
+                resolvedURL = URL(string: urlStr)
+            }
+        default: // "ym_apple"
+            if let urlStr = await Task.detached(priority: .utility, operation: { core.fetchTrackVideoshot(trackId: track.id) }).value,
+               let ymURL = URL(string: urlStr) {
+                resolvedURL = ymURL
+            } else {
+                resolvedURL = await AppleMusicMotionService.shared.fetchMotionURL(artist: track.artist, album: track.album)
+            }
+        }
+
+        if currentTrack?.id == track.id, let url = resolvedURL {
+            currentVideoshotURL = url
+            if videoshotsEnabled {
+                nowPlaying.updateAnimatedArtwork(
+                    trackId: track.id,
+                    videoshotURL: url,
+                    coverImage: currentArtwork
+                )
+            }
+        }
+    }
+
+    private func loadArtwork(for track: FfiTrack) async {
+        guard let url = URL(string: track.artworkUrl) else {
+            currentArtwork = nil
+            coverAccentColor = Color(red: 0.98, green: 0.176, blue: 0.282)
+            coverPalette = ArtworkColorExtractor.defaultPalette
+            return
+        }
+        do {
+            let (data, _) = try await URLSession.shared.data(from: url)
+            if currentTrack?.id == track.id, let img = UIImage(data: data) {
+                previousArtwork = currentArtwork
+                currentArtwork = img
+                let (accent, palette) = await Task.detached(priority: .utility) {
+                    (
+                        ArtworkColorExtractor.extractAccentColor(from: img),
+                        ArtworkColorExtractor.extractPalette(from: img)
+                    )
+                }.value
+                if currentTrack?.id == track.id {
+                    coverAccentColor = accent
+                    coverPalette = palette
+                }
+                nowPlaying.update(
+                    title: track.title,
+                    artist: track.artist,
+                    album: track.album,
+                    duration: audioEngine.durationSec,
+                    elapsed: audioEngine.currentTimeSec,
+                    isPlaying: audioEngine.isPlaying,
+                    artwork: img,
+                    isLiked: isLiked(track.id)
+                )
+                if !(videoshotsEnabled && currentVideoshotURL != nil) {
+                    nowPlaying.updateAnimatedArtwork(
+                        trackId: track.id,
+                        videoshotURL: nil,
+                        coverImage: img
+                    )
+                }
+            }
+        } catch {
+            if currentTrack?.id == track.id {
+                currentArtwork = nil
+            }
+        }
+    }
+
+    private func configureRemoteCommands() {
+        nowPlaying.configureHandlers(
+            onPlay: { [weak self] in
+                Task { @MainActor in self?.togglePlayPause() }
+            },
+            onPause: { [weak self] in
+                Task { @MainActor in self?.togglePlayPause() }
+            },
+            onNext: { [weak self] in
+                Task { @MainActor in await self?.playNext(finished: false) }
+            },
+            onPrevious: { [weak self] in
+                Task { @MainActor in await self?.playPrevious() }
+            },
+            onSeek: { [weak self] sec in
+                Task { @MainActor in self?.seek(to: sec) }
+            },
+            onLike: { [weak self] in
+                Task { @MainActor in await self?.toggleLikeCurrent() }
+            }
+        )
+    }
+
+    // MARK: - Persistence Across Restarts
+
+    private var stateFileURL: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("flowly_player_state.json")
+    }
+
+    func saveState() {
+        let state = PersistedPlayerState(
+            currentTrack: currentTrack.map(PersistedTrack.init),
+            currentTimeSec: audioEngine.currentTimeSec,
+            queue: Array(queue.prefix(60)).map(PersistedTrack.init),
+            history: Array(history.suffix(50)).map(PersistedTrack.init),
+            currentContextName: currentContextName,
+            selectedWaveSeed: selectedWaveSeed,
+            shuffleEnabled: shuffleEnabled,
+            repeatMode: repeatMode.rawValue,
+            eqEnabled: eqEnabled,
+            activeEqPresetName: activeEqPresetName,
+            eqBands: eqBands,
+            censorBypassEnabled: censorBypassEnabled
+        )
+        let url = stateFileURL
+        Task.detached(priority: .utility) {
+            if let data = try? JSONEncoder().encode(state) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
+    }
+
+    private func restoreState() {
+        guard let data = try? Data(contentsOf: stateFileURL),
+              let state = try? JSONDecoder().decode(PersistedPlayerState.self, from: data) else {
+            return
+        }
+        self.queue = state.queue.map { $0.toFfi() }
+        self.unshuffledQueue = self.queue
+        self.history = state.history.map { $0.toFfi() }
+        self.currentContextName = state.currentContextName
+        self.selectedWaveSeed = state.selectedWaveSeed
+        self.shuffleEnabled = state.shuffleEnabled
+        self.repeatMode = RepeatMode(rawValue: state.repeatMode) ?? .all
+        self.censorBypassEnabled = state.censorBypassEnabled
+        self.activeEqPresetName = state.activeEqPresetName
+        if state.eqBands.count == 10 {
+            self.eqBands = state.eqBands
+        }
+        self.eqEnabled = state.eqEnabled
+        syncEQToEngine()
+
+        if let restored = state.currentTrack?.toFfi() {
+            self.currentTrack = restored
+            self.currentVideoshotURL = restored.backgroundVideoUrl.flatMap(URL.init(string:))
+            let dur = Double(restored.durationSec)
+            audioEngine.restoreDisplayPosition(currentSec: state.currentTimeSec, durationSec: dur)
+            Task {
+                await loadArtwork(for: restored)
+            }
+        }
+    }
+}
+
+private struct PersistedTrack: Codable {
+    let id: String
+    let title: String
+    let artist: String
+    let album: String
+    let artworkUrl: String
+    let durationSec: UInt32
+    let genre: String?
+    let releaseYear: UInt16?
+    let externalUrl: String
+    let accentColor: String
+    let isAi: Bool
+    let hasCleanVersion: Bool
+    let backgroundVideoUrl: String?
+
+    init(_ t: FfiTrack) {
+        self.id = t.id
+        self.title = t.title
+        self.artist = t.artist
+        self.album = t.album
+        self.artworkUrl = t.artworkUrl
+        self.durationSec = t.durationSec
+        self.genre = t.genre
+        self.releaseYear = t.releaseYear
+        self.externalUrl = t.externalUrl
+        self.accentColor = t.accentColor
+        self.isAi = t.isAi
+        self.hasCleanVersion = t.hasCleanVersion
+        self.backgroundVideoUrl = t.backgroundVideoUrl
+    }
+
+    func toFfi() -> FfiTrack {
+        FfiTrack(
+            id: id,
+            title: title,
+            artist: artist,
+            album: album,
+            artworkUrl: artworkUrl,
+            durationSec: durationSec,
+            genre: genre,
+            releaseYear: releaseYear,
+            externalUrl: externalUrl,
+            accentColor: accentColor,
+            isAi: isAi,
+            hasCleanVersion: hasCleanVersion,
+            backgroundVideoUrl: backgroundVideoUrl
+        )
+    }
+}
+
+private struct PersistedPlayerState: Codable {
+    let currentTrack: PersistedTrack?
+    let currentTimeSec: Double
+    let queue: [PersistedTrack]
+    let history: [PersistedTrack]
+    let currentContextName: String
+    let selectedWaveSeed: String?
+    let shuffleEnabled: Bool
+    let repeatMode: String
+    let eqEnabled: Bool
+    let activeEqPresetName: String
+    let eqBands: [Float]
+    let censorBypassEnabled: Bool
+}
