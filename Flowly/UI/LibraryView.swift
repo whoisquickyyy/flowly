@@ -28,6 +28,7 @@ struct LibraryView: View {
     @State private var editingTransition: TransitionPair?
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
+    @State private var scrollOffset: CGFloat = 0
 
     private var filteredLikedTracks: [FfiTrack] {
         var list = playerStore.likedTracks
@@ -91,6 +92,7 @@ struct LibraryView: View {
                                 }
                                 .padding(.horizontal, AtmosphereSpacing.pageMargin)
                                 .padding(.top, 4)
+                                .atmosphereScrollAnchor()
 
                                 // Compact filter pills
                                 ScrollView(.horizontal, showsIndicators: false) {
@@ -147,6 +149,7 @@ struct LibraryView: View {
                             }
                             .padding(.bottom, AtmosphereSpacing.dockClearance)
                         }
+                        .atmosphereScrollTracking($scrollOffset)
                         .scrollDismissesKeyboard(.interactively)
                         .flowlySwipeActionsContainer()
                         .refreshable {
@@ -183,7 +186,8 @@ struct LibraryView: View {
                     accent: playerStore.effectiveAccentColor,
                     oledEnabled: playerStore.oledModeEnabled,
                     grainEnabled: playerStore.atmosphereGrainEnabled,
-                    showWaves: false
+                    showWaves: false,
+                    scrollAttenuation: AtmosphereScrollMath.attenuation(for: scrollOffset)
                 )
             }
             .navigationDestination(item: $selectedArtistNav) { artistName in
@@ -603,6 +607,7 @@ private struct PlaylistDetailView: View {
     @State private var editingTransition: TransitionPair?
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
+    @State private var scrollOffset: CGFloat = 0
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -624,6 +629,7 @@ private struct PlaylistDetailView: View {
                     }
                     .padding(.horizontal, AtmosphereSpacing.pageMargin)
                     .padding(.top, 8)
+                    .atmosphereScrollAnchor()
 
                     HStack(spacing: 10) {
                         Button {
@@ -731,8 +737,9 @@ private struct PlaylistDetailView: View {
                     }
                     .padding(.horizontal, FlowlyTokens.pageMargin)
                 }
-                .padding(.bottom, FlowlyTokens.dockClearance)
+                .padding(.bottom, AtmosphereSpacing.dockClearance)
             }
+            .atmosphereScrollTracking($scrollOffset)
             .flowlySwipeActionsContainer()
 
             if let toastMessage {
@@ -759,7 +766,8 @@ private struct PlaylistDetailView: View {
                 artworkSource: playlist.artworkUrl.flatMap { URL(string: $0) }.map { .url($0) } ?? .none,
                 oledEnabled: playerStore.oledModeEnabled,
                 grainEnabled: playerStore.atmosphereGrainEnabled,
-                showWaves: false
+                showWaves: false,
+                scrollAttenuation: AtmosphereScrollMath.attenuation(for: scrollOffset)
             )
         }
         .navigationDestination(item: $selectedArtistNav) { artistName in

@@ -1,5 +1,65 @@
 import SwiftUI
 
+// MARK: - Reusable Scroll-Aware Atmosphere Tracking
+
+struct AtmosphereScrollOffsetKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = nextValue()
+    }
+}
+
+struct AtmosphereScrollModifier: ViewModifier {
+    @Binding var scrollOffset: CGFloat
+    var coordinateSpaceName: String = "atmosphereScroll"
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, *) {
+            content
+                .onScrollGeometryChange(for: CGFloat.self) { geo in
+                    -(geo.contentOffset.y + geo.contentInsets.top)
+                } action: { _, newValue in
+                    scrollOffset = newValue
+                }
+        } else {
+            content
+                .coordinateSpace(name: coordinateSpaceName)
+                .onPreferenceChange(AtmosphereScrollOffsetKey.self) { value in
+                    scrollOffset = value
+                }
+        }
+    }
+}
+
+extension View {
+    /// Tracks vertical scroll offset cleanly for scroll-aware Atmosphere attenuation.
+    func atmosphereScrollTracking(_ scrollOffset: Binding<CGFloat>, space: String = "atmosphereScroll") -> some View {
+        modifier(AtmosphereScrollModifier(scrollOffset: scrollOffset, coordinateSpaceName: space))
+    }
+
+    /// Attaches an invisible GeometryReader anchor on iOS 17 fallback inside the ScrollView header.
+    func atmosphereScrollAnchor(space: String = "atmosphereScroll") -> some View {
+        background {
+            if #unavailable(iOS 18.0) {
+                GeometryReader { geo in
+                    Color.clear
+                        .preference(
+                            key: AtmosphereScrollOffsetKey.self,
+                            value: geo.frame(in: .named(space)).minY
+                        )
+                }
+            }
+        }
+    }
+}
+
+enum AtmosphereScrollMath {
+    static func attenuation(for scrollOffset: CGFloat, fadeDistance: CGFloat = 260) -> Double {
+        let scrolled = max(0, -scrollOffset)
+        return max(0.0, min(1.0, 1.0 - (scrolled / max(fadeDistance, 1))))
+    }
+}
+
 // MARK: - Brand Wordmark
 
 struct FlowlyWordmark: View {

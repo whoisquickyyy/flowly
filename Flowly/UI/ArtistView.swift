@@ -7,6 +7,7 @@ struct ArtistDetailView: View {
 
     @State private var info: FfiArtistInfo?
     @State private var isLoading = true
+    @State private var scrollOffset: CGFloat = 0
 
     private var surfaceBg: Color {
         AtmospherePalette.oledBlack
@@ -21,7 +22,8 @@ struct ArtistDetailView: View {
                 artworkSource: URL(string: info?.artworkUrl ?? "").map { .url($0) } ?? .none,
                 oledEnabled: playerStore.oledModeEnabled,
                 grainEnabled: playerStore.atmosphereGrainEnabled,
-                showWaves: false
+                showWaves: false,
+                scrollAttenuation: AtmosphereScrollMath.attenuation(for: scrollOffset, fadeDistance: 300)
             )
 
             if isLoading {
@@ -228,6 +230,7 @@ struct ArtistDetailView: View {
                     }
                     .padding(.bottom, 100)
                 }
+                .atmosphereScrollTracking($scrollOffset)
                 .ignoresSafeArea(edges: .top)
             } else {
                 ContentUnavailableView("Артист не найден", systemImage: "person.slash")
@@ -304,17 +307,20 @@ struct AlbumDetailView: View {
 
     @State private var tracks: [FfiTrack] = []
     @State private var isLoading = true
+    @State private var scrollOffset: CGFloat = 0
 
     var body: some View {
         ZStack {
             AtmosphereBackground(
                 mode: .cover,
-                intensity: .high,
+                intensity: .medium,
+                coverPalette: playerStore.coverPalette,
                 accent: playerStore.effectiveAccentColor,
                 artworkSource: URL(string: release.artworkUrl).map { .url($0) } ?? .none,
                 oledEnabled: playerStore.oledModeEnabled,
                 grainEnabled: playerStore.atmosphereGrainEnabled,
-                showWaves: false
+                showWaves: false,
+                scrollAttenuation: AtmosphereScrollMath.attenuation(for: scrollOffset)
             )
 
             ScrollView(showsIndicators: false) {
@@ -395,6 +401,7 @@ struct AlbumDetailView: View {
                 }
                 .padding(.bottom, AtmosphereSpacing.dockClearance)
             }
+            .atmosphereScrollTracking($scrollOffset)
         }
         .navigationTitle(release.title)
         .navigationBarTitleDisplayMode(.inline)

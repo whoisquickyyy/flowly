@@ -18,6 +18,7 @@ struct TrendsView: View {
     @State private var selectedArtistNav: String?
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
+    @State private var scrollOffset: CGFloat = 0
 
     private let waveSeeds: [(title: String, subtitle: String, seed: String?, icon: String, colors: [Color])] = [
         ("Моя волна", "Под твой вкус", nil, "waveform", [Color.flowlyAccent, Color.purple]),
@@ -44,6 +45,7 @@ struct TrendsView: View {
                             .foregroundStyle(AtmospherePalette.primaryText)
                             .padding(.horizontal, AtmosphereSpacing.pageMargin)
                             .padding(.top, 4)
+                            .atmosphereScrollAnchor()
 
                         // Trends Sub-Tabs
                         HStack(spacing: 8) {
@@ -88,8 +90,9 @@ struct TrendsView: View {
                             wavesTabContent
                         }
                     }
-                    .padding(.bottom, FlowlyTokens.dockClearance)
+                    .padding(.bottom, AtmosphereSpacing.dockClearance)
                 }
+                .atmosphereScrollTracking($scrollOffset)
                 .refreshable {
                     await playerStore.loadTrends()
                     if selectedSubTab == .releases {
@@ -125,7 +128,8 @@ struct TrendsView: View {
                     accent: playerStore.effectiveAccentColor,
                     oledEnabled: playerStore.oledModeEnabled,
                     grainEnabled: playerStore.atmosphereGrainEnabled,
-                    showWaves: false
+                    showWaves: false,
+                    scrollAttenuation: AtmosphereScrollMath.attenuation(for: scrollOffset)
                 )
             }
             .navigationDestination(item: $selectedArtistNav) { artistName in
@@ -235,65 +239,72 @@ struct TrendsView: View {
 
     private var wavesTabContent: some View {
         let columns = [
-            GridItem(.flexible(), spacing: 10),
-            GridItem(.flexible(), spacing: 10)
+            GridItem(.flexible(), spacing: 12),
+            GridItem(.flexible(), spacing: 12)
         ]
 
-        return VStack(alignment: .leading, spacing: 12) {
-            Text("Волны по жанрам и настроению")
-                .font(.title3.bold())
-                .foregroundStyle(.white)
-                .padding(.horizontal, FlowlyTokens.pageMargin)
+        return VStack(alignment: .leading, spacing: 14) {
+            SectionHeader(title: "Волны по жанрам и настроению")
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-            LazyVGrid(columns: columns, spacing: 10) {
+            LazyVGrid(columns: columns, spacing: 12) {
                 ForEach(waveSeeds, id: \.title) { wave in
                     let isSelected = playerStore.currentContextName == "Моя волна" && playerStore.selectedWaveSeed == wave.seed
+                    let accentTone = wave.colors.first ?? playerStore.effectiveAccentColor
                     Button {
                         Haptics.medium()
                         Task { await playerStore.startWave(seed: wave.seed) }
                         showToast("Волна: \(wave.title)")
                     } label: {
-                        VStack(alignment: .leading, spacing: 10) {
+                        VStack(alignment: .leading, spacing: 12) {
                             HStack {
                                 Image(systemName: wave.icon)
-                                    .font(.title3.bold())
-                                    .foregroundStyle(.white)
-                                    .frame(width: 38, height: 38)
-                                    .background(.white.opacity(0.18), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(isSelected ? .white : accentTone)
+                                    .frame(width: 36, height: 36)
+                                    .background(accentTone.opacity(0.18), in: Circle())
                                 Spacer()
                                 if isSelected && audioEngine.isPlaying {
                                     Image(systemName: "waveform")
                                         .font(.caption.bold())
-                                        .foregroundStyle(.white)
+                                        .foregroundStyle(playerStore.effectiveAccentColor)
                                 }
                             }
 
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: 3) {
                                 Text(wave.title)
-                                    .font(.headline.bold())
-                                    .foregroundStyle(.white)
+                                    .font(AtmosphereTypography.ui(size: 15, weight: .semibold))
+                                    .foregroundStyle(AtmospherePalette.primaryText)
                                     .lineLimit(1)
                                 Text(wave.subtitle)
-                                    .font(.caption)
-                                    .foregroundStyle(.white.opacity(0.72))
+                                    .font(AtmosphereTypography.metadata)
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
                                     .lineLimit(1)
                             }
                         }
                         .padding(14)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(
-                            LinearGradient(colors: wave.colors, startPoint: .topLeading, endPoint: .bottomTrailing),
-                            in: RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        )
+                        .background {
+                            ZStack(alignment: .topLeading) {
+                                AtmospherePalette.surface.opacity(0.85)
+                                RadialGradient(
+                                    colors: [accentTone.opacity(isSelected ? 0.34 : 0.18), .clear],
+                                    center: .topLeading,
+                                    startRadius: 4,
+                                    endRadius: 130
+                                )
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous))
                         .overlay {
-                            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .stroke(isSelected ? .white : .white.opacity(0.18), lineWidth: isSelected ? 1.5 : 0.6)
+                            RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous)
+                                .stroke(isSelected ? accentTone.opacity(0.75) : AtmospherePalette.subtleBorder, lineWidth: isSelected ? 1.0 : 0.6)
                         }
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, FlowlyTokens.pageMargin)
+            .padding(.horizontal, AtmosphereSpacing.pageMargin)
         }
     }
 
@@ -301,28 +312,34 @@ struct TrendsView: View {
         let topTrack = playerStore.chartTracks.first
 
         return VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 14) {
-                CachedAsyncImage(url: URL(string: topTrack?.artworkUrl ?? ""), targetSize: CGSize(width: 68, height: 68)) {
-                    Color.white.opacity(0.1)
-                        .overlay { Image(systemName: "flame.fill").foregroundStyle(.white.opacity(0.6)) }
+            HStack(spacing: 16) {
+                CachedAsyncImage(url: URL(string: topTrack?.artworkUrl ?? ""), targetSize: CGSize(width: 96, height: 96)) {
+                    AtmospherePalette.surface
+                        .overlay { Image(systemName: "flame.fill").foregroundStyle(AtmospherePalette.secondaryText) }
                 }
-                .frame(width: 68, height: 68)
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .frame(width: 96, height: 96)
+                .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous))
+                .overlay {
+                    RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous)
+                        .stroke(AtmospherePalette.subtleBorder, lineWidth: 0.5)
+                }
+                .shadow(color: .black.opacity(0.45), radius: 16, y: 8)
 
                 VStack(alignment: .leading, spacing: 4) {
                     Text("#1 СЕЙЧАС В ТОПЕ")
-                        .font(.caption2.weight(.bold))
-                        .tracking(0.8)
+                        .font(AtmosphereTypography.eyebrow)
+                        .tracking(1.2)
                         .foregroundStyle(playerStore.effectiveAccentColor)
 
                     Text(topTrack?.title ?? "Чарт Яндекс Музыки")
-                        .font(.title3.bold())
-                        .foregroundStyle(.white)
+                        .font(AtmosphereTypography.editorialSerif(size: 23, weight: .regular, italic: false))
+                        .foregroundStyle(AtmospherePalette.primaryText)
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
 
                     Text(topTrack?.artist ?? "\(playerStore.chartTracks.count) треков")
-                        .font(.subheadline)
-                        .foregroundStyle(.white.opacity(0.72))
+                        .font(AtmosphereTypography.body)
+                        .foregroundStyle(AtmospherePalette.secondaryText)
                         .lineLimit(1)
                 }
 
@@ -339,13 +356,13 @@ struct TrendsView: View {
                     }
                 } label: {
                     Label(isPlayingTrends ? "Пауза" : "Слушать", systemImage: isPlayingTrends ? "pause.fill" : "play.fill")
-                        .font(.subheadline.bold())
+                        .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
                         .foregroundStyle(.black)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(.white, in: Capsule())
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 10)
+                        .background(AtmospherePalette.primaryText, in: Capsule())
                 }
                 .buttonStyle(.plain)
 
@@ -357,37 +374,23 @@ struct TrendsView: View {
                     }
                 } label: {
                     Label("Перемешать", systemImage: "shuffle")
-                        .font(.subheadline.bold())
+                        .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                        .foregroundStyle(.white)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 12)
-                        .background(.white.opacity(0.14), in: Capsule())
+                        .foregroundStyle(AtmospherePalette.primaryText)
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 10)
+                        .background(.white.opacity(0.08), in: Capsule())
                         .overlay {
-                            Capsule().stroke(.white.opacity(0.2), lineWidth: 0.6)
+                            Capsule().stroke(.white.opacity(0.16), lineWidth: 0.6)
                         }
                 }
                 .buttonStyle(.plain)
+
+                Spacer()
             }
         }
-        .padding(16)
-        .background {
-            LinearGradient(
-                colors: [
-                    playerStore.effectiveAccentColor.opacity(0.38),
-                    Color(red: 0.14, green: 0.12, blue: 0.22).opacity(0.85)
-                ],
-                startPoint: .topLeading,
-                endPoint: .bottomTrailing
-            )
-            .background(.ultraThinMaterial)
-        }
-        .clipShape(RoundedRectangle(cornerRadius: FlowlyTokens.radiusXl, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: FlowlyTokens.radiusXl, style: .continuous)
-                .stroke(.white.opacity(0.2), lineWidth: 0.8)
-        }
+        .padding(.vertical, 6)
     }
 
     private func loadNewReleases(force: Bool) async {
