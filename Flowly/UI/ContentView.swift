@@ -104,8 +104,9 @@ struct ContentView: View {
         }
         .task(id: playerStore.isAuthorized) {
             if playerStore.isAuthorized {
-                await playerStore.loadTrends()
-                await playerStore.loadLibrary()
+                async let trends: Void = playerStore.loadTrends()
+                async let library: Void = playerStore.loadLibrary()
+                _ = await (trends, library)
             }
         }
     }
@@ -503,7 +504,7 @@ private struct HomeView: View {
 
                 EditorialHeading(
                     eyebrow: currentTimeOfDay.greeting,
-                    title: (playerStore.isAuthorized ? playerStore.accountName : nil) ?? "Слушатель"
+                    title: (playerStore.isAuthorized ? playerStore.accountName : nil) ?? (playerStore.authState == .restoringSession ? "…" : "Слушатель")
                 )
                 .padding(.horizontal, AtmosphereSpacing.pageMargin)
                 .padding(.top, -10)
@@ -569,7 +570,7 @@ private struct HomeView: View {
 
             Spacer()
 
-            if !playerStore.isAuthorized {
+            if !playerStore.authState.isRestoringOrCached {
                 Button("Войти") {
                     Haptics.light()
                     showLoginSheet = true
@@ -773,7 +774,7 @@ private struct AtmosphereWaveHero: View {
             HStack {
                 Button {
                     Haptics.medium()
-                    if !playerStore.isAuthorized {
+                    if !playerStore.authState.isRestoringOrCached {
                         showLoginSheet = true
                     } else if playerStore.currentTrack != nil {
                         playerStore.togglePlayPause()
@@ -812,7 +813,7 @@ private struct AtmosphereWaveHero: View {
                         let selected = playerStore.selectedWaveSeed == mood.seed
                         Button {
                             Haptics.light()
-                            if !playerStore.isAuthorized {
+                            if !playerStore.authState.isRestoringOrCached {
                                 showLoginSheet = true
                             } else {
                                 Task { await playerStore.startWave(seed: mood.seed) }
