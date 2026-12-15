@@ -577,6 +577,7 @@ final class PlayerStore {
                 duration: audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(track.durationSec),
                 elapsed: 0,
                 isPlaying: true,
+                playbackRate: audioEngine.basePlaybackRate,
                 artwork: currentArtwork,
                 isLiked: isLiked(track.id)
             )
@@ -670,6 +671,7 @@ final class PlayerStore {
                 duration: audioEngine.durationSec,
                 elapsed: audioEngine.currentTimeSec,
                 isPlaying: audioEngine.isPlaying,
+                playbackRate: audioEngine.basePlaybackRate,
                 artwork: currentArtwork,
                 isLiked: isLiked(track.id)
             )
@@ -686,6 +688,7 @@ final class PlayerStore {
                 duration: audioEngine.durationSec,
                 elapsed: seconds,
                 isPlaying: audioEngine.isPlaying,
+                playbackRate: audioEngine.basePlaybackRate,
                 artwork: currentArtwork,
                 isLiked: isLiked(track.id)
             )
@@ -1433,6 +1436,7 @@ final class PlayerStore {
                     duration: audioEngine.durationSec,
                     elapsed: audioEngine.currentTimeSec,
                     isPlaying: audioEngine.isPlaying,
+                    playbackRate: audioEngine.basePlaybackRate,
                     artwork: img,
                     isLiked: isLiked(track.id)
                 )
