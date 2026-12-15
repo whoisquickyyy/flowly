@@ -44,6 +44,7 @@ struct FullPlayerView: View {
     @State private var selectedArtistToOpen: String?
     @State private var showSongDNA = false
     @State private var dismissDragY: CGFloat = 0
+    @State private var isMotionVideoReady = false
 
     private func closePlayer() {
         if let onDismiss {
@@ -135,29 +136,14 @@ struct FullPlayerView: View {
                             Label("Эквалайзер и DSP", systemImage: "slider.vertical.3")
                         }
 
-                        Menu {
-                            ForEach([
-                                ("atmosphere", "Atmosphere"),
-                                ("still", "Still"),
-                                ("colors", "Colors"),
-                                ("fill", "Fill"),
-                                ("fluid", "Fluid"),
-                                ("visualizer", "Visualizer"),
-                                ("animated", "Animated"),
-                                ("black", "Black")
-                            ], id: \.0) { id, title in
-                                Button {
-                                    playerStore.preferredBackdropStyle = id
-                                } label: {
-                                    if playerStore.preferredBackdropStyle == id {
-                                        Label(title, systemImage: "checkmark")
-                                    } else {
-                                        Text(title)
-                                    }
-                                }
-                            }
+                        Button {
+                            Haptics.light()
+                            playerStore.videoshotsEnabled.toggle()
                         } label: {
-                            Label("Фон плеера", systemImage: "sparkles.rectangle.stack")
+                            Label(
+                                playerStore.videoshotsEnabled ? "Выключить видеообложки" : "Включить видеообложки",
+                                systemImage: playerStore.videoshotsEnabled ? "play.rectangle.fill" : "play.rectangle"
+                            )
                         }
 
                         Button {
@@ -202,13 +188,14 @@ struct FullPlayerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .overlay {
-                        let showingVideoshot = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil
-                        if (playerStore.preferredBackdropStyle != "fill" || playerStore.oledModeEnabled) && !showingVideoshot {
+                        let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
+                        if !showingMotionVideo {
                             artworkCard
                                 .padding(.horizontal, 28)
                                 .offset(x: coverDragX)
                                 .rotationEffect(.degrees(Double(coverDragX) / 28.0))
                                 .opacity(1.0 - min(abs(Double(coverDragX)) / 360.0, 0.45))
+                                .transition(.opacity)
                         }
                     }
                     .overlay {
@@ -234,7 +221,7 @@ struct FullPlayerView: View {
                         }
                     }
                     .onTapGesture(count: 1) {
-                        guard !showLyrics, playerStore.videoshotsEnabled, playerStore.currentVideoshotURL != nil else { return }
+                        guard !showLyrics, playerStore.videoshotsEnabled, playerStore.currentVideoshotURL != nil, isMotionVideoReady else { return }
                         Haptics.light()
                         withAnimation(.easeInOut(duration: 0.22)) {
                             hideChromeForVideo.toggle()
@@ -324,46 +311,20 @@ struct FullPlayerView: View {
         }
         .onChange(of: playerStore.currentTrack?.id) { _, _ in
             hideChromeForVideo = false
+            isMotionVideoReady = false
+        }
+        .onChange(of: playerStore.videoshotsEnabled) { _, enabled in
+            if !enabled {
+                hideChromeForVideo = false
+                isMotionVideoReady = false
+            }
         }
         .onChange(of: showLyrics) { _, isLyrics in
             if isLyrics { hideChromeForVideo = false }
         }
         .background {
-            if !showLyrics, playerStore.videoshotsEnabled, let videoURL = playerStore.currentVideoshotURL {
-                VideoshotBackgroundView(videoURL: videoURL, isPlaying: audioEngine.isPlaying, hideScrim: hideChromeForVideo)
-            } else if playerStore.preferredBackdropStyle == "black" || playerStore.oledModeEnabled {
-                AtmospherePalette.oledBlack.ignoresSafeArea()
-            } else if playerStore.preferredBackdropStyle == "still" {
-                if let artwork = playerStore.currentArtwork {
-                    Image(uiImage: artwork)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
-                        .blur(radius: 44)
-                        .overlay(Color.black.opacity(0.45))
-                        .ignoresSafeArea()
-                } else {
-                    AtmospherePalette.oledBlack.ignoresSafeArea()
-                }
-            } else if playerStore.preferredBackdropStyle == "colors" {
-                let colors = playerStore.coverPalette
-                LinearGradient(
-                    colors: colors.isEmpty ? [playerStore.effectiveAccentColor.opacity(0.6), .black] : [colors[0], colors.last ?? .black],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .overlay(Color.black.opacity(0.35))
-                .ignoresSafeArea()
-            } else if playerStore.preferredBackdropStyle == "visualizer" {
-                VitrineVisualizerBackdrop(
-                    artwork: playerStore.currentArtwork,
-                    palette: playerStore.coverPalette,
-                    visualizer: audioEngine.visualizer
-                )
-            } else if playerStore.preferredBackdropStyle == "fill" {
-                TaurusFillBackdrop(artwork: playerStore.currentArtwork, palette: playerStore.coverPalette, blurredForLyrics: showLyrics)
-            } else if playerStore.preferredBackdropStyle == "fluid" {
-                AnimatedMeshBackdrop(artwork: playerStore.currentArtwork)
-            } else {
+            ZStack {
+                // Unified Atmosphere Artwork Layer (also seamless fallback while Motion loads)
                 AtmosphereBackground(
                     mode: .cover,
                     intensity: .high,
@@ -374,10 +335,23 @@ struct FullPlayerView: View {
                     grainEnabled: playerStore.atmosphereGrainEnabled,
                     showWaves: true
                 )
-                .overlay {
-                    if showLyrics {
-                        Color.black.opacity(0.32).ignoresSafeArea()
-                    }
+
+                // Unified Atmosphere Motion Layer (muted looped video over Atmosphere base)
+                if !showLyrics, playerStore.videoshotsEnabled, let videoURL = playerStore.currentVideoshotURL {
+                    VideoshotBackgroundView(
+                        videoURL: videoURL,
+                        isPlaying: audioEngine.isPlaying,
+                        hideScrim: hideChromeForVideo,
+                        onVideoReadyChanged: { ready in
+                            withAnimation(.easeInOut(duration: 0.35)) {
+                                isMotionVideoReady = ready
+                            }
+                        }
+                    )
+                }
+
+                if showLyrics {
+                    Color.black.opacity(0.36).ignoresSafeArea()
                 }
             }
         }
@@ -845,82 +819,6 @@ private func splitArtists(_ raw: String) -> [String] {
         .filter { !$0.isEmpty }
 }
 
-// MARK: - Taurus "Fill" Cover Backdrop
-
-struct TaurusFillBackdrop: View {
-    let artwork: UIImage?
-    var palette: [Color] = []
-    var blurredForLyrics: Bool = false
-    @State private var lowerTint: Color?
-
-    var body: some View {
-        let activeTint = lowerTint ?? palette.dropFirst(2).first ?? palette.first ?? Color(white: 0.08)
-        GeometryReader { geo in
-            ZStack(alignment: .top) {
-                activeTint
-
-                if let artwork {
-                    // Full-bleed artwork at top fading into progressive blur & lower-edge tint
-                    Image(uiImage: artwork)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: geo.size.width, height: geo.size.height * 0.68)
-                        .clipped()
-                        .blur(radius: blurredForLyrics ? 40 : 0)
-                        .overlay {
-                            if !blurredForLyrics {
-                                Image(uiImage: artwork)
-                                    .resizable()
-                                    .scaledToFill()
-                                    .frame(width: geo.size.width, height: geo.size.height * 0.68)
-                                    .clipped()
-                                    .blur(radius: 26)
-                                    .mask(
-                                        LinearGradient(
-                                            colors: [.clear, .clear, .black.opacity(0.85), .black],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                            }
-                        }
-                        .mask(
-                            LinearGradient(
-                                stops: [
-                                    .init(color: .black, location: 0.0),
-                                    .init(color: .black, location: 0.55),
-                                    .init(color: .clear, location: 1.0)
-                                ],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                }
-
-                LinearGradient(
-                    stops: [
-                        .init(color: .black.opacity(0.25), location: 0.0),
-                        .init(color: .clear, location: 0.25),
-                        .init(color: activeTint.opacity(0.85), location: 0.58),
-                        .init(color: Color.black.opacity(0.92), location: 1.0)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-        }
-        .ignoresSafeArea()
-        .task(id: artwork) {
-            let palette = await Task.detached(priority: .userInitiated) {
-                ArtworkColorExtractor.extractPalette(from: artwork)
-            }.value
-            withAnimation(.easeInOut(duration: 0.45)) {
-                lowerTint = palette.dropFirst(2).first ?? palette.first ?? Color(white: 0.08)
-            }
-        }
-    }
-}
-
 // MARK: - Taurus Queue Sheet (1-in-1)
 
 private struct TaurusQueueSheet: View {
@@ -1191,104 +1089,6 @@ private struct ProPill: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(.white.opacity(0.12), in: Capsule())
-    }
-}
-
-struct VitrineVisualizerBackdrop: View {
-    @Environment(AudioEngineManager.self) private var audioEngine
-    let artwork: UIImage?
-    let palette: [Color]
-    let visualizer: AudioVisualizerState
-
-    var body: some View {
-        ZStack {
-            if let artwork {
-                Image(uiImage: artwork)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-                    .blur(radius: 48)
-                    .overlay(Color.black.opacity(0.45))
-                    .ignoresSafeArea()
-            } else {
-                Color.black.ignoresSafeArea()
-            }
-
-            GeometryReader { geo in
-                let w = geo.size.width
-                let h = geo.size.height
-                let bands = visualizer.bands
-                let c1 = palette.first ?? .purple
-                let c2 = palette.count > 1 ? palette[1] : c1.opacity(0.7)
-
-                ZStack {
-                    VisualizerHillShape(bands: bands, phase: 0.0, amplitudeScale: 0.24)
-                        .fill(
-                            LinearGradient(
-                                colors: [c1.opacity(0.55), c1.opacity(0.05)],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: w, height: h)
-                        .blur(radius: 18)
-
-                    VisualizerHillShape(bands: Array(bands.reversed()), phase: 0.5, amplitudeScale: 0.18)
-                        .fill(
-                            LinearGradient(
-                                colors: [c2.opacity(0.45), .clear],
-                                startPoint: .top,
-                                endPoint: .bottom
-                            )
-                        )
-                        .frame(width: w, height: h)
-                        .blur(radius: 12)
-                }
-                .animation(.easeOut(duration: 0.09), value: bands)
-            }
-            .ignoresSafeArea()
-        }
-        .onAppear {
-            audioEngine.setVisualizerActive(true)
-        }
-        .onDisappear {
-            audioEngine.setVisualizerActive(false)
-        }
-    }
-}
-
-private struct VisualizerHillShape: Shape {
-    var bands: [CGFloat]
-    var phase: CGFloat
-    var amplitudeScale: CGFloat
-
-    func path(in rect: CGRect) -> Path {
-        var path = Path()
-        let baseY = rect.height * (0.72 + phase * 0.08)
-        let ptsCount = max(bands.count, 2)
-        let stepX = rect.width / CGFloat(ptsCount - 1)
-
-        var points: [CGPoint] = []
-        for i in 0..<ptsCount {
-            let x = CGFloat(i) * stepX
-            let amp = bands[i] * rect.height * amplitudeScale
-            points.append(CGPoint(x: x, y: baseY - amp))
-        }
-
-        path.move(to: CGPoint(x: 0, y: rect.height))
-        path.addLine(to: points[0])
-        for i in 1..<points.count {
-            let prev = points[i - 1]
-            let curr = points[i]
-            let midX = (prev.x + curr.x) / 2
-            path.addCurve(
-                to: curr,
-                control1: CGPoint(x: midX, y: prev.y),
-                control2: CGPoint(x: midX, y: curr.y)
-            )
-        }
-        path.addLine(to: CGPoint(x: rect.width, y: rect.height))
-        path.closeSubpath()
-        return path
     }
 }
 

@@ -52,7 +52,17 @@ final class PlayerStore {
             core?.setAudioQuality(quality: audioQuality)
         }
     }
-    var preferredBackdropStyle: String = UserDefaults.standard.string(forKey: "flowly_backdrop") ?? "atmosphere" {
+    var preferredBackdropStyle: String = {
+        let key = "flowly_backdrop"
+        let stored = UserDefaults.standard.string(forKey: key)
+        if stored == "black" {
+            UserDefaults.standard.set(true, forKey: "flowly_oled_mode")
+            UserDefaults.standard.set("atmosphere", forKey: key)
+        } else if let stored, stored != "atmosphere" {
+            UserDefaults.standard.set("atmosphere", forKey: key)
+        }
+        return "atmosphere"
+    }() {
         didSet { UserDefaults.standard.set(preferredBackdropStyle, forKey: "flowly_backdrop") }
     }
     var crossfadeSec: Double = UserDefaults.standard.object(forKey: "flowly_crossfade") as? Double ?? 4.0 {
