@@ -76,6 +76,7 @@ struct ContentView: View {
         ZStack(alignment: .bottom) {
             tabContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .environment(\.atmosphereAnimationsPaused, showFullPlayer)
 
             VStack(spacing: 6) {
                 MiniPlayerBar(
@@ -1503,10 +1504,7 @@ private struct MiniPlayerBar: View {
             .padding(.vertical, 7)
 
             if playerStore.miniPlayerProgressBar {
-                MiniPlayerProgressTrack(
-                    progress: audioEngine.progress,
-                    accent: playerStore.effectiveAccentColor
-                )
+                MiniPlayerProgressTrack(accent: playerStore.effectiveAccentColor)
             }
         }
         .flowlyGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
@@ -1543,10 +1541,11 @@ private struct MiniPlayerBar: View {
 }
 
 private struct MiniPlayerProgressTrack: View {
-    let progress: PlaybackProgress
+    @Environment(AudioEngineManager.self) private var audioEngine
     let accent: Color
 
     var body: some View {
+        let progress = audioEngine.progress
         let ratio = progress.durationSec > 0
             ? min(max(progress.currentTimeSec / progress.durationSec, 0), 1)
             : 0

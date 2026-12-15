@@ -146,10 +146,22 @@ struct AtmosphereArtworkLayer: View {
 
 // MARK: - Unified Atmosphere Background
 
+private struct AtmospherePausedKey: EnvironmentKey {
+    static let defaultValue: Bool = false
+}
+
+extension EnvironmentValues {
+    var atmosphereAnimationsPaused: Bool {
+        get { self[AtmospherePausedKey.self] }
+        set { self[AtmospherePausedKey.self] = newValue }
+    }
+}
+
 struct AtmosphereBackground: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.atmosphereAnimationsPaused) private var envPaused
 
     var mode: AtmosphereMode = .auto
     var intensity: AtmosphereIntensity = .high
@@ -200,10 +212,14 @@ struct AtmosphereBackground: View {
     }
 
     private var isAnimationPaused: Bool {
-        reduceMotion
+        let thermal = ProcessInfo.processInfo.thermalState
+        return reduceMotion
+            || envPaused
             || !isVisible
             || scenePhase != .active
             || ProcessInfo.processInfo.isLowPowerModeEnabled
+            || thermal == .serious
+            || thermal == .critical
             || mode == .minimal
             || intensity == .low
             || clampedAttenuation < 0.08

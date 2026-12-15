@@ -271,7 +271,7 @@ struct FullPlayerView: View {
                     .allowsHitTesting(!hideChromeForVideo)
             }
 
-            PlayerScrubberSection(progress: audioEngine.progress)
+            PlayerScrubberSection()
                 .padding(.horizontal, 24)
                 .padding(.top, 14)
                 .opacity(hideChromeForVideo ? 0 : 1)
@@ -743,14 +743,15 @@ struct FullPlayerView: View {
 }
 
 private struct PlayerScrubberSection: View {
+    @Environment(AudioEngineManager.self) private var audioEngine
     @Environment(PlayerStore.self) private var playerStore
-    let progress: PlaybackProgress
 
     @State private var isDraggingScrubber = false
     @State private var scrubPosition: Double = 0
     @State private var showTotalDuration = false
 
     var body: some View {
+        let progress = audioEngine.progress
         let duration = max(progress.durationSec, 1)
         let displayed = isDraggingScrubber ? scrubPosition : progress.currentTimeSec
         let ratio = min(max(displayed / duration, 0), 1)
