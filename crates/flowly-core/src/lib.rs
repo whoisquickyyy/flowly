@@ -43,9 +43,12 @@ impl From<ProviderError> for FlowlyError {
             ProviderError::Unauthorized => Self::Auth {
                 msg: err.to_string(),
             },
+            ProviderError::RateLimited { .. } => Self::Network {
+                msg: err.to_string(),
+            },
             ProviderError::Network(e) => Self::Network { msg: e.to_string() },
             ProviderError::Http(e) => Self::Network { msg: e.to_string() },
-            ProviderError::Api(msg) => Self::Internal { msg },
+            ProviderError::InvalidResponse(msg) | ProviderError::Api(msg) => Self::Internal { msg },
         }
     }
 }
@@ -422,6 +425,8 @@ impl FlowlyCore {
             1024,
         ));
         let mut yandex = YandexMusicProvider::new(ProxyConfig::direct(), None, None);
+        yandex.set_device_id(providers::yandex::load_or_create_device_id(&data_path));
+        yandex.set_device_os("iOS");
         // Use 320kbps MP3 on iOS for universal AVAudioFile compatibility & fast mobile caching
         yandex.set_quality(1);
 

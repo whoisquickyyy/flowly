@@ -26,6 +26,72 @@ struct CachedResolvedUrl {
     epoch: u64,
 }
 
+/// Результат загрузки коллекции с явным признаком полноты.
+#[derive(Debug, Clone)]
+pub struct CollectionLoadResult<T> {
+    pub items: Vec<T>,
+    pub is_partial: bool,
+    pub total_expected: Option<usize>,
+}
+
+/// Типизированная информация о Rotor-сессии (подготовка для Phase 13B Wave Engine 2.0).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct RotorSessionInfo {
+    pub session_id: String,
+    pub batch_id: Option<String>,
+    pub pumpkin: bool,
+}
+
+/// Типизированный пакет треков Rotor.
+#[derive(Debug, Clone)]
+pub struct RotorBatch {
+    pub session: RotorSessionInfo,
+    pub tracks: Vec<Track>,
+}
+
+/// Типизированное событие обратной связи Rotor.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorFeedbackEvent {
+    #[serde(rename = "type")]
+    pub event_type: String,
+    pub timestamp: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub track_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_played_seconds: Option<f64>,
+}
+
+/// Загружает стабильный 32-символьный hex `device_id` из `data_dir/ym_device_id.txt`
+/// или создаёт и сохраняет новый.
+pub fn load_or_create_device_id(data_dir: &std::path::Path) -> String {
+    let path = data_dir.join("ym_device_id.txt");
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let trimmed = existing.trim();
+        if trimmed.len() == 32 && trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
+            return trimmed.to_ascii_lowercase();
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let hex: String = hasher
+        .finalize()
+        .iter()
+        .take(16)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let tmp = data_dir.join("ym_device_id.txt.tmp");
+    if std::fs::write(&tmp, &hex).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+    hex
+}
+
 pub struct YandexMusicProvider {
     proxy: ProxyConfig,
     client: Client,
@@ -47,8 +113,10 @@ pub struct YandexMusicProvider {
     /// Явно выбранные в Flowly настройки волны (serializedSeed'ы из rotor/wave/settings).
     /// Some — перекрывает rotor_settings (пустой vec = «любое» по всем группам)
     wave_tuned_seeds: Option<Vec<String>>,
-    /// Постоянный 32-символьный device_id для заголовков десктопного клиента и OAuth
+    /// Постоянный 32-символьный device_id для заголовков клиента и OAuth
     device_id: String,
+    /// Операционная система устройства для `X-Yandex-Music-Device` (`iOS`, `win32` и т.д.)
+    device_os: String,
     /// Качество звука: 0 = FLAC / Превосходное, 1 = Оптимальное (320), 2 = Экономичное
     quality: u8,
     /// Флаг клонирования восстановленной сессии волны (TTL 9ч)
@@ -74,6 +142,7 @@ impl YandexMusicProvider {
                     .unwrap_or_default()
                     .as_nanos()
             ),
+            device_os: "win32".to_string(),
             quality: 0,
             clone_pending: false,
             resolve_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -88,9 +157,20 @@ impl YandexMusicProvider {
     }
 
     pub fn set_device_id(&mut self, device_id: String) {
-        if device_id.len() == 32 {
-            self.device_id = device_id;
+        if device_id.len() == 32 && device_id.chars().all(|c| c.is_ascii_hexdigit()) {
+            self.device_id = device_id.to_ascii_lowercase();
         }
+    }
+
+    pub fn set_device_os(&mut self, os: impl Into<String>) {
+        let trimmed = os.into().trim().to_string();
+        if !trimmed.is_empty() {
+            self.device_os = trimmed;
+        }
+    }
+
+    pub fn device_os(&self) -> &str {
+        &self.device_os
     }
 
     pub fn device_id(&self) -> &str {
@@ -176,7 +256,27 @@ impl YandexMusicProvider {
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        format!("manufacturer=; model=; uuid={uuid}; os=win32; os_version=; device_id={dev_hash}; clid=0")
+        format!(
+            "manufacturer=; model=; uuid={uuid}; os={}; os_version=; device_id={dev_hash}; clid=0",
+            self.device_os
+        )
+    }
+
+    /// Преобразует HTTP-статус ответа Яндекс Музыки в типизированную `ProviderError`.
+    pub fn check_response(resp: reqwest::Response) -> Result<reqwest::Response, ProviderError> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ProviderError::Unauthorized);
+        }
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let retry_after_secs =
+                crate::network::proxy::parse_raw_retry_after_secs(resp.headers()).unwrap_or(5);
+            return Err(ProviderError::RateLimited { retry_after_secs });
+        }
+        Err(ProviderError::Api(format!("HTTP {}", status.as_u16())))
     }
 
     pub fn set_credentials(
@@ -1116,34 +1216,49 @@ impl YandexMusicProvider {
     }
 
     pub async fn fetch_playlists(&self) -> Result<Vec<Playlist>, ProviderError> {
+        Ok(self.fetch_playlists_with_completeness().await?.items)
+    }
+
+    /// Загружает все плейлисты пользователя без жёстких лимитов (bounded concurrency = 6,
+    /// батчи треков по 100 шт.) и возвращает признак `is_partial`, если хотя бы один
+    /// плейлист не удалось догрузить.
+    pub async fn fetch_playlists_with_completeness(
+        &self,
+    ) -> Result<CollectionLoadResult<Playlist>, ProviderError> {
         let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
         let uid = self.ensure_uid().await?;
 
         let list_url = format!("https://api.music.yandex.net/users/{}/playlists/list", uid);
-        let resp = send_idempotent_with_retry(2, || {
+        let list_resp = send_idempotent_with_retry(2, || {
             self.client
                 .get(&list_url)
                 .header("Authorization", format!("OAuth {}", token))
+                .header("User-Agent", "Yandex-Music-API")
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                .header("X-Yandex-Music-Device", self.device_header())
                 .send()
         })
-        .await?
-        .error_for_status()?;
+        .await?;
+        let list_resp = Self::check_response(list_resp)?;
+        let json: Value = list_resp
+            .json()
+            .await
+            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
 
-        let json: Value = resp.json().await?;
         let mut playlists: Vec<Playlist> = json["result"]
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .filter_map(|p| {
-                        let kind = p["kind"].as_u64()?;
-                        let title = p["title"].as_str()?.to_string();
-                        let cover = p["cover"]["uri"]
+                    .filter_map(|pl| {
+                        let kind = pl["kind"].as_u64()?;
+                        let title = pl["title"].as_str()?.to_string();
+                        let cover = pl["cover"]["uri"]
                             .as_str()
                             .map(|u| format!("https://{}", u.replace("%%", "400x400")));
                         Some(Playlist {
                             id: format!("ym-pl:{}", kind),
                             title,
-                            description: p["description"].as_str().map(String::from),
+                            description: pl["description"].as_str().map(String::from),
                             source: Some(SourceKind::Yandex),
                             is_local: false,
                             artwork: cover,
@@ -1154,30 +1269,38 @@ impl YandexMusicProvider {
             })
             .unwrap_or_default();
 
-        // Подгружаем треки для плейлистов параллельно через /users/{uid}/playlists/{kind}?rich-tracks=true
-        // и при необходимости догружаем метаданные треков через POST /tracks
+        let total_expected = playlists.len();
+        let mut is_partial = false;
+
         if !playlists.is_empty() {
+            let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+            let device_hdr = self.device_header();
             let mut set = tokio::task::JoinSet::new();
-            for pl in playlists.iter().take(25) {
+            for pl in &playlists {
                 let kind = pl.id.trim_start_matches("ym-pl:").to_string();
                 let client = self.client.clone();
                 let tok = token.clone();
+                let dev = device_hdr.clone();
+                let permit_sem = sem.clone();
                 set.spawn(async move {
+                    let _permit = permit_sem.acquire_owned().await.ok()?;
                     let url = format!(
                         "https://api.music.yandex.net/users/{}/playlists/{}",
                         uid, kind
                     );
-                    let resp = client
-                        .get(&url)
-                        .query(&[("rich-tracks", "true")])
-                        .header("Authorization", format!("OAuth {}", tok))
-                        .header("User-Agent", "Yandex-Music-API")
-                        .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
-                        .send()
-                        .await
-                        .ok()?
-                        .error_for_status()
-                        .ok()?;
+                    let resp = send_idempotent_with_retry(2, || {
+                        client
+                            .get(&url)
+                            .query(&[("rich-tracks", "true")])
+                            .header("Authorization", format!("OAuth {}", tok))
+                            .header("User-Agent", "Yandex-Music-API")
+                            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                            .header("X-Yandex-Music-Device", dev.as_str())
+                            .send()
+                    })
+                    .await
+                    .ok()?;
+                    let resp = Self::check_response(resp).ok()?;
                     let json: Value = resp.json().await.ok()?;
                     let t_arr = json["result"]["tracks"].as_array()?;
 
@@ -1187,7 +1310,7 @@ impl YandexMusicProvider {
                         .filter_map(|item| Self::parse_track(&item["track"]))
                         .collect();
 
-                    // 2. Если Яндекс вернул только id треков без объекта track — запрашиваем POST /tracks
+                    // 2. Если Яндекс вернул только id треков без объекта track — догружаем батчами по 100
                     if tracks.is_empty() && !t_arr.is_empty() {
                         let ids: Vec<String> = t_arr
                             .iter()
@@ -1199,26 +1322,26 @@ impl YandexMusicProvider {
                                     .or_else(|| item["trackId"].as_u64().map(|n| n.to_string()))
                                     .or_else(|| item["trackId"].as_str().map(String::from))
                             })
-                            .take(150)
                             .collect();
-                        if !ids.is_empty() {
-                            let body = format!("track-ids={}", ids.join(","));
+                        for chunk in ids.chunks(100) {
+                            let body = format!("track-ids={}", chunk.join(","));
                             if let Ok(tr_resp) = client
                                 .post("https://api.music.yandex.net/tracks")
                                 .header("Authorization", format!("OAuth {}", tok))
                                 .header("User-Agent", "Yandex-Music-API")
+                                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                                .header("X-Yandex-Music-Device", dev.as_str())
                                 .header("Content-Type", "application/x-www-form-urlencoded")
                                 .body(body)
                                 .send()
                                 .await
                             {
-                                if let Ok(tr_json) = tr_resp.json::<Value>().await {
-                                    tracks = tr_json["result"]
-                                        .as_array()
-                                        .map(|arr| {
-                                            arr.iter().filter_map(Self::parse_track).collect()
-                                        })
-                                        .unwrap_or_default();
+                                if let Ok(tr_resp) = Self::check_response(tr_resp) {
+                                    if let Ok(tr_json) = tr_resp.json::<Value>().await {
+                                        if let Some(arr) = tr_json["result"].as_array() {
+                                            tracks.extend(arr.iter().filter_map(Self::parse_track));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -1229,15 +1352,24 @@ impl YandexMusicProvider {
             }
 
             while let Some(res) = set.join_next().await {
-                if let Ok(Some((pl_id, tracks))) = res {
-                    if let Some(target) = playlists.iter_mut().find(|pl| pl.id == pl_id) {
-                        target.tracks = tracks;
+                match res {
+                    Ok(Some((pl_id, tracks))) => {
+                        if let Some(target) = playlists.iter_mut().find(|pl| pl.id == pl_id) {
+                            target.tracks = tracks;
+                        }
+                    }
+                    _ => {
+                        is_partial = true;
                     }
                 }
             }
         }
 
-        Ok(playlists)
+        Ok(CollectionLoadResult {
+            items: playlists,
+            is_partial,
+            total_expected: Some(total_expected),
+        })
     }
 
     pub async fn fetch_artist_info(
@@ -1602,6 +1734,36 @@ impl YandexMusicProvider {
         Ok(None)
     }
 
+    pub async fn search_page(&self, query: &str, page: u32) -> Result<Vec<Track>, ProviderError> {
+        let token = self.token.as_ref().ok_or(ProviderError::Unauthorized)?;
+        let page_str = page.to_string();
+        let resp = send_idempotent_with_retry(2, || {
+            self.client
+                .get("https://api.music.yandex.net/search")
+                .query(&[
+                    ("text", query),
+                    ("type", "track"),
+                    ("page", page_str.as_str()),
+                ])
+                .header("Authorization", format!("OAuth {}", token))
+                .header("User-Agent", "Yandex-Music-API")
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                .header("X-Yandex-Music-Device", self.device_header())
+                .send()
+        })
+        .await?;
+        let resp = Self::check_response(resp)?;
+
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+        Ok(json["result"]["tracks"]["results"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Self::parse_track).collect())
+            .unwrap_or_default())
+    }
+
     pub async fn fetch_album_tracks(&self, album_id: &str) -> Result<Vec<Track>, ProviderError> {
         let clean_id = album_id.trim();
         if clean_id.is_empty() {
@@ -1688,21 +1850,7 @@ impl MusicProvider for YandexMusicProvider {
     }
 
     async fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError> {
-        let token = self.token.as_ref().ok_or(ProviderError::Unauthorized)?;
-        let resp = self
-            .client
-            .get("https://api.music.yandex.net/search")
-            .query(&[("text", query), ("type", "track"), ("page", "0")])
-            .header("Authorization", format!("OAuth {}", token))
-            .send()
-            .await?
-            .error_for_status()?;
-
-        let json: Value = resp.json().await?;
-        Ok(json["result"]["tracks"]["results"]
-            .as_array()
-            .map(|arr| arr.iter().filter_map(Self::parse_track).collect())
-            .unwrap_or_default())
+        self.search_page(query, 0).await
     }
 
     async fn resolve_playback_url(&self, track_id: &str) -> Result<Option<String>, ProviderError> {
@@ -2079,5 +2227,64 @@ mod tests {
         let ok = YandexMusicProvider::finalize_rotor_batch(&[t.clone(), t], &mut seen).unwrap();
         assert_eq!(ok.len(), 1);
         assert_eq!(ok[0].id, "ym:123");
+    }
+
+    #[test]
+    fn persistent_device_id_and_ios_header() {
+        let dir = std::env::temp_dir().join(format!("flowly_dev_id_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let id1 = load_or_create_device_id(&dir);
+        let id2 = load_or_create_device_id(&dir);
+        assert_eq!(id1.len(), 32);
+        assert_eq!(id1, id2);
+
+        let mut ym = YandexMusicProvider::new(ProxyConfig::direct(), None, None);
+        ym.set_device_id(id1);
+        ym.set_device_os("iOS");
+        assert!(ym.device_header().contains("os=iOS"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn retry_after_above_5s_returns_429_immediately_for_rate_limit_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 42\r\nContent-Length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/test");
+        let resp = send_idempotent_with_retry(2, || client.get(&url).send())
+            .await
+            .unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        match YandexMusicProvider::check_response(resp) {
+            Err(ProviderError::RateLimited { retry_after_secs }) => {
+                assert_eq!(retry_after_secs, 42);
+            }
+            other => panic!("Expected RateLimited(42), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn collection_load_result_tracks_partial_state() {
+        let res = CollectionLoadResult::<Track> {
+            items: Vec::new(),
+            is_partial: true,
+            total_expected: Some(50),
+        };
+        assert!(res.is_partial);
+        assert_eq!(res.total_expected, Some(50));
     }
 }

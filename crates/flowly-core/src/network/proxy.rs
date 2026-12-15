@@ -20,19 +20,25 @@ pub fn shared_direct_client() -> Client {
         .clone()
 }
 
-/// Parses `Retry-After` integer seconds header, clamped to [1, 5] seconds.
-pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+/// Parses raw `Retry-After` integer seconds header (minimum 1 second).
+pub fn parse_raw_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
     let raw = headers
         .get(reqwest::header::RETRY_AFTER)?
         .to_str()
         .ok()?
         .trim();
     let secs = raw.parse::<u64>().ok()?;
-    Some(secs.clamp(1, 5))
+    Some(secs.max(1))
+}
+
+/// Parses `Retry-After` integer seconds header, clamped to [1, 5] seconds.
+pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    parse_raw_retry_after_secs(headers).map(|secs| secs.clamp(1, 5))
 }
 
 /// Executes an idempotent request closure with bounded retries on transport errors,
-/// HTTP 429 (honoring `Retry-After`), and transient 502/503/504 responses.
+/// HTTP 429 (honoring `Retry-After` up to 5s; returning 429 immediately if > 5s),
+/// and transient 502/503/504 responses.
 pub async fn send_idempotent_with_retry<F, Fut>(
     max_retries: usize,
     mut make_request: F,
@@ -46,6 +52,13 @@ where
         match make_request().await {
             Ok(resp) => {
                 let status = resp.status();
+                if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                    if let Some(secs) = parse_raw_retry_after_secs(resp.headers()) {
+                        if secs > 5 {
+                            return Ok(resp);
+                        }
+                    }
+                }
                 let should_retry = status == reqwest::StatusCode::TOO_MANY_REQUESTS
                     || status == reqwest::StatusCode::BAD_GATEWAY
                     || status == reqwest::StatusCode::SERVICE_UNAVAILABLE
