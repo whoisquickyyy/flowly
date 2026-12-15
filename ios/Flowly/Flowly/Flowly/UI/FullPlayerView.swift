@@ -929,22 +929,68 @@ struct FullPlayerView: View {
     }
 
     private var transportControls: some View {
-        HStack(spacing: 24) {
-            Button {
-                Haptics.light()
-                playerStore.toggleShuffleQueue()
+        let isWave = playerStore.playbackContext.isWave
+        let orderMode = playerStore.effectivePlaybackOrderMode
+        let modeTint: Color = isWave
+            ? .white.opacity(0.22)
+            : (orderMode == .original ? .white.opacity(0.55) : playerStore.effectiveAccentColor)
+
+        return HStack(spacing: 24) {
+            Menu {
+                ForEach(PlaybackOrderMode.allCases) { mode in
+                    Button {
+                        Haptics.light()
+                        if reduceMotion {
+                            playerStore.setPlaybackOrderMode(mode)
+                        } else {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                playerStore.setPlaybackOrderMode(mode)
+                            }
+                        }
+                    } label: {
+                        Label(
+                            mode.title,
+                            systemImage: orderMode == mode ? "checkmark" : (mode == .smartMix ? "wand.and.stars" : "shuffle")
+                        )
+                    }
+                }
             } label: {
-                Image(systemName: "shuffle")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(
-                        playerStore.playbackContext.isWave
-                            ? .white.opacity(0.22)
-                            : (playerStore.shuffleEnabled ? playerStore.effectiveAccentColor : .white.opacity(0.55))
-                    )
-                    .frame(width: 40, height: 40)
+                ZStack {
+                    Image(systemName: "shuffle")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(modeTint)
+
+                    if orderMode == .smartMix && !isWave {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(playerStore.effectiveAccentColor)
+                            .offset(x: 11, y: -9)
+                    }
+                }
+                .frame(width: 40, height: 40)
+                .overlay(alignment: .bottom) {
+                    if orderMode == .smartMix && !isWave {
+                        Text("Smart Mix")
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundStyle(playerStore.effectiveAccentColor)
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .offset(y: 7)
+                    }
+                }
+            } primaryAction: {
+                Haptics.light()
+                if reduceMotion {
+                    playerStore.cyclePlaybackOrderMode()
+                } else {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        playerStore.cyclePlaybackOrderMode()
+                    }
+                }
             }
-            .disabled(playerStore.playbackContext.isWave)
-            .accessibilityLabel("Перемешать")
+            .disabled(isWave)
+            .accessibilityLabel("Режим очереди: \(orderMode.title)")
+            .accessibilityHint("Нажмите для переключения режима или удерживайте для выбора")
 
             Button {
                 Haptics.light()
@@ -1206,8 +1252,8 @@ private struct TaurusQueueSheet: View {
     var body: some View {
         VStack(spacing: 0) {
             // Header
-            HStack(alignment: .top) {
-                VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text("Очередь")
                         .font(AtmosphereTypography.editorialSerif(size: 26, weight: .regular, italic: false))
                         .foregroundStyle(AtmospherePalette.primaryText)
@@ -1216,55 +1262,17 @@ private struct TaurusQueueSheet: View {
                         .font(AtmosphereTypography.metadata)
                         .foregroundStyle(AtmospherePalette.secondaryText)
                         .lineLimit(1)
+                        .truncationMode(.tail)
 
-                    HStack(spacing: 10) {
-                        Label(audioEngine.currentOutputDeviceName, systemImage: audioEngine.currentOutputDeviceIcon)
-                            .font(AtmosphereTypography.caption)
-                            .foregroundStyle(playerStore.effectiveAccentColor)
-
-                        Button {
-                            Haptics.light()
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                playerStore.smartMixQueueEnabled.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "wand.and.stars")
-                                Text("Smart Mix")
-                            }
-                            .font(.caption2.weight(.semibold))
-                            .foregroundStyle(playerStore.smartMixQueueEnabled ? .white : AtmospherePalette.secondaryText)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 4)
-                            .background(
-                                playerStore.smartMixQueueEnabled
-                                    ? playerStore.effectiveAccentColor.opacity(0.85)
-                                    : Color.white.opacity(0.08),
-                                in: Capsule()
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Переключить Smart Mix")
-                    }
+                    Label(audioEngine.currentOutputDeviceName, systemImage: audioEngine.currentOutputDeviceIcon)
+                        .font(AtmosphereTypography.caption)
+                        .foregroundStyle(playerStore.effectiveAccentColor)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
-
-                Spacer()
+                .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 8) {
-                    if !isEditing && playerStore.queue.count > 2 {
-                        Button {
-                            Haptics.light()
-                            withAnimation { playerStore.reshuffleUpcoming() }
-                        } label: {
-                            Image(systemName: "shuffle")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.88))
-                                .frame(width: 34, height: 34)
-                                .background(.white.opacity(0.1), in: Circle())
-                        }
-                        .accessibilityLabel("Перемешать снова")
-                    }
-
                     if !isEditing {
                         Button {
                             Haptics.light()
@@ -1303,9 +1311,11 @@ private struct TaurusQueueSheet: View {
                             .foregroundStyle(.white)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
-                            .flowlyGlass(in: Capsule())
+                            .flowlySurface(in: Capsule())
                     }
+                    .accessibilityLabel(isEditing ? "Завершить редактирование" : "Изменить очередь")
                 }
+                .layoutPriority(1)
             }
             .padding(.horizontal, 20)
             .padding(.top, 20)
@@ -1401,16 +1411,46 @@ private struct TaurusQueueSheet: View {
             .clipped()
             .environment(\.editMode, .constant(isEditing ? .active : .inactive))
 
-            // Bottom 3 Action Tiles (Перемешать, Повторять, Таймер)
+            // Bottom 3 Action Tiles (Порядок/Shuffle/Smart Mix, Повторять, Таймер)
+            let orderMode = playerStore.effectivePlaybackOrderMode
+            let isWave = playerStore.playbackContext.isWave
             HStack(spacing: 10) {
-                QueueActionTile(
-                    icon: "shuffle",
-                    title: "Перемешать",
-                    isActive: playerStore.shuffleEnabled,
-                    accent: playerStore.effectiveAccentColor
-                ) {
-                    playerStore.toggleShuffleQueue()
+                Menu {
+                    ForEach(PlaybackOrderMode.allCases) { mode in
+                        Button {
+                            Haptics.light()
+                            playerStore.setPlaybackOrderMode(mode)
+                        } label: {
+                            Label(
+                                mode.title,
+                                systemImage: orderMode == mode ? "checkmark" : (mode == .smartMix ? "wand.and.stars" : "shuffle")
+                            )
+                        }
+                    }
+                } label: {
+                    VStack(spacing: 6) {
+                        Image(systemName: orderMode == .smartMix ? "wand.and.stars" : "shuffle")
+                            .font(.title3)
+                        Text(orderMode.title)
+                            .font(.caption.weight(.medium))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
+                    }
+                    .foregroundStyle(isWave ? .white.opacity(0.35) : (orderMode != .original ? playerStore.effectiveAccentColor : .white))
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 12)
+                    .background(
+                        orderMode != .original && !isWave
+                            ? playerStore.effectiveAccentColor.opacity(0.18)
+                            : Color.white.opacity(0.08),
+                        in: RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    )
+                } primaryAction: {
+                    Haptics.light()
+                    playerStore.cyclePlaybackOrderMode()
                 }
+                .disabled(isWave)
+                .accessibilityLabel("Режим очереди: \(orderMode.title)")
 
                 QueueActionTile(
                     icon: playerStore.repeatMode == .one ? "repeat.1" : "repeat",

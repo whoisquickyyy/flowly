@@ -5,6 +5,30 @@ import SwiftUI
 import UIKit
 import AVFAudio
 
+enum PlaybackOrderMode: String, CaseIterable, Codable, Identifiable {
+    case original = "original"
+    case shuffle = "shuffle"
+    case smartMix = "smart_mix"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .original: return "По порядку"
+        case .shuffle: return "Перемешать"
+        case .smartMix: return "Smart Mix"
+        }
+    }
+
+    var settingsTitle: String {
+        switch self {
+        case .original: return "Оригинальный порядок"
+        case .shuffle: return "Перемешать (Shuffle)"
+        case .smartMix: return "Smart Mix"
+        }
+    }
+}
+
 enum LoudnessNormalizationMode: String, CaseIterable, Codable, Identifiable {
     case quiet = "quiet"
     case normal = "normal"
@@ -121,23 +145,6 @@ final class PlayerStore {
     }
     var smartAutoMixEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_smart_automix") as? Bool ?? true {
         didSet { UserDefaults.standard.set(smartAutoMixEnabled, forKey: "flowly_smart_automix") }
-    }
-    var smartMixQueueEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_smart_mix_queue") as? Bool ?? false {
-        didSet {
-            UserDefaults.standard.set(smartMixQueueEnabled, forKey: "flowly_smart_mix_queue")
-            if smartMixQueueEnabled {
-                if shuffleEnabled {
-                    shuffleEnabled = false
-                    restoreUnshuffledQueueKeepingCurrent()
-                }
-                evaluateSmartQueueIfNeeded()
-            } else {
-                smartQueueTask?.cancel()
-                PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = false
-                PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled"
-            }
-            updateShuffleDiagnostics()
-        }
     }
     var loudnessNormalizationEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_loudness_norm_enabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(loudnessNormalizationEnabled, forKey: "flowly_loudness_norm_enabled") }
@@ -333,7 +340,32 @@ final class PlayerStore {
 
     // Queue & Sleep Timer
     enum RepeatMode: String { case off, all, one }
-    private(set) var shuffleEnabled = false
+    var playbackOrderMode: PlaybackOrderMode = {
+        if let raw = UserDefaults.standard.string(forKey: "flowly_playback_order_mode"),
+           let mode = PlaybackOrderMode(rawValue: raw) {
+            return mode
+        }
+        if UserDefaults.standard.bool(forKey: "flowly_smart_mix_queue") {
+            return .smartMix
+        }
+        return .original
+    }() {
+        didSet {
+            UserDefaults.standard.set(playbackOrderMode.rawValue, forKey: "flowly_playback_order_mode")
+            UserDefaults.standard.set(playbackOrderMode == .smartMix, forKey: "flowly_smart_mix_queue")
+        }
+    }
+    var shuffleEnabled: Bool {
+        get { playbackOrderMode == .shuffle }
+        set { setPlaybackOrderMode(newValue ? .shuffle : (playbackOrderMode == .shuffle ? .original : playbackOrderMode)) }
+    }
+    var smartMixQueueEnabled: Bool {
+        get { playbackOrderMode == .smartMix }
+        set { setPlaybackOrderMode(newValue ? .smartMix : (playbackOrderMode == .smartMix ? .original : playbackOrderMode)) }
+    }
+    var effectivePlaybackOrderMode: PlaybackOrderMode {
+        playbackContext.isWave ? .original : playbackOrderMode
+    }
     private(set) var repeatMode: RepeatMode = .all
     private(set) var sleepTimerEndDate: Date?
     private var sleepTimerTask: Task<Void, Never>?
@@ -1119,8 +1151,7 @@ final class PlayerStore {
     func playShuffled(tracks: [FfiTrack], contextName: String) async {
         let unique = deduplicatedTracks(tracks)
         guard !unique.isEmpty else { return }
-        smartMixQueueEnabled = false
-        shuffleEnabled = true
+        playbackOrderMode = .shuffle
         var shuffled = unique
         Self.fisherYatesShuffle(&shuffled)
         guard let first = shuffled.first else { return }
@@ -2240,11 +2271,31 @@ final class PlayerStore {
         return total / (1024 * 1024)
     }
 
-    func toggleShuffleQueue() {
+    func cyclePlaybackOrderMode() {
         guard !playbackContext.isWave else { return }
-        shuffleEnabled.toggle()
-        if shuffleEnabled {
-            smartMixQueueEnabled = false
+        switch playbackOrderMode {
+        case .original: setPlaybackOrderMode(.shuffle)
+        case .shuffle: setPlaybackOrderMode(.smartMix)
+        case .smartMix: setPlaybackOrderMode(.original)
+        }
+    }
+
+    func setPlaybackOrderMode(_ mode: PlaybackOrderMode) {
+        guard !playbackContext.isWave else { return }
+        let prev = playbackOrderMode
+        guard prev != mode else { return }
+        playbackOrderMode = mode
+
+        switch mode {
+        case .original:
+            smartQueueTask?.cancel()
+            restoreUnshuffledQueueKeepingCurrent()
+            PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = false
+            PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled"
+        case .shuffle:
+            smartQueueTask?.cancel()
+            PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = false
+            PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled (Shuffle)"
             if unshuffledQueue.isEmpty {
                 unshuffledQueue = queue
             }
@@ -2261,12 +2312,22 @@ final class PlayerStore {
                 Self.fisherYatesShuffle(&copy)
                 queue = copy
             }
-        } else {
-            restoreUnshuffledQueueKeepingCurrent()
+        case .smartMix:
+            if prev == .shuffle {
+                restoreUnshuffledQueueKeepingCurrent()
+            } else if unshuffledQueue.isEmpty {
+                unshuffledQueue = queue
+            }
+            evaluateSmartQueueIfNeeded()
         }
         preloadNextTrack()
         updateShuffleDiagnostics()
         saveState()
+    }
+
+    func toggleShuffleQueue() {
+        guard !playbackContext.isWave else { return }
+        setPlaybackOrderMode(playbackOrderMode == .shuffle ? .original : .shuffle)
     }
 
     private func restoreUnshuffledQueueKeepingCurrent() {

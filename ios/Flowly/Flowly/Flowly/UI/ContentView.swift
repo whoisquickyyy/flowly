@@ -1096,21 +1096,23 @@ private struct AtmospherePlaybackHero: View {
             } else {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
+                        let orderMode = playerStore.effectivePlaybackOrderMode
                         Button {
                             Haptics.light()
-                            playerStore.toggleShuffleQueue()
+                            playerStore.cyclePlaybackOrderMode()
                         } label: {
-                            Label("Перемешать", systemImage: "shuffle")
+                            Label(orderMode.title, systemImage: orderMode == .smartMix ? "wand.and.stars" : "shuffle")
                                 .font(AtmosphereTypography.pill)
+                                .lineLimit(1)
                                 .padding(.horizontal, 13)
                                 .padding(.vertical, 8)
                                 .background(
-                                    playerStore.shuffleEnabled ? playerStore.effectiveAccentColor.opacity(0.28) : .white.opacity(0.08),
+                                    orderMode != .original ? playerStore.effectiveAccentColor.opacity(0.28) : .white.opacity(0.08),
                                     in: Capsule()
                                 )
                                 .overlay {
                                     Capsule().stroke(
-                                        playerStore.shuffleEnabled ? playerStore.effectiveAccentColor.opacity(0.7) : .white.opacity(0.16),
+                                        orderMode != .original ? playerStore.effectiveAccentColor.opacity(0.7) : .white.opacity(0.16),
                                         lineWidth: 0.75
                                     )
                                 }

@@ -1093,15 +1093,21 @@ private struct PlaybackSettingsView: View {
                 Toggle("Умный DJ AutoMix (BPM + Bass Swap)", isOn: $store.smartAutoMixEnabled)
                     .tint(playerStore.effectiveAccentColor)
 
-                Picker("Порядок очереди AutoMix", selection: $store.smartMixQueueEnabled) {
-                    Text("Оригинальный порядок").tag(false)
-                    Text("Smart Mix").tag(true)
+                Picker("Порядок очереди AutoMix", selection: Binding(
+                    get: { store.playbackOrderMode },
+                    set: { store.setPlaybackOrderMode($0) }
+                )) {
+                    ForEach(PlaybackOrderMode.allCases) { mode in
+                        Text(mode.settingsTitle).tag(mode)
+                    }
                 }
                 .pickerStyle(.navigationLink)
 
-                Text(playerStore.smartMixQueueEnabled
+                Text(store.playbackOrderMode == .smartMix
                      ? "Smart Mix: музыкально совместимая очередь с интеллектуальным подбором следующего трека."
-                     : "Оригинальный порядок: сведение без изменения последовательности композиций.")
+                     : (store.playbackOrderMode == .shuffle
+                        ? "Перемешать: равномерная случайная последовательность всей коллекции."
+                        : "Оригинальный порядок: сведение без изменения последовательности композиций."))
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
