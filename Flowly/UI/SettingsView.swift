@@ -25,7 +25,13 @@ struct SettingsView: View {
         NavigationStack {
             ScrollView(showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 18) {
-                    // Top 3 Quick-Toggle Glass Cards
+                    Text("Настройки")
+                        .font(AtmosphereTypography.pageTitle)
+                        .foregroundStyle(AtmospherePalette.primaryText)
+                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                        .padding(.top, 4)
+
+                    // Top 3 Quick-Toggle Cards
                     HStack(spacing: 10) {
                         SettingsQuickCard(
                             icon: "chart.bar.fill",
@@ -202,12 +208,16 @@ struct SettingsView: View {
                 .padding(.bottom, 32)
             }
             .background {
-                HomeDynamicBackdrop(
-                    palette: playerStore.coverPalette,
-                    accent: playerStore.effectiveAccentColor
+                AtmosphereBackground(
+                    mode: playerStore.atmosphereMode,
+                    intensity: .low,
+                    coverPalette: playerStore.coverPalette,
+                    accent: playerStore.brandAccentColor,
+                    oledEnabled: true,
+                    grainEnabled: playerStore.atmosphereGrainEnabled,
+                    showWaves: false
                 )
             }
-            .navigationTitle("Настройки")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
@@ -234,21 +244,21 @@ private struct VitrineSettingsGroup<Content: View>: View {
         VStack(spacing: 0) {
             content
         }
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+        .background(AtmospherePalette.surface.opacity(0.65), in: RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .stroke(.white.opacity(0.11), lineWidth: 0.6)
+            RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous)
+                .stroke(.white.opacity(0.08), lineWidth: 0.5)
         }
-        .padding(.horizontal, FlowlyTokens.pageMargin)
+        .padding(.horizontal, AtmosphereSpacing.pageMargin)
     }
 }
 
 private struct VitrineRowDivider: View {
     var body: some View {
         Rectangle()
-            .fill(.white.opacity(0.08))
+            .fill(.white.opacity(0.07))
             .frame(height: 0.5)
-            .padding(.leading, 54)
+            .padding(.leading, 50)
     }
 }
 
@@ -260,34 +270,30 @@ private struct VitrineSettingsRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 7, style: .continuous)
-                    .fill(tileColor.gradient)
-                Image(systemName: icon)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: 28, height: 28)
+            Image(systemName: icon)
+                .font(.system(size: 16, weight: .medium))
+                .foregroundStyle(AtmospherePalette.primaryText.opacity(0.82))
+                .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(AtmosphereTypography.ui(size: 14, weight: .medium))
+                    .foregroundStyle(AtmospherePalette.primaryText)
                 Text(subtitle)
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(.white.opacity(0.55))
+                    .font(AtmosphereTypography.metadata)
+                    .foregroundStyle(AtmospherePalette.secondaryText)
                     .lineLimit(1)
             }
 
             Spacer(minLength: 6)
 
             Image(systemName: "chevron.right")
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.32))
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(AtmospherePalette.mutedText)
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .frame(minHeight: 56)
+        .padding(.vertical, 11)
+        .frame(minHeight: 50)
         .contentShape(Rectangle())
     }
 }
@@ -302,29 +308,29 @@ private struct SettingsQuickCard: View {
 
     var body: some View {
         Button(action: action) {
-            VStack(spacing: 8) {
+            VStack(spacing: 6) {
                 Image(systemName: icon)
-                    .font(.title3)
-                    .foregroundStyle(isActive ? accent : .white)
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(isActive ? accent : AtmospherePalette.primaryText.opacity(0.85))
 
                 Text(title)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.white)
+                    .font(AtmosphereTypography.caption)
+                    .foregroundStyle(AtmospherePalette.primaryText)
                     .multilineTextAlignment(.center)
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
 
                 Text(subtitle)
                     .font(.caption2)
-                    .foregroundStyle(isActive ? accent : .white.opacity(0.55))
+                    .foregroundStyle(isActive ? accent : AtmospherePalette.secondaryText)
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 100)
+            .frame(height: 92)
             .padding(.horizontal, 6)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .background(AtmospherePalette.surface.opacity(0.65), in: RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous))
             .overlay {
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(isActive ? accent.opacity(0.7) : .white.opacity(0.14), lineWidth: isActive ? 1.2 : 0.6)
+                RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous)
+                    .stroke(isActive ? accent.opacity(0.6) : .white.opacity(0.08), lineWidth: isActive ? 1.0 : 0.5)
             }
         }
         .buttonStyle(.plain)

@@ -833,16 +833,16 @@ private struct TaurusQueueSheet: View {
             HStack(alignment: .top) {
                 VStack(alignment: .leading, spacing: 3) {
                     Text("Очередь")
-                        .font(.title2.bold())
-                        .foregroundStyle(.white)
+                        .font(AtmosphereTypography.editorialSerif(size: 26, weight: .regular, italic: false))
+                        .foregroundStyle(AtmospherePalette.primaryText)
 
                     Text("Играет «\(playerStore.currentContextName)»")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.7))
+                        .font(AtmosphereTypography.metadata)
+                        .foregroundStyle(AtmospherePalette.secondaryText)
                         .lineLimit(1)
 
                     Label(audioEngine.currentOutputDeviceName, systemImage: audioEngine.currentOutputDeviceIcon)
-                        .font(.caption.weight(.semibold))
+                        .font(AtmosphereTypography.caption)
                         .foregroundStyle(playerStore.effectiveAccentColor)
                 }
 

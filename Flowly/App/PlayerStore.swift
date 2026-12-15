@@ -148,6 +148,9 @@ final class PlayerStore {
     private(set) var currentVideoshotURL: URL?
     private(set) var coverAccentColor: Color = Color(red: 0.98, green: 0.176, blue: 0.282)
     private(set) var coverPalette: [Color] = ArtworkColorExtractor.defaultPalette
+    var brandAccentColor: Color {
+        AtmospherePalette.primaryAccent
+    }
     var effectiveAccentColor: Color {
         followCoverAccentEnabled ? coverAccentColor : Color.flowlySpotifyGreen
     }

@@ -199,7 +199,7 @@ enum AtmosphereSpacing {
     static let sectionGap: CGFloat = 28
     static let itemGap: CGFloat = 12
     static let tightGap: CGFloat = 8
-    static let dockClearance: CGFloat = 168
+    static let dockClearance: CGFloat = 172
 
     static let radiusSm: CGFloat = 10
     static let radiusMd: CGFloat = 14

@@ -83,7 +83,7 @@ struct ContentView: View {
                     showFullPlayer: $showFullPlayer,
                     playerNamespace: playerTransition
                 )
-                FlowlyTabBar(selectedTab: $selectedTab, accent: playerStore.effectiveAccentColor)
+                FlowlyTabBar(selectedTab: $selectedTab, accent: playerStore.brandAccentColor)
             }
             .padding(.horizontal, 14)
             .padding(.bottom, -4)
@@ -98,7 +98,7 @@ struct ContentView: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 152)
+                .frame(height: 164)
                 .ignoresSafeArea(edges: .bottom)
                 .allowsHitTesting(false)
             }
@@ -203,7 +203,7 @@ private struct FlowlyTabBar: View {
                     } label: {
                         VStack(spacing: 2) {
                             Image(systemName: tab.icon)
-                                .font(.system(size: playerStore.showTabLabels ? 15 : 17, weight: isSelected ? .semibold : .regular))
+                                .font(.system(size: playerStore.showTabLabels ? 17 : 20, weight: isSelected ? .semibold : .regular))
                                 .symbolEffect(.bounce, value: isSelected)
                             if playerStore.showTabLabels {
                                 Text(tab.title)
@@ -211,9 +211,9 @@ private struct FlowlyTabBar: View {
                                     .lineLimit(1)
                             }
                         }
-                        .foregroundStyle(isSelected ? accent : AtmospherePalette.primaryText.opacity(0.62))
+                        .foregroundStyle(isSelected ? accent : AtmospherePalette.primaryText.opacity(0.65))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 38)
+                        .frame(height: 46)
                         .background {
                             if isSelected {
                                 Capsule()
@@ -227,10 +227,10 @@ private struct FlowlyTabBar: View {
                     .accessibilityLabel(tab.title)
                 }
             }
-            .padding(3)
+            .padding(4)
             .flowlyGlass(in: Capsule(), interactive: true)
             .overlay {
-                Capsule().stroke(.white.opacity(0.10), lineWidth: 0.5)
+                Capsule().stroke(.white.opacity(0.11), lineWidth: 0.5)
             }
 
             let isSearchSelected = (selectedTab == .search)
@@ -241,9 +241,9 @@ private struct FlowlyTabBar: View {
                 }
             } label: {
                 Image(systemName: ContentView.FlowlyTab.search.icon)
-                    .font(.system(size: 17, weight: isSearchSelected ? .semibold : .regular))
-                    .foregroundStyle(isSearchSelected ? accent : AtmospherePalette.primaryText.opacity(0.75))
-                    .frame(width: 44, height: 44)
+                    .font(.system(size: 20, weight: isSearchSelected ? .semibold : .regular))
+                    .foregroundStyle(isSearchSelected ? accent : AtmospherePalette.primaryText.opacity(0.78))
+                    .frame(width: 54, height: 54)
                     .background {
                         if isSearchSelected {
                             Circle()
@@ -252,7 +252,7 @@ private struct FlowlyTabBar: View {
                     }
                     .flowlyGlass(in: Circle(), interactive: true)
                     .overlay {
-                        Circle().stroke(.white.opacity(0.10), lineWidth: 0.5)
+                        Circle().stroke(.white.opacity(0.11), lineWidth: 0.5)
                     }
                     .contentShape(Circle())
             }
@@ -1604,82 +1604,181 @@ struct YandexLoginSheet: View {
     @Environment(\.openURL) private var openURL
     @State private var tokenInput = ""
     @State private var showManualToken = false
+    @State private var copiedCode = false
 
     var body: some View {
         NavigationStack {
-            Form {
-                Section("Быстрый вход через ya.ru/device") {
-                    if let auth = playerStore.deviceAuth {
-                        VStack(spacing: 12) {
-                            Text("Введи этот код на странице Яндекса:")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+            ZStack {
+                AtmospherePalette.oledBlack.ignoresSafeArea()
 
-                            Text(auth.userCode)
-                                .font(.system(size: 32, weight: .bold, design: .monospaced))
-                                .textSelection(.enabled)
+                ScrollView(showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 24) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("ПОДКЛЮЧЕНИЕ СЕРВИСА")
+                                .font(AtmosphereTypography.eyebrow)
+                                .tracking(1.4)
+                                .foregroundStyle(playerStore.brandAccentColor)
 
+                            Text("Яндекс Музыка")
+                                .font(AtmosphereTypography.pageTitle)
+                                .foregroundStyle(AtmospherePalette.primaryText)
+
+                            Text("Подтвердите вход по коду устройства на странице ya.ru/device. Токен сохраняется локально в Keychain.")
+                                .font(AtmosphereTypography.body)
+                                .foregroundStyle(AtmospherePalette.secondaryText)
+                        }
+
+                        if playerStore.isAuthorized {
+                            HStack(spacing: 12) {
+                                Image(systemName: "checkmark.circle.fill")
+                                    .font(.title2)
+                                    .foregroundStyle(Color.flowlySpotifyGreen)
+                                Text("Подключено: \(playerStore.accountName ?? "Аккаунт ЯМ")")
+                                    .font(AtmosphereTypography.bodyMedium)
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                            }
+                            .padding(.vertical, 8)
+                        } else if let auth = playerStore.deviceAuth {
+                            VStack(alignment: .leading, spacing: 16) {
+                                Text("КОД АВТОРИЗАЦИИ")
+                                    .font(AtmosphereTypography.eyebrow)
+                                    .tracking(1.2)
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
+
+                                HStack {
+                                    Text(auth.userCode)
+                                        .font(.system(size: 36, weight: .bold, design: .monospaced))
+                                        .tracking(3)
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                        .textSelection(.enabled)
+
+                                    Spacer()
+
+                                    Button {
+                                        Haptics.light()
+                                        UIPasteboard.general.string = auth.userCode
+                                        copiedCode = true
+                                    } label: {
+                                        Image(systemName: copiedCode ? "checkmark" : "doc.on.doc")
+                                            .font(.system(size: 15, weight: .semibold))
+                                            .foregroundStyle(copiedCode ? Color.flowlySpotifyGreen : AtmospherePalette.primaryText)
+                                            .frame(width: 40, height: 40)
+                                            .background(.white.opacity(0.08), in: Circle())
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Скопировать код")
+                                }
+                                .padding(.vertical, 6)
+
+                                Button {
+                                    Haptics.medium()
+                                    UIPasteboard.general.string = auth.userCode
+                                    copiedCode = true
+                                    if let url = URL(string: auth.verificationUrl) {
+                                        openURL(url)
+                                    }
+                                } label: {
+                                    Label("Скопировать и открыть ya.ru/device", systemImage: "safari")
+                                        .font(AtmosphereTypography.ui(size: 15, weight: .semibold))
+                                        .foregroundStyle(.black)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 14)
+                                        .background(AtmospherePalette.primaryText, in: Capsule())
+                                }
+                                .buttonStyle(.plain)
+
+                                if playerStore.isPollingAuth {
+                                    HStack(spacing: 10) {
+                                        ProgressView()
+                                            .tint(playerStore.brandAccentColor)
+                                        Text("Ожидаем подтверждения входа…")
+                                            .font(AtmosphereTypography.metadata)
+                                            .foregroundStyle(AtmospherePalette.secondaryText)
+                                    }
+                                }
+                            }
+                        } else {
                             Button {
-                                UIPasteboard.general.string = auth.userCode
-                                if let url = URL(string: auth.verificationUrl) {
-                                    openURL(url)
+                                Haptics.medium()
+                                Task { await playerStore.startDeviceAuth() }
+                            } label: {
+                                Text("Получить код для входа")
+                                    .font(AtmosphereTypography.ui(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 14)
+                                    .background(playerStore.brandAccentColor, in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        Divider().overlay(.white.opacity(0.08))
+
+                        // Secondary manual OAuth token option
+                        VStack(alignment: .leading, spacing: 12) {
+                            Button {
+                                withAnimation(AtmosphereMotion.snappy) {
+                                    showManualToken.toggle()
                                 }
                             } label: {
-                                Label("Скопировать код и открыть ya.ru/device", systemImage: "safari")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.flowlyAccent)
-
-                            if playerStore.isPollingAuth {
-                                HStack(spacing: 8) {
-                                    ProgressView()
-                                    Text("Ожидаем подтверждения…")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                HStack {
+                                    Text("Ввести OAuth-токен вручную")
+                                        .font(AtmosphereTypography.bodyMedium)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                    Spacer()
+                                    Image(systemName: showManualToken ? "chevron.up" : "chevron.down")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(AtmospherePalette.mutedText)
                                 }
                             }
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 6)
-                    } else {
-                        Button {
-                            Task { await playerStore.startDeviceAuth() }
-                        } label: {
-                            Label("Получить код для входа", systemImage: "key.fill")
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.flowlyAccent)
-                    }
-                }
+                            .buttonStyle(.plain)
 
-                Section {
-                    DisclosureGroup("Вставить OAuth-токен вручную", isExpanded: $showManualToken) {
-                        SecureField("OAuth-токен", text: $tokenInput)
-                        Button("Войти по токену") {
-                            Task {
-                                await playerStore.verifyAndSignIn(
-                                    token: tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-                                )
-                                if playerStore.isAuthorized {
-                                    dismiss()
+                            if showManualToken {
+                                SecureField("", text: $tokenInput, prompt: Text("OAuth-токен").foregroundStyle(AtmospherePalette.mutedText))
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 12)
+                                    .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusSm, style: .continuous))
+                                    .overlay {
+                                        RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusSm, style: .continuous)
+                                            .stroke(.white.opacity(0.12), lineWidth: 0.5)
+                                    }
+
+                                Button {
+                                    Haptics.medium()
+                                    Task {
+                                        await playerStore.verifyAndSignIn(
+                                            token: tokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        )
+                                        if playerStore.isAuthorized {
+                                            dismiss()
+                                        }
+                                    }
+                                } label: {
+                                    Text("Войти по токену")
+                                        .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                                        .foregroundStyle(.black)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 12)
+                                        .background(AtmospherePalette.primaryText, in: Capsule())
                                 }
+                                .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                .opacity(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? 0.45 : 1.0)
                             }
                         }
-                        .disabled(tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
 
-                if let err = playerStore.errorMessage {
-                    Section {
-                        Text(err)
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                        if let err = playerStore.errorMessage {
+                            Text(err)
+                                .font(AtmosphereTypography.caption)
+                                .foregroundStyle(playerStore.brandAccentColor)
+                        }
                     }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                    .padding(.top, 12)
+                    .padding(.bottom, 32)
                 }
+                .scrollDismissesKeyboard(.interactively)
             }
-            .navigationTitle("Яндекс Музыка")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -1687,6 +1786,7 @@ struct YandexLoginSheet: View {
                         playerStore.cancelDeviceAuth()
                         dismiss()
                     }
+                    .foregroundStyle(AtmospherePalette.secondaryText)
                 }
             }
             .onChange(of: playerStore.isAuthorized) { _, authorized in
@@ -1698,6 +1798,7 @@ struct YandexLoginSheet: View {
                 playerStore.cancelDeviceAuth()
             }
         }
+        .preferredColorScheme(.dark)
     }
 }
 

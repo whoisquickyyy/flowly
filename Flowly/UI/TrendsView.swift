@@ -174,25 +174,44 @@ struct TrendsView: View {
                 SectionHeader(title: "Топ чарта")
                     .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-                LazyVStack(spacing: 6) {
+                LazyVStack(spacing: 4) {
                     ForEach(Array(playerStore.chartTracks.enumerated()), id: \.offset) { idx, track in
                         HStack(spacing: 10) {
                             Text("\(idx + 1)")
                                 .font(.subheadline.weight(.bold).monospacedDigit())
-                                .foregroundStyle(idx < 3 ? playerStore.effectiveAccentColor : .white.opacity(0.45))
+                                .foregroundStyle(idx < 3 ? playerStore.effectiveAccentColor : AtmospherePalette.mutedText)
                                 .frame(width: 24, alignment: .center)
 
-                            SwipeableTrackRow(
+                            TrackRow(
                                 track: track,
-                                queueContext: playerStore.chartTracks,
-                                contextName: "Тренды ЯМ",
-                                onNavigateArtist: { selectedArtistNav = $0 },
-                                onToast: showToast
+                                isCurrent: playerStore.currentTrack?.id == track.id,
+                                isPlaying: audioEngine.isPlaying,
+                                isLiked: playerStore.likedTrackIds.contains(track.id),
+                                accent: playerStore.effectiveAccentColor,
+                                onTap: {
+                                    Task {
+                                        await playerStore.playTrack(
+                                            track,
+                                            queueContext: playerStore.chartTracks,
+                                            contextName: "Тренды ЯМ"
+                                        )
+                                    }
+                                },
+                                onToggleLike: {
+                                    Task { await playerStore.toggleLike(track: track) }
+                                },
+                                onQueueNext: {
+                                    playerStore.playNextInQueue(track)
+                                    showToast("Сыграет следующим")
+                                },
+                                onNavigateArtist: {
+                                    selectedArtistNav = track.artist
+                                }
                             )
                         }
                     }
                 }
-                .padding(.horizontal, FlowlyTokens.pageMargin)
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
             }
         }
     }
@@ -219,18 +238,37 @@ struct TrendsView: View {
                 SectionHeader(title: "Свежие релизы")
                     .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-                LazyVStack(spacing: 6) {
+                LazyVStack(spacing: 4) {
                     ForEach(Array(newReleases.enumerated()), id: \.offset) { _, track in
-                        SwipeableTrackRow(
+                        TrackRow(
                             track: track,
-                            queueContext: newReleases,
-                            contextName: "Новинки",
-                            onNavigateArtist: { selectedArtistNav = $0 },
-                            onToast: showToast
+                            isCurrent: playerStore.currentTrack?.id == track.id,
+                            isPlaying: audioEngine.isPlaying,
+                            isLiked: playerStore.likedTrackIds.contains(track.id),
+                            accent: playerStore.effectiveAccentColor,
+                            onTap: {
+                                Task {
+                                    await playerStore.playTrack(
+                                        track,
+                                        queueContext: newReleases,
+                                        contextName: "Новинки"
+                                    )
+                                }
+                            },
+                            onToggleLike: {
+                                Task { await playerStore.toggleLike(track: track) }
+                            },
+                            onQueueNext: {
+                                playerStore.playNextInQueue(track)
+                                showToast("Сыграет следующим")
+                            },
+                            onNavigateArtist: {
+                                selectedArtistNav = track.artist
+                            }
                         )
                     }
                 }
-                .padding(.horizontal, FlowlyTokens.pageMargin)
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
             }
         }
     }
