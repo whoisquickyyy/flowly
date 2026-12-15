@@ -2,7 +2,9 @@ pub mod cache;
 pub mod engine;
 pub mod matching;
 pub mod models;
+pub mod parsers;
 pub mod provider;
+pub mod providers_impl;
 #[cfg(test)]
 mod tests;
 

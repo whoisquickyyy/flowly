@@ -463,3 +463,372 @@ async fn progressive_upgrade_returns_line_synced_fast_and_upgrades_to_word_synce
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// MARK: - Phase 9B-2: Parsers & Provider Tests
+
+fn sample_query(track: &Track) -> LyricsQuery {
+    LyricsQuery {
+        identity: CanonicalTrackIdentity::from_track(track),
+        title: track.title.clone(),
+        artist: track.artist.clone(),
+        album: track.album.clone(),
+        duration_sec: track.duration,
+        options: LyricsFetchOptions::default(),
+    }
+}
+
+async fn spawn_mock_http<F>(handler: F) -> String
+where
+    F: Fn(&str) -> (u16, &'static str, String) + Send + Sync + 'static,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handler = Arc::new(handler);
+
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let h = handler.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let (status, content_type, body) = h(path);
+                let reason = match status {
+                    200 => "OK",
+                    404 => "Not Found",
+                    503 => "Service Unavailable",
+                    _ => "OK",
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    format!("http://{addr}")
+}
+
+#[test]
+fn parse_lrc_handles_enhanced_cyrillic_offset_multi_and_malformed() {
+    use crate::lyrics_v2::parsers::parse_lrc;
+
+    let raw = "\
+[ar:Квики]
+[offset:-250]
+[bad:timestamp]
+[00:10.00][00:40.00]Припев / Chorus
+[00:15.50]<00:15.50>Привет <00:16.10>мир
+[00:25.00]
+[99:99.xx]broken line
+";
+    let parsed = parse_lrc(raw);
+    assert_eq!(parsed.provider_offset_ms, -250);
+    assert_eq!(parsed.sync_type, LyricsSyncType::WordSynced);
+    // Expected sorted lines: 10.0s, 15.5s, 25.0s (instrumental break), 40.0s, plus unsynced malformed-ts line
+    assert_eq!(parsed.lines.len(), 5);
+    assert_eq!(parsed.lines[0].start_ms, Some(10_000));
+    assert_eq!(parsed.lines[0].text, "Припев / Chorus");
+    assert_eq!(parsed.lines[1].start_ms, Some(15_500));
+    assert_eq!(parsed.lines[1].text, "Привет мир");
+    assert_eq!(parsed.lines[1].words.len(), 2);
+    assert_eq!(parsed.lines[1].words[0].text, "Привет");
+    assert_eq!(parsed.lines[1].words[0].start_ms, 15_500);
+    assert_eq!(parsed.lines[1].words[1].text, "мир");
+    assert_eq!(parsed.lines[1].words[1].start_ms, 16_100);
+    assert_eq!(parsed.lines[2].start_ms, Some(25_000));
+    assert!(parsed.lines[2].is_instrumental_break);
+    assert_eq!(parsed.lines[3].start_ms, Some(40_000));
+    assert_eq!(parsed.lines[3].text, "Припев / Chorus");
+    assert_eq!(parsed.lines[4].start_ms, None);
+    assert_eq!(parsed.lines[4].text, "broken line");
+}
+
+#[test]
+fn parse_ttml_distinguishes_word_sync_and_line_sync() {
+    use crate::lyrics_v2::parsers::parse_ttml;
+
+    let word_ttml = r#"
+    <tt xmlns="http://www.w3.org/ns/ttml">
+      <body>
+        <div>
+          <p begin="00:00:05.000" end="00:00:08.500">
+            <span begin="00:00:05.100" end="00:00:05.600">Hello </span>
+            <span begin="00:00:05.700" end="00:00:06.200">мир</span>
+          </p>
+        </div>
+      </body>
+    </tt>"#;
+    let parsed = parse_ttml(word_ttml);
+    assert_eq!(parsed.sync_type, LyricsSyncType::WordSynced);
+    assert_eq!(parsed.lines.len(), 1);
+    assert_eq!(parsed.lines[0].start_ms, Some(5_000));
+    assert_eq!(parsed.lines[0].words.len(), 2);
+    assert_eq!(parsed.lines[0].words[0].start_ms, 5_100);
+    assert_eq!(parsed.lines[0].words[1].text, "мир");
+
+    let line_ttml =
+        r#"<tt><body><div><p begin="12.5s" end="15.0s">Only line</p></div></body></tt>"#;
+    let parsed_line = parse_ttml(line_ttml);
+    assert_eq!(parsed_line.sync_type, LyricsSyncType::LineSynced);
+    assert_eq!(parsed_line.lines.len(), 1);
+    assert_eq!(parsed_line.lines[0].start_ms, Some(12_500));
+    assert_eq!(parsed_line.lines[0].text, "Only line");
+}
+
+#[test]
+fn lyrics_plus_parses_syllabus_json() {
+    use crate::lyrics_v2::providers_impl::LyricsPlusProvider;
+
+    let json = serde_json::json!({
+        "lyrics": [
+            {
+                "time": 1000,
+                "duration": 2000,
+                "text": "One two",
+                "syllabus": [
+                    { "time": 1000, "duration": 900, "text": "One " },
+                    { "time": 2000, "duration": 900, "text": "two" }
+                ]
+            }
+        ]
+    });
+    let parsed = LyricsPlusProvider::parse_syllabus_json(&json).expect("valid syllabus");
+    assert_eq!(parsed.sync_type, LyricsSyncType::WordSynced);
+    assert_eq!(parsed.lines.len(), 1);
+    assert_eq!(parsed.lines[0].words.len(), 2);
+    assert_eq!(parsed.lines[0].words[0].text, "One");
+    assert_eq!(parsed.lines[0].words[1].start_ms, 2000);
+}
+
+#[tokio::test]
+async fn lrclib_provider_handles_instrumental_mismatch_and_503() {
+    use crate::lyrics_v2::providers_impl::LrclibProvider;
+
+    // 1) Instrumental response from /api/get
+    let base_inst = spawn_mock_http(|path| {
+        if path.starts_with("/api/get") {
+            (
+                200,
+                "application/json",
+                r#"{"instrumental":true,"syncedLyrics":null,"plainLyrics":null}"#.to_string(),
+            )
+        } else {
+            (404, "application/json", "{}".to_string())
+        }
+    })
+    .await;
+
+    let track = sample_track("1", "Intro", "Artist", 180);
+    let query = sample_query(&track);
+    let client = Client::new();
+    let provider = LrclibProvider::with_base_url(base_inst);
+    let outcome = provider.fetch(&client, &query).await.unwrap();
+    assert!(matches!(outcome, ProviderOutcome::Instrumental { .. }));
+
+    // 2) /api/get 404 -> /api/search rejects wrong artist/duration
+    let base_mismatch = spawn_mock_http(|path| {
+        if path.starts_with("/api/search") {
+            (
+                200,
+                "application/json",
+                r#"[{"trackName":"Intro (Hardstyle Remix)","artistName":"DJ Random","duration":310,"syncedLyrics":"[00:01.00]Wrong"}]"#.to_string(),
+            )
+        } else {
+            (404, "application/json", "{}".to_string())
+        }
+    })
+    .await;
+    let provider_mismatch = LrclibProvider::with_base_url(base_mismatch);
+    let outcome_mismatch = provider_mismatch.fetch(&client, &query).await.unwrap();
+    assert!(matches!(outcome_mismatch, ProviderOutcome::NotFound));
+
+    // 3) 503 returns Temporary error (not NotFound)
+    let base_503 = spawn_mock_http(|_| (503, "text/plain", "busy".to_string())).await;
+    let provider_503 = LrclibProvider::with_base_url(base_503);
+    let err = provider_503.fetch(&client, &query).await.unwrap_err();
+    assert!(matches!(err, LyricsProviderError::Temporary(_)));
+}
+
+#[tokio::test]
+async fn kugou_provider_validates_duration_and_decodes_base64_lrc() {
+    use crate::lyrics_v2::providers_impl::KugouProvider;
+    use base64::Engine;
+
+    let lrc_b64 = base64::engine::general_purpose::STANDARD.encode("[00:02.00]Куплеты\n");
+    let base = spawn_mock_http(move |path| {
+        if path.starts_with("/search") {
+            (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "candidates": [
+                        {
+                            "id": "bad",
+                            "accesskey": "k0",
+                            "song": "Не буди",
+                            "singer": "Другой",
+                            "duration": 300000
+                        },
+                        {
+                            "id": "good",
+                            "accesskey": "k1",
+                            "song": "Не буди",
+                            "singer": "Квики",
+                            "duration": 180000
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        } else if path.starts_with("/download") && path.contains("id=good") {
+            (
+                200,
+                "application/json",
+                serde_json::json!({ "content": lrc_b64 }).to_string(),
+            )
+        } else {
+            (404, "application/json", "{}".to_string())
+        }
+    })
+    .await;
+
+    let track = sample_track("kg-1", "Не буди", "Квики", 180);
+    let query = sample_query(&track);
+    let provider = KugouProvider::with_base_url(base);
+    let outcome = provider.fetch(&Client::new(), &query).await.unwrap();
+    match outcome {
+        ProviderOutcome::Found(doc) => {
+            assert_eq!(doc.sync_type, LyricsSyncType::LineSynced);
+            assert_eq!(doc.lines.len(), 1);
+            assert_eq!(doc.lines[0].text, "Куплеты");
+        }
+        other => panic!("expected Found, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn yandex_provider_prefers_lrc_and_falls_back_to_supplement() {
+    use crate::lyrics_v2::providers_impl::YandexLyricsProvider;
+
+    // Case 1: /tracks/{id}/lyrics returns downloadUrl -> LRC
+    let base_lrc = Arc::new(std::sync::Mutex::new(String::new()));
+    let base_lrc_ref = base_lrc.clone();
+    let url_lrc = spawn_mock_http(move |path| {
+        if path.starts_with("/tracks/42/lyrics") {
+            let host = base_lrc_ref.lock().unwrap().clone();
+            (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "result": { "downloadUrl": format!("{host}/dl/42.lrc") }
+                })
+                .to_string(),
+            )
+        } else if path == "/dl/42.lrc" {
+            (
+                200,
+                "text/plain",
+                "[00:05.00]Строка из Яндекса\n".to_string(),
+            )
+        } else {
+            (404, "application/json", "{}".to_string())
+        }
+    })
+    .await;
+    *base_lrc.lock().unwrap() = url_lrc.clone();
+
+    let track = sample_track("42", "Трек", "Артист", 180);
+    let query = sample_query(&track);
+    let provider = YandexLyricsProvider::with_base_url(
+        url_lrc,
+        Arc::new(tokio::sync::RwLock::new(Some("tok".to_string()))),
+    );
+    let outcome = provider.fetch(&Client::new(), &query).await.unwrap();
+    match outcome {
+        ProviderOutcome::Found(doc) => {
+            assert_eq!(doc.sync_type, LyricsSyncType::LineSynced);
+            assert_eq!(doc.lines[0].text, "Строка из Яндекса");
+        }
+        other => panic!("expected Found LRC, got {other:?}"),
+    }
+
+    // Case 2: /lyrics 404 -> /supplement returns plain fullLyrics
+    let url_supp = spawn_mock_http(|path| {
+        if path == "/tracks/42/supplement" {
+            (
+                200,
+                "application/json",
+                r#"{"result":{"lyrics":{"fullLyrics":"Первая строка\nВторая строка"}}}"#
+                    .to_string(),
+            )
+        } else {
+            (404, "application/json", "{}".to_string())
+        }
+    })
+    .await;
+    let provider_supp = YandexLyricsProvider::with_base_url(
+        url_supp,
+        Arc::new(tokio::sync::RwLock::new(Some("tok".to_string()))),
+    );
+    let outcome_supp = provider_supp.fetch(&Client::new(), &query).await.unwrap();
+    match outcome_supp {
+        ProviderOutcome::Found(doc) => {
+            assert_eq!(doc.sync_type, LyricsSyncType::None);
+            assert_eq!(doc.lines.len(), 2);
+            assert_eq!(doc.lines[1].text, "Вторая строка");
+        }
+        other => panic!("expected Found plain fallback, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn lrc_red_provider_fetches_word_synced_ttml_by_isrc() {
+    use crate::lyrics_v2::providers_impl::LrcRedProvider;
+
+    let base = spawn_mock_http(|path| {
+        if path.starts_with("/search.json") {
+            (
+                200,
+                "application/json",
+                serde_json::json!({
+                    "hits": [
+                        {
+                            "title": "Trip",
+                            "artist": "Yung Lean",
+                            "duration": 178,
+                            "isrc": "SE5R51900101"
+                        }
+                    ]
+                })
+                .to_string(),
+            )
+        } else if path == "/s/SE5R51900101.ttml" {
+            (
+                200,
+                "application/xml",
+                r#"<tt><body><div><p begin="00:01.000" end="00:03.000"><span begin="00:01.000" end="00:01.500">Trip </span><span begin="00:01.600" end="00:02.100">trip</span></p></div></body></tt>"#.to_string(),
+            )
+        } else {
+            (404, "text/plain", "".to_string())
+        }
+    })
+    .await;
+
+    let track = sample_track("yt-1", "Trip", "Yung Lean", 178);
+    let query = sample_query(&track);
+    let provider = LrcRedProvider::with_base_url(base);
+    let outcome = provider.fetch(&Client::new(), &query).await.unwrap();
+    match outcome {
+        ProviderOutcome::Found(doc) => {
+            assert_eq!(doc.sync_type, LyricsSyncType::WordSynced);
+            assert_eq!(doc.lines[0].words.len(), 2);
+        }
+        other => panic!("expected Found word-synced, got {other:?}"),
+    }
+}
