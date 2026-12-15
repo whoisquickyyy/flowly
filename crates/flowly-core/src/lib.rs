@@ -12,6 +12,12 @@ use std::sync::Arc;
 use tokio::runtime::Runtime;
 use tokio::sync::RwLock;
 
+use lyrics_v2::engine::{LyricsEngine, LyricsFetchToken};
+use lyrics_v2::models::{LyricsDocument, LyricsFetchOptions, LyricsResultState, LyricsSyncType};
+use lyrics_v2::providers_impl::{
+    BetterLyricsProvider, BiniLyricsProvider, KugouProvider, LrcRedProvider, LrclibProvider,
+    LyricsPlusProvider, YandexLyricsProvider,
+};
 use models::{ArtistRelease, ArtistYandexInfo, ProxyConfig, SimilarArtist, SourceKind, Track};
 use providers::yandex::YandexMusicProvider;
 use providers::{MusicProvider, ProviderError};
@@ -128,6 +134,137 @@ pub struct FfiLyricsResponse {
     pub synced: bool,
     pub source: String,
     pub lines: Vec<FfiLyricsLine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiLyricsSyncType {
+    None,
+    LineSynced,
+    WordSynced,
+    Instrumental,
+}
+
+impl From<LyricsSyncType> for FfiLyricsSyncType {
+    fn from(v: LyricsSyncType) -> Self {
+        match v {
+            LyricsSyncType::None => Self::None,
+            LyricsSyncType::LineSynced => Self::LineSynced,
+            LyricsSyncType::WordSynced => Self::WordSynced,
+            LyricsSyncType::Instrumental => Self::Instrumental,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiLyricsResultState {
+    Found,
+    Instrumental,
+    NotFound,
+    TemporaryFailure,
+}
+
+impl From<LyricsResultState> for FfiLyricsResultState {
+    fn from(v: LyricsResultState) -> Self {
+        match v {
+            LyricsResultState::Found => Self::Found,
+            LyricsResultState::Instrumental => Self::Instrumental,
+            LyricsResultState::NotFound => Self::NotFound,
+            LyricsResultState::TemporaryFailure => Self::TemporaryFailure,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsWord {
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsLineV2 {
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+    pub text: String,
+    pub words: Vec<FfiLyricsWord>,
+    pub is_instrumental_break: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsDocument {
+    pub canonical_key: String,
+    pub sync_type: FfiLyricsSyncType,
+    pub state: FfiLyricsResultState,
+    pub source: String,
+    pub confidence: f32,
+    pub provider_offset_ms: i32,
+    pub user_offset_ms: i32,
+    pub language: Option<String>,
+    pub lines: Vec<FfiLyricsLineV2>,
+    pub cached_at_epoch_ms: u64,
+}
+
+impl FfiLyricsDocument {
+    fn from_core(doc: LyricsDocument, user_offset_ms: i32) -> Self {
+        Self {
+            canonical_key: doc.canonical_key,
+            sync_type: doc.sync_type.into(),
+            state: doc.state.into(),
+            source: doc.source,
+            confidence: doc.confidence,
+            provider_offset_ms: doc.provider_offset_ms,
+            user_offset_ms,
+            language: doc.language,
+            lines: doc
+                .lines
+                .into_iter()
+                .map(|l| FfiLyricsLineV2 {
+                    start_ms: l.start_ms,
+                    end_ms: l.end_ms,
+                    text: l.text,
+                    words: l
+                        .words
+                        .into_iter()
+                        .map(|w| FfiLyricsWord {
+                            start_ms: w.start_ms,
+                            end_ms: w.end_ms,
+                            text: w.text,
+                        })
+                        .collect(),
+                    is_instrumental_break: l.is_instrumental_break,
+                })
+                .collect(),
+            cached_at_epoch_ms: doc.cached_at_epoch_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsFetchOptions {
+    pub prefer_word_sync: bool,
+    pub allow_network: bool,
+    pub force_refresh: bool,
+    pub provider_mode: String,
+}
+
+impl From<FfiLyricsFetchOptions> for LyricsFetchOptions {
+    fn from(o: FfiLyricsFetchOptions) -> Self {
+        Self {
+            prefer_word_sync: o.prefer_word_sync,
+            allow_network: o.allow_network,
+            force_refresh: o.force_refresh,
+            provider_mode: if o.provider_mode.is_empty() {
+                "auto".to_string()
+            } else {
+                o.provider_mode
+            },
+        }
+    }
+}
+
+#[uniffi::export(callback_interface)]
+pub trait LyricsUpgradeListener: Send + Sync {
+    fn on_lyrics_upgraded(&self, track_id: String, document: FfiLyricsDocument);
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -262,6 +399,8 @@ pub struct FlowlyCore {
     track_cache: TrackCache,
     censor_map: Arc<RwLock<Option<HashMap<String, String>>>>,
     listener: Arc<RwLock<Option<Box<dyn FlowlyEventListener>>>>,
+    lyrics_token: Arc<RwLock<Option<String>>>,
+    lyrics_v2: Arc<LyricsEngine>,
 }
 
 #[uniffi::export]
@@ -281,6 +420,22 @@ impl FlowlyCore {
         // Use 320kbps MP3 on iOS for universal AVAudioFile compatibility & fast mobile caching
         yandex.set_quality(1);
 
+        let lyrics_token = Arc::new(RwLock::new(None));
+        let lyrics_v2 = Arc::new(LyricsEngine::new(
+            &data_path,
+            &cache_path,
+            vec![
+                Arc::new(YandexLyricsProvider::new(lyrics_token.clone())),
+                Arc::new(LrclibProvider::default()),
+                Arc::new(KugouProvider::default()),
+                Arc::new(LrcRedProvider::default()),
+                Arc::new(BiniLyricsProvider::default()),
+                Arc::new(LyricsPlusProvider::default()),
+                Arc::new(BetterLyricsProvider::apple()),
+                Arc::new(BetterLyricsProvider::qq()),
+            ],
+        ));
+
         Ok(Arc::new(Self {
             rt,
             data_dir: data_path,
@@ -289,6 +444,8 @@ impl FlowlyCore {
             track_cache,
             censor_map: Arc::new(RwLock::new(None)),
             listener: Arc::new(RwLock::new(None)),
+            lyrics_token,
+            lyrics_v2,
         }))
     }
 
@@ -311,6 +468,7 @@ impl FlowlyCore {
         account_name: Option<String>,
         uid: Option<u64>,
     ) {
+        *self.lyrics_token.blocking_write() = token.clone();
         let mut ym = self.yandex.blocking_write();
         ym.set_credentials(token, account_name, uid);
     }
@@ -509,6 +667,47 @@ impl FlowlyCore {
                     .collect(),
             }
         })
+    }
+
+    pub fn fetch_lyrics_v2(
+        &self,
+        track: FfiTrack,
+        options: FfiLyricsFetchOptions,
+        upgrade_listener: Option<Box<dyn LyricsUpgradeListener>>,
+    ) -> FfiLyricsDocument {
+        let core_track = track.to_core_track();
+        let user_offset = self.lyrics_v2.user_offset_ms(&core_track);
+        let track_id = track.id.clone();
+        let opts: LyricsFetchOptions = options.into();
+        let token = LyricsFetchToken::new();
+
+        self.rt.block_on(async {
+            let cb = upgrade_listener.map(|listener| {
+                let tid = track_id.clone();
+                move |upgraded: LyricsDocument| {
+                    let ffi_doc = FfiLyricsDocument::from_core(upgraded, user_offset);
+                    listener.on_lyrics_upgraded(tid, ffi_doc);
+                }
+            });
+
+            match self.lyrics_v2.fetch(&core_track, opts, &token, cb).await {
+                Some(doc) => FfiLyricsDocument::from_core(doc, user_offset),
+                None => FfiLyricsDocument::from_core(
+                    LyricsDocument::temporary_failure(String::new(), "Cancelled"),
+                    user_offset,
+                ),
+            }
+        })
+    }
+
+    pub fn get_lyrics_user_offset_ms(&self, track: FfiTrack) -> i32 {
+        let core_track = track.to_core_track();
+        self.lyrics_v2.user_offset_ms(&core_track)
+    }
+
+    pub fn set_lyrics_user_offset_ms(&self, track: FfiTrack, offset_ms: i32) {
+        let core_track = track.to_core_track();
+        self.lyrics_v2.set_user_offset_ms(&core_track, offset_ms);
     }
 
     pub fn check_ai_tracks(&self, ids: Vec<String>) -> Vec<FfiAiResult> {
