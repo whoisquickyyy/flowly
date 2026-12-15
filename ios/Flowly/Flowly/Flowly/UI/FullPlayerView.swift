@@ -1076,29 +1076,53 @@ struct FullPlayerView: View {
 private struct PlayerScrubberSection: View {
     @Environment(AudioEngineManager.self) private var audioEngine
     @Environment(PlayerStore.self) private var playerStore
+    @Environment(\.flowlyVisualStyle) private var visualStyle
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isDraggingScrubber = false
     @State private var scrubPosition: Double = 0
     @State private var showTotalDuration = false
+
+    private var barHeight: CGFloat {
+        isDraggingScrubber ? 13 : 7.5
+    }
 
     var body: some View {
         let progress = audioEngine.progress
         let duration = max(progress.durationSec, 1)
         let displayed = isDraggingScrubber ? scrubPosition : progress.currentTimeSec
         let ratio = min(max(displayed / duration, 0), 1)
+        let accent = playerStore.effectiveAccentColor
 
-        VStack(spacing: 8) {
+        VStack(spacing: 2) {
             GeometryReader { geo in
                 let width = max(geo.size.width, 1)
+                let fillWidth = max(0, width * ratio)
+
                 ZStack(alignment: .leading) {
                     Capsule()
-                        .fill(.white.opacity(0.22))
-                        .frame(height: isDraggingScrubber ? 8 : 5)
+                        .fill(Color.white.opacity(visualStyle == .classic ? 0.16 : 0.20))
+                        .frame(height: barHeight)
 
-                    Capsule()
-                        .fill(isDraggingScrubber ? playerStore.effectiveAccentColor : .white.opacity(0.92))
-                        .frame(width: width * ratio, height: isDraggingScrubber ? 8 : 5)
+                    Group {
+                        if visualStyle == .classic {
+                            Capsule()
+                                .fill(accent)
+                        } else {
+                            Capsule()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [accent.opacity(0.88), accent],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                        }
+                    }
+                    .frame(width: fillWidth, height: barHeight)
                 }
+                .clipShape(Capsule())
+                .frame(height: barHeight)
                 .frame(maxHeight: .infinity)
                 .contentShape(Rectangle())
                 .gesture(
@@ -1112,25 +1136,42 @@ private struct PlayerScrubberSection: View {
                             scrubPosition = clamped * duration
                         }
                         .onEnded { _ in
+                            let target = scrubPosition
                             isDraggingScrubber = false
-                            playerStore.seek(to: scrubPosition)
+                            playerStore.seek(to: target)
                         }
                 )
-                .animation(.spring(response: 0.25, dampingFraction: 0.8), value: isDraggingScrubber)
+                .animation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.78), value: isDraggingScrubber)
             }
-            .frame(height: 24)
+            .frame(height: 44)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Позиция воспроизведения")
+            .accessibilityValue("\(formatTime(displayed)) из \(formatTime(duration))")
+            .accessibilityAdjustableAction { direction in
+                let step = max(5.0, min(15.0, duration * 0.05))
+                switch direction {
+                case .increment:
+                    playerStore.seek(to: min(duration, progress.currentTimeSec + step))
+                case .decrement:
+                    playerStore.seek(to: max(0, progress.currentTimeSec - step))
+                @unknown default:
+                    break
+                }
+            }
 
             HStack {
                 Text(formatTime(displayed))
+                    .foregroundStyle(isDraggingScrubber ? accent : Color.white.opacity(0.65))
+                    .fontWeight(isDraggingScrubber ? .semibold : .regular)
                 Spacer()
                 Text(showTotalDuration ? formatTime(duration) : "-\(formatTime(max(duration - displayed, 0)))")
+                    .foregroundStyle(Color.white.opacity(0.65))
                     .onTapGesture {
                         Haptics.light()
                         showTotalDuration.toggle()
                     }
             }
             .font(.caption2.monospacedDigit())
-            .foregroundStyle(.white.opacity(0.65))
         }
     }
 
