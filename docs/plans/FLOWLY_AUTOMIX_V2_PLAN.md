@@ -60,12 +60,12 @@
 - **Отчёт:** [FLOWLY_PHASE_12B_FINAL_REPORT.md](../reports/FLOWLY_PHASE_12B_FINAL_REPORT.md).
 - *Замечание:* перенос `TransitionStore` из `UserDefaults` и настройка `PeakLimiter` / LUFS-нормализации на исполнителе остаются для Phase 12C.
 
-### Phase 12C — AutoMix 2.0 (Apple Music-уровень переходов)
-- **Задачи:**
-  - Sample-accurate предпланирование неактивной деки через `AVAudioTime(sampleTime:atRate:)` с **компенсацией задержки DSP (`DSP latency compensation`)** (учёт `AVAudioUnitTimePitch` `overlap = 32.0` и `reverb`) для true gapless и фазового выравнивания долей.
-  - **Pitch-preserving tempo sync** через `AVAudioUnitTimePitch.rate` (`pitch = 0`) с плавной S-кривой возврата к `1.0x`.
-  - Расширение `deckEqA/B` до 3 полос (Low Shelf, Mid Peaking для вокала, High/Sweep LPF/HPF), **согласованность превью и реального перехода (`preview consistency`)**.
-- **Зависимости:** Phase 11A + 12A + 12B. | **Риск регрессий:** Высокий (требует тщательного тестирования на Bluetooth/44.1/48 кГц).
+### Phase 12C — AutoMix 2.0 *(Выполнена в коде, на физической верификации)*
+- **Реализовано (`AudioEngineManager.swift` + `PlayerStore.swift` + `PerformanceLabView.swift` + `offline_render.rs`):**
+  - Аппаратное предпланирование входящей деки через `AVAudioTime(hostTime:)` с компенсацией `AVAudioUnitTimePitch.latency` и измерением фактической ошибки выравнивания (`beatAlignmentErrorMs`).
+  - Pitch-preserving beatmatching через `AVAudioUnitTimePitch.rate` (с плавной S-кривой возврата к `1.0x` и упрощением в Eco/Thermal/LPM), сохранение `Varispeed` для пользовательской скорости, настройка `DynamicsProcessor` (`-2 dB` threshold, `1.5 dB` headroom).
+  - Полный жизненный цикл (`Idle → Preparing → Ready → Scheduled → Mixing → Completed / Cancelled / Fallback`), отмена при seek/pause/skip/BT/interruption/logout, приоритет `Manual`, rollback-тумблер в `Performance Lab` и 3 теста offline-рендера (`63/63` Rust-тестов).
+- **Отчёт:** [FLOWLY_PHASE_12C_FINAL_REPORT.md](../reports/FLOWLY_PHASE_12C_FINAL_REPORT.md).
 
 ### Phase 12D — Mix Studio (ручной режим в духе Spotify Mix)
 - **Инвентаризация существующего `TransitionEditorView.swift` + `TransitionStore.swift` (база для Phase 12D):**

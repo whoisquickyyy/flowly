@@ -70,6 +70,7 @@ struct DiagnosticExportReport: Codable {
     let activeBackgroundTasks: Int
     let waveDiagnostics: WaveDiagnosticsSnapshot
     let shadowTransitionDiagnostics: ShadowTransitionDiagnosticsSnapshot
+    let autoMixExecutionDiagnostics: AutoMixExecutionDiagnosticsSnapshot
     let sessionSummary: DiagnosticSessionSummary?
     let sessionTimeSeries: [DiagnosticSample]
     let recentEvents: [DiagnosticEvent]
@@ -202,6 +203,27 @@ struct PerformanceLabView: View {
                     row("Confidence", "\(Int((st.confidence * 100).rounded()))% • \(st.planningTimeUs) µs")
                     if let reason = st.fallbackReason, !reason.isEmpty {
                         row("Fallback", reason)
+                    }
+                }
+
+                Section("AutoMix 2.0 Execution") {
+                    let am = perf.autoMixExecutionDiagnostics
+                    Toggle("Enable AutoMix 2.0 Execution", isOn: Binding(
+                        get: { playerStore.useAutoMixV2Execution },
+                        set: { playerStore.useAutoMixV2Execution = $0 }
+                    ))
+                    row("Planned / Executed", "\(am.plannedStrategy) / \(am.executedStrategy)")
+                    row("State", am.transitionState)
+                    let startText = "\(am.plannedStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—") / \(am.actualStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—")"
+                    row("Start (Plan / Actual)", startText)
+                    row("Alignment Error", formatMs(am.beatAlignmentErrorMs))
+                    row("Tempo Ratio / DSP Lat", String(format: "x%.4f / %.1f ms", am.tempoRatio, am.dspLatencyMs))
+                    row("Duration / Gains", String(format: "%.2f s / out=%.2f in=%.2f", am.transitionDurationSec, am.outgoingGainLinear, am.incomingGainLinear))
+                    row("Measured Peak", am.measuredPeakDbfs.map { String(format: "%.1f dBFS", $0) } ?? "Unavailable (tap off)")
+                    row("Prep Latency", formatMs(am.preparationLatencyMs))
+                    row("Completed / Cancelled", "\(am.completedCount) / \(am.cancelledCount)")
+                    if let reason = am.fallbackReason, !reason.isEmpty {
+                        row("Fallback Reason", reason)
                     }
                 }
 
@@ -349,6 +371,7 @@ struct PerformanceLabView: View {
             activeBackgroundTasks: perf.activeBackgroundTaskCount,
             waveDiagnostics: perf.waveDiagnostics,
             shadowTransitionDiagnostics: perf.shadowTransitionDiagnostics,
+            autoMixExecutionDiagnostics: perf.autoMixExecutionDiagnostics,
             sessionSummary: perf.currentSessionSummary(),
             sessionTimeSeries: perf.sessionTimeSeries,
             recentEvents: Array(perf.events.suffix(100))

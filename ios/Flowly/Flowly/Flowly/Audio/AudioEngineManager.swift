@@ -15,6 +15,17 @@ final class AudioVisualizerState {
     var bands: [CGFloat] = [0.12, 0.18, 0.24, 0.20, 0.14, 0.10]
 }
 
+enum AutoMixTransitionState: String, Codable, Sendable {
+    case idle = "Idle"
+    case preparing = "Preparing"
+    case ready = "Ready"
+    case scheduled = "Scheduled"
+    case mixing = "Mixing"
+    case completed = "Completed"
+    case cancelled = "Cancelled"
+    case fallback = "Fallback"
+}
+
 struct AudioStreamDetails: Equatable {
     let codec: String
     let sampleRateHz: Int
@@ -157,6 +168,7 @@ final class AudioEngineManager {
         var b3: Float = 0.12
         var b4: Float = 0.09
         var b5: Float = 0.06
+        var peakLinear: Float = 0.0
         var dirty: Bool = false
     }
 
@@ -206,6 +218,9 @@ final class AudioEngineManager {
     private var transitionGeneration = 0
     private var positionTimer: Timer?
     private var crossfadeTimer: Timer?
+    private var scheduledTransitionTimer: DispatchSourceTimer?
+    private(set) var transitionState: AutoMixTransitionState = .idle
+    private var scheduledDeck: Deck?
     private var approachingEndFired = false
     private var wasPlayingBeforeInterruption = false
     private var isRecoveringConfiguration = false
@@ -266,6 +281,13 @@ final class AudioEngineManager {
         reverb.loadFactoryPreset(.mediumHall)
         reverb.wetDryMix = 0
 
+        // Transparent soft-ceiling limiter (-2 dB threshold, 1.5 dB headroom) to prevent dual-deck clipping
+        AudioUnitSetParameter(limiter.audioUnit, kDynamicsProcessorParam_Threshold, kAudioUnitScope_Global, 0, -2.0, 0)
+        AudioUnitSetParameter(limiter.audioUnit, kDynamicsProcessorParam_HeadRoom, kAudioUnitScope_Global, 0, 1.5, 0)
+        AudioUnitSetParameter(limiter.audioUnit, kDynamicsProcessorParam_ExpansionRatio, kAudioUnitScope_Global, 0, 1.0, 0)
+        AudioUnitSetParameter(limiter.audioUnit, kDynamicsProcessorParam_AttackTime, kAudioUnitScope_Global, 0, 0.002, 0)
+        AudioUnitSetParameter(limiter.audioUnit, kDynamicsProcessorParam_ReleaseTime, kAudioUnitScope_Global, 0, 0.08, 0)
+
         engine.connect(deckA, to: deckEqA, format: nil)
         engine.connect(deckEqA, to: varispeedA, format: nil)
         engine.connect(varispeedA, to: pitchA, format: nil)
@@ -316,7 +338,11 @@ final class AudioEngineManager {
         wasPlayingBeforeInterruption = false
         crossfadeTimer?.invalidate()
         crossfadeTimer = nil
+        scheduledTransitionTimer?.cancel()
+        scheduledTransitionTimer = nil
+        scheduledDeck = nil
         isCrossfading = false
+        transitionState = .idle
         transitionGeneration += 1
         let transGen = transitionGeneration
 
@@ -517,18 +543,379 @@ final class AudioEngineManager {
         }
     }
 
+    func cancelScheduledTransition(reason: String? = nil) {
+        let wasActive = transitionState == .preparing
+            || transitionState == .ready
+            || transitionState == .scheduled
+            || transitionState == .mixing
+            || isCrossfading
+        scheduledTransitionTimer?.cancel()
+        scheduledTransitionTimer = nil
+        crossfadeTimer?.invalidate()
+        crossfadeTimer = nil
+        transitionGeneration += 1
+        isCrossfading = false
+
+        if let sDeck = scheduledDeck {
+            let sNode = sDeck == .a ? deckA : deckB
+            let sMixer = sDeck == .a ? mixerA : mixerB
+            let sEq = sDeck == .a ? deckEqA : deckEqB
+            let sPitch = sDeck == .a ? pitchA : pitchB
+            sNode.stop()
+            sMixer.outputVolume = 0.0
+            sEq.bands[0].gain = 0.0
+            sEq.bands[1].bypass = true
+            sPitch.rate = 1.0
+            sPitch.bypass = abs(sPitch.pitch) <= 1.0
+            scheduledDeck = nil
+        }
+
+        if wasActive {
+            transitionState = .cancelled
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.cancelled.rawValue
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelledCount += 1
+            if let reason {
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = reason
+            }
+        }
+    }
+
+    /// Sample-accurate hardware-scheduled AutoMix 2.0 execution using AVAudioTime and TimePitch.
+    func scheduleAutoMixTransition(
+        url: URL,
+        plan: TransitionPlan,
+        onTransitionStart: @escaping () -> Void
+    ) -> Bool {
+        ensureGraphConfigured()
+        guard isPlaying,
+              let outgoingFile = (activeDeck == .a ? fileA : fileB),
+              let outgoingRenderTime = (activeDeck == .a ? deckA : deckB).lastRenderTime,
+              let outgoingPlayerTime = (activeDeck == .a ? deckA : deckB).playerTime(forNodeTime: outgoingRenderTime),
+              outgoingFile.processingFormat.sampleRate > 0,
+              outgoingPlayerTime.sampleRate > 0 else {
+            transitionState = .fallback
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Outgoing render clock unavailable"
+            return false
+        }
+
+        let prepStart = CACurrentMediaTime()
+        cancelScheduledTransition()
+        transitionState = .preparing
+        let transGen = transitionGeneration
+
+        let outgoingDeck = activeDeck
+        let incomingDeck: Deck = (outgoingDeck == .a) ? .b : .a
+        let outgoingNode = outgoingDeck == .a ? deckA : deckB
+        let incomingNode = incomingDeck == .a ? deckA : deckB
+        let outgoingEq = outgoingDeck == .a ? deckEqA : deckEqB
+        let incomingEq = incomingDeck == .a ? deckEqA : deckEqB
+        let outgoingMixer = outgoingDeck == .a ? mixerA : mixerB
+        let incomingMixer = incomingDeck == .a ? mixerA : mixerB
+        let outgoingPitch = outgoingDeck == .a ? pitchA : pitchB
+        let incomingPitch = incomingDeck == .a ? pitchA : pitchB
+        let incomingVarispeed = incomingDeck == .a ? varispeedA : varispeedB
+
+        guard let incomingFile = try? AVAudioFile(forReading: url) else {
+            transitionState = .fallback
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Incoming audio file unreadable"
+            return false
+        }
+
+        let inSR = incomingFile.processingFormat.sampleRate
+        let inTotalFrames = incomingFile.length
+        guard inSR > 0, inTotalFrames > 0 else {
+            transitionState = .fallback
+            return false
+        }
+
+        let inStartFrame = min(max(AVAudioFramePosition(plan.inStartSourceSec * inSR), 0), inTotalFrames)
+        let inRemainingFrames = AVAudioFrameCount(max(inTotalFrames - inStartFrame, 0))
+        guard inRemainingFrames > 0 else {
+            transitionState = .fallback
+            return false
+        }
+
+        let outSR = outgoingFile.processingFormat.sampleRate
+        let outStartFrameRef = outgoingDeck == .a ? startFrameA : startFrameB
+        let outCurrentSec = Double(outStartFrameRef + outgoingPlayerTime.sampleTime) / outSR
+        let rawDeltaSec = plan.outStartSourceSec - outCurrentSec
+        if rawDeltaSec < 0.03 {
+            transitionState = .fallback
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Insufficient lead time for hardware schedule"
+            return false
+        }
+
+        // Eco / Thermal / Low Power Mode: simplify TimePitch beatmatching to preserve playback stability
+        let perf = PerformanceCoordinator.shared
+        let simplifyForThermal = (perf.profile != .normal || perf.isLowPowerMode) && plan.strategy != .manual
+        let usePitchLock = !simplifyForThermal && plan.preservePitch && abs(plan.targetTempoRatio - 1.0) > 0.004
+        let effectiveRatio = usePitchLock ? Float(min(max(plan.targetTempoRatio, 0.90), 1.10)) : Float(1.0)
+        let executedStrategyName: String = simplifyForThermal && usePitchLock == false && abs(plan.targetTempoRatio - 1.0) > 0.004
+            ? "Smooth Fade (Eco)"
+            : Self.strategyDisplayName(plan.strategy)
+
+        incomingNode.stop()
+        incomingMixer.outputVolume = 0.0
+        incomingVarispeed.rate = basePlaybackRate
+        incomingVarispeed.bypass = abs(basePlaybackRate - 1.0) <= 0.004
+
+        if usePitchLock {
+            incomingPitch.rate = effectiveRatio
+            incomingPitch.bypass = false
+        } else {
+            incomingPitch.rate = 1.0
+            incomingPitch.bypass = abs(incomingPitch.pitch) <= 1.0
+        }
+
+        let dspLatencySec = usePitchLock ? min(max(incomingPitch.latency, 0.0), 0.15) : 0.0
+        let compensatedDeltaSec = max(0.02, rawDeltaSec - dspLatencySec)
+        let targetHostTime = outgoingRenderTime.hostTime + AVAudioTime.hostTime(forSeconds: compensatedDeltaSec)
+        let scheduledAudioTime = AVAudioTime(hostTime: targetHostTime)
+
+        let eqMode: TransitionEqMode = switch plan.eqMode {
+        case .centerBassSwap: .centerBassSwap
+        case .earlyBassSwap: .earlyBassSwap
+        case .lateBassSwap: .lateBassSwap
+        case .none: .none
+        }
+        let volCurve: TransitionVolumeCurve = switch plan.volumeProfile {
+        case .smooth: .smooth
+        case .overlap: .overlap
+        case .fade: .fade
+        }
+        let fxMode: TransitionEffectMode = switch plan.filterMode {
+        case .none: .none
+        case .lowPass: .lowPass
+        case .highPass: .highPass
+        }
+
+        incomingEq.bands[0].gain = (plan.durationSec > 0.2 && eqMode != .none) ? -18.0 : 0.0
+        incomingEq.bands[1].bypass = true
+        if plan.durationSec > 0.2 && fxMode != .none {
+            incomingEq.bands[1].filterType = (fxMode == .lowPass) ? .lowPass : .highPass
+            incomingEq.bands[1].frequency = (fxMode == .lowPass) ? 500 : 3500
+            incomingEq.bands[1].bypass = false
+        }
+
+        playbackGeneration += 1
+        let nextGen = playbackGeneration
+        if incomingDeck == .a {
+            fileA = incomingFile
+            startFrameA = inStartFrame
+        } else {
+            fileB = incomingFile
+            startFrameB = inStartFrame
+        }
+
+        transitionState = .ready
+        incomingNode.scheduleSegment(
+            incomingFile,
+            startingFrame: inStartFrame,
+            frameCount: inRemainingFrames,
+            at: scheduledAudioTime,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      !self.isRecoveringConfiguration,
+                      self.playbackGeneration == nextGen,
+                      self.isPlaying else { return }
+                self.isPlaying = false
+                self.stopPositionTimer()
+                self.onTrackFinished?()
+            }
+        }
+        incomingNode.play()
+        scheduledDeck = incomingDeck
+        transitionState = .scheduled
+
+        let prepMs = (CACurrentMediaTime() - prepStart) * 1000.0
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStrategy = Self.strategyDisplayName(plan.strategy)
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = executedStrategyName
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.scheduled.rawValue
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStartSourceSec = plan.outStartSourceSec
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.tempoRatio = Double(effectiveRatio)
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.dspLatencyMs = dspLatencySec * 1000.0
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionDurationSec = plan.durationSec
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.outgoingGainLinear = plan.outgoingGainLinear
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.incomingGainLinear = plan.incomingGainLinear
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.preparationLatencyMs = prepMs
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = plan.fallbackReason
+
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + compensatedDeltaSec, leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.transitionGeneration == transGen,
+                      self.transitionState == .scheduled else { return }
+
+                // Measure actual source position at transition handoff
+                let actualSourceSec: Double? = {
+                    guard let rt = outgoingNode.lastRenderTime,
+                          let pt = outgoingNode.playerTime(forNodeTime: rt),
+                          outSR > 0 else { return nil }
+                    return Double(outStartFrameRef + pt.sampleTime) / outSR
+                }()
+                if let actualSourceSec {
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.actualStartSourceSec = actualSourceSec
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.beatAlignmentErrorMs =
+                        (actualSourceSec - plan.outStartSourceSec) * 1000.0
+                }
+
+                self.activeDeck = incomingDeck
+                self.scheduledDeck = nil
+                self.durationSec = Double(inTotalFrames) / inSR
+                self.activeAudioDetails = AudioStreamDetails.inspect(url: url, file: incomingFile, durationSec: self.durationSec)
+                self.currentTimeSec = plan.inStartSourceSec
+                self.approachingEndFired = false
+                onTransitionStart()
+
+                let inGain = Float(min(max(plan.incomingGainLinear, 0.25), 1.5))
+                if plan.durationSec <= 0.15 {
+                    outgoingNode.stop()
+                    outgoingMixer.outputVolume = 0.0
+                    incomingMixer.outputVolume = inGain
+                    incomingEq.bands[0].gain = 0.0
+                    incomingEq.bands[1].bypass = true
+                    self.transitionState = .completed
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.completed.rawValue
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
+                    return
+                }
+
+                self.transitionState = .mixing
+                self.isCrossfading = true
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.mixing.rawValue
+
+                if fxMode != .none {
+                    outgoingEq.bands[1].filterType = (fxMode == .lowPass) ? .lowPass : .highPass
+                    outgoingEq.bands[1].frequency = (fxMode == .lowPass) ? 20000 : 40
+                    outgoingEq.bands[1].bypass = false
+                }
+
+                let mixStartDate = Date()
+                let mixDur = plan.durationSec
+                let initialOutVol = outgoingMixer.outputVolume * Float(min(max(plan.outgoingGainLinear, 0.25), 1.5))
+                let mixTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] tmr in
+                    MainActor.assumeIsolated {
+                        guard let self, self.transitionGeneration == transGen else {
+                            tmr.invalidate()
+                            return
+                        }
+                        let elapsed = Date().timeIntervalSince(mixStartDate)
+                        let t = min(max(elapsed / mixDur, 0.0), 1.0)
+
+                        let outFactor: Double
+                        let inFactor: Double
+                        switch volCurve {
+                        case .overlap:
+                            outFactor = t < 0.72 ? 1.0 : max(0.0, (1.0 - t) / 0.28)
+                            inFactor = t > 0.25 ? 1.0 : min(1.0, t / 0.25)
+                        case .fade:
+                            outFactor = max(0.0, 1.0 - t * 1.85)
+                            inFactor = max(0.0, (t - 0.45) / 0.55)
+                        case .smooth:
+                            outFactor = cos(t * .pi / 2.0)
+                            inFactor = sin(t * .pi / 2.0)
+                        }
+
+                        outgoingMixer.outputVolume = Float(outFactor) * initialOutVol
+                        incomingMixer.outputVolume = Float(inFactor) * inGain
+
+                        switch eqMode {
+                        case .centerBassSwap:
+                            let outBass = min(t * 2.2, 1.0)
+                            let inBass = max((t - 0.35) / 0.65, 0.0)
+                            outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                            incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                        case .earlyBassSwap:
+                            let outBass = min(t * 3.5, 1.0)
+                            let inBass = max((t - 0.12) / 0.50, 0.0)
+                            outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                            incomingEq.bands[0].gain = Float(-24.0 * min(max(1.0 - inBass, 0.0), 1.0))
+                        case .lateBassSwap:
+                            let outBass = min(max((t - 0.35) / 0.5, 0.0), 1.0)
+                            let inBass = max((t - 0.58) / 0.42, 0.0)
+                            outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                            incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                        case .none:
+                            break
+                        }
+
+                        switch fxMode {
+                        case .lowPass:
+                            outgoingEq.bands[1].frequency = Float(18000 - t * 17750)
+                            incomingEq.bands[1].frequency = Float(250 + t * 17750)
+                        case .highPass:
+                            outgoingEq.bands[1].frequency = Float(40 + t * 4460)
+                            incomingEq.bands[1].frequency = Float(max(40, 4500 - t * 4460))
+                        case .none:
+                            break
+                        }
+
+                        if usePitchLock {
+                            let u = min(max((t - 0.50) / 0.50, 0.0), 1.0)
+                            let glide = u * u * (3.0 - 2.0 * u)
+                            let curRate = effectiveRatio + Float(glide) * (1.0 - effectiveRatio)
+                            incomingPitch.rate = curRate
+                            incomingPitch.bypass = abs(curRate - 1.0) <= 0.002 && abs(incomingPitch.pitch) <= 1.0
+                        }
+
+                        if t >= 1.0 {
+                            tmr.invalidate()
+                            outgoingNode.stop()
+                            outgoingMixer.outputVolume = 0.0
+                            outgoingEq.bands[0].gain = 0.0
+                            incomingEq.bands[0].gain = 0.0
+                            outgoingEq.bands[1].bypass = true
+                            incomingEq.bands[1].bypass = true
+                            outgoingPitch.rate = 1.0
+                            incomingPitch.rate = 1.0
+                            let keepPitch = abs(incomingPitch.pitch) > 1.0
+                            outgoingPitch.bypass = !keepPitch
+                            incomingPitch.bypass = !keepPitch
+                            self.isCrossfading = false
+                            self.crossfadeTimer = nil
+                            self.transitionState = .completed
+                            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.completed.rawValue
+                            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
+                        }
+                    }
+                }
+                self.crossfadeTimer = mixTimer
+                RunLoop.main.add(mixTimer, forMode: .common)
+            }
+        }
+        scheduledTransitionTimer = timer
+        timer.resume()
+        return true
+    }
+
+    private static func strategyDisplayName(_ s: TransitionStrategy) -> String {
+        switch s {
+        case .beatBlend: return "Beat Blend"
+        case .phraseMix: return "Phrase Mix"
+        case .bassSwap: return "Bass Swap"
+        case .energyMatch: return "Energy Match"
+        case .smoothFade: return "Smooth Fade"
+        case .gapless: return "Gapless"
+        case .manual: return "Manual"
+        }
+    }
+
     func markApproachingTransitionStarted() {
         playbackGeneration += 1
         approachingEndFired = true
     }
 
     func stopForTrackSwitch() {
+        cancelScheduledTransition(reason: "Track switched")
         playbackGeneration += 1
-        transitionGeneration += 1
         wasPlayingBeforeInterruption = false
-        crossfadeTimer?.invalidate()
-        crossfadeTimer = nil
-        isCrossfading = false
         deckA.stop()
         deckB.stop()
         mixerA.outputVolume = 0.0
@@ -558,6 +945,7 @@ final class AudioEngineManager {
         ensureGraphConfigured()
         let node = activeDeck == .a ? deckA : deckB
         if isPlaying {
+            cancelScheduledTransition(reason: "Paused during transition")
             node.pause()
             isPlaying = false
             wasPlayingBeforeInterruption = false
@@ -587,11 +975,8 @@ final class AudioEngineManager {
         let frame = AVAudioFramePosition(clamped * sampleRate)
         let remaining = AVAudioFrameCount(max(file.length - frame, 0))
 
-        // Cancel any active crossfade and silence the inactive deck so seek never leaves two tracks playing
-        transitionGeneration += 1
-        crossfadeTimer?.invalidate()
-        crossfadeTimer = nil
-        isCrossfading = false
+        // Cancel any active or scheduled crossfade and silence the inactive deck so seek never leaves two tracks playing
+        cancelScheduledTransition(reason: "Seek")
         let inactiveNode = activeDeck == .a ? deckB : deckA
         let inactiveMixer = activeDeck == .a ? mixerB : mixerA
         let inactiveEq = activeDeck == .a ? deckEqB : deckEqA
@@ -737,6 +1122,10 @@ final class AudioEngineManager {
                 return s
             }
             if let s = sample {
+                if s.peakLinear > 1e-6 && isCrossfading {
+                    let db = 20.0 * log10(Double(s.peakLinear))
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.measuredPeakDbfs = (db * 10.0).rounded() / 10.0
+                }
                 let raw: (CGFloat, CGFloat, CGFloat, CGFloat, CGFloat, CGFloat) = (
                     CGFloat(s.b0), CGFloat(s.b1), CGFloat(s.b2),
                     CGFloat(s.b3), CGFloat(s.b4), CGFloat(s.b5)
@@ -805,6 +1194,13 @@ final class AudioEngineManager {
                 let l3 = bandLevel(3)
                 let l4 = bandLevel(4)
                 let l5 = bandLevel(5)
+                var blockPeak: Float = 0
+                var pIdx = 0
+                while pIdx < frameCount {
+                    let a = fabsf(channelData[pIdx])
+                    if a > blockPeak { blockPeak = a }
+                    pIdx += 4
+                }
 
                 tapLock.withLock { state in
                     state.b0 = l0
@@ -813,6 +1209,7 @@ final class AudioEngineManager {
                     state.b3 = l3
                     state.b4 = l4
                     state.b5 = l5
+                    state.peakLinear = blockPeak
                     state.dirty = true
                 }
             }
@@ -843,6 +1240,7 @@ final class AudioEngineManager {
                         message: "AudioSession interruption #\(self.interruptionCount)"
                     )
                     if self.isPlaying {
+                        self.cancelScheduledTransition(reason: "Audio interruption")
                         let node = self.activeDeck == .a ? self.deckA : self.deckB
                         node.pause()
                         self.isPlaying = false
@@ -873,6 +1271,7 @@ final class AudioEngineManager {
                    let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal),
                    reason == .oldDeviceUnavailable,
                    self.isPlaying {
+                    self.cancelScheduledTransition(reason: "Audio route removed")
                     let node = self.activeDeck == .a ? self.deckA : self.deckB
                     node.pause()
                     self.isPlaying = false
@@ -900,6 +1299,7 @@ final class AudioEngineManager {
 
         let resumeSec = liveCurrentTimeSec()
         let shouldResume = isPlaying
+        cancelScheduledTransition(reason: "Engine configuration changed")
 
         if visualizerTapInstalled {
             engine.mainMixerNode.removeTap(onBus: 0)

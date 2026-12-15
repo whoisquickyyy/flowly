@@ -97,6 +97,25 @@ struct ShadowTransitionDiagnosticsSnapshot: Codable {
     var planningTimeUs: UInt64 = 0
 }
 
+struct AutoMixExecutionDiagnosticsSnapshot: Codable {
+    var plannedStrategy: String = "—"
+    var executedStrategy: String = "—"
+    var transitionState: String = "Idle"
+    var plannedStartSourceSec: Double?
+    var actualStartSourceSec: Double?
+    var beatAlignmentErrorMs: Double?
+    var tempoRatio: Double = 1.0
+    var dspLatencyMs: Double = 0
+    var transitionDurationSec: Double = 0
+    var outgoingGainLinear: Double = 1.0
+    var incomingGainLinear: Double = 1.0
+    var measuredPeakDbfs: Double?
+    var preparationLatencyMs: Double?
+    var fallbackReason: String?
+    var cancelledCount: Int = 0
+    var completedCount: Int = 0
+}
+
 struct MetricStats: Codable {
     let count: Int
     let min: Double
@@ -183,6 +202,7 @@ final class PerformanceCoordinator {
     var startupTimings = StartupTimingsSnapshot()
     var waveDiagnostics = WaveDiagnosticsSnapshot()
     var shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
+    var autoMixExecutionDiagnostics = AutoMixExecutionDiagnosticsSnapshot()
 
     // Diagnostic session & bounded ring buffer (200 events max, 3600 samples = 60m max)
     private(set) var isDiagnosticSessionActive: Bool = false

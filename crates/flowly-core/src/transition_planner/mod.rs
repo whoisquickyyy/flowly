@@ -1,4 +1,5 @@
 pub mod models;
+pub mod offline_render;
 pub mod planner;
 
 use std::collections::{HashMap, VecDeque};
@@ -471,5 +472,75 @@ mod tests {
         assert!(plan.outgoing_gain_linear.is_finite());
         assert!(plan.incoming_gain_linear.is_finite());
         assert!(plan.headroom_db.is_finite());
+    }
+
+    fn synth_sine(sr: u32, dur_sec: f64, freq: f32, amp: f32) -> Vec<f32> {
+        let total = (sr as f64 * dur_sec) as usize;
+        (0..total)
+            .map(|i| amp * (2.0 * std::f32::consts::PI * freq * (i as f32 / sr as f32)).sin())
+            .collect()
+    }
+
+    #[test]
+    fn offline_render_compatible_bpm_no_clipping_or_clicks() {
+        let engine = TransitionPlannerEngine::new();
+        let f = make_analysis("t1", Some(124.0), Some("8A"), Some(-10.0), 30.0);
+        let t = make_analysis("t2", Some(126.0), Some("9A"), Some(-11.0), 30.0);
+        let mut req = base_req(Some(f), Some(t));
+        req.from_duration_sec = 30.0;
+        req.from_position_sec = 12.0;
+        req.to_duration_sec = 30.0;
+
+        let plan = engine.plan(&req);
+        let pcm_a = synth_sine(44100, 30.0, 220.0, 0.75);
+        let pcm_b = synth_sine(44100, 30.0, 330.0, 0.75);
+        let (_mix, report) = offline_render::render_offline_transition(&pcm_a, &pcm_b, 44100, &plan);
+
+        assert!(report.overlap_frames > 0);
+        assert_eq!(report.clipped_samples, 0, "mix must not clip");
+        assert!(report.peak_dbfs <= -0.4, "peak {} exceeded ceiling", report.peak_dbfs);
+        assert!(report.max_step_delta < 0.15, "click detected: delta {}", report.max_step_delta);
+    }
+
+    #[test]
+    fn offline_render_half_double_and_volume_curves() {
+        let engine = TransitionPlannerEngine::new();
+        let f = make_analysis("t1", Some(170.0), Some("8A"), Some(-14.0), 30.0);
+        let t = make_analysis("t2", Some(86.0), Some("8A"), Some(-14.0), 30.0);
+        let mut req = base_req(Some(f), Some(t));
+        req.from_duration_sec = 30.0;
+        req.from_position_sec = 12.0;
+        req.to_duration_sec = 30.0;
+
+        let plan = engine.plan(&req);
+        assert!(plan.half_double_matched);
+        let pcm_a = synth_sine(44100, 30.0, 110.0, 0.65);
+        let pcm_b = synth_sine(44100, 30.0, 440.0, 0.65);
+        let (_mix, report) = offline_render::render_offline_transition(&pcm_a, &pcm_b, 44100, &plan);
+        assert_eq!(report.clipped_samples, 0);
+
+        // Check equal-power sum identity at midpoint t=0.5: cos^2 + sin^2 == 1.0
+        let (out_s, in_s) = offline_render::eval_volume_curve(TransitionVolumeProfile::Smooth, 0.5);
+        assert!(((out_s * out_s + in_s * in_s) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn offline_render_manual_and_gapless_handoff() {
+        let engine = TransitionPlannerEngine::new();
+        let f = make_analysis("t1", Some(120.0), Some("8A"), Some(-14.0), 25.0);
+        let t = make_analysis("t2", Some(120.0), Some("8A"), Some(-14.0), 25.0);
+        let mut req = base_req(Some(f), Some(t));
+        req.from_duration_sec = 25.0;
+        req.from_position_sec = 10.0;
+        req.to_duration_sec = 25.0;
+        req.settings.enabled = false;
+
+        let gapless_plan = engine.plan(&req);
+        assert_eq!(gapless_plan.strategy, TransitionStrategy::Gapless);
+        let pcm_a = synth_sine(44100, 25.0, 200.0, 0.5);
+        let pcm_b = synth_sine(44100, 25.0, 200.0, 0.5);
+        let (_mix, report) = offline_render::render_offline_transition(&pcm_a, &pcm_b, 44100, &gapless_plan);
+        assert_eq!(report.overlap_frames, 0);
+        assert_eq!(report.clipped_samples, 0);
     }
 }

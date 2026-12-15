@@ -382,6 +382,8 @@ final class PlayerStore {
     private var artworkTask: Task<Void, Never>?
     private var videoshotTask: Task<Void, Never>?
     private var analysisTask: Task<Void, Never>?
+    var useAutoMixV2Execution: Bool = true
+    private var autoMixPrepTask: Task<Void, Never>?
     private var shadowPlanTask: Task<Void, Never>?
     private var shadowQueueGeneration: UInt64 = 0
     private var resolvedPathCache: [String: (path: String, isClean: Bool)] = [:]
@@ -404,8 +406,12 @@ final class PlayerStore {
         audioEngine.onApproachingEnd = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                self.audioEngine.markApproachingTransitionStarted()
-                await self.playNext(finished: true, useCrossfade: true)
+                if self.useAutoMixV2Execution {
+                    await self.prepareAndScheduleAutoMixV2()
+                } else {
+                    self.audioEngine.markApproachingTransitionStarted()
+                    await self.playNext(finished: true, useCrossfade: true)
+                }
             }
         }
 
@@ -662,9 +668,13 @@ final class PlayerStore {
         videoshotTask?.cancel()
         videoshotTask = nil
         analysisTask?.cancel()
+        autoMixPrepTask?.cancel()
         analysisTask = nil
         shadowPlanTask?.cancel()
         shadowPlanTask = nil
+        autoMixPrepTask?.cancel()
+        autoMixPrepTask = nil
+        audioEngine.cancelScheduledTransition(reason: "Sign out")
         shadowQueueGeneration &+= 1
         PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
         core?.clearTransitionPlans()
@@ -1064,6 +1074,7 @@ final class PlayerStore {
         artworkTask?.cancel()
         videoshotTask?.cancel()
         analysisTask?.cancel()
+        autoMixPrepTask?.cancel()
         artworkGeneration &+= 1
         let myArtGen = artworkGeneration
 
@@ -1235,6 +1246,7 @@ final class PlayerStore {
             if !useCrossfade && !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
                 let tid = track.id
                 analysisTask?.cancel()
+        autoMixPrepTask?.cancel()
                 analysisTask = Task { [weak self] in
                     let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, fileURL: url, priorityTrack: true)
                     guard !Task.isCancelled else { return }
@@ -2231,24 +2243,166 @@ final class PlayerStore {
         }
     }
 
-    private func scheduleShadowTransitionPlanIfPossible() {
-        shadowPlanTask?.cancel()
+    private func prepareAndScheduleAutoMixV2() async {
+        autoMixPrepTask?.cancel()
         guard let core,
-              let current = currentTrack,
-              let idx = queue.firstIndex(where: { $0.id == current.id }),
-              idx + 1 < queue.count else {
+              repeatMode != .one,
+              let fromTrack = currentTrack,
+              let idx = queue.firstIndex(where: { $0.id == fromTrack.id }) else {
             return
         }
-        let nextTrack = queue[idx + 1]
-        let fromId = current.id
-        let toId = nextTrack.id
-        let fromDur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(current.durationSec)
-        let fromPos = audioEngine.currentTimeSec
-        let toDur = Double(nextTrack.durationSec)
-        let gen = shadowQueueGeneration
-        let epoch = UInt64(authGeneration)
+        let nextTrack: FfiTrack
+        if idx + 1 < queue.count {
+            nextTrack = queue[idx + 1]
+            if playbackContext.isWave {
+                PerformanceCoordinator.shared.waveDiagnostics.prefetchHitCount += 1
+                ensureWavePrefetchIfNeeded(nextIdx: idx + 1, upcomingTrackId: nextTrack.id)
+            }
+        } else if repeatMode == .all, let first = queue.first, first.id != fromTrack.id {
+            nextTrack = first
+        } else {
+            return
+        }
 
-        let manualInput: ManualTransitionInput? = TransitionStore.shared
+        let startGen = trackLoadGeneration
+        let fromId = fromTrack.id
+        let toId = nextTrack.id
+        let ctx = playbackContext.apiContext
+        let isWaveCtx = playbackContext.isWave
+
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let resolved = await self.resolveTrackForTransition(nextTrack)
+            guard !Task.isCancelled,
+                  self.trackLoadGeneration == startGen,
+                  self.currentTrack?.id == fromId,
+                  self.audioEngine.isPlaying else {
+                return
+            }
+            guard let (nextURL, toAnalysisSwift) = resolved else {
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Incoming track resolution failed"
+                return
+            }
+
+            let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromId)
+            let toAnalysis = core.getCachedAudioAnalysis(trackId: toId)
+            let fromDur = self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(fromTrack.durationSec)
+            let fromPos = self.audioEngine.liveCurrentTimeSec()
+            let toDur = toAnalysis?.durationSec ?? Double(nextTrack.durationSec)
+
+            let manualInput = self.buildManualTransitionInput(fromId: fromId, toId: toId)
+            let settings = AutoMixSettingsInput(
+                enabled: self.crossfadeSec > 0 || self.smartAutoMixEnabled,
+                smartAutomixEnabled: self.smartAutoMixEnabled,
+                preferredCrossfadeSec: max(self.crossfadeSec, 2.0),
+                targetLufs: -14.0,
+                preservePitchTempoSync: true,
+                maxTempoShiftRatio: 0.06
+            )
+
+            let req = TransitionPlanRequest(
+                fromTrackId: fromId,
+                toTrackId: toId,
+                fromAnalysis: fromAnalysis,
+                toAnalysis: toAnalysis,
+                fromDurationSec: fromDur,
+                fromPositionSec: fromPos,
+                toDurationSec: toDur,
+                settings: settings,
+                manualOverride: manualInput,
+                accountEpoch: UInt64(self.authGeneration),
+                queueGeneration: self.shadowQueueGeneration
+            )
+            let plan = core.planTransition(req: req)
+
+            let scheduled = self.audioEngine.scheduleAutoMixTransition(url: nextURL, plan: plan) { [weak self] in
+                guard let self,
+                      self.trackLoadGeneration == startGen,
+                      self.currentTrack?.id == fromId else { return }
+
+                self.trackLoadGeneration += 1
+                let playedSec = max(fromPos, plan.outStartSourceSec)
+                if playedSec > 1.0 {
+                    self.totalListeningSeconds += min(playedSec, 3600.0)
+                    UserDefaults.standard.set(self.totalListeningSeconds, forKey: "flowly_listening_seconds")
+                }
+                if ctx.isWave {
+                    if core.waveQueueFeedback(kind: "trackFinished", trackId: fromId, playedSec: playedSec) {
+                        PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
+                    }
+                }
+                self.reportPlayInBackground(
+                    track: fromTrack,
+                    playedSec: playedSec,
+                    finished: true,
+                    apiContext: ctx,
+                    skipRotorQueue: ctx.isWave
+                )
+
+                self.currentTrack = nextTrack
+                self.currentBpm = toAnalysis?.bpm ?? toAnalysisSwift?.detectedBpm
+                self.isCurrentLiked = self.likedTrackIds.contains(toId)
+                if let details = self.audioEngine.activeAudioDetails {
+                    self.activeAudioBadge = details.categoryLabel
+                }
+                self.artworkTask?.cancel()
+                self.artworkGeneration &+= 1
+                let artGen = self.artworkGeneration
+                self.nowPlaying.resetForTrackSwitch(trackId: toId, generation: artGen)
+                self.artworkTask = Task { await self.loadArtwork(for: nextTrack, generation: artGen) }
+                self.lyricsTask?.cancel()
+                self.lyricsGeneration &+= 1
+                self.currentLyricsDocument = nil
+                self.lyricsUserOffsetMs = 0
+                self.translatedLines = []
+                self.showLyricsTranslation = false
+                self.videoshotTask?.cancel()
+                self.currentVideoshotURL = nextTrack.backgroundVideoUrl.flatMap(URL.init(string:))
+                if self.videoshotsEnabled && self.currentVideoshotURL == nil {
+                    self.videoshotTask = Task { await self.loadVideoshot(for: nextTrack, generation: artGen) }
+                }
+                self.nowPlaying.update(
+                    title: nextTrack.title,
+                    artist: nextTrack.artist,
+                    album: nextTrack.album,
+                    duration: self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(nextTrack.durationSec),
+                    elapsed: plan.inStartSourceSec,
+                    isPlaying: true,
+                    playbackRate: self.audioEngine.basePlaybackRate,
+                    artwork: self.currentArtwork,
+                    clearArtwork: self.currentArtwork == nil,
+                    isLiked: self.isLiked(toId)
+                )
+                self.saveState()
+                self.preloadNextTrack()
+
+                if isWaveCtx, self.isWaveConfirmedActive {
+                    Task.detached(priority: .utility) {
+                        let ok = core.waveTrackStarted(trackId: toId)
+                        await MainActor.run {
+                            if ok {
+                                PerformanceCoordinator.shared.waveDiagnostics.feedbackSentCount += 1
+                            } else {
+                                PerformanceCoordinator.shared.waveDiagnostics.feedbackFailedCount += 1
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !scheduled {
+                // Safe legacy rollback if hardware schedule could not arm in time
+                self.audioEngine.markApproachingTransitionStarted()
+                await self.playNext(finished: true, useCrossfade: true)
+            }
+        }
+        autoMixPrepTask = task
+        await task.value
+    }
+
+    private func buildManualTransitionInput(fromId: String, toId: String) -> ManualTransitionInput? {
+        TransitionStore.shared
             .rule(contextId: currentContextName, from: fromId, to: toId)
             .map { rule in
                 let vol: TransitionVolumeProfile = switch rule.volumeCurve {
@@ -2277,6 +2431,26 @@ final class PlayerStore {
                     bpmSyncEnabled: rule.effectiveBpmMode != .off
                 )
             }
+    }
+
+    private func scheduleShadowTransitionPlanIfPossible() {
+        shadowPlanTask?.cancel()
+        guard let core,
+              let current = currentTrack,
+              let idx = queue.firstIndex(where: { $0.id == current.id }),
+              idx + 1 < queue.count else {
+            return
+        }
+        let nextTrack = queue[idx + 1]
+        let fromId = current.id
+        let toId = nextTrack.id
+        let fromDur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(current.durationSec)
+        let fromPos = audioEngine.currentTimeSec
+        let toDur = Double(nextTrack.durationSec)
+        let gen = shadowQueueGeneration
+        let epoch = UInt64(authGeneration)
+
+        let manualInput = buildManualTransitionInput(fromId: fromId, toId: toId)
 
         let settings = AutoMixSettingsInput(
             enabled: crossfadeSec > 0 || smartAutoMixEnabled,
