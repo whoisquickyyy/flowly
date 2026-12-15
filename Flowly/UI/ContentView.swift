@@ -513,10 +513,13 @@ private struct HomeView: View {
                 .padding(.horizontal, AtmosphereSpacing.pageMargin)
                 .padding(.top, -10)
 
-                // Borderless Cinematic "Моя волна" Hero
-                AtmosphereWaveHero(
+                // Dynamic Atmosphere Playback Hero
+                AtmospherePlaybackHero(
                     moods: moods,
-                    showLoginSheet: $showLoginSheet
+                    showLoginSheet: $showLoginSheet,
+                    onOpenLiked: { showLikedDetail = true },
+                    onOpenLibrary: onOpenLibrary,
+                    onOpenArtist: { selectedArtistNav = $0 }
                 )
 
                 if let err = playerStore.errorMessage {
@@ -752,37 +755,76 @@ private struct HomeView: View {
     }
 }
 
-// MARK: - Atmosphere Wave Hero
+// MARK: - Atmosphere Playback Hero
 
-private struct AtmosphereWaveHero: View {
+private struct AtmospherePlaybackHero: View {
     @Environment(AudioEngineManager.self) private var audioEngine
     @Environment(PlayerStore.self) private var playerStore
     let moods: [(title: String, seed: String?, icon: String)]
     @Binding var showLoginSheet: Bool
+    var onOpenLiked: () -> Void
+    var onOpenLibrary: () -> Void
+    var onOpenArtist: (String) -> Void
 
-    private var isWaveActive: Bool {
+    private var hasTrack: Bool {
+        playerStore.currentTrack != nil
+    }
+
+    private var isWaveContext: Bool {
+        !hasTrack || playerStore.playbackContext.isWave
+    }
+
+    private var isWavePlaying: Bool {
         audioEngine.isPlaying
-            && playerStore.currentTrack != nil
+            && hasTrack
             && playerStore.playbackContext.isWave
             && playerStore.isWaveConfirmedActive
+    }
+
+    private var contextSourceLabel: String {
+        guard hasTrack else { return "УМНЫЙ ПОТОК" }
+        switch playerStore.playbackContext {
+        case .wave:
+            return isWavePlaying ? "В ЭФИРЕ • ROTOR" : "УМНЫЙ ПОТОК"
+        case .likedTracks:
+            return "КОЛЛЕКЦИЯ"
+        case .playlist:
+            return "ПЛЕЙЛИСТ"
+        case .album:
+            return "АЛЬБОМ"
+        case .artist:
+            return "АРТИСТ"
+        case .search:
+            return "ПОИСК"
+        case .chart:
+            return "ЧАРТ"
+        case .custom:
+            return audioEngine.isPlaying ? "СЕЙЧАС ИГРАЕТ" : "ОЧЕРЕДЬ"
+        }
+    }
+
+    private var heroTitleText: String {
+        guard hasTrack else { return "Моя волна" }
+        return playerStore.playbackContext.displayTitle
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: isWaveActive ? "waveform" : "sparkle")
+                    Image(systemName: isWavePlaying ? "waveform" : (isWaveContext ? "sparkle" : "music.note"))
                         .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(isWaveActive ? Color.flowlySpotifyGreen : playerStore.effectiveAccentColor)
-                    Text(isWaveActive ? "В ЭФИРЕ" : "УМНЫЙ ПОТОК")
+                        .foregroundStyle(isWavePlaying ? Color.flowlySpotifyGreen : playerStore.effectiveAccentColor)
+                    Text(contextSourceLabel)
                         .font(AtmosphereTypography.eyebrow)
                         .tracking(1.4)
                         .foregroundStyle(AtmospherePalette.secondaryText)
                 }
 
-                Text("Моя волна")
+                Text(heroTitleText)
                     .font(AtmosphereTypography.heroTitle)
                     .foregroundStyle(AtmospherePalette.primaryText)
+                    .lineLimit(2)
 
                 if let track = playerStore.currentTrack {
                     Text("\(track.title) · \(track.artist)")
@@ -795,6 +837,7 @@ private struct AtmosphereWaveHero: View {
                         .foregroundStyle(AtmospherePalette.secondaryText)
                         .lineLimit(1)
                 }
+
                 if let waveErr = playerStore.waveErrorMessage {
                     Text(waveErr)
                         .font(AtmosphereTypography.caption)
@@ -803,89 +846,220 @@ private struct AtmosphereWaveHero: View {
             }
             .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-            // Prominent editorial Play/Pause pill
-            HStack {
-                Button {
-                    Haptics.medium()
-                    if !playerStore.authState.isRestoringOrCached {
-                        showLoginSheet = true
-                    } else if playerStore.playbackContext.isWave, playerStore.isWaveConfirmedActive, playerStore.currentTrack != nil {
-                        playerStore.togglePlayPause()
-                    } else {
-                        Task { await playerStore.startWave(seed: playerStore.selectedWaveSeed) }
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        if playerStore.isLoadingWave {
-                            ProgressView()
-                                .tint(.black)
-                                .scaleEffect(0.85)
+            // Primary action bar
+            HStack(spacing: 10) {
+                if isWaveContext {
+                    Button {
+                        Haptics.medium()
+                        if !playerStore.authState.isRestoringOrCached {
+                            showLoginSheet = true
+                        } else if playerStore.playbackContext.isWave, playerStore.isWaveConfirmedActive, hasTrack {
+                            playerStore.togglePlayPause()
                         } else {
-                            Image(systemName: isWaveActive ? "pause.fill" : (playerStore.waveErrorMessage != nil ? "arrow.clockwise" : "play.fill"))
-                                .font(.system(size: 13, weight: .bold))
+                            Task { await playerStore.startWave(seed: playerStore.selectedWaveSeed) }
                         }
-                        Text(isWaveActive ? "Пауза" : (playerStore.waveErrorMessage != nil ? "Повторить" : "Слушать"))
-                            .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                    } label: {
+                        HStack(spacing: 8) {
+                            if playerStore.isLoadingWave {
+                                ProgressView()
+                                    .tint(.black)
+                                    .scaleEffect(0.85)
+                            } else {
+                                Image(systemName: isWavePlaying ? "pause.fill" : (playerStore.waveErrorMessage != nil ? "arrow.clockwise" : "play.fill"))
+                                    .font(.system(size: 13, weight: .bold))
+                            }
+                            Text(isWavePlaying ? "Пауза" : (playerStore.waveErrorMessage != nil ? "Повторить" : "Слушать"))
+                                .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 11)
+                        .background(AtmospherePalette.primaryText, in: Capsule())
+                        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
                     }
-                    .foregroundStyle(.black)
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 11)
-                    .background(AtmospherePalette.primaryText, in: Capsule())
-                    .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+                    .buttonStyle(.plain)
+                } else {
+                    // Play/Pause current collection/queue
+                    Button {
+                        Haptics.medium()
+                        playerStore.togglePlayPause()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: audioEngine.isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 13, weight: .bold))
+                            Text(audioEngine.isPlaying ? "Пауза" : "Слушать")
+                                .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                        }
+                        .foregroundStyle(.black)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 11)
+                        .background(AtmospherePalette.primaryText, in: Capsule())
+                        .shadow(color: .black.opacity(0.35), radius: 16, y: 6)
+                    }
+                    .buttonStyle(.plain)
+
+                    // Dedicated accessible button to launch My Wave
+                    Button {
+                        Haptics.medium()
+                        if !playerStore.authState.isRestoringOrCached {
+                            showLoginSheet = true
+                        } else {
+                            Task { await playerStore.startWave(seed: playerStore.selectedWaveSeed) }
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if playerStore.isLoadingWave {
+                                ProgressView()
+                                    .tint(.white)
+                                    .scaleEffect(0.8)
+                            } else {
+                                Image(systemName: "waveform")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(playerStore.effectiveAccentColor)
+                            }
+                            Text(playerStore.waveErrorMessage != nil ? "Повторить Волну" : "Моя волна")
+                                .font(AtmosphereTypography.ui(size: 13, weight: .semibold))
+                        }
+                        .foregroundStyle(AtmospherePalette.primaryText)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 11)
+                        .background(.white.opacity(0.10), in: Capsule())
+                        .overlay {
+                            Capsule().stroke(playerStore.effectiveAccentColor.opacity(0.45), lineWidth: 0.75)
+                        }
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
 
                 Spacer()
-                if let waveErr = playerStore.waveErrorMessage {
-                    Text(waveErr)
-                        .font(AtmosphereTypography.caption)
-                        .foregroundStyle(AtmospherePalette.primaryAccent)
-                }
             }
             .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-            // Mood selector pills
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
-                    ForEach(moods, id: \.title) { mood in
-                        let selected = playerStore.selectedWaveSeed == mood.seed
+            // Secondary row: Moods for Wave, or Shuffle/Repeat/Source for collections
+            if isWaveContext {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(moods, id: \.title) { mood in
+                            let selected = playerStore.selectedWaveSeed == mood.seed
+                            Button {
+                                Haptics.light()
+                                if !playerStore.authState.isRestoringOrCached {
+                                    showLoginSheet = true
+                                } else {
+                                    Task { await playerStore.startWave(seed: mood.seed) }
+                                }
+                            } label: {
+                                Label(mood.title, systemImage: mood.icon)
+                                    .font(AtmosphereTypography.pill)
+                                    .padding(.horizontal, 13)
+                                    .padding(.vertical, 8)
+                                    .background {
+                                        if selected {
+                                            Capsule()
+                                                .fill(playerStore.effectiveAccentColor.opacity(0.32))
+                                        } else {
+                                            Capsule()
+                                                .fill(.white.opacity(0.08))
+                                        }
+                                    }
+                                    .overlay {
+                                        Capsule()
+                                            .stroke(
+                                                selected ? playerStore.effectiveAccentColor.opacity(0.75) : .white.opacity(0.16),
+                                                lineWidth: 0.75
+                                            )
+                                    }
+                                    .foregroundStyle(selected ? AtmospherePalette.primaryText : AtmospherePalette.primaryText.opacity(0.84))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                }
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
                         Button {
                             Haptics.light()
-                            if !playerStore.authState.isRestoringOrCached {
-                                showLoginSheet = true
-                            } else {
-                                Task { await playerStore.startWave(seed: mood.seed) }
-                            }
+                            playerStore.toggleShuffleQueue()
                         } label: {
-                            Label(mood.title, systemImage: mood.icon)
+                            Label("Перемешать", systemImage: "shuffle")
                                 .font(AtmosphereTypography.pill)
                                 .padding(.horizontal, 13)
                                 .padding(.vertical, 8)
-                                .background {
-                                    if selected {
-                                        Capsule()
-                                            .fill(playerStore.effectiveAccentColor.opacity(0.32))
-                                    } else {
-                                        Capsule()
-                                            .fill(.white.opacity(0.08))
-                                    }
-                                }
+                                .background(
+                                    playerStore.shuffleEnabled ? playerStore.effectiveAccentColor.opacity(0.28) : .white.opacity(0.08),
+                                    in: Capsule()
+                                )
                                 .overlay {
-                                    Capsule()
-                                        .stroke(
-                                            selected ? playerStore.effectiveAccentColor.opacity(0.75) : .white.opacity(0.16),
-                                            lineWidth: 0.75
-                                        )
+                                    Capsule().stroke(
+                                        playerStore.shuffleEnabled ? playerStore.effectiveAccentColor.opacity(0.7) : .white.opacity(0.16),
+                                        lineWidth: 0.75
+                                    )
                                 }
-                                .foregroundStyle(selected ? AtmospherePalette.primaryText : AtmospherePalette.primaryText.opacity(0.84))
+                                .foregroundStyle(AtmospherePalette.primaryText)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.light()
+                            playerStore.cycleRepeatMode()
+                        } label: {
+                            Label(
+                                playerStore.repeatMode == .one ? "Повтор 1" : (playerStore.repeatMode == .all ? "Повтор" : "Без повтора"),
+                                systemImage: playerStore.repeatMode == .one ? "repeat.1" : "repeat"
+                            )
+                            .font(AtmosphereTypography.pill)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 8)
+                            .background(
+                                playerStore.repeatMode != .off ? playerStore.effectiveAccentColor.opacity(0.28) : .white.opacity(0.08),
+                                in: Capsule()
+                            )
+                            .overlay {
+                                Capsule().stroke(
+                                    playerStore.repeatMode != .off ? playerStore.effectiveAccentColor.opacity(0.7) : .white.opacity(0.16),
+                                    lineWidth: 0.75
+                                )
+                            }
+                            .foregroundStyle(AtmospherePalette.primaryText)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            Haptics.light()
+                            openCurrentSource()
+                        } label: {
+                            Label("К источнику", systemImage: "arrow.up.right")
+                                .font(AtmosphereTypography.pill)
+                                .padding(.horizontal, 13)
+                                .padding(.vertical, 8)
+                                .background(.white.opacity(0.08), in: Capsule())
+                                .overlay {
+                                    Capsule().stroke(.white.opacity(0.16), lineWidth: 0.75)
+                                }
+                                .foregroundStyle(AtmospherePalette.primaryText.opacity(0.88))
                         }
                         .buttonStyle(.plain)
                     }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
                 }
-                .padding(.horizontal, AtmosphereSpacing.pageMargin)
             }
         }
         .padding(.vertical, 4)
+    }
+
+    private func openCurrentSource() {
+        switch playerStore.playbackContext {
+        case .likedTracks:
+            onOpenLiked()
+        case .artist(let name):
+            onOpenArtist(name)
+        case .playlist, .album, .custom:
+            onOpenLibrary()
+        case .search, .chart, .wave:
+            onOpenLibrary()
+        }
     }
 }
 
