@@ -998,6 +998,13 @@ final class PlayerStore {
         }
     }
 
+    private func cacheResolvedPath(_ path: String, isClean: Bool, for trackId: String) {
+        if resolvedPathCache.count >= 120, let oldest = resolvedPathCache.keys.first {
+            resolvedPathCache.removeValue(forKey: oldest)
+        }
+        resolvedPathCache[trackId] = (path, isClean)
+    }
+
     private func deduplicatedTracks(_ tracks: [FfiTrack]) -> [FfiTrack] {
         var seen = Set<String>()
         return tracks.filter { seen.insert($0.id).inserted }
@@ -1096,7 +1103,7 @@ final class PlayerStore {
                         }).value {
                             localPath = cleanPath
                             uncutStatus = .confirmedUncut
-                            resolvedPathCache[track.id] = (cleanPath, true)
+                            cacheResolvedPath(cleanPath, isClean: true, for: track.id)
                         } else {
                             uncutStatus = .uncutUnavailable
                         }
@@ -1111,7 +1118,7 @@ final class PlayerStore {
                         try core.resolveAndCacheTrack(trackId: track.id)
                     }.value
                     if let localPath {
-                        resolvedPathCache[track.id] = (localPath, false)
+                        cacheResolvedPath(localPath, isClean: false, for: track.id)
                     }
                 }
             }
@@ -2170,7 +2177,7 @@ final class PlayerStore {
                 }
                 if let path = chosenPath {
                     await MainActor.run { [weak self] in
-                        self?.resolvedPathCache[id] = (path, wasClean)
+                        self?.cacheResolvedPath(path, isClean: wasClean, for: id)
                     }
                     if offset == 0 {
                         _ = await TrackAnalyzer.shared.analyze(

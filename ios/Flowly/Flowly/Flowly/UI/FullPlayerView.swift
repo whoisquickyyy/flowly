@@ -365,7 +365,7 @@ struct FullPlayerView: View {
                     artworkSource: playerStore.currentArtwork.map { .uiImage($0) } ?? .none,
                     oledEnabled: playerStore.oledModeEnabled,
                     grainEnabled: playerStore.atmosphereGrainEnabled,
-                    showWaves: true
+                    showWaves: gesturePhase == .idle
                 )
 
                 // Unified Atmosphere Motion Layer (muted looped video over Atmosphere base)
@@ -605,24 +605,24 @@ struct FullPlayerView: View {
                 .stroke(.white.opacity(0.12), lineWidth: 0.6)
         }
         .background {
-            ZStack {
-                RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
-                    .fill(playerStore.effectiveAccentColor.opacity(0.32))
-                    .blur(radius: 44)
-                    .scaleEffect(0.98)
-                    .offset(y: 12)
-
-                RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
-                    .fill((playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(0.22))
-                    .blur(radius: 62)
-                    .scaleEffect(1.08)
-            }
+            // Lightweight gradient halo avoids two full-size Gaussian blur offscreen passes during 60Hz swipes
+            RadialGradient(
+                colors: [
+                    playerStore.effectiveAccentColor.opacity(0.30),
+                    (playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(0.14),
+                    .clear
+                ],
+                center: .center,
+                startRadius: 40,
+                endRadius: 230
+            )
+            .scaleEffect(1.18)
+            .offset(y: 12)
+            .allowsHitTesting(false)
         }
-        .shadow(color: .black.opacity(0.55), radius: 30, y: 16)
+        .shadow(color: .black.opacity(0.45), radius: 22, y: 12)
         .scaleEffect(audioEngine.isPlaying ? 1.0 : 0.90)
         .animation(.spring(response: 0.45, dampingFraction: 0.76), value: audioEngine.isPlaying)
-        .animation(.easeInOut(duration: 0.65), value: playerStore.currentTrack?.id)
-        .animation(.easeInOut(duration: 0.65), value: playerStore.currentArtwork)
 
         if let playerNamespace {
             baseCard

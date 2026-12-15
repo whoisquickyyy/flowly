@@ -335,16 +335,105 @@ private struct HomeScrollOffsetModifier: ViewModifier {
         if #available(iOS 18.0, *) {
             content
                 .onScrollGeometryChange(for: CGFloat.self) { geo in
-                    -(geo.contentOffset.y + geo.contentInsets.top)
+                    let raw = -(geo.contentOffset.y + geo.contentInsets.top)
+                    let clamped = min(max(0, -raw), 280)
+                    // Quantize to 4pt steps and stop invalidating below 280pt
+                    return -(clamped / 4.0).rounded() * 4.0
                 } action: { _, newValue in
-                    scrollOffset = newValue
+                    if scrollOffset != newValue {
+                        scrollOffset = newValue
+                    }
                 }
         } else {
             content
                 .coordinateSpace(name: "homeScroll")
                 .onPreferenceChange(HomeScrollOffsetKey.self) { value in
-                    scrollOffset = value
+                    let clamped = min(max(0, -value), 280)
+                    let quantized = -(clamped / 4.0).rounded() * 4.0
+                    if scrollOffset != quantized {
+                        scrollOffset = quantized
+                    }
                 }
+        }
+    }
+}
+
+/// Isolates scrollOffset state from HomeView's scrollContent so scrolling never invalidates track/artist lists.
+private struct HomeScrollBackdropHost<Content: View>: View {
+    let mode: AtmosphereMode
+    let intensity: AtmosphereIntensity
+    let timeOfDay: AtmosphereTimeOfDay
+    let coverPalette: [Color]
+    let accent: Color
+    let artworkSource: AtmosphereArtworkSource
+    let oledEnabled: Bool
+    let grainEnabled: Bool
+    let content: Content
+
+    @State private var scrollOffset: CGFloat = 0
+
+    init(
+        mode: AtmosphereMode,
+        intensity: AtmosphereIntensity,
+        timeOfDay: AtmosphereTimeOfDay,
+        coverPalette: [Color],
+        accent: Color,
+        artworkSource: AtmosphereArtworkSource,
+        oledEnabled: Bool,
+        grainEnabled: Bool,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.mode = mode
+        self.intensity = intensity
+        self.timeOfDay = timeOfDay
+        self.coverPalette = coverPalette
+        self.accent = accent
+        self.artworkSource = artworkSource
+        self.oledEnabled = oledEnabled
+        self.grainEnabled = grainEnabled
+        self.content = content()
+    }
+
+    private var scrollAttenuation: Double {
+        let scrolled = max(0, -scrollOffset)
+        return max(0.0, min(1.0, 1.0 - (scrolled / 260.0)))
+    }
+
+    private var statusBarScrimOpacity: Double {
+        let scrolled = max(0, -scrollOffset)
+        return min(0.92, 0.20 + (scrolled / 120.0) * 0.72)
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            AtmosphereBackground(
+                mode: mode,
+                intensity: intensity,
+                timeOfDay: timeOfDay,
+                coverPalette: coverPalette,
+                accent: accent,
+                artworkSource: artworkSource,
+                oledEnabled: oledEnabled,
+                grainEnabled: grainEnabled,
+                showWaves: true,
+                scrollAttenuation: scrollAttenuation
+            )
+
+            content
+                .modifier(HomeScrollOffsetModifier(scrollOffset: $scrollOffset))
+
+            LinearGradient(
+                colors: [
+                    AtmospherePalette.oledBlack.opacity(statusBarScrimOpacity),
+                    AtmospherePalette.oledBlack.opacity(statusBarScrimOpacity * 0.45),
+                    .clear
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+            .frame(height: 76)
+            .ignoresSafeArea(edges: .top)
+            .allowsHitTesting(false)
         }
     }
 }
@@ -364,17 +453,6 @@ private struct HomeView: View {
     @State private var showLikedDetail = false
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
-    @State private var scrollOffset: CGFloat = 0
-
-    private var scrollAttenuation: Double {
-        let scrolled = max(0, -scrollOffset)
-        return max(0.0, min(1.0, 1.0 - (scrolled / 260.0)))
-    }
-
-    private var statusBarScrimOpacity: Double {
-        let scrolled = max(0, -scrollOffset)
-        return min(0.92, 0.20 + (scrolled / 120.0) * 0.72)
-    }
 
     private let moods: [(title: String, seed: String?, icon: String)] = [
         ("Любое", nil, "sparkles"),
@@ -429,7 +507,7 @@ private struct HomeView: View {
     var body: some View {
         NavigationStack {
             ZStack(alignment: .top) {
-                AtmosphereBackground(
+                HomeScrollBackdropHost(
                     mode: playerStore.atmosphereMode,
                     intensity: playerStore.atmosphereIntensity,
                     timeOfDay: currentTimeOfDay,
@@ -437,27 +515,10 @@ private struct HomeView: View {
                     accent: playerStore.effectiveAccentColor,
                     artworkSource: heroArtworkSource,
                     oledEnabled: playerStore.oledModeEnabled,
-                    grainEnabled: playerStore.atmosphereGrainEnabled,
-                    showWaves: true,
-                    scrollAttenuation: scrollAttenuation
-                )
-
-                scrollContent
-                    .modifier(HomeScrollOffsetModifier(scrollOffset: $scrollOffset))
-
-                // Status bar legibility scrim when scrolling
-                LinearGradient(
-                    colors: [
-                        AtmospherePalette.oledBlack.opacity(statusBarScrimOpacity),
-                        AtmospherePalette.oledBlack.opacity(statusBarScrimOpacity * 0.45),
-                        .clear
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .frame(height: 76)
-                .ignoresSafeArea(edges: .top)
-                .allowsHitTesting(false)
+                    grainEnabled: playerStore.atmosphereGrainEnabled
+                ) {
+                    scrollContent
+                }
 
                 // Floating Liquid Glass action toast
                 if let toastMessage {

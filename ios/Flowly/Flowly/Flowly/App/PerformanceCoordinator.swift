@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Observation
+import QuartzCore
 import UIKit
 
 enum PerformanceProfile: String, CaseIterable, Codable {
@@ -78,6 +79,16 @@ struct MetricStats: Codable {
     }
 }
 
+struct DiagnosticSample: Codable {
+    let elapsedSec: Double
+    let cpuPct: Double?
+    let memoryMB: Double?
+    let thermalState: String
+    let estimatedHz: Double?
+    let maxFrameDeltaMs: Double?
+    let activeTaskCount: Int
+}
+
 struct DiagnosticSessionSummary: Codable {
     let title: String
     let startedAt: String
@@ -87,6 +98,9 @@ struct DiagnosticSessionSummary: Codable {
     let finalThermalState: String
     let cpuStats: MetricStats?
     let memoryStatsMB: MetricStats?
+    let cadenceStatsHz: MetricStats?
+    let maxUiDelayMs: Double?
+    let hitchCount: Int
 }
 
 @MainActor
@@ -112,6 +126,17 @@ final class PerformanceCoordinator {
     private var initialSessionThermal: String = "Nominal"
     private var cpuSamples: [Double] = []
     private var memorySamplesMB: [Double] = []
+    private var cadenceSamplesHz: [Double] = []
+    private(set) var sessionTimeSeries: [DiagnosticSample] = []
+    private var sessionDisplayLink: CADisplayLink?
+    private var dlLastWindowTs: CFTimeInterval = 0
+    private var dlPrevFrameTs: CFTimeInterval = 0
+    private var dlFrameCount: Int = 0
+    private var dlWindowMaxDeltaMs: Double = 0
+    private var dlLastEstimatedHz: Double?
+    private var dlMaxUiDelayMs: Double = 0
+    private var dlHitchCount: Int = 0
+    private(set) var activeBackgroundTaskCount: Int = 0
     private var sessionSampleTask: Task<Void, Never>?
     private let maxSampleCount = 3600
     private(set) var events: [DiagnosticEvent] = []
@@ -210,8 +235,58 @@ final class PerformanceCoordinator {
         isForeground = active
         if !active {
             recoveryTask?.cancel()
+            stopSessionDisplayLink()
         } else {
             recomputeProfile(immediate: false)
+            if isDiagnosticSessionActive {
+                startSessionDisplayLink()
+            }
+        }
+    }
+
+    func beginTrackedTask() {
+        activeBackgroundTaskCount += 1
+    }
+
+    func endTrackedTask() {
+        activeBackgroundTaskCount = max(0, activeBackgroundTaskCount - 1)
+    }
+
+    private func startSessionDisplayLink() {
+        guard sessionDisplayLink == nil, isDiagnosticSessionActive, isForeground else { return }
+        dlLastWindowTs = 0
+        dlPrevFrameTs = 0
+        dlFrameCount = 0
+        dlWindowMaxDeltaMs = 0
+        let link = CADisplayLink(target: self, selector: #selector(onSessionFrame(_:)))
+        link.add(to: .main, forMode: .common)
+        sessionDisplayLink = link
+    }
+
+    private func stopSessionDisplayLink() {
+        sessionDisplayLink?.invalidate()
+        sessionDisplayLink = nil
+    }
+
+    @objc private func onSessionFrame(_ link: CADisplayLink) {
+        let ts = link.timestamp
+        if dlPrevFrameTs > 0 {
+            let deltaMs = (ts - dlPrevFrameTs) * 1000.0
+            if deltaMs > dlWindowMaxDeltaMs { dlWindowMaxDeltaMs = deltaMs }
+            if deltaMs > dlMaxUiDelayMs { dlMaxUiDelayMs = deltaMs }
+            if deltaMs > 33.3 { dlHitchCount += 1 }
+        }
+        dlPrevFrameTs = ts
+        if dlLastWindowTs == 0 {
+            dlLastWindowTs = ts
+            return
+        }
+        dlFrameCount += 1
+        let elapsed = ts - dlLastWindowTs
+        if elapsed >= 0.9 {
+            dlLastEstimatedHz = Double(dlFrameCount) / elapsed
+            dlFrameCount = 0
+            dlLastWindowTs = ts
         }
     }
 
@@ -295,23 +370,57 @@ final class PerformanceCoordinator {
         initialSessionThermal = Self.thermalLabel(for: thermalState)
         cpuSamples.removeAll()
         memorySamplesMB.removeAll()
+        cadenceSamplesHz.removeAll()
+        sessionTimeSeries.removeAll()
+        dlLastEstimatedHz = nil
+        dlMaxUiDelayMs = 0
+        dlHitchCount = 0
+        if isForeground {
+            startSessionDisplayLink()
+        }
         recordEvent(category: "HUD", message: "Diagnostic session started (profile=\(profile.rawValue), thermal=\(initialSessionThermal))")
 
         sessionSampleTask = Task { [weak self] in
-            // Auto-stop after 60 minutes (3600 samples at 1 Hz).
+            // Auto-stop after 60 minutes (3600 samples at 1 Hz) even while Performance Lab is closed.
             for _ in 0..<3600 {
                 guard !Task.isCancelled, let self, self.isDiagnosticSessionActive else { break }
-                if let mem = Self.currentMemoryFootprintMB() {
+                let mem = Self.currentMemoryFootprintMB()
+                let cpu = Self.currentProcessCPUPercent()
+                if let mem {
                     self.memorySamplesMB.append(mem)
                     if self.memorySamplesMB.count > self.maxSampleCount {
                         self.memorySamplesMB.removeFirst()
                     }
                 }
-                if let cpu = Self.currentProcessCPUPercent() {
+                if let cpu {
                     self.cpuSamples.append(cpu)
                     if self.cpuSamples.count > self.maxSampleCount {
                         self.cpuSamples.removeFirst()
                     }
+                }
+                let hz = self.dlLastEstimatedHz
+                if let hz {
+                    self.cadenceSamplesHz.append(hz)
+                    if self.cadenceSamplesHz.count > self.maxSampleCount {
+                        self.cadenceSamplesHz.removeFirst()
+                    }
+                }
+                let frameDelta = self.dlWindowMaxDeltaMs > 0 ? self.dlWindowMaxDeltaMs : nil
+                self.dlWindowMaxDeltaMs = 0
+                let elapsed = self.diagnosticSessionStartedAt.map { Date().timeIntervalSince($0) } ?? 0
+                self.sessionTimeSeries.append(
+                    DiagnosticSample(
+                        elapsedSec: (elapsed * 10).rounded() / 10,
+                        cpuPct: cpu.map { ($0 * 10).rounded() / 10 },
+                        memoryMB: mem.map { ($0 * 10).rounded() / 10 },
+                        thermalState: Self.thermalLabel(for: self.thermalState),
+                        estimatedHz: hz.map { ($0 * 10).rounded() / 10 },
+                        maxFrameDeltaMs: frameDelta.map { ($0 * 10).rounded() / 10 },
+                        activeTaskCount: self.activeBackgroundTaskCount
+                    )
+                )
+                if self.sessionTimeSeries.count > self.maxSampleCount {
+                    self.sessionTimeSeries.removeFirst()
                 }
                 try? await Task.sleep(for: .seconds(1))
             }
@@ -324,12 +433,13 @@ final class PerformanceCoordinator {
     func stopDiagnosticSession(silent: Bool = false) {
         sessionSampleTask?.cancel()
         sessionSampleTask = nil
+        stopSessionDisplayLink()
         let wasActive = isDiagnosticSessionActive
         isDiagnosticSessionActive = false
         if wasActive {
             diagnosticSessionEndedAt = Date()
             if !silent {
-                recordEvent(category: "HUD", message: "Diagnostic session stopped (samples=\(memorySamplesMB.count))")
+                recordEvent(category: "HUD", message: "Diagnostic session stopped (samples=\(sessionTimeSeries.count), hitches=\(dlHitchCount))")
             }
         }
     }
@@ -346,7 +456,10 @@ final class PerformanceCoordinator {
             initialThermalState: initialSessionThermal,
             finalThermalState: Self.thermalLabel(for: thermalState),
             cpuStats: MetricStats.compute(cpuSamples),
-            memoryStatsMB: MetricStats.compute(memorySamplesMB)
+            memoryStatsMB: MetricStats.compute(memorySamplesMB),
+            cadenceStatsHz: MetricStats.compute(cadenceSamplesHz),
+            maxUiDelayMs: dlMaxUiDelayMs > 0 ? dlMaxUiDelayMs : nil,
+            hitchCount: dlHitchCount
         )
     }
 

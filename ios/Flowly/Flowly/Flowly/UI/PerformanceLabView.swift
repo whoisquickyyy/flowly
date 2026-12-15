@@ -65,7 +65,10 @@ struct DiagnosticExportReport: Codable {
     let offlineDownloadsMB: UInt64
     let lockMotionCacheMB: UInt64
     let artworkCacheMB: Double
+    let activeBackgroundTasks: Int
+    let waveDiagnostics: WaveDiagnosticsSnapshot
     let sessionSummary: DiagnosticSessionSummary?
+    let sessionTimeSeries: [DiagnosticSample]
     let recentEvents: [DiagnosticEvent]
 }
 
@@ -221,6 +224,11 @@ struct PerformanceLabView: View {
                         if let cpu = summary.cpuStats {
                             row("CPU (min/avg/p95/max)", String(format: "%.1f / %.1f / %.1f / %.1f%% (n=%d)", cpu.min, cpu.avg, cpu.p95, cpu.max, cpu.count))
                         }
+                        if let hz = summary.cadenceStatsHz {
+                            row("Cadence (min/avg/max)", String(format: "%.1f / %.1f / %.1f Hz", hz.min, hz.avg, hz.max))
+                        }
+                        row("Hitches (>33.3ms)", "\(summary.hitchCount) • max=\(formatMs(summary.maxUiDelayMs))")
+                        row("Active Tasks", "\(perf.activeBackgroundTaskCount)")
                     }
 
                     if let exportedFileURL {
@@ -316,7 +324,10 @@ struct PerformanceLabView: View {
             offlineDownloadsMB: offlineMB,
             lockMotionCacheMB: motionMB,
             artworkCacheMB: artworkCacheMB,
+            activeBackgroundTasks: perf.activeBackgroundTaskCount,
+            waveDiagnostics: perf.waveDiagnostics,
             sessionSummary: perf.currentSessionSummary(),
+            sessionTimeSeries: perf.sessionTimeSeries,
             recentEvents: Array(perf.events.suffix(100))
         )
 

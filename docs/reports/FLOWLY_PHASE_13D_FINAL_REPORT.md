@@ -38,7 +38,27 @@
 
 ---
 
-## 4. Состояние сборки и следующие шаги
+## 4. Performance Recovery (iPhone 12 / iOS 27)
 
-- **Сборка:** заблокирована правилом ресурсного лимита (`df -h /`: **`7.5 GiB` свободно < `8 GiB`**). Ни Rust, ни Xcode не собирались.
-- **После освобождения места на SSD (`>= 8 GiB`):** выполнить `./scripts/dev-ios.sh -j 2` (Swift-only, без `--force-rust`) для установки на `iPhone 812` и проверки чек-листа (дизлайк в Волне, бесшовное пополнение в конце батча, латентности в Performance Lab, смена на «Спокойное»).
+1. **Прокрутка Home ([`ContentView.swift`](../../ios/Flowly/Flowly/Flowly/UI/ContentView.swift)):**
+   - Изолирован `scrollOffset` внутри `HomeScrollBackdropHost` (`let content: Content`) с квантованием шага в `HomeScrollOffsetModifier` (шаг `4 pt`, остановка invalidation ниже `280 pt`). Прокрутка Home больше не вызывает пересчёт `HomeView.body`, `scrollContent`, `headphonesTracks` и `favoriteArtists`.
+2. **Открытие/закрытие FullPlayer и горизонтальные свайпы обложки ([`FullPlayerView.swift`](../../ios/Flowly/Flowly/Flowly/UI/FullPlayerView.swift)):**
+   - Два дорогостоящих offscreen-прохода `.blur(radius: 44)` + `.blur(radius: 62)` за обложкой заменены на лёгкий `RadialGradient` halo.
+   - Удалены конкурирующие неявные `.animation(.easeInOut(duration: 0.65), value: currentTrack?.id / currentArtwork)` с `baseCard`, мешавшие 60 Гц горизонтальному свайпу.
+   - Волны `AtmosphereBackground` в `FullPlayerView` автоматически ставятся на паузу при `gesturePhase != .idle`.
+3. **Длительная сессия и фоновая запись телеметрии ([`PlayerStore.swift`](../../ios/Flowly/Flowly/Flowly/App/PlayerStore.swift), [`PerformanceCoordinator.swift`](../../ios/Flowly/Flowly/Flowly/App/PerformanceCoordinator.swift), [`PerformanceLabView.swift`](../../ios/Flowly/Flowly/Flowly/UI/PerformanceLabView.swift)):**
+   - Ограничен размер `resolvedPathCache` до 120 записей (`cacheResolvedPath`), чтобы словарь не рос бесконечно за 30+ минут прослушивания.
+   - В `PerformanceCoordinator` добавлена фоновая запись временных рядов `DiagnosticSample` (CPU, `memoryMB`, `thermalState`, `CADisplayLink` `estimatedHz`, `maxFrameDeltaMs`, `activeTaskCount`, счётчик хитчей `> 33.3 ms`) при закрытом экране Performance Lab с экспортом в JSON-отчёт.
+
+---
+
+## 5. Сценарий физического тестирования (после сборки)
+
+> **Статус сборки:** заблокирована правилом ресурсного лимита (`df -h /`: **`7.5 GiB` свободно < `8 GiB`**). После освобождения места (`>= 8 GiB`) выполнить `./scripts/dev-ios.sh -j 2` и провести проверку на `iPhone 812`:
+
+1. **Холодный старт:** закрыть приложение, запустить заново, открыть Настройки → Performance Lab → **Start Diagnostic Session** («30m-Wave-Test») и закрыть Performance Lab.
+2. **30-минутный прогон:**
+   - Запустить «Мою волну», затем переключиться на «Спокойное» (`mood:calm`) и прослушать/пролистать 15+ треков, используя кнопку дизлайка в FullPlayer.
+   - Каждые 5 минут: плавно прокручивать **Home** вверх-вниз, открывать/закрывать **FullPlayer** 3–5 раз подряд и делать горизонтальные свайпы обложек.
+   - Проверить отсутствие пауз в конце батча и корректность `Wave Diagnostics`.
+3. **Сбор отчёта:** через 30 минут открыть Performance Lab → **Stop Diagnostic Session** → **Export** и оценить `Cadence (min/avg/max)`, `Hitches (>33.3ms)`, рост `Memory` и `lastRotorLatencyMs` по реальному `flowly_perf_report.txt`.
