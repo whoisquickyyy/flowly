@@ -608,16 +608,22 @@ impl YandexMusicProvider {
     fn parse_rotor_batch(v: &Value) -> Option<(String, Vec<Track>)> {
         let batch_id = v["result"]["batchId"]
             .as_str()
+            .or_else(|| v["batchId"].as_str())
             .map(|s| s.to_string())
             .unwrap_or_default();
-        let tracks: Vec<Track> = v["result"]["sequence"]
+        let seq = v["result"]["sequence"]
             .as_array()
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|item| Self::parse_track(&item["track"]))
-                    .collect()
+            .or_else(|| v["sequence"].as_array())?;
+        let tracks: Vec<Track> = seq
+            .iter()
+            .filter_map(|item| {
+                let t_val = item
+                    .get("track")
+                    .or_else(|| item.pointer("/data/track"))
+                    .unwrap_or(item);
+                Self::parse_track(t_val)
             })
-            .unwrap_or_default();
+            .collect();
         if tracks.is_empty() {
             None
         } else {
@@ -778,9 +784,9 @@ impl YandexMusicProvider {
             .rotor_post("https://api.music.yandex.net/rotor/session/new", &body)
             .await
         {
-            Ok(resp) => resp,
-            Err(_) if seeds != vec!["user:onyourwave".to_string()] => {
-                // Retry clean My Wave without failing into liked-tracks shuffle
+            Ok(resp) if Self::parse_rotor_batch(&resp).is_some() => resp,
+            Ok(_) | Err(_) if seeds != vec!["user:onyourwave".to_string()] || !queue.is_empty() => {
+                // Retry clean My Wave without stale settings/queue if Rotor returned empty or failed
                 let fallback_body = serde_json::json!({
                     "seeds": ["user:onyourwave"],
                     "includeTracksInResponse": true,
@@ -793,15 +799,17 @@ impl YandexMusicProvider {
                 )
                 .await?
             }
+            Ok(resp) => resp,
             Err(e) => return Err(e),
         };
         let sid = v["result"]["radioSessionId"]
             .as_str()
-            .unwrap_or_default()
-            .to_string();
-        self.rotor_session = Some(sid.clone());
-        let (bid, tracks) = Self::parse_rotor_batch(&v).unwrap_or((String::new(), Vec::new()));
-        if !sid.is_empty() {
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        self.rotor_session = sid.clone();
+        let (bid, tracks) = Self::parse_rotor_batch(&v)
+            .ok_or_else(|| ProviderError::Api("Rotor returned empty sequence".into()))?;
+        if sid.is_some() {
             self.rotor_track_event("radioStarted", None, None).await;
         }
         Ok((bid, tracks))
