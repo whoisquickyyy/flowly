@@ -871,14 +871,10 @@ struct FullPlayerView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(playerStore.currentTrack?.artist ?? "Яндекс Музыка")
-                            Image(systemName: "chevron.right")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        .font(AtmosphereTypography.ui(size: 16, weight: .regular))
-                        .foregroundStyle(AtmospherePalette.secondaryText)
-                        .lineLimit(1)
+                        Text(playerStore.currentTrack?.artist ?? "Яндекс Музыка")
+                            .font(AtmosphereTypography.ui(size: 16, weight: .regular))
+                            .foregroundStyle(AtmospherePalette.secondaryText)
+                            .lineLimit(1)
                     }
                 } else {
                     Button {
@@ -888,16 +884,10 @@ struct FullPlayerView: View {
                             showArtistSheet = true
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Text(playerStore.currentTrack?.artist ?? "Яндекс Музыка")
-                            if !artists.isEmpty {
-                                Image(systemName: "chevron.right")
-                                    .font(.caption2.weight(.semibold))
-                            }
-                        }
-                        .font(AtmosphereTypography.ui(size: 16, weight: .regular))
-                        .foregroundStyle(AtmospherePalette.secondaryText)
-                        .lineLimit(1)
+                        Text(playerStore.currentTrack?.artist ?? "Яндекс Музыка")
+                            .font(AtmosphereTypography.ui(size: 16, weight: .regular))
+                            .foregroundStyle(AtmospherePalette.secondaryText)
+                            .lineLimit(1)
                     }
                     .buttonStyle(.plain)
                 }

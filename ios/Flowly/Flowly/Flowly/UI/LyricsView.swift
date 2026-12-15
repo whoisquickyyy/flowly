@@ -382,35 +382,74 @@ private struct RealWordSyncLineView: View {
     let waveLift: Double
     let reduceMotion: Bool
 
+    private struct IndexedWord {
+        let index: Int
+        let word: FfiLyricsWord
+    }
+
+    /// Groups tokens that attach directly (contractions, apostrophes, hyphens, closing/opening punctuation)
+    /// so `VitrineWrapLayout` never inserts artificial horizontal spacing inside a word or before punctuation.
+    private var wordClusters: [[IndexedWord]] {
+        var clusters: [[IndexedWord]] = []
+        for (idx, word) in words.enumerated() {
+            let item = IndexedWord(index: idx, word: word)
+            if let lastCluster = clusters.last,
+               let prev = lastCluster.last?.word.text,
+               shouldAttachWithoutSpace(prev: prev, current: word.text) {
+                clusters[clusters.count - 1].append(item)
+            } else {
+                clusters.append([item])
+            }
+        }
+        return clusters
+    }
+
+    private func shouldAttachWithoutSpace(prev: String, current: String) -> Bool {
+        guard let first = current.first, let prevLast = prev.last else { return false }
+        let attachToPrevChars: Set<Character> = ["'", "’", "-", "—", ",", ".", "!", "?", ":", ";", ")", "]", "…", "%"]
+        let attachToNextChars: Set<Character> = ["-", "(", "[", "«", "“"]
+        if attachToPrevChars.contains(first) { return true }
+        if attachToNextChars.contains(prevLast) { return true }
+        // Contraction tail after apostrophe (e.g. "I'" + "m", "don'" + "t")
+        if prevLast == "'" || prevLast == "’" { return true }
+        return false
+    }
+
     var body: some View {
         TimelineView(.animation(minimumInterval: reduceMotion ? 0.12 : 1.0 / 30.0, paused: !audioEngine.isPlaying)) { _ in
             let currentMs = max(0, audioEngine.liveCurrentTimeSec() * 1000.0 + totalOffsetMs)
-            VitrineWrapLayout(horizontalSpacing: 7, verticalSpacing: 4) {
-                ForEach(Array(words.enumerated()), id: \.offset) { idx, word in
-                    let wStart = Double(word.startMs)
-                    let wEnd: Double = {
-                        if let end = word.endMs, end > word.startMs {
-                            return Double(end)
-                        }
-                        if idx + 1 < words.count {
-                            return Double(max(words[idx + 1].startMs, word.startMs + 120))
-                        }
-                        if let lineEndMs, lineEndMs > word.startMs {
-                            return Double(lineEndMs)
-                        }
-                        return wStart + 350
-                    }()
-                    let span = max(wEnd - wStart, 80)
-                    let progress = min(max((currentMs - wStart) / span, 0.0), 1.0)
+            VitrineWrapLayout(horizontalSpacing: 6, verticalSpacing: 4) {
+                ForEach(Array(wordClusters.enumerated()), id: \.offset) { _, cluster in
+                    HStack(spacing: 0) {
+                        ForEach(cluster, id: \.index) { item in
+                            let idx = item.index
+                            let word = item.word
+                            let wStart = Double(word.startMs)
+                            let wEnd: Double = {
+                                if let end = word.endMs, end > word.startMs {
+                                    return Double(end)
+                                }
+                                if idx + 1 < words.count {
+                                    return Double(max(words[idx + 1].startMs, word.startMs + 120))
+                                }
+                                if let lineEndMs, lineEndMs > word.startMs {
+                                    return Double(lineEndMs)
+                                }
+                                return wStart + 350
+                            }()
+                            let span = max(wEnd - wStart, 80)
+                            let progress = min(max((currentMs - wStart) / span, 0.0), 1.0)
 
-                    VitrineWordCell(
-                        word: word.text,
-                        progress: progress,
-                        fontSize: fontSize,
-                        dimOpacity: dimOpacity,
-                        glowEnabled: glowEnabled,
-                        waveLift: waveLift
-                    )
+                            VitrineWordCell(
+                                word: word.text,
+                                progress: progress,
+                                fontSize: fontSize,
+                                dimOpacity: dimOpacity,
+                                glowEnabled: glowEnabled,
+                                waveLift: waveLift
+                            )
+                        }
+                    }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
