@@ -39,6 +39,8 @@ final class PlayerStore {
     private(set) var isLoadingWave = false
     private(set) var isLoadingTrack = false
     private(set) var errorMessage: String?
+    private(set) var waveErrorMessage: String?
+    private(set) var isWaveConfirmedActive = false
 
     // Auth
     private(set) var deviceAuth: FfiDeviceAuth?
@@ -340,7 +342,7 @@ final class PlayerStore {
         }
     }
 
-    private(set) var playbackContext: PlaybackContext = .wave(seed: nil)
+    private(set) var playbackContext: PlaybackContext = .custom("Очередь")
     var currentContextName: String { playbackContext.displayTitle }
     private var unshuffledQueue: [FfiTrack] = []
     private var trackLoadGeneration = 0
@@ -648,6 +650,9 @@ final class PlayerStore {
         currentLyricsDocument = nil
         lyricsUserOffsetMs = 0
         errorMessage = nil
+        waveErrorMessage = nil
+        isWaveConfirmedActive = false
+        playbackContext = .custom("Очередь")
     }
 
     private func resetAccountScopedState(clearingHash hash: String?) {
@@ -690,9 +695,18 @@ final class PlayerStore {
         waveGeneration &+= 1
         let myWaveGen = waveGeneration
         let myAuthGen = authGeneration
+
+        let prevContext = playbackContext
+        let prevQueue = queue
+        let prevUnshuffled = unshuffledQueue
+        let prevShuffle = shuffleEnabled
+        let prevTrack = currentTrack
+        let prevWaveActive = isWaveConfirmedActive
+        let prevSeed = selectedWaveSeed
+
         selectedWaveSeed = seed
         isLoadingWave = true
-        errorMessage = nil
+        waveErrorMessage = nil
         defer {
             if self.waveGeneration == myWaveGen {
                 isLoadingWave = false
@@ -711,30 +725,44 @@ final class PlayerStore {
             guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
             let uniqueTracks = deduplicatedTracks(tracks)
             guard let first = uniqueTracks.first else {
-                self.errorMessage = "Не удалось получить рекомендации Моей волны"
+                selectedWaveSeed = prevSeed
+                waveErrorMessage = "Не удалось запустить Мою волну"
                 PerformanceCoordinator.shared.recordEvent(
                     category: "Wave",
                     message: "Wave empty (req=wave, rotorCount=\(tracks.count), accepted=0, fallback=false, qGen=\(queueGeneration))"
                 )
                 return
             }
-            self.queueGeneration &+= 1
-            let newQGen = self.queueGeneration
-            self.playbackContext = .wave(seed: seed)
-            self.shuffleEnabled = false
-            self.unshuffledQueue = uniqueTracks
-            self.queue = uniqueTracks
-            let rejected = tracks.count - uniqueTracks.count
-            let belongsToRotor = uniqueTracks.contains(where: { $0.id == first.id })
-            PerformanceCoordinator.shared.recordEvent(
-                category: "Wave",
-                message: "Wave committed (req=wave, src=rotor, rotorCount=\(tracks.count), accepted=\(uniqueTracks.count), dupRejected=\(rejected), qGen=\(newQGen), inRotor=\(belongsToRotor))"
-            )
-            Task { await checkAi(tracks: uniqueTracks) }
+
             await playTrack(first, queueContext: uniqueTracks, contextName: "Моя волна")
+            guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
+
+            if self.currentTrack?.id == first.id && self.audioEngine.hasLoadedAudio {
+                self.shuffleEnabled = false
+                self.unshuffledQueue = uniqueTracks
+                self.isWaveConfirmedActive = true
+                self.waveErrorMessage = nil
+                let rejected = tracks.count - uniqueTracks.count
+                PerformanceCoordinator.shared.recordEvent(
+                    category: "Wave",
+                    message: "Wave committed (req=wave, src=rotor, rotorCount=\(tracks.count), accepted=\(uniqueTracks.count), dupRejected=\(rejected), qGen=\(queueGeneration), inRotor=true)"
+                )
+                Task { await checkAi(tracks: uniqueTracks) }
+            } else {
+                // Roll back so previous track, queue and context stay intact.
+                self.playbackContext = prevContext
+                self.queue = prevQueue
+                self.unshuffledQueue = prevUnshuffled
+                self.shuffleEnabled = prevShuffle
+                self.currentTrack = prevTrack
+                self.isWaveConfirmedActive = prevWaveActive
+                self.selectedWaveSeed = prevSeed
+                self.waveErrorMessage = "Не удалось запустить Мою волну"
+            }
         } catch {
             guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
-            self.errorMessage = "Ошибка Моей волны: \(error.localizedDescription)"
+            self.selectedWaveSeed = prevSeed
+            self.waveErrorMessage = "Не удалось запустить Мою волну"
             PerformanceCoordinator.shared.recordEvent(
                 category: "Wave",
                 message: "Wave error (req=wave, fallback=false, qGen=\(queueGeneration))"
@@ -764,6 +792,9 @@ final class PlayerStore {
                 )
             }
             self.playbackContext = nextCtx
+            if !nextCtx.isWave {
+                self.isWaveConfirmedActive = false
+            }
         }
         if let queueContext, !queueContext.isEmpty {
             self.queueGeneration &+= 1
@@ -2027,6 +2058,7 @@ final class PlayerStore {
         self.unshuffledQueue = self.queue
         self.history = state.history.map { $0.toFfi() }
         self.playbackContext = PlaybackContext.from(title: state.currentContextName, seed: state.selectedWaveSeed)
+        self.isWaveConfirmedActive = false
         self.selectedWaveSeed = state.selectedWaveSeed
         self.shuffleEnabled = state.shuffleEnabled
         self.repeatMode = RepeatMode(rawValue: state.repeatMode) ?? .all

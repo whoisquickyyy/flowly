@@ -741,6 +741,11 @@ private struct HomeView: View {
                         }
                     )
                 }
+                if let waveErr = playerStore.waveErrorMessage {
+                    Text(waveErr)
+                        .font(AtmosphereTypography.caption)
+                        .foregroundStyle(AtmospherePalette.primaryAccent)
+                }
             }
             .padding(.horizontal, AtmosphereSpacing.pageMargin)
         }
@@ -759,6 +764,7 @@ private struct AtmosphereWaveHero: View {
         audioEngine.isPlaying
             && playerStore.currentTrack != nil
             && playerStore.playbackContext.isWave
+            && playerStore.isWaveConfirmedActive
     }
 
     var body: some View {
@@ -789,6 +795,11 @@ private struct AtmosphereWaveHero: View {
                         .foregroundStyle(AtmospherePalette.secondaryText)
                         .lineLimit(1)
                 }
+                if let waveErr = playerStore.waveErrorMessage {
+                    Text(waveErr)
+                        .font(AtmosphereTypography.caption)
+                        .foregroundStyle(AtmospherePalette.primaryAccent)
+                }
             }
             .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
@@ -798,7 +809,7 @@ private struct AtmosphereWaveHero: View {
                     Haptics.medium()
                     if !playerStore.authState.isRestoringOrCached {
                         showLoginSheet = true
-                    } else if playerStore.playbackContext.isWave, playerStore.currentTrack != nil {
+                    } else if playerStore.playbackContext.isWave, playerStore.isWaveConfirmedActive, playerStore.currentTrack != nil {
                         playerStore.togglePlayPause()
                     } else {
                         Task { await playerStore.startWave(seed: playerStore.selectedWaveSeed) }
@@ -810,10 +821,10 @@ private struct AtmosphereWaveHero: View {
                                 .tint(.black)
                                 .scaleEffect(0.85)
                         } else {
-                            Image(systemName: isWaveActive ? "pause.fill" : "play.fill")
+                            Image(systemName: isWaveActive ? "pause.fill" : (playerStore.waveErrorMessage != nil ? "arrow.clockwise" : "play.fill"))
                                 .font(.system(size: 13, weight: .bold))
                         }
-                        Text(isWaveActive ? "Пауза" : "Слушать")
+                        Text(isWaveActive ? "Пауза" : (playerStore.waveErrorMessage != nil ? "Повторить" : "Слушать"))
                             .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
                     }
                     .foregroundStyle(.black)
@@ -825,6 +836,11 @@ private struct AtmosphereWaveHero: View {
                 .buttonStyle(.plain)
 
                 Spacer()
+                if let waveErr = playerStore.waveErrorMessage {
+                    Text(waveErr)
+                        .font(AtmosphereTypography.caption)
+                        .foregroundStyle(AtmospherePalette.primaryAccent)
+                }
             }
             .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
