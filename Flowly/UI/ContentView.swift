@@ -73,16 +73,110 @@ struct ContentView: View {
     }
 
     var body: some View {
+        Group {
+            if #available(iOS 26.0, *) {
+                nativeTabRoot
+            } else {
+                legacyTabRoot
+            }
+        }
+        .environment(\.atmosphereAnimationsPaused, showFullPlayer)
+        .fullScreenCover(isPresented: $showFullPlayer) {
+            FullPlayerView(
+                onDismiss: {
+                    showFullPlayer = false
+                }
+            )
+        }
+        .sheet(item: $activeSheet) { sheet in
+            switch sheet {
+            case .connect:
+                ConnectDevicesSheet()
+                    .presentationDetents([.medium, .large])
+            case .login:
+                YandexLoginSheet()
+                    .presentationDetents([.medium, .large])
+            case .eq:
+                EqualizerSheet()
+            case .settings:
+                SettingsView()
+            }
+        }
+        .task(id: playerStore.isAuthorized) {
+            if playerStore.isAuthorized {
+                await playerStore.loadTrends()
+                await playerStore.loadLibrary()
+            }
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private var nativeTabRoot: some View {
+        ZStack(alignment: .leading) {
+            TabView(selection: $selectedTab) {
+                Tab(FlowlyTab.home.title, systemImage: FlowlyTab.home.icon, value: FlowlyTab.home) {
+                    HomeView(
+                        showConnectSheet: showConnectBinding,
+                        showLoginSheet: showLoginBinding,
+                        showEQ: showEQBinding,
+                        showSettings: showSettingsBinding,
+                        showProfileDrawer: $showProfileDrawer,
+                        onOpenLibrary: {
+                            withAnimation(AtmosphereMotion.snappy) {
+                                selectedTab = .library
+                            }
+                        }
+                    )
+                }
+
+                Tab(FlowlyTab.trends.title, systemImage: FlowlyTab.trends.icon, value: FlowlyTab.trends) {
+                    TrendsView()
+                }
+
+                Tab(FlowlyTab.library.title, systemImage: FlowlyTab.library.icon, value: FlowlyTab.library) {
+                    LibraryView(showLoginSheet: showLoginBinding)
+                }
+
+                Tab(FlowlyTab.search.title, systemImage: FlowlyTab.search.icon, value: FlowlyTab.search, role: .search) {
+                    SearchView()
+                }
+            }
+            .tint(playerStore.brandAccentColor)
+            .tabViewBottomAccessory {
+                MiniPlayerBar(
+                    showConnectSheet: showConnectBinding,
+                    showFullPlayer: $showFullPlayer,
+                    playerNamespace: playerTransition,
+                    isNativeBottomAccessory: true
+                )
+            }
+
+            if showProfileDrawer {
+                ProfileDrawerView(
+                    isPresented: $showProfileDrawer,
+                    showSettings: showSettingsBinding,
+                    showLoginSheet: showLoginBinding
+                )
+                .transition(.asymmetric(
+                    insertion: .move(edge: .leading).combined(with: .opacity),
+                    removal: .move(edge: .leading).combined(with: .opacity)
+                ))
+                .zIndex(999)
+            }
+        }
+    }
+
+    private var legacyTabRoot: some View {
         ZStack(alignment: .bottom) {
             tabContent
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .environment(\.atmosphereAnimationsPaused, showFullPlayer)
 
             VStack(spacing: 6) {
                 MiniPlayerBar(
                     showConnectSheet: showConnectBinding,
                     showFullPlayer: $showFullPlayer,
-                    playerNamespace: playerTransition
+                    playerNamespace: playerTransition,
+                    isNativeBottomAccessory: false
                 )
                 FlowlyTabBar(selectedTab: $selectedTab, accent: playerStore.brandAccentColor)
             }
@@ -115,42 +209,6 @@ struct ContentView: View {
                     removal: .move(edge: .leading).combined(with: .opacity)
                 ))
                 .zIndex(999)
-            }
-
-            if showFullPlayer {
-                FullPlayerView(
-                    playerNamespace: playerTransition,
-                    onDismiss: {
-                        withAnimation(AtmosphereMotion.organic) {
-                            showFullPlayer = false
-                        }
-                    }
-                )
-                .transition(.asymmetric(
-                    insertion: .move(edge: .bottom).combined(with: .opacity),
-                    removal: .move(edge: .bottom).combined(with: .opacity)
-                ))
-                .zIndex(1000)
-            }
-        }
-        .sheet(item: $activeSheet) { sheet in
-            switch sheet {
-            case .connect:
-                ConnectDevicesSheet()
-                    .presentationDetents([.medium, .large])
-            case .login:
-                YandexLoginSheet()
-                    .presentationDetents([.medium, .large])
-            case .eq:
-                EqualizerSheet()
-            case .settings:
-                SettingsView()
-            }
-        }
-        .task(id: playerStore.isAuthorized) {
-            if playerStore.isAuthorized {
-                await playerStore.loadTrends()
-                await playerStore.loadLibrary()
             }
         }
     }
@@ -229,10 +287,7 @@ private struct FlowlyTabBar: View {
                 }
             }
             .padding(4)
-            .flowlyGlass(in: Capsule(), interactive: true)
-            .overlay {
-                Capsule().stroke(.white.opacity(0.11), lineWidth: 0.5)
-            }
+            .flowlyGlass(in: Capsule(), interactive: false)
 
             let isSearchSelected = (selectedTab == .search)
             Button {
@@ -251,10 +306,7 @@ private struct FlowlyTabBar: View {
                                 .fill(.white.opacity(0.09))
                         }
                     }
-                    .flowlyGlass(in: Circle(), interactive: true)
-                    .overlay {
-                        Circle().stroke(.white.opacity(0.11), lineWidth: 0.5)
-                    }
+                    .flowlyGlass(in: Circle(), interactive: false)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -1404,9 +1456,10 @@ private struct MiniPlayerBar: View {
     @Binding var showConnectSheet: Bool
     @Binding var showFullPlayer: Bool
     let playerNamespace: Namespace.ID
+    var isNativeBottomAccessory: Bool = false
 
     var body: some View {
-        VStack(spacing: 0) {
+        let content = VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Group {
                     if let artwork = playerStore.currentArtwork {
@@ -1507,18 +1560,20 @@ private struct MiniPlayerBar: View {
                 MiniPlayerProgressTrack(accent: playerStore.effectiveAccentColor)
             }
         }
-        .flowlyGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
-        .overlay {
-            RoundedRectangle(cornerRadius: 20, style: .continuous)
-                .stroke(.white.opacity(0.11), lineWidth: 0.5)
+
+        Group {
+            if isNativeBottomAccessory {
+                content
+            } else {
+                content
+                    .flowlyGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: false)
+                    .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
+            }
         }
-        .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
         .contentShape(Rectangle())
         .onTapGesture {
             Haptics.light()
-            withAnimation(AtmosphereMotion.organic) {
-                showFullPlayer = true
-            }
+            showFullPlayer = true
         }
         .gesture(
             DragGesture(minimumDistance: 28)

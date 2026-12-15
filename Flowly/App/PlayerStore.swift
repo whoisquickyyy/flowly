@@ -236,6 +236,9 @@ final class PlayerStore {
     private(set) var currentContextName = "Моя волна"
     private var unshuffledQueue: [FfiTrack] = []
     private var trackLoadGeneration = 0
+    private var artworkGeneration: UInt64 = 0
+    private var artworkTask: Task<Void, Never>?
+    private var videoshotTask: Task<Void, Never>?
     private var resolvedPathCache: [String: (path: String, isClean: Bool)] = [:]
 
     init(audioEngine: AudioEngineManager, nowPlaying: NowPlayingService? = nil) {
@@ -357,7 +360,11 @@ final class PlayerStore {
         accountName = nil
         queue = []
         currentTrack = nil
+        artworkTask?.cancel()
+        videoshotTask?.cancel()
+        artworkGeneration &+= 1
         currentArtwork = nil
+        nowPlaying.resetForTrackSwitch(trackId: "", generation: artworkGeneration)
         lyricsTask?.cancel()
         lyricsGeneration &+= 1
         currentLyricsDocument = nil
@@ -419,7 +426,13 @@ final class PlayerStore {
         let prevTrackId = currentTrack?.id
         trackLoadGeneration += 1
         let myGen = trackLoadGeneration
+        artworkTask?.cancel()
+        videoshotTask?.cancel()
+        artworkGeneration &+= 1
+        let myArtGen = artworkGeneration
+
         currentTrack = track
+        currentArtwork = nil
         currentBpm = nil
         isCurrentLiked = likedTrackIds.contains(track.id)
         isCurrentCleanReplaced = false
@@ -433,14 +446,16 @@ final class PlayerStore {
         isLoadingTrack = true
         errorMessage = nil
 
+        nowPlaying.resetForTrackSwitch(trackId: track.id, generation: myArtGen)
+
         if !useCrossfade {
             audioEngine.stopForTrackSwitch()
         }
 
-        Task { await loadArtwork(for: track) }
+        artworkTask = Task { await loadArtwork(for: track, generation: myArtGen) }
         Task { await checkAi(tracks: [track]) }
         if videoshotsEnabled && currentVideoshotURL == nil {
-            Task { await loadVideoshot(for: track) }
+            videoshotTask = Task { await loadVideoshot(for: track, generation: myArtGen) }
         }
 
         do {
@@ -579,13 +594,17 @@ final class PlayerStore {
                 isPlaying: true,
                 playbackRate: audioEngine.basePlaybackRate,
                 artwork: currentArtwork,
+                clearArtwork: currentArtwork == nil,
                 isLiked: isLiked(track.id)
             )
-            nowPlaying.updateAnimatedArtwork(
-                trackId: track.id,
-                videoshotURL: videoshotsEnabled ? currentVideoshotURL : nil,
-                coverImage: currentArtwork
-            )
+            if videoshotsEnabled, let videoshotURL = currentVideoshotURL {
+                nowPlaying.updateAnimatedArtwork(
+                    trackId: track.id,
+                    generation: myArtGen,
+                    videoshotURL: videoshotURL,
+                    coverImage: currentArtwork
+                )
+            }
 
             preloadNextTrack()
             saveState()
@@ -1369,8 +1388,8 @@ final class PlayerStore {
         }
     }
 
-    private func loadVideoshot(for track: FfiTrack) async {
-        guard let core else { return }
+    private func loadVideoshot(for track: FfiTrack, generation: UInt64) async {
+        guard let core, !Task.isCancelled else { return }
         var resolvedURL: URL?
 
         switch videoshotSourceOrder {
@@ -1395,20 +1414,25 @@ final class PlayerStore {
             }
         }
 
-        if currentTrack?.id == track.id, let url = resolvedURL {
-            currentVideoshotURL = url
-            if videoshotsEnabled {
-                nowPlaying.updateAnimatedArtwork(
-                    trackId: track.id,
-                    videoshotURL: url,
-                    coverImage: currentArtwork
-                )
-            }
+        guard !Task.isCancelled,
+              artworkGeneration == generation,
+              currentTrack?.id == track.id,
+              let url = resolvedURL else { return }
+
+        currentVideoshotURL = url
+        if videoshotsEnabled {
+            nowPlaying.updateAnimatedArtwork(
+                trackId: track.id,
+                generation: generation,
+                videoshotURL: url,
+                coverImage: currentArtwork
+            )
         }
     }
 
-    private func loadArtwork(for track: FfiTrack) async {
+    private func loadArtwork(for track: FfiTrack, generation: UInt64) async {
         guard let url = URL(string: track.artworkUrl) else {
+            guard artworkGeneration == generation, currentTrack?.id == track.id else { return }
             currentArtwork = nil
             coverAccentColor = Color(red: 0.98, green: 0.176, blue: 0.282)
             coverPalette = ArtworkColorExtractor.defaultPalette
@@ -1416,40 +1440,45 @@ final class PlayerStore {
         }
         do {
             let (data, _) = try await URLSession.shared.data(from: url)
-            if currentTrack?.id == track.id, let img = UIImage(data: data) {
-                previousArtwork = currentArtwork
-                currentArtwork = img
-                let (accent, palette) = await Task.detached(priority: .utility) {
-                    (
-                        ArtworkColorExtractor.extractAccentColor(from: img),
-                        ArtworkColorExtractor.extractPalette(from: img)
-                    )
-                }.value
-                if currentTrack?.id == track.id {
-                    coverAccentColor = accent
-                    coverPalette = palette
-                }
-                nowPlaying.update(
-                    title: track.title,
-                    artist: track.artist,
-                    album: track.album,
-                    duration: audioEngine.durationSec,
-                    elapsed: audioEngine.currentTimeSec,
-                    isPlaying: audioEngine.isPlaying,
-                    playbackRate: audioEngine.basePlaybackRate,
-                    artwork: img,
-                    isLiked: isLiked(track.id)
+            guard !Task.isCancelled,
+                  artworkGeneration == generation,
+                  currentTrack?.id == track.id,
+                  let img = UIImage(data: data) else { return }
+            previousArtwork = currentArtwork
+            currentArtwork = img
+            let (accent, palette) = await Task.detached(priority: .utility) {
+                (
+                    ArtworkColorExtractor.extractAccentColor(from: img),
+                    ArtworkColorExtractor.extractPalette(from: img)
                 )
-                if !(videoshotsEnabled && currentVideoshotURL != nil) {
-                    nowPlaying.updateAnimatedArtwork(
-                        trackId: track.id,
-                        videoshotURL: nil,
-                        coverImage: img
-                    )
-                }
+            }.value
+            guard !Task.isCancelled,
+                  artworkGeneration == generation,
+                  currentTrack?.id == track.id else { return }
+            coverAccentColor = accent
+            coverPalette = palette
+
+            nowPlaying.update(
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                duration: audioEngine.durationSec,
+                elapsed: audioEngine.currentTimeSec,
+                isPlaying: audioEngine.isPlaying,
+                playbackRate: audioEngine.basePlaybackRate,
+                artwork: img,
+                isLiked: isLiked(track.id)
+            )
+            if !(videoshotsEnabled && currentVideoshotURL != nil) {
+                nowPlaying.updateAnimatedArtwork(
+                    trackId: track.id,
+                    generation: generation,
+                    videoshotURL: nil,
+                    coverImage: img
+                )
             }
         } catch {
-            if currentTrack?.id == track.id {
+            if artworkGeneration == generation, currentTrack?.id == track.id {
                 currentArtwork = nil
             }
         }
@@ -1535,8 +1564,10 @@ final class PlayerStore {
             self.currentVideoshotURL = restored.backgroundVideoUrl.flatMap(URL.init(string:))
             let dur = Double(restored.durationSec)
             audioEngine.restoreDisplayPosition(currentSec: state.currentTimeSec, durationSec: dur)
-            Task {
-                await loadArtwork(for: restored)
+            artworkGeneration &+= 1
+            let gen = artworkGeneration
+            artworkTask = Task {
+                await loadArtwork(for: restored, generation: gen)
             }
         }
     }

@@ -67,9 +67,6 @@ struct FullPlayerView: View {
                         .foregroundStyle(AtmospherePalette.primaryText)
                         .frame(width: 36, height: 36)
                         .flowlyGlass(in: Circle(), interactive: true)
-                        .overlay {
-                            Circle().stroke(.white.opacity(0.10), lineWidth: 0.5)
-                        }
                 }
 
                 Spacer()
@@ -166,9 +163,6 @@ struct FullPlayerView: View {
                         .foregroundStyle(AtmospherePalette.primaryText)
                         .frame(width: 36, height: 36)
                         .flowlyGlass(in: Circle(), interactive: true)
-                        .overlay {
-                            Circle().stroke(.white.opacity(0.10), lineWidth: 0.5)
-                        }
                 }
             }
             .padding(.horizontal, 20)
@@ -324,6 +318,8 @@ struct FullPlayerView: View {
         }
         .background {
             ZStack {
+                AtmospherePalette.oledBlack.ignoresSafeArea()
+
                 // Unified Atmosphere Artwork Layer (also seamless fallback while Motion loads)
                 AtmosphereBackground(
                     mode: .cover,

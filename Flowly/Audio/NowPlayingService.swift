@@ -6,6 +6,7 @@ import UIKit
 final class NowPlayingService {
     private let commandCenter = MPRemoteCommandCenter.shared()
     private var activeTrackId: String?
+    private var activeGeneration: UInt64 = 0
     private var motionTask: Task<Void, Never>?
     private static let motionRenderQueue = DispatchQueue(label: "dev.flowly.motionRender", qos: .utility)
     private static let sharedCIContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -70,6 +71,22 @@ final class NowPlayingService {
         commandCenter.likeCommand.localizedTitle = isLiked ? "Убрать лайк" : "Нравится"
     }
 
+    /// Immediately clears stale static and animated artwork on track switch so previous cover never pairs with new metadata.
+    func resetForTrackSwitch(trackId: String, generation: UInt64) {
+        activeTrackId = trackId
+        activeGeneration = generation
+        motionTask?.cancel()
+        motionTask = nil
+
+        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        info.removeValue(forKey: MPMediaItemPropertyArtwork)
+        if #available(iOS 26.0, *) {
+            info.removeValue(forKey: MPNowPlayingInfoProperty3x4AnimatedArtwork)
+            info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+
     func update(
         title: String,
         artist: String,
@@ -79,6 +96,7 @@ final class NowPlayingService {
         isPlaying: Bool,
         playbackRate: Float = 1.0,
         artwork: UIImage? = nil,
+        clearArtwork: Bool = false,
         isLiked: Bool? = nil
     ) {
         if let isLiked {
@@ -96,12 +114,12 @@ final class NowPlayingService {
         ]
         if let artwork {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
-        } else if let existing = currentCenterInfo[MPMediaItemPropertyArtwork] {
+        } else if !clearArtwork, let existing = currentCenterInfo[MPMediaItemPropertyArtwork] {
             info[MPMediaItemPropertyArtwork] = existing
         }
 
-        // Preserve any iOS 26+ animated artwork keys if already set for the same track
-        if #available(iOS 26.0, *) {
+        // Preserve any iOS 26+ animated artwork keys only when not clearing for a new track
+        if !clearArtwork, #available(iOS 26.0, *) {
             if let anim34 = currentCenterInfo[MPNowPlayingInfoProperty3x4AnimatedArtwork] {
                 info[MPNowPlayingInfoProperty3x4AnimatedArtwork] = anim34
             }
@@ -114,13 +132,21 @@ final class NowPlayingService {
     }
 
     /// iOS 26+ / 27+ Lock Screen full-screen animated artwork (videoshot or 3:4 full-screen cover clip).
-    func updateAnimatedArtwork(trackId: String, videoshotURL: URL?, coverImage: UIImage?) {
+    func updateAnimatedArtwork(trackId: String, generation: UInt64, videoshotURL: URL?, coverImage: UIImage?) {
+        guard generation >= activeGeneration else { return }
         activeTrackId = trackId
+        activeGeneration = generation
         motionTask?.cancel()
 
         guard #available(iOS 26.0, *) else { return }
 
-        // Clear stale animated artwork immediately when track changes
+        // Respect Low Power Mode and elevated thermal states
+        let proc = ProcessInfo.processInfo
+        if proc.isLowPowerModeEnabled || proc.thermalState == .serious || proc.thermalState == .critical {
+            return
+        }
+
+        // Clear stale animated artwork immediately when updating
         if var info = MPNowPlayingInfoCenter.default().nowPlayingInfo {
             info.removeValue(forKey: MPNowPlayingInfoProperty3x4AnimatedArtwork)
             info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
@@ -155,6 +181,7 @@ final class NowPlayingService {
                     }
                     if FileManager.default.fileExists(atPath: rawURL.path) {
                         _ = await Self.cropVideo(input: rawURL, output: shapedURL, targetRatio: targetRatio)
+                        Self.pruneMotionCacheIfNeeded(in: cacheDir, maxBytes: 150 * 1024 * 1024)
                     }
                 }
 
@@ -167,11 +194,12 @@ final class NowPlayingService {
                     clipURL = nil
                 }
             } else if let coverImage {
-                // Full-screen 3:4 cover motion clip when there is no videoshot (Vitrine showCover style)
-                let coverClipURL = cacheDir.appendingPathComponent("cover_\(safeId)_\(wants3x4 ? "3x4" : "1x1").mp4")
+                // Full-screen 3:4 cover motion clip when there is no videoshot (Atmosphere Motion 2.0)
+                let coverClipURL = cacheDir.appendingPathComponent("cover_v2_\(safeId)_\(wants3x4 ? "3x4" : "1x1").mp4")
                 if !FileManager.default.fileExists(atPath: coverClipURL.path) {
-                    let size = wants3x4 ? CGSize(width: 540, height: 720) : CGSize(width: 600, height: 600)
+                    let size = wants3x4 ? CGSize(width: 720, height: 960) : CGSize(width: 720, height: 720)
                     _ = await Self.renderFullCoverClipAsync(cover: coverImage, to: coverClipURL, size: size)
+                    Self.pruneMotionCacheIfNeeded(in: cacheDir, maxBytes: 150 * 1024 * 1024)
                 }
                 clipURL = FileManager.default.fileExists(atPath: coverClipURL.path) ? coverClipURL : nil
             } else {
@@ -192,7 +220,7 @@ final class NowPlayingService {
             )
 
             await MainActor.run {
-                guard self.activeTrackId == trackId else { return }
+                guard self.activeTrackId == trackId, self.activeGeneration == generation else { return }
                 var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
                 info[targetKey] = animatedArtwork
                 MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -293,7 +321,11 @@ final class NowPlayingService {
                 let settings: [String: Any] = [
                     AVVideoCodecKey: AVVideoCodecType.h264,
                     AVVideoWidthKey: Int(size.width),
-                    AVVideoHeightKey: Int(size.height)
+                    AVVideoHeightKey: Int(size.height),
+                    AVVideoCompressionPropertiesKey: [
+                        AVVideoAverageBitRateKey: 2_500_000,
+                        AVVideoMaxKeyFrameIntervalKey: 30
+                    ]
                 ]
                 let input = AVAssetWriterInput(mediaType: .video, outputSettings: settings)
                 input.expectsMediaDataInRealTime = false
@@ -315,15 +347,15 @@ final class NowPlayingService {
                 writer.startSession(atSourceTime: .zero)
 
                 let blurredBg = makeBlurredBackdrop(cover: cover, size: size)
-                let totalFrames = 30
-                let fps: Int32 = 15
+                let totalFrames = 90
+                let fps: Int32 = 30
                 var frameIdx = 0
                 var finished = false
 
                 input.requestMediaDataWhenReady(on: motionRenderQueue) {
                     while input.isReadyForMoreMediaData && frameIdx < totalFrames {
-                        let phase = sin(Double(frameIdx) / Double(totalFrames) * .pi * 2.0)
-                        let zoom = 1.0 + 0.015 * phase
+                        let phase = 0.5 - 0.5 * cos(Double(frameIdx) / Double(totalFrames) * .pi * 2.0)
+                        let zoom = 1.0 + 0.024 * phase
                         if let pb = makeFrameBuffer(
                             bg: blurredBg,
                             cover: cover,
@@ -345,6 +377,32 @@ final class NowPlayingService {
                     }
                 }
             }
+        }
+    }
+
+    private static func pruneMotionCacheIfNeeded(in dir: URL, maxBytes: UInt64) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var entries: [(url: URL, size: UInt64, date: Date)] = []
+        var total: UInt64 = 0
+        for url in urls {
+            guard let vals = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
+                  let size = vals.fileSize else { continue }
+            let uSize = UInt64(max(size, 0))
+            total += uSize
+            entries.append((url, uSize, vals.contentModificationDate ?? .distantPast))
+        }
+        guard total > maxBytes else { return }
+        entries.sort { $0.date < $1.date }
+        for entry in entries {
+            try? fm.removeItem(at: entry.url)
+            total = total > entry.size ? total - entry.size : 0
+            if total <= maxBytes { break }
         }
     }
 
