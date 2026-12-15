@@ -673,39 +673,7 @@ private struct HomeView: View {
     }
 }
 
-struct HomeDynamicBackdrop: View {
-    @AppStorage("flowly_oled_mode") private var oledMode = false
-    let palette: [Color]
-    let accent: Color
-
-    var body: some View {
-        if oledMode {
-            Color.black
-                .ignoresSafeArea()
-        } else {
-            let c1 = palette.first ?? accent
-            let c2 = palette.count > 1 ? palette[1] : Color(red: 0.14, green: 0.10, blue: 0.26)
-            ZStack {
-                FlowlyTokens.background
-                RadialGradient(
-                    colors: [c1.opacity(0.42), c2.opacity(0.20), .clear],
-                    center: .topLeading,
-                    startRadius: 20,
-                    endRadius: 420
-                )
-                RadialGradient(
-                    colors: [accent.opacity(0.22), .clear],
-                    center: .topTrailing,
-                    startRadius: 10,
-                    endRadius: 340
-                )
-            }
-            .ignoresSafeArea()
-            .animation(.easeInOut(duration: 0.7), value: c1)
-            .animation(.easeInOut(duration: 0.7), value: accent)
-        }
-    }
-}
+// MARK: - Atmosphere Wave Hero
 
 private struct AtmosphereWaveHero: View {
     @Environment(AudioEngineManager.self) private var audioEngine

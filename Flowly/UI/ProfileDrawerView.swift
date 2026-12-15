@@ -454,6 +454,8 @@ struct ProfileDetailView: View {
                                 Text(flowlyAccount.isSignedIn ? flowlyAccount.displayUsername : (playerStore.accountName ?? "Гость Flowly"))
                                     .font(AtmosphereTypography.editorialSerif(size: 28, weight: .regular, italic: true))
                                     .foregroundStyle(AtmospherePalette.primaryText)
+                                    .lineLimit(2)
+                                    .minimumScaleFactor(0.76)
 
                                 HStack(spacing: 8) {
                                     if let tag = flowlyAccount.profile?.tag {
@@ -525,11 +527,9 @@ struct ProfileDetailView: View {
                     // Playlists
                     if !playerStore.playlists.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Плейлисты")
-                                .font(.title3.bold())
-                                .foregroundStyle(.white)
+                            SectionHeader(title: "Плейлисты")
 
-                            VStack(spacing: 10) {
+                            VStack(spacing: 8) {
                                 ForEach(playerStore.playlists, id: \.id) { playlist in
                                     Button {
                                         if let first = playlist.tracks.first {
@@ -538,37 +538,36 @@ struct ProfileDetailView: View {
                                         }
                                     } label: {
                                         HStack(spacing: 12) {
-                                            PlaylistArtworkView(playlist: playlist, size: 54, cornerRadius: 10)
+                                            PlaylistArtworkView(playlist: playlist, size: 52, cornerRadius: AtmosphereSpacing.radiusSm)
                                             VStack(alignment: .leading, spacing: 3) {
                                                 Text(playlist.title)
-                                                    .font(.subheadline.weight(.semibold))
-                                                    .foregroundStyle(.white)
+                                                    .font(AtmosphereTypography.bodyMedium)
+                                                    .foregroundStyle(AtmospherePalette.primaryText)
                                                     .lineLimit(1)
-                                                Text("\(playlist.tracks.count) треков · \(flowlyAccount.displayUsername)")
-                                                    .font(.caption)
-                                                    .foregroundStyle(.white.opacity(0.6))
+                                                Text("\(playlist.tracks.count.formatted()) треков · \(flowlyAccount.displayUsername)")
+                                                    .font(AtmosphereTypography.metadata)
+                                                    .foregroundStyle(AtmospherePalette.secondaryText)
+                                                    .lineLimit(1)
                                             }
                                             Spacer()
                                             Image(systemName: "play.fill")
                                                 .font(.caption)
-                                                .foregroundStyle(.white.opacity(0.5))
+                                                .foregroundStyle(AtmospherePalette.mutedText)
                                         }
-                                        .padding(8)
-                                        .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                        .padding(.vertical, 4)
+                                        .contentShape(Rectangle())
                                     }
                                     .buttonStyle(.plain)
                                 }
                             }
                         }
-                        .padding(.horizontal, FlowlyTokens.pageMargin)
+                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
                     }
 
                     // Recent Artists
                     if !recentArtists.isEmpty {
                         VStack(alignment: .leading, spacing: 12) {
-                            Text("Недавние исполнители")
-                                .font(.title3.bold())
-                                .foregroundStyle(.white)
+                            SectionHeader(title: "Недавние исполнители")
 
                             VStack(spacing: 10) {
                                 ForEach(recentArtists, id: \.name) { artist in
@@ -759,45 +758,72 @@ struct ListeningStatsView: View {
     @Environment(FlowlyAccountService.self) private var flowlyAccount
     @Environment(\.dismiss) private var dismiss
 
-    private var totalMinutes: Int {
-        flowlyAccount.profile?.totalMinutes ?? (playerStore.history.count * 3)
+    private var listeningMinutes: Int {
+        if let profileMinutes = flowlyAccount.profile?.totalMinutes, profileMinutes > 0 {
+            return profileMinutes
+        }
+        let historySeconds = playerStore.history.reduce(0.0) { $0 + Double($1.durationSec) }
+        return Int((historySeconds / 60.0).rounded())
     }
 
-    /// Real artist counts derived from Flowly account topArtists or local history/likes.
-    private var topArtistEntries: [(rank: Int, name: String, subtitle: String, artworkUrl: String)] {
+    private var hasListeningStats: Bool {
+        listeningMinutes > 0 || !playerStore.history.isEmpty
+    }
+
+    private struct ArtistStatEntry: Identifiable {
+        let id: String
+        let rank: Int
+        let name: String
+        let share: Double
+        let label: String
+        let artworkUrl: String
+    }
+
+    private func isUnknownArtist(_ raw: String) -> Bool {
+        let norm = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return norm.isEmpty || norm == "unknown artist" || norm == "unknown" || norm == "неизвестный исполнитель"
+    }
+
+    /// Real artist breakdown derived from Flowly account topArtists or actual listening history.
+    private var topArtistEntries: [ArtistStatEntry] {
         let pool = playerStore.history + playerStore.likedTracks
-        if let topArtists = flowlyAccount.profile?.topArtists, !topArtists.isEmpty {
-            return topArtists.enumerated().map { idx, name in
-                let art = pool.first(where: { $0.artist.localizedCaseInsensitiveContains(name) })?.artworkUrl ?? ""
-                return (idx + 1, name, "Топ артист Flowly", art)
+        if let topArtists = flowlyAccount.profile?.topArtists {
+            let valid = topArtists.filter { !isUnknownArtist($0) }
+            if !valid.isEmpty {
+                let total = max(valid.count, 1)
+                return valid.enumerated().map { idx, name in
+                    let art = pool.first(where: { $0.artist.localizedCaseInsensitiveContains(name) })?.artworkUrl ?? ""
+                    let share = max(0.25, Double(total - idx) / Double(total))
+                    return ArtistStatEntry(
+                        id: name,
+                        rank: idx + 1,
+                        name: name,
+                        share: share,
+                        label: "Топ \(idx + 1) · Flowly ID",
+                        artworkUrl: art
+                    )
+                }
             }
         }
+
         var counts: [String: (count: Int, art: String)] = [:]
-        for track in pool {
+        for track in playerStore.history {
             let primary = track.artist.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? track.artist
-            guard !primary.isEmpty else { continue }
+            guard !isUnknownArtist(primary) else { continue }
             let existing = counts[primary] ?? (0, track.artworkUrl)
             counts[primary] = (existing.count + 1, existing.art.isEmpty ? track.artworkUrl : existing.art)
         }
-        return counts
-            .sorted { $0.value.count > $1.value.count }
-            .prefix(5)
-            .enumerated()
-            .map { idx, item in
-                (idx + 1, item.key, "\(item.value.count) треков", item.value.art)
-            }
-    }
-
-    /// Clean real-data bar heights from recent history durations (normalized).
-    private var barHeights: [CGFloat] {
-        let recent = Array(playerStore.history.prefix(16))
-        guard !recent.isEmpty else {
-            return [0.22, 0.38, 0.28, 0.52, 0.44, 0.68, 0.42, 0.56, 0.34, 0.48, 0.62, 0.30]
-        }
-        let maxDur = max(recent.map { Double($0.durationSec) }.max() ?? 240, 1)
-        return recent.map { track in
-            let ratio = Double(track.durationSec) / maxDur
-            return CGFloat(min(max(ratio, 0.22), 1.0))
+        let sorted = counts.sorted { $0.value.count > $1.value.count }.prefix(5)
+        let maxCount = max(sorted.first?.value.count ?? 1, 1)
+        return sorted.enumerated().map { idx, item in
+            ArtistStatEntry(
+                id: item.key,
+                rank: idx + 1,
+                name: item.key,
+                share: Double(item.value.count) / Double(maxCount),
+                label: "\(item.value.count.formatted()) треков",
+                artworkUrl: item.value.art
+            )
         }
     }
 
@@ -821,103 +847,125 @@ struct ListeningStatsView: View {
                             .foregroundStyle(AtmospherePalette.primaryText)
                             .padding(.top, 4)
 
-                        // Hero Display Stat
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("\(totalMinutes)")
-                                .font(AtmosphereTypography.statDisplay)
-                                .foregroundStyle(AtmospherePalette.primaryText)
-                                .monospacedDigit()
-                            Text("минут музыки")
-                                .font(AtmosphereTypography.body)
+                        // Section 1: Actual Listening
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("ПРОСЛУШИВАНИЕ")
+                                .font(AtmosphereTypography.eyebrow)
+                                .tracking(1.4)
                                 .foregroundStyle(AtmospherePalette.secondaryText)
-                        }
 
-                        // Minimalist Bar Visualization
-                        HStack(alignment: .bottom, spacing: 5) {
-                            ForEach(Array(barHeights.enumerated()), id: \.offset) { idx, h in
-                                Capsule()
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [
-                                                playerStore.brandAccentColor,
-                                                playerStore.brandAccentColor.opacity(0.25)
-                                            ],
-                                            startPoint: .top,
-                                            endPoint: .bottom
-                                        )
-                                    )
-                                    .frame(maxWidth: .infinity)
-                                    .frame(height: max(12, 74 * h))
-                                    .opacity(idx % 2 == 0 ? 1.0 : 0.72)
+                            if hasListeningStats {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(listeningMinutes.formatted())
+                                        .font(AtmosphereTypography.statDisplay)
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                        .monospacedDigit()
+                                    Text("минут музыки · \(playerStore.history.count.formatted()) треков в истории")
+                                        .font(AtmosphereTypography.body)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+                            } else {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("Пока нет прослушиваний")
+                                        .font(AtmosphereTypography.editorialSerif(size: 22))
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                    Text("Включи любой трек или «Мою волну», чтобы здесь появилась реальная статистика.")
+                                        .font(AtmosphereTypography.body)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+                                .padding(.vertical, 6)
                             }
                         }
-                        .frame(height: 78, alignment: .bottom)
 
-                        // Real Summary Metrics (no generic card grid)
-                        HStack(spacing: 24) {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(playerStore.likedTracks.count)")
-                                    .font(AtmosphereTypography.editorialSerif(size: 26))
-                                    .foregroundStyle(AtmospherePalette.primaryText)
-                                Text("любимых треков")
-                                    .font(AtmosphereTypography.metadata)
-                                    .foregroundStyle(AtmospherePalette.secondaryText)
-                            }
+                        Divider().overlay(.white.opacity(0.08))
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(playerStore.playlists.count)")
-                                    .font(AtmosphereTypography.editorialSerif(size: 26))
-                                    .foregroundStyle(AtmospherePalette.primaryText)
-                                Text("плейлистов")
-                                    .font(AtmosphereTypography.metadata)
-                                    .foregroundStyle(AtmospherePalette.secondaryText)
-                            }
+                        // Section 2: Library Overview (strictly separated from listening history)
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text("МЕДИАТЕКА")
+                                .font(AtmosphereTypography.eyebrow)
+                                .tracking(1.4)
+                                .foregroundStyle(AtmospherePalette.secondaryText)
 
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(playerStore.history.count)")
-                                    .font(AtmosphereTypography.editorialSerif(size: 26))
-                                    .foregroundStyle(AtmospherePalette.primaryText)
-                                Text("в истории")
-                                    .font(AtmosphereTypography.metadata)
-                                    .foregroundStyle(AtmospherePalette.secondaryText)
+                            HStack(spacing: 24) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(playerStore.likedTracks.count.formatted())
+                                        .font(AtmosphereTypography.editorialSerif(size: 26))
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                    Text("любимых")
+                                        .font(AtmosphereTypography.metadata)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(playerStore.playlists.count.formatted())
+                                        .font(AtmosphereTypography.editorialSerif(size: 26))
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                    Text("плейлистов")
+                                        .font(AtmosphereTypography.metadata)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(playerStore.offlineTrackPaths.count.formatted())
+                                        .font(AtmosphereTypography.editorialSerif(size: 26))
+                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                    Text("оффлайн")
+                                        .font(AtmosphereTypography.metadata)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                }
                             }
                         }
 
                         if !topArtistEntries.isEmpty {
+                            Divider().overlay(.white.opacity(0.08))
+
                             VStack(alignment: .leading, spacing: 14) {
                                 SectionHeader(title: "Топ артисты")
 
-                                VStack(spacing: 12) {
-                                    ForEach(topArtistEntries, id: \.rank) { entry in
-                                        HStack(spacing: 12) {
-                                            Text("\(entry.rank)")
-                                                .font(.subheadline.weight(.semibold).monospacedDigit())
-                                                .foregroundStyle(entry.rank == 1 ? playerStore.brandAccentColor : AtmospherePalette.mutedText)
-                                                .frame(width: 18, alignment: .leading)
+                                VStack(spacing: 14) {
+                                    ForEach(topArtistEntries) { entry in
+                                        VStack(spacing: 6) {
+                                            HStack(spacing: 12) {
+                                                Text("\(entry.rank)")
+                                                    .font(.subheadline.weight(.semibold).monospacedDigit())
+                                                    .foregroundStyle(entry.rank == 1 ? playerStore.brandAccentColor : AtmospherePalette.mutedText)
+                                                    .frame(width: 18, alignment: .leading)
 
-                                            CachedAsyncImage(url: URL(string: entry.artworkUrl), targetSize: CGSize(width: 44, height: 44)) {
-                                                AtmospherePalette.surface
-                                                    .overlay {
-                                                        Image(systemName: "person.fill")
-                                                            .font(.caption)
-                                                            .foregroundStyle(AtmospherePalette.mutedText)
-                                                    }
+                                                CachedAsyncImage(url: URL(string: entry.artworkUrl), targetSize: CGSize(width: 42, height: 42)) {
+                                                    AtmospherePalette.surface
+                                                        .overlay {
+                                                            Image(systemName: "person.fill")
+                                                                .font(.caption)
+                                                                .foregroundStyle(AtmospherePalette.mutedText)
+                                                        }
+                                                }
+                                                .frame(width: 42, height: 42)
+                                                .clipShape(Circle())
+
+                                                VStack(alignment: .leading, spacing: 2) {
+                                                    Text(entry.name)
+                                                        .font(AtmosphereTypography.bodyMedium)
+                                                        .foregroundStyle(AtmospherePalette.primaryText)
+                                                        .lineLimit(1)
+                                                    Text(entry.label)
+                                                        .font(AtmosphereTypography.metadata)
+                                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                                        .lineLimit(1)
+                                                }
+
+                                                Spacer()
                                             }
-                                            .frame(width: 44, height: 44)
-                                            .clipShape(Circle())
 
-                                            VStack(alignment: .leading, spacing: 2) {
-                                                Text(entry.name)
-                                                    .font(AtmosphereTypography.bodyMedium)
-                                                    .foregroundStyle(AtmospherePalette.primaryText)
-                                                    .lineLimit(1)
-                                                Text(entry.subtitle)
-                                                    .font(AtmosphereTypography.metadata)
-                                                    .foregroundStyle(AtmospherePalette.secondaryText)
-                                                    .lineLimit(1)
+                                            GeometryReader { geo in
+                                                ZStack(alignment: .leading) {
+                                                    Capsule().fill(.white.opacity(0.07))
+                                                    Capsule()
+                                                        .fill(entry.rank == 1 ? playerStore.brandAccentColor : AtmospherePalette.primaryText.opacity(0.45))
+                                                        .frame(width: max(8, geo.size.width * entry.share))
+                                                }
                                             }
-
-                                            Spacer()
+                                            .frame(height: 3)
+                                            .padding(.leading, 30)
                                         }
                                     }
                                 }
