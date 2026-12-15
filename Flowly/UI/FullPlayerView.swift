@@ -82,18 +82,8 @@ struct FullPlayerView: View {
     private func commitHorizontalTrackTransition(direction: HorizontalSwipeDirection) {
         gesturePhase = .committingTransition
         Haptics.medium()
-        let targetOffset: CGFloat = (direction == .next) ? -320 : 320
-        if reduceMotion {
-            coverDragX = 0
-        } else {
-            withAnimation(.easeOut(duration: 0.16)) {
-                coverDragX = targetOffset
-            }
-        }
-        PerformanceCoordinator.shared.recordEvent(
-            category: "Gesture",
-            message: "Horizontal swipe committed -> \(direction == .next ? "next" : "previous")"
-        )
+
+        // Fire track change independently so visual artwork recovery NEVER waits on network/audio loading.
         Task { @MainActor in
             switch direction {
             case .next:
@@ -101,14 +91,30 @@ struct FullPlayerView: View {
             case .previous:
                 await playerStore.playPrevious()
             }
-            if reduceMotion {
-                coverDragX = 0
-            } else {
-                withAnimation(AtmosphereMotion.snappy) {
-                    coverDragX = 0
-                }
-            }
+        }
+
+        PerformanceCoordinator.shared.recordEvent(
+            category: "Gesture",
+            message: "Horizontal swipe committed -> \(direction == .next ? "next" : "previous")"
+        )
+
+        if reduceMotion {
+            coverDragX = 0
             dismissDragY = 0
+            gesturePhase = .idle
+            return
+        }
+
+        let targetOffset: CGFloat = (direction == .next) ? -320 : 320
+        withAnimation(.easeOut(duration: 0.14)) {
+            coverDragX = targetOffset
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(145))
+            withAnimation(AtmosphereMotion.snappy) {
+                coverDragX = 0
+                dismissDragY = 0
+            }
             gesturePhase = .idle
         }
     }
@@ -475,9 +481,7 @@ struct FullPlayerView: View {
             }
         }
         .onChange(of: playerStore.currentTrack?.id) { _, _ in
-            if gesturePhase != .committingTransition {
-                resetGestureState(animated: false)
-            }
+            resetGestureState(animated: !reduceMotion)
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showQueueSheet) {

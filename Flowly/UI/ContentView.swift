@@ -545,9 +545,27 @@ private struct HomeView: View {
                 if !favoriteArtists.isEmpty {
                     FavoriteArtistsSection(artists: favoriteArtists)
                 }
+
+                // Restrained editorial footer
+                VStack(spacing: 6) {
+                    FlowlyWordmark(fontSize: 18, dotColor: playerStore.effectiveAccentColor)
+                    Text("Music is a feeling.")
+                        .font(.system(size: 13, weight: .regular, design: .serif).italic())
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.top, 14)
+                .padding(.bottom, 8)
             }
-            .padding(.bottom, AtmosphereSpacing.dockClearance)
+            .padding(.bottom, homeBottomClearance)
         }
+    }
+
+    private var homeBottomClearance: CGFloat {
+        if #available(iOS 26.0, *) {
+            return 24
+        }
+        return AtmosphereSpacing.dockClearance
     }
 
     private func showToast(_ message: String) {
