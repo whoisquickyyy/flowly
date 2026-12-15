@@ -397,6 +397,7 @@ pub struct FlowlyCore {
     yandex: Arc<RwLock<YandexMusicProvider>>,
     #[allow(dead_code)]
     track_cache: TrackCache,
+    ios_audio_cache: Arc<track_cache::AudioCacheV2>,
     censor_map: Arc<RwLock<Option<HashMap<String, String>>>>,
     listener: Arc<RwLock<Option<Box<dyn FlowlyEventListener>>>>,
     lyrics_token: Arc<RwLock<Option<String>>>,
@@ -416,6 +417,10 @@ impl FlowlyCore {
         let _ = std::fs::create_dir_all(&cache_path);
 
         let track_cache = TrackCache::new_with_dir(&data_path, Some(&cache_path));
+        let ios_audio_cache = Arc::new(track_cache::AudioCacheV2::new(
+            cache_path.join("ios_audio"),
+            1024,
+        ));
         let mut yandex = YandexMusicProvider::new(ProxyConfig::direct(), None, None);
         // Use 320kbps MP3 on iOS for universal AVAudioFile compatibility & fast mobile caching
         yandex.set_quality(1);
@@ -442,6 +447,7 @@ impl FlowlyCore {
             cache_dir: cache_path,
             yandex: Arc::new(RwLock::new(yandex)),
             track_cache,
+            ios_audio_cache,
             censor_map: Arc::new(RwLock::new(None)),
             listener: Arc::new(RwLock::new(None)),
             lyrics_token,
@@ -469,8 +475,17 @@ impl FlowlyCore {
         uid: Option<u64>,
     ) {
         *self.lyrics_token.blocking_write() = token.clone();
-        let mut ym = self.yandex.blocking_write();
-        ym.set_credentials(token, account_name, uid);
+        let prev_scope = {
+            let mut ym = self.yandex.blocking_write();
+            let old_scope = ym.account_scope();
+            ym.set_credentials(token.clone(), account_name, uid);
+            old_scope
+        };
+        if token.is_none()
+            || (uid.is_some() && prev_scope != format!("ym_uid_{}", uid.unwrap_or(0)))
+        {
+            self.ios_audio_cache.clear_account_scope(&prev_scope);
+        }
     }
 
     pub fn set_audio_quality(&self, quality: u8) {
@@ -509,8 +524,23 @@ impl FlowlyCore {
 
     pub fn verify_yandex_token(&self, token: String) -> Result<FfiAccountInfo, FlowlyError> {
         self.rt.block_on(async {
-            let mut ym = self.yandex.write().await;
-            let (account_name, uid) = ym.verify_and_fetch_account(&token).await?;
+            let (client, start_epoch, prev_scope) = {
+                let ym = self.yandex.read().await;
+                (ym.client().clone(), ym.auth_epoch(), ym.account_scope())
+            };
+            let (account_name, uid) =
+                YandexMusicProvider::fetch_account_status_with_client(&client, &token).await?;
+            {
+                let mut ym = self.yandex.write().await;
+                if ym.auth_epoch() == start_epoch {
+                    ym.set_credentials(Some(token.clone()), Some(account_name.clone()), Some(uid));
+                }
+            }
+            *self.lyrics_token.write().await = Some(token);
+            let new_scope = format!("ym_uid_{uid}");
+            if prev_scope != new_scope && prev_scope != "ym_anon" {
+                self.ios_audio_cache.clear_account_scope(&prev_scope);
+            }
             Ok(FfiAccountInfo { account_name, uid })
         })
     }
@@ -532,7 +562,7 @@ impl FlowlyCore {
 
     pub fn set_track_like(&self, track_id: String, liked: bool) -> Result<(), FlowlyError> {
         self.rt.block_on(async {
-            let mut ym = self.yandex.write().await;
+            let ym = self.yandex.read().await;
             ym.set_track_like(&track_id, liked).await?;
             Ok(())
         })
@@ -540,7 +570,7 @@ impl FlowlyCore {
 
     pub fn set_track_dislike(&self, track_id: String) -> Result<(), FlowlyError> {
         self.rt.block_on(async {
-            let mut ym = self.yandex.write().await;
+            let ym = self.yandex.read().await;
             ym.set_track_dislike(&track_id).await?;
             Ok(())
         })
@@ -556,7 +586,7 @@ impl FlowlyCore {
 
     pub fn fetch_liked_tracks(&self) -> Result<Vec<FfiTrack>, FlowlyError> {
         self.rt.block_on(async {
-            let mut ym = self.yandex.write().await;
+            let ym = self.yandex.read().await;
             let tracks = ym.fetch_liked_tracks().await?;
             Ok(tracks.into_iter().map(FfiTrack::from).collect())
         })
@@ -564,7 +594,7 @@ impl FlowlyCore {
 
     pub fn fetch_playlists(&self) -> Result<Vec<FfiPlaylist>, FlowlyError> {
         self.rt.block_on(async {
-            let mut ym = self.yandex.write().await;
+            let ym = self.yandex.read().await;
             let playlists = ym.fetch_playlists().await?;
             Ok(playlists
                 .into_iter()
@@ -748,13 +778,7 @@ impl FlowlyCore {
             return Vec::new();
         }
         self.rt.block_on(async {
-            let client = reqwest::Client::builder()
-                .timeout(std::time::Duration::from_secs(10))
-                .user_agent(
-                    "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
-                )
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new());
+            let client = network::proxy::shared_direct_client();
 
             // Preserve line count by replacing empty lines with a placeholder
             let normalized: Vec<String> = lines
@@ -824,24 +848,11 @@ impl FlowlyCore {
     }
 
     pub fn audio_cache_mb(&self) -> u64 {
-        let dir = self.cache_dir.join("ios_audio");
-        let mut total: u64 = 0;
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata() {
-                    if meta.is_file() {
-                        total += meta.len();
-                    }
-                }
-            }
-        }
-        total / (1024 * 1024)
+        self.ios_audio_cache.total_bytes() / (1024 * 1024)
     }
 
     pub fn clear_audio_cache(&self) {
-        let dir = self.cache_dir.join("ios_audio");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::create_dir_all(&dir);
+        self.ios_audio_cache.clear_all();
     }
 
     /// Warms up the fckcensordata map in the background without blocking playback.
@@ -877,77 +888,100 @@ impl FlowlyCore {
     }
 
     /// Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`
-    /// is already an `http(s)://` URL from FckCensorData), caches it with magic-bytes extension,
-    /// and returns the local file path.
+    /// is already an `http(s)://` URL from FckCensorData), streams it atomically into the bounded
+    /// LRU `AudioCacheV2` with per-key deduplication and account/quality isolation, and returns the local file path.
     pub fn resolve_and_cache_track(&self, track_id: String) -> Result<String, FlowlyError> {
         self.rt.block_on(async {
-            let out_dir = self.cache_dir.join("ios_audio");
             let is_direct_url = track_id.starts_with("http://") || track_id.starts_with("https://");
+            let (start_epoch, account_scope, quality) = {
+                let ym = self.yandex.read().await;
+                (ym.auth_epoch(), ym.account_scope(), ym.quality())
+            };
+
             let cache_key: String = if is_direct_url {
                 use md5::{Digest, Md5};
                 let mut h = Md5::new();
                 h.update(track_id.as_bytes());
-                format!("clean_{:x}", h.finalize())
+                format!("public_direct_{:x}", h.finalize())
             } else {
-                track_id.clone()
+                let safe_id: String = track_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("{account_scope}_ym_q{quality}_{safe_id}")
             };
 
-            for ext in ["mp3", "m4a", "flac"] {
-                let candidate = out_dir.join(format!("{cache_key}.{ext}"));
-                if candidate.exists() {
-                    if let Ok(head) = std::fs::read(&candidate) {
-                        if Self::detect_audio_ext(&head) == Some(ext) {
-                            return Ok(candidate.to_string_lossy().to_string());
-                        } else {
-                            let _ = std::fs::remove_file(&candidate);
+            let key_mutex = self.ios_audio_cache.key_lock(&cache_key).await;
+            let _inflight_guard = key_mutex.lock().await;
+
+            if let Some(hit) = self.ios_audio_cache.lookup(&cache_key) {
+                return Ok(hit.to_string_lossy().to_string());
+            }
+
+            let mut retried_expired = false;
+            let out_path = loop {
+                let (url, client) = if is_direct_url {
+                    (track_id.clone(), network::proxy::shared_direct_client())
+                } else {
+                    let ym = self.yandex.read().await;
+                    if ym.auth_epoch() != start_epoch {
+                        return Err(FlowlyError::Auth {
+                            msg: "Account changed during track resolution".to_string(),
+                        });
+                    }
+                    let url = ym.resolve_playback_url(&track_id).await?.ok_or_else(|| {
+                        FlowlyError::NotFound {
+                            msg: format!("No playback URL for track {track_id}"),
                         }
+                    })?;
+                    (url, ym.client().clone())
+                };
+
+                let resp = client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
+
+                let status = resp.status();
+                if !is_direct_url
+                    && !retried_expired
+                    && (status == reqwest::StatusCode::FORBIDDEN
+                        || status == reqwest::StatusCode::GONE)
+                {
+                    retried_expired = true;
+                    let ym = self.yandex.read().await;
+                    ym.invalidate_resolved_url(&track_id);
+                    continue;
+                }
+
+                if !status.is_success() {
+                    return Err(FlowlyError::Network {
+                        msg: format!("HTTP {} fetching audio", status),
+                    });
+                }
+
+                if !is_direct_url {
+                    let ym = self.yandex.read().await;
+                    if ym.auth_epoch() != start_epoch {
+                        return Err(FlowlyError::Auth {
+                            msg: "Account changed during audio download".to_string(),
+                        });
                     }
                 }
-            }
 
-            let (url, client) = if is_direct_url {
-                let c = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(20))
-                    .user_agent("FlowlyMusicPlayer/0.1.0")
-                    .build()
-                    .unwrap_or_else(|_| reqwest::Client::new());
-                (track_id.clone(), c)
-            } else {
-                let ym = self.yandex.read().await;
-                let url = ym.resolve_playback_url(&track_id).await?.ok_or_else(|| {
-                    FlowlyError::NotFound {
-                        msg: format!("No playback URL for track {track_id}"),
-                    }
-                })?;
-                (url, ym.client().clone())
+                break self
+                    .ios_audio_cache
+                    .stream_response_to_cache(&cache_key, resp)
+                    .await
+                    .map_err(|msg| FlowlyError::Internal { msg })?;
             };
-
-            let resp = client
-                .get(&url)
-                .send()
-                .await
-                .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
-
-            if !resp.status().is_success() {
-                return Err(FlowlyError::Network {
-                    msg: format!("HTTP {} fetching audio", resp.status()),
-                });
-            }
-
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
-
-            let ext = Self::detect_audio_ext(&bytes).ok_or_else(|| FlowlyError::Internal {
-                msg: "Downloaded payload is not a supported audio format".to_string(),
-            })?;
-
-            let _ = std::fs::create_dir_all(&out_dir);
-            let out_path = out_dir.join(format!("{cache_key}.{ext}"));
-            std::fs::write(&out_path, &bytes).map_err(|e| FlowlyError::Internal {
-                msg: format!("Failed to write cached audio: {e}"),
-            })?;
 
             let path_str = out_path.to_string_lossy().to_string();
             if let Some(listener) = self.listener.read().await.as_ref() {
@@ -959,20 +993,31 @@ impl FlowlyCore {
     }
 }
 
-impl FlowlyCore {
-    fn detect_audio_ext(bytes: &[u8]) -> Option<&'static str> {
-        if bytes.len() < 12 {
-            return None;
-        }
-        if bytes.starts_with(b"fLaC") {
-            return Some("flac");
-        }
-        if &bytes[4..8] == b"ftyp" {
-            return Some("m4a");
-        }
-        if bytes.starts_with(b"ID3") || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
-            return Some("mp3");
-        }
-        None
+#[cfg(test)]
+mod core_phase11c_tests {
+    use super::*;
+
+    #[test]
+    fn set_credentials_syncs_lyrics_token_and_clears_on_logout() {
+        let base = std::env::temp_dir().join(format!("flowly_core_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let cache_dir = base.join("cache");
+        let core = FlowlyCore::new(
+            data_dir.to_string_lossy().to_string(),
+            cache_dir.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        core.set_yandex_credentials(Some("secret_tok".into()), Some("Tester".into()), Some(42));
+        assert_eq!(
+            core.lyrics_token.blocking_read().as_deref(),
+            Some("secret_tok")
+        );
+
+        core.set_yandex_credentials(None, None, None);
+        assert!(core.lyrics_token.blocking_read().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
