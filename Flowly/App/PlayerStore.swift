@@ -234,6 +234,9 @@ final class PlayerStore {
     private(set) var isSearching = false
     private(set) var likedTracks: [FfiTrack] = []
     private(set) var likedTrackIds: Set<String> = []
+    private(set) var totalLikedCount: Int = 0
+    private(set) var isLibraryPartialFromCache: Bool = false
+    var displayedLikedCount: Int { max(likedTracks.count, totalLikedCount) }
     private(set) var playlists: [FfiPlaylist] = []
     private(set) var isLoadingLibrary = false
 
@@ -280,9 +283,15 @@ final class PlayerStore {
         let savedToken = KeychainHelper.load(key: Self.tokenKey)
         if let savedToken, !savedToken.isEmpty {
             KeychainHelper.ensureDeviceOnlyAccessibility(key: Self.tokenKey)
-            let hash = HomeSnapshotStore.accountHash(for: savedToken)
-            self.activeAccountHash = hash
-            HomeSnapshotStore.lastActiveAccountHash = hash
+            let tokHash = HomeSnapshotStore.tokenHash(for: savedToken)
+            let accountKey: String
+            if let uid = HomeSnapshotStore.providerUid(forTokenHash: tokHash) {
+                accountKey = HomeSnapshotStore.stableAccountKey(uid: uid)
+            } else {
+                accountKey = "tok_\(tokHash)"
+            }
+            self.activeAccountHash = accountKey
+            HomeSnapshotStore.lastActiveAccountKey = accountKey
             self.authState = .restoringSession
         } else {
             self.authState = .guest
@@ -326,6 +335,8 @@ final class PlayerStore {
                 self.accountName = name
             }
             self.likedTracks = snap.likedTracks.map { $0.toFfi() }
+            self.totalLikedCount = max(snap.totalLikedCount, self.likedTracks.count)
+            self.isLibraryPartialFromCache = snap.isLikedPartial
             self.likedTrackIds = Set(snap.likedTrackIds)
             self.playlists = snap.playlists.map { $0.toFfi() }
             if self.chartTracks.isEmpty {
@@ -337,11 +348,9 @@ final class PlayerStore {
             if self.authState == .restoringSession {
                 self.authState = .cachedAwaitingValidation
             }
-        } else if self.authState == .restoringSession {
-            // Even without a prior snapshot, keep cachedAwaitingValidation if token exists
-            // or stay restoringSession briefly until core verifies.
-            self.authState = .cachedAwaitingValidation
         }
+        // If snapshot is missing or corrupted, stay in .restoringSession until verifyAndSignIn
+        // completes (isRestoringOrCached remains true so guest/onboarding UI never flashes).
 
         self.isInitialRestoreReady = true
     }
@@ -441,18 +450,39 @@ final class PlayerStore {
                 try core.verifyYandexToken(token: token)
             }.value
             guard self.authGeneration == gen else { return }
-            let newHash = HomeSnapshotStore.accountHash(for: token)
-            if let oldHash = self.activeAccountHash, oldHash != newHash {
-                // Account switch: reset previous account's in-memory and private cached state.
-                resetAccountScopedState(clearingHash: oldHash)
+            let tokHash = HomeSnapshotStore.tokenHash(for: token)
+            HomeSnapshotStore.setProviderUid(info.uid, forTokenHash: tokHash)
+            let stableKey = HomeSnapshotStore.stableAccountKey(uid: info.uid)
+
+            if let oldKey = self.activeAccountHash, oldKey != stableKey {
+                if oldKey.hasPrefix("tok_") {
+                    HomeSnapshotStore.clear(for: oldKey)
+                } else {
+                    // Account switch detected during validation: isolate & reset old account state.
+                    librarySyncGeneration &+= 1
+                    resetAccountScopedState(clearingHash: oldKey)
+                }
             }
             _ = KeychainHelper.save(key: Self.tokenKey, value: token)
-            self.activeAccountHash = newHash
-            HomeSnapshotStore.lastActiveAccountHash = newHash
+            self.activeAccountHash = stableKey
+            HomeSnapshotStore.lastActiveAccountKey = stableKey
             self.accountName = info.accountName
             self.authState = .authenticated
             self.errorMessage = nil
-            persistHomeSnapshot()
+
+            // If we switched to an existing stable UID snapshot not yet loaded in memory, load it now.
+            if self.likedTracks.isEmpty, let existingSnap = HomeSnapshotStore.load(for: stableKey) {
+                self.likedTracks = existingSnap.likedTracks.map { $0.toFfi() }
+                self.totalLikedCount = max(existingSnap.totalLikedCount, self.likedTracks.count)
+                self.isLibraryPartialFromCache = existingSnap.isLikedPartial
+                self.likedTrackIds = Set(existingSnap.likedTrackIds)
+                self.playlists = existingSnap.playlists.map { $0.toFfi() }
+                if self.chartTracks.isEmpty {
+                    self.chartTracks = existingSnap.chartTracks.map { $0.toFfi() }
+                }
+            } else {
+                persistHomeSnapshot()
+            }
         } catch {
             guard self.authGeneration == gen else { return }
             let msg = error.localizedDescription.lowercased()
@@ -492,13 +522,13 @@ final class PlayerStore {
         lyricsTask?.cancel()
         lyricsTask = nil
 
-        let previousHash = activeAccountHash ?? HomeSnapshotStore.lastActiveAccountHash
+        let previousHash = activeAccountHash ?? HomeSnapshotStore.lastActiveAccountKey
         KeychainHelper.delete(key: Self.tokenKey)
         core?.setYandexCredentials(token: nil, accountName: nil, uid: nil)
 
         resetAccountScopedState(clearingHash: previousHash)
         activeAccountHash = nil
-        HomeSnapshotStore.lastActiveAccountHash = nil
+        HomeSnapshotStore.lastActiveAccountKey = nil
         authState = .guest
         accountName = nil
         queue = []
@@ -515,6 +545,8 @@ final class PlayerStore {
     private func resetAccountScopedState(clearingHash hash: String?) {
         likedTracks = []
         likedTrackIds = []
+        totalLikedCount = 0
+        isLibraryPartialFromCache = false
         isCurrentLiked = false
         playlists = []
         searchResults = []
@@ -532,9 +564,11 @@ final class PlayerStore {
     private func persistHomeSnapshot() {
         guard let hash = activeAccountHash else { return }
         HomeSnapshotStore.save(
-            accountHash: hash,
+            accountKey: hash,
             accountName: accountName,
             likedTracks: likedTracks,
+            totalLikedCount: displayedLikedCount,
+            isLikedPartial: isLibraryPartialFromCache,
             likedTrackIds: likedTrackIds,
             playlists: playlists,
             chartTracks: chartTracks
@@ -899,10 +933,12 @@ final class PlayerStore {
             likedTrackIds.insert(track.id)
             if !likedTracks.contains(where: { $0.id == track.id }) {
                 likedTracks.insert(track, at: 0)
+                totalLikedCount = max(likedTracks.count, totalLikedCount + 1)
             }
         } else {
             likedTrackIds.remove(track.id)
             likedTracks.removeAll { $0.id == track.id }
+            totalLikedCount = max(likedTracks.count, max(0, totalLikedCount - 1))
         }
         if currentTrack?.id == track.id {
             isCurrentLiked = nextLiked
@@ -1211,6 +1247,8 @@ final class PlayerStore {
 
         if let likedTracks = fetchedLiked {
             self.likedTracks = likedTracks
+            self.totalLikedCount = likedTracks.count
+            self.isLibraryPartialFromCache = false
             self.likedTrackIds = Set(likedTracks.map(\.id))
             if let current = currentTrack {
                 self.isCurrentLiked = self.likedTrackIds.contains(current.id)
@@ -1285,8 +1323,11 @@ final class PlayerStore {
     private var offlineDirectory: URL {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
-        let dir = docs.appendingPathComponent("flowly_offline", isDirectory: true)
+        var dir = docs.appendingPathComponent("flowly_offline", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
         return dir
     }
 

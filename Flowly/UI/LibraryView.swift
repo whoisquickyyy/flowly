@@ -198,7 +198,7 @@ struct LibraryView: View {
             }
             .toolbar(.hidden, for: .navigationBar)
             .task(id: playerStore.isAuthorized) {
-                if playerStore.isAuthorized && playerStore.likedTracks.isEmpty {
+                if playerStore.isAuthorized && (playerStore.likedTracks.isEmpty || playerStore.isLibraryPartialFromCache) {
                     await playerStore.loadLibrary()
                 }
             }
@@ -222,7 +222,7 @@ struct LibraryView: View {
                         .font(.title2.bold())
                         .foregroundStyle(.white)
 
-                    Text("\(playerStore.likedTracks.count) треков")
+                    Text("\(playerStore.displayedLikedCount) треков")
                         .font(.subheadline)
                         .foregroundStyle(.white.opacity(0.72))
                 }
@@ -439,7 +439,7 @@ struct LibraryView: View {
                             .font(AtmosphereTypography.cardTitle)
                             .foregroundStyle(AtmospherePalette.primaryText)
                             .lineLimit(1)
-                        Text("\(playerStore.likedTracks.count) треков")
+                        Text("\(playerStore.displayedLikedCount) треков")
                             .font(AtmosphereTypography.metadata)
                             .foregroundStyle(AtmospherePalette.secondaryText)
                             .lineLimit(1)

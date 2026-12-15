@@ -111,12 +111,14 @@ struct PersistedPlaylist: Codable {
 }
 
 struct HomeLibrarySnapshot: Codable {
-    static let currentSchemaVersion = 1
+    static let currentSchemaVersion = 2
 
     let schemaVersion: Int
     let accountIdHash: String
     let accountName: String?
     let savedAt: TimeInterval
+    let totalLikedCount: Int
+    let isLikedPartial: Bool
     let likedTracks: [PersistedTrack]
     let likedTrackIds: [String]
     let playlists: [PersistedPlaylist]
@@ -124,63 +126,92 @@ struct HomeLibrarySnapshot: Codable {
 }
 
 enum HomeSnapshotStore {
-    private static let activeAccountHashKey = "flowly_active_account_hash"
+    private static let activeAccountKeyDefaultsKey = "flowly_active_account_key"
+    private static let tokenUidMapDefaultsKey = "flowly_token_uid_map"
 
-    static func accountHash(for token: String) -> String {
+    static func tokenHash(for token: String) -> String {
         let digest = SHA256.hash(data: Data(token.utf8))
         return digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    static var lastActiveAccountHash: String? {
-        get { UserDefaults.standard.string(forKey: activeAccountHashKey) }
+    static func stableAccountKey(uid: UInt64) -> String {
+        "ym_uid_\(uid)"
+    }
+
+    static func providerUid(forTokenHash hash: String) -> UInt64? {
+        guard let map = UserDefaults.standard.dictionary(forKey: tokenUidMapDefaultsKey) as? [String: NSNumber],
+              let num = map[hash] else {
+            return nil
+        }
+        return num.uint64Value
+    }
+
+    static func setProviderUid(_ uid: UInt64, forTokenHash hash: String) {
+        var map = UserDefaults.standard.dictionary(forKey: tokenUidMapDefaultsKey) as? [String: NSNumber] ?? [:]
+        map[hash] = NSNumber(value: uid)
+        UserDefaults.standard.set(map, forKey: tokenUidMapDefaultsKey)
+    }
+
+    static var lastActiveAccountKey: String? {
+        get { UserDefaults.standard.string(forKey: activeAccountKeyDefaultsKey) }
         set {
             if let newValue {
-                UserDefaults.standard.set(newValue, forKey: activeAccountHashKey)
+                UserDefaults.standard.set(newValue, forKey: activeAccountKeyDefaultsKey)
             } else {
-                UserDefaults.standard.removeObject(forKey: activeAccountHashKey)
+                UserDefaults.standard.removeObject(forKey: activeAccountKeyDefaultsKey)
             }
         }
     }
 
-    private static func snapshotURL(for accountHash: String) -> URL {
+    private static func snapshotURL(for accountKey: String) -> URL {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? fm.temporaryDirectory
-        let dir = appSupport.appendingPathComponent("flowly/snapshots", isDirectory: true)
+        var dir = appSupport.appendingPathComponent("flowly/snapshots", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("home_\(accountHash).json")
+        var values = URLResourceValues()
+        values.isExcludedFromBackup = true
+        try? dir.setResourceValues(values)
+        return dir.appendingPathComponent("home_\(accountKey).json")
     }
 
-    static func load(for accountHash: String) -> HomeLibrarySnapshot? {
-        let url = snapshotURL(for: accountHash)
+    static func load(for accountKey: String) -> HomeLibrarySnapshot? {
+        let url = snapshotURL(for: accountKey)
         guard let data = try? Data(contentsOf: url),
               let snapshot = try? JSONDecoder().decode(HomeLibrarySnapshot.self, from: data),
               snapshot.schemaVersion == HomeLibrarySnapshot.currentSchemaVersion,
-              snapshot.accountIdHash == accountHash else {
+              snapshot.accountIdHash == accountKey else {
             return nil
         }
         return snapshot
     }
 
     static func save(
-        accountHash: String,
+        accountKey: String,
         accountName: String?,
         likedTracks: [FfiTrack],
+        totalLikedCount: Int,
+        isLikedPartial: Bool,
         likedTrackIds: Set<String>,
         playlists: [FfiPlaylist],
         chartTracks: [FfiTrack]
     ) {
+        let cappedLiked = Array(likedTracks.prefix(150)).map(PersistedTrack.init)
+        let effectiveTotal = max(totalLikedCount, likedTracks.count)
+        let partialFlag = isLikedPartial || (effectiveTotal > cappedLiked.count)
         let snapshot = HomeLibrarySnapshot(
             schemaVersion: HomeLibrarySnapshot.currentSchemaVersion,
-            accountIdHash: accountHash,
+            accountIdHash: accountKey,
             accountName: accountName,
             savedAt: Date().timeIntervalSince1970,
-            likedTracks: Array(likedTracks.prefix(150)).map(PersistedTrack.init),
+            totalLikedCount: effectiveTotal,
+            isLikedPartial: partialFlag,
+            likedTracks: cappedLiked,
             likedTrackIds: Array(likedTrackIds.prefix(5000)),
             playlists: Array(playlists.prefix(60)).map(PersistedPlaylist.init),
             chartTracks: Array(chartTracks.prefix(50)).map(PersistedTrack.init)
         )
-        let url = snapshotURL(for: accountHash)
+        let url = snapshotURL(for: accountKey)
         Task.detached(priority: .utility) {
             if let data = try? JSONEncoder().encode(snapshot) {
                 try? data.write(to: url, options: .atomic)
@@ -188,8 +219,8 @@ enum HomeSnapshotStore {
         }
     }
 
-    static func clear(for accountHash: String) {
-        let url = snapshotURL(for: accountHash)
+    static func clear(for accountKey: String) {
+        let url = snapshotURL(for: accountKey)
         try? FileManager.default.removeItem(at: url)
     }
 }

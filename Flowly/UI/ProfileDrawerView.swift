@@ -478,7 +478,7 @@ struct ProfileDetailView: View {
                                         .font(.caption)
                                         .foregroundStyle(.white.opacity(0.75))
                                 } else {
-                                    Text("\(playerStore.playlists.count) плейлистов · \(playerStore.likedTracks.count) любимых")
+                                    Text("\(playerStore.playlists.count) плейлистов · \(playerStore.displayedLikedCount) любимых")
                                         .font(.caption)
                                         .foregroundStyle(.white.opacity(0.65))
                                 }
@@ -888,7 +888,7 @@ struct ListeningStatsView: View {
 
                             HStack(spacing: 24) {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text(playerStore.likedTracks.count.formatted())
+                                    Text(playerStore.displayedLikedCount.formatted())
                                         .font(AtmosphereTypography.editorialSerif(size: 26))
                                         .foregroundStyle(AtmospherePalette.primaryText)
                                     Text("любимых")

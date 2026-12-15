@@ -622,7 +622,7 @@ private struct HomeView: View {
                 HStack(alignment: .top, spacing: 14) {
                     ArtworkCard(
                         title: "Любимые",
-                        subtitle: playerStore.likedTracks.isEmpty ? "Треки" : "\(playerStore.likedTracks.count) треков",
+                        subtitle: playerStore.likedTracks.isEmpty ? "Треки" : "\(playerStore.displayedLikedCount) треков",
                         size: 136
                     ) {
                         Haptics.medium()

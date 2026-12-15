@@ -92,7 +92,7 @@ struct SettingsView: View {
                                 icon: "chart.line.uptrend.xyaxis",
                                 tileColor: .green,
                                 title: "Статистика прослушивания",
-                                subtitle: "\(flowlyAccount.profile?.totalMinutes ?? (playerStore.history.count * 3)) мин • \(playerStore.likedTracks.count) любимых"
+                                subtitle: "\(flowlyAccount.profile?.totalMinutes ?? (playerStore.history.count * 3)) мин • \(playerStore.displayedLikedCount) любимых"
                             )
                         }
 
