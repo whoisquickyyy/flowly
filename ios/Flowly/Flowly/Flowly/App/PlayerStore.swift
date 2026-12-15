@@ -126,12 +126,17 @@ final class PlayerStore {
         didSet {
             UserDefaults.standard.set(smartMixQueueEnabled, forKey: "flowly_smart_mix_queue")
             if smartMixQueueEnabled {
+                if shuffleEnabled {
+                    shuffleEnabled = false
+                    restoreUnshuffledQueueKeepingCurrent()
+                }
                 evaluateSmartQueueIfNeeded()
             } else {
                 smartQueueTask?.cancel()
                 PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = false
                 PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled"
             }
+            updateShuffleDiagnostics()
         }
     }
     var loudnessNormalizationEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_loudness_norm_enabled") as? Bool ?? true {
@@ -1100,12 +1105,35 @@ final class PlayerStore {
         return tracks.filter { seen.insert($0.id).inserted }
     }
 
+    private static func fisherYatesShuffle<T>(_ items: inout [T]) {
+        guard items.count > 1 else { return }
+        var rng = SystemRandomNumberGenerator()
+        for i in stride(from: items.count - 1, through: 1, by: -1) {
+            let j = Int.random(in: 0...i, using: &rng)
+            if i != j {
+                items.swapAt(i, j)
+            }
+        }
+    }
+
+    func playShuffled(tracks: [FfiTrack], contextName: String) async {
+        let unique = deduplicatedTracks(tracks)
+        guard !unique.isEmpty else { return }
+        smartMixQueueEnabled = false
+        shuffleEnabled = true
+        var shuffled = unique
+        Self.fisherYatesShuffle(&shuffled)
+        guard let first = shuffled.first else { return }
+        await playTrack(first, queueContext: shuffled, contextName: contextName, preserveUnshuffledQueue: unique)
+    }
+
     func playTrack(
         _ track: FfiTrack,
         queueContext: [FfiTrack]? = nil,
         contextName: String? = nil,
         useCrossfade: Bool = false,
-        startAtOverride: Double? = nil
+        startAtOverride: Double? = nil,
+        preserveUnshuffledQueue: [FfiTrack]? = nil
     ) async {
         guard let core else { return }
         if let contextName {
@@ -1123,8 +1151,25 @@ final class PlayerStore {
         }
         if let queueContext, !queueContext.isEmpty {
             self.queueGeneration &+= 1
-            self.unshuffledQueue = queueContext
-            self.queue = shuffleEnabled ? queueContext.shuffled() : queueContext
+            if let preserveUnshuffledQueue {
+                self.unshuffledQueue = preserveUnshuffledQueue
+                self.queue = queueContext
+            } else {
+                self.unshuffledQueue = queueContext
+                if shuffleEnabled {
+                    var copy = queueContext
+                    if let idx = copy.firstIndex(where: { $0.id == track.id }) {
+                        let chosen = copy.remove(at: idx)
+                        Self.fisherYatesShuffle(&copy)
+                        self.queue = [chosen] + copy
+                    } else {
+                        Self.fisherYatesShuffle(&copy)
+                        self.queue = copy
+                    }
+                } else {
+                    self.queue = queueContext
+                }
+            }
         }
         if let prev = currentTrack, prev.id != track.id {
             history.append(prev)
@@ -1889,6 +1934,31 @@ final class PlayerStore {
             if let current = currentTrack {
                 self.isCurrentLiked = self.likedTrackIds.contains(current.id)
             }
+            // If user started Shuffle (or playing) Liked Tracks from partial snapshot, merge newly loaded tracks fairly!
+            if playbackContext == .likedTracks, !likedTracks.isEmpty {
+                let existingIds = Set(self.queue.map(\.id))
+                let newlyLoaded = deduplicatedTracks(likedTracks).filter { !existingIds.contains($0.id) }
+                self.unshuffledQueue = deduplicatedTracks(likedTracks)
+                if !newlyLoaded.isEmpty {
+                    if shuffleEnabled,
+                       let current = currentTrack,
+                       let curIdx = self.queue.firstIndex(where: { $0.id == current.id }) {
+                        let prefix = Array(self.queue[...curIdx])
+                        var tail = Array(self.queue[(curIdx + 1)...])
+                        tail.append(contentsOf: newlyLoaded)
+                        Self.fisherYatesShuffle(&tail)
+                        self.queue = prefix + tail
+                    } else if shuffleEnabled {
+                        var combined = self.queue + newlyLoaded
+                        Self.fisherYatesShuffle(&combined)
+                        self.queue = combined
+                    } else {
+                        self.queue.append(contentsOf: newlyLoaded)
+                    }
+                    self.preloadNextTrack()
+                }
+            }
+            self.updateShuffleDiagnostics()
         }
         if let playlists = fetchedPlaylists {
             self.playlists = playlists
@@ -1933,6 +2003,7 @@ final class PlayerStore {
         smartQueueTask?.cancel()
         queue.move(fromOffsets: source, toOffset: destination)
         preloadNextTrack()
+        updateShuffleDiagnostics()
         saveState()
     }
 
@@ -1941,6 +2012,7 @@ final class PlayerStore {
         smartQueueTask?.cancel()
         queue.remove(atOffsets: offsets)
         preloadNextTrack()
+        updateShuffleDiagnostics()
         saveState()
     }
 
@@ -2172,26 +2244,75 @@ final class PlayerStore {
         guard !playbackContext.isWave else { return }
         shuffleEnabled.toggle()
         if shuffleEnabled {
-            unshuffledQueue = queue
+            smartMixQueueEnabled = false
+            if unshuffledQueue.isEmpty {
+                unshuffledQueue = queue
+            }
             if let current = currentTrack,
                let idx = queue.firstIndex(where: { $0.id == current.id }) {
                 let prefix = Array(queue[...idx])
-                var upcoming = Array(queue[(idx + 1)...])
-                upcoming.shuffle()
-                queue = prefix + upcoming
+                let rest = Array(queue[(idx + 1)...])
+                let pinned = rest.filter { manualPinnedTrackIds.contains($0.id) }
+                var unpinned = rest.filter { !manualPinnedTrackIds.contains($0.id) }
+                Self.fisherYatesShuffle(&unpinned)
+                queue = prefix + pinned + unpinned
             } else {
-                queue.shuffle()
+                var copy = queue
+                Self.fisherYatesShuffle(&copy)
+                queue = copy
             }
-        } else if !unshuffledQueue.isEmpty {
-            if let current = currentTrack,
-               let idx = unshuffledQueue.firstIndex(where: { $0.id == current.id }) {
-                queue = Array(unshuffledQueue[idx...]) + Array(unshuffledQueue[..<idx])
-            } else {
-                queue = unshuffledQueue
-            }
+        } else {
+            restoreUnshuffledQueueKeepingCurrent()
         }
         preloadNextTrack()
+        updateShuffleDiagnostics()
         saveState()
+    }
+
+    private func restoreUnshuffledQueueKeepingCurrent() {
+        guard !unshuffledQueue.isEmpty else { return }
+        if let current = currentTrack,
+           let idx = unshuffledQueue.firstIndex(where: { $0.id == current.id }) {
+            queue = Array(unshuffledQueue[idx...]) + Array(unshuffledQueue[..<idx])
+        } else {
+            queue = unshuffledQueue
+        }
+    }
+
+    private func updateShuffleDiagnostics() {
+        let mode: String = if playbackContext.isWave {
+            "Wave"
+        } else if shuffleEnabled {
+            "Shuffle"
+        } else if smartMixQueueEnabled {
+            "Smart Mix"
+        } else {
+            "Original"
+        }
+
+        let isLikedCtx = playbackContext == .likedTracks
+        let isPartial = isLikedCtx && isLibraryPartialFromCache && totalLikedCount > likedTracks.count
+        let totalCount = isLikedCtx ? max(totalLikedCount, queue.count) : queue.count
+        let loadedCount = isLikedCtx ? likedTracks.count : queue.count
+
+        let curIdx = currentTrack.flatMap { cur in queue.firstIndex(where: { $0.id == cur.id }) }
+        let playedCount = curIdx.map { $0 + 1 } ?? 0
+        let remainingCount = max(0, queue.count - playedCount)
+        let uniqueCount = Set(queue.map(\.id)).count
+        let dupCount = max(0, queue.count - uniqueCount)
+
+        PerformanceCoordinator.shared.shuffleDiagnostics = ShuffleDiagnosticsSnapshot(
+            shuffleState: shuffleEnabled ? (isPartial ? "Partial" : "Active") : "Off",
+            queueMode: mode,
+            collectionTotalCount: totalCount,
+            loadedTrackCount: loadedCount,
+            isPartialCollection: isPartial,
+            shuffledQueueCount: shuffleEnabled ? queue.count : 0,
+            playedCount: playedCount,
+            remainingCount: remainingCount,
+            duplicateCount: dupCount,
+            queueGeneration: queueGeneration
+        )
     }
 
     func cycleRepeatMode() {
@@ -2737,8 +2858,8 @@ final class PlayerStore {
     func evaluateSmartQueueIfNeeded() {
         smartQueueTask?.cancel()
         PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = smartMixQueueEnabled
-        guard smartMixQueueEnabled, let core else {
-            PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled"
+        guard smartMixQueueEnabled, !shuffleEnabled, let core else {
+            PerformanceCoordinator.shared.smartQueueDiagnostics.state = shuffleEnabled ? "Disabled (Shuffle)" : "Disabled"
             return
         }
         let isProtectedAlbum: Bool = {

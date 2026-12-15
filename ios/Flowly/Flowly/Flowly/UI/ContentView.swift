@@ -800,10 +800,7 @@ private struct HomeView: View {
                                 Label("Слушать по порядку", systemImage: "play.fill")
                             }
                             Button {
-                                let shuffled = playerStore.likedTracks.shuffled()
-                                if let pick = shuffled.first {
-                                    Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: "Любимые треки") }
-                                }
+                                Task { await playerStore.playShuffled(tracks: playerStore.likedTracks, contextName: "Любимые треки") }
                             } label: {
                                 Label("Перемешать любимые", systemImage: "shuffle")
                             }
@@ -1688,10 +1685,7 @@ private struct TrackCarouselSection: View {
 
                     Button {
                         Haptics.light()
-                        let shuffled = queueContext.shuffled()
-                        if let pick = shuffled.first {
-                            Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: "Любимые треки") }
-                        }
+                        Task { await playerStore.playShuffled(tracks: queueContext, contextName: "Любимые треки") }
                     } label: {
                         Image(systemName: "shuffle")
                             .font(.caption.bold())

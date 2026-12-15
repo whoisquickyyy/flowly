@@ -1,6 +1,7 @@
 pub mod compatibility;
 pub mod models;
 pub mod queue_engine;
+pub mod shuffle;
 
 pub use models::{
     CompatibilityWeights, MixCandidateInput, MixCompatibilityScore, SmartQueueDecision,

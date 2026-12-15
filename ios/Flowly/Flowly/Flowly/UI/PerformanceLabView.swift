@@ -76,6 +76,7 @@ struct DiagnosticExportReport: Codable {
     let strategyDistribution: [String: Int]
     let smartPreloadDiagnostics: SmartPreloadDiagnosticsSnapshot
     let smartQueueDiagnostics: SmartQueueDiagnosticsSnapshot
+    let shuffleDiagnostics: ShuffleDiagnosticsSnapshot
     let loudnessDiagnostics: LoudnessNormalizationDiagnosticsSnapshot
     let recentTrackedTasks: [TrackedTaskRecord]
     let sessionSummary: DiagnosticSessionSummary?
@@ -275,6 +276,14 @@ struct PerformanceLabView: View {
                     }
                 }
 
+                Section("Shuffle Engine") {
+                    let sh = perf.shuffleDiagnostics
+                    row("Mode / Shuffle State", "\(sh.queueMode) / \(sh.shuffleState)")
+                    row("Collection (Loaded / Total)", "\(sh.loadedTrackCount) / \(sh.collectionTotalCount)\(sh.isPartialCollection ? " (Partial)" : "")")
+                    row("Queue / Played / Rem", "\(sh.shuffledQueueCount) / \(sh.playedCount) / \(sh.remainingCount)")
+                    row("Duplicates / Gen", "\(sh.duplicateCount) / \(sh.queueGeneration)")
+                }
+
                 Section("Smart Preload 2.0") {
                     let sp = perf.smartPreloadDiagnostics
                     row("Preload Depth / Ready", "\(sp.preloadDepth) / \(sp.readyTracksCount)")
@@ -451,6 +460,7 @@ struct PerformanceLabView: View {
             strategyDistribution: perf.strategyDistribution,
             smartPreloadDiagnostics: perf.smartPreloadDiagnostics,
             smartQueueDiagnostics: perf.smartQueueDiagnostics,
+            shuffleDiagnostics: perf.shuffleDiagnostics,
             loudnessDiagnostics: perf.loudnessDiagnostics,
             recentTrackedTasks: perf.recentTrackedTasks,
             sessionSummary: perf.currentSessionSummary(),

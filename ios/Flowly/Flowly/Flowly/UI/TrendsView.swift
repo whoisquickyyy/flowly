@@ -406,10 +406,7 @@ struct TrendsView: View {
 
                 Button {
                     Haptics.medium()
-                    let shuffled = playerStore.chartTracks.shuffled()
-                    if let pick = shuffled.first {
-                        Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: PlayerStore.PlaybackContext.chart.displayTitle) }
-                    }
+                    Task { await playerStore.playShuffled(tracks: playerStore.chartTracks, contextName: PlayerStore.PlaybackContext.chart.displayTitle) }
                 } label: {
                     Label("Перемешать", systemImage: "shuffle")
                         .font(AtmosphereTypography.ui(size: 14, weight: .semibold))

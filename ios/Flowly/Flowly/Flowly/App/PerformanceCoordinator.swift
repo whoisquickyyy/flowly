@@ -219,6 +219,19 @@ struct SmartQueueDiagnosticsSnapshot: Codable {
     var fallbackReason: String?
 }
 
+struct ShuffleDiagnosticsSnapshot: Codable {
+    var shuffleState: String = "Off"
+    var queueMode: String = "Original"
+    var collectionTotalCount: Int = 0
+    var loadedTrackCount: Int = 0
+    var isPartialCollection: Bool = false
+    var shuffledQueueCount: Int = 0
+    var playedCount: Int = 0
+    var remainingCount: Int = 0
+    var duplicateCount: Int = 0
+    var queueGeneration: UInt64 = 0
+}
+
 struct MetricStats: Codable {
     let count: Int
     let min: Double
@@ -310,6 +323,7 @@ final class PerformanceCoordinator {
     var smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
     var loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot()
     var smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot()
+    var shuffleDiagnostics = ShuffleDiagnosticsSnapshot()
     private(set) var transitionHistory: [TransitionHistoryEntry] = []
 
     var strategyDistribution: [String: Int] {

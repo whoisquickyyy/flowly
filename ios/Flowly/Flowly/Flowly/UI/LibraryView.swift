@@ -262,10 +262,7 @@ struct LibraryView: View {
 
                 Button {
                     Haptics.medium()
-                    let shuffled = playerStore.likedTracks.shuffled()
-                    if let pick = shuffled.first {
-                        Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: "Любимые треки") }
-                    }
+                    Task { await playerStore.playShuffled(tracks: playerStore.likedTracks, contextName: "Любимые треки") }
                 } label: {
                     Label("Перемешать", systemImage: "shuffle")
                         .font(.subheadline.bold())
@@ -703,10 +700,7 @@ struct LikedTracksDetailView: View {
 
                         Button {
                             Haptics.medium()
-                            let shuffled = displayedTracks.shuffled()
-                            if let pick = shuffled.first {
-                                Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: "Любимые треки") }
-                            }
+                            Task { await playerStore.playShuffled(tracks: displayedTracks, contextName: "Любимые треки") }
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.subheadline.bold())
@@ -861,10 +855,8 @@ private struct PlaylistDetailView: View {
                         .buttonStyle(.plain)
 
                         Button {
-                            let shuffled = playlist.tracks.shuffled()
-                            if let pick = shuffled.first {
-                                Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: playlist.title) }
-                            }
+                            Haptics.medium()
+                            Task { await playerStore.playShuffled(tracks: playlist.tracks, contextName: playlist.title) }
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.subheadline.bold())

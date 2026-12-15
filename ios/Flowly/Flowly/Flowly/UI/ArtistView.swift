@@ -108,16 +108,7 @@ struct ArtistDetailView: View {
 
                                 Button {
                                     Haptics.medium()
-                                    let shuffled = info.popularTracks.shuffled()
-                                    if let pick = shuffled.first {
-                                        Task {
-                                            await playerStore.playTrack(
-                                                pick,
-                                                queueContext: shuffled,
-                                                contextName: info.name
-                                            )
-                                        }
-                                    }
+                                    Task { await playerStore.playShuffled(tracks: info.popularTracks, contextName: info.name) }
                                 } label: {
                                     Image(systemName: "shuffle")
                                         .font(.title3.weight(.semibold))
