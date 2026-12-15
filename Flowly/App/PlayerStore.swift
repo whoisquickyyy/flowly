@@ -32,9 +32,12 @@ final class PlayerStore {
     private(set) var deviceAuth: FfiDeviceAuth?
     private(set) var isPollingAuth = false
 
-    // Lyrics
-    private(set) var currentLyrics: FfiLyricsResponse?
+    // Lyrics V2
+    private(set) var currentLyricsDocument: FfiLyricsDocument?
     private(set) var isLoadingLyrics = false
+    private(set) var lyricsUserOffsetMs: Int32 = 0
+    private var lyricsGeneration: UInt64 = 0
+    private var lyricsTask: Task<Void, Never>?
 
     // Settings & Preferences (persisted)
     var videoshotsEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_videoshots") as? Bool ?? true {
@@ -355,7 +358,10 @@ final class PlayerStore {
         queue = []
         currentTrack = nil
         currentArtwork = nil
-        currentLyrics = nil
+        lyricsTask?.cancel()
+        lyricsGeneration &+= 1
+        currentLyricsDocument = nil
+        lyricsUserOffsetMs = 0
         likedTracks = []
         playlists = []
     }
@@ -417,7 +423,10 @@ final class PlayerStore {
         currentBpm = nil
         isCurrentLiked = likedTrackIds.contains(track.id)
         isCurrentCleanReplaced = false
-        currentLyrics = nil
+        lyricsTask?.cancel()
+        lyricsGeneration &+= 1
+        currentLyricsDocument = nil
+        lyricsUserOffsetMs = 0
         translatedLines = []
         showLyricsTranslation = false
         currentVideoshotURL = track.backgroundVideoUrl.flatMap(URL.init(string:))
@@ -751,19 +760,77 @@ final class PlayerStore {
 
     // MARK: - Lyrics & AI
 
-    func loadLyricsForCurrentTrack() async {
+    func loadLyricsForCurrentTrack(forceRefresh: Bool = false) async {
+        lyricsTask?.cancel()
+        lyricsGeneration &+= 1
+        let gen = lyricsGeneration
+
         guard let core, let track = currentTrack else {
-            currentLyrics = nil
+            currentLyricsDocument = nil
+            lyricsUserOffsetMs = 0
+            isLoadingLyrics = false
             return
         }
-        isLoadingLyrics = true
-        defer { isLoadingLyrics = false }
 
-        let resp = await Task.detached {
-            core.fetchLyrics(track: track)
-        }.value
-        if currentTrack?.id == track.id {
-            currentLyrics = resp
+        if !forceRefresh, currentLyricsDocument != nil, lyricsTask == nil {
+            // Keep existing document if already loaded for this track unless forced
+        }
+
+        isLoadingLyrics = true
+        let trackId = track.id
+        let listener = SwiftLyricsUpgradeListener { [weak self] upgradedTrackId, document in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                guard self.lyricsGeneration == gen, self.currentTrack?.id == upgradedTrackId else { return }
+                let oldCount = self.currentLyricsDocument?.lines.count
+                self.currentLyricsDocument = document
+                self.lyricsUserOffsetMs = document.userOffsetMs
+                if let oldCount, oldCount != document.lines.count {
+                    self.translatedLines = []
+                    self.showLyricsTranslation = false
+                }
+            }
+        }
+
+        let task = Task.detached(priority: .userInitiated) { () -> FfiLyricsDocument in
+            let options = FfiLyricsFetchOptions(
+                preferWordSync: true,
+                allowNetwork: true,
+                forceRefresh: forceRefresh,
+                providerMode: "auto"
+            )
+            return core.fetchLyricsV2(track: track, options: options, upgradeListener: listener)
+        }
+
+        lyricsTask = Task { [weak self] in
+            let doc = await task.value
+            guard let self else { return }
+            guard !Task.isCancelled, self.lyricsGeneration == gen, self.currentTrack?.id == trackId else { return }
+            self.currentLyricsDocument = doc
+            self.lyricsUserOffsetMs = doc.userOffsetMs
+            self.isLoadingLyrics = false
+        }
+
+        await lyricsTask?.value
+        if self.lyricsGeneration == gen {
+            self.isLoadingLyrics = false
+        }
+    }
+
+    func adjustLyricsOffset(deltaMs: Int32) {
+        let clamped = max(-10_000, min(10_000, lyricsUserOffsetMs + deltaMs))
+        lyricsUserOffsetMs = clamped
+        guard let core, let track = currentTrack else { return }
+        Task.detached(priority: .utility) {
+            core.setLyricsUserOffsetMs(track: track, offsetMs: clamped)
+        }
+    }
+
+    func resetLyricsOffset() {
+        lyricsUserOffsetMs = 0
+        guard let core, let track = currentTrack else { return }
+        Task.detached(priority: .utility) {
+            core.setLyricsUserOffsetMs(track: track, offsetMs: 0)
         }
     }
 
@@ -1193,7 +1260,11 @@ final class PlayerStore {
             showLyricsTranslation = false
             return
         }
-        guard let core, let lyrics = currentLyrics, !lyrics.lines.isEmpty else { return }
+        guard let core,
+              let trackId = currentTrack?.id,
+              let lyrics = currentLyricsDocument,
+              !lyrics.lines.isEmpty else { return }
+        let gen = lyricsGeneration
         if translatedLines.count == lyrics.lines.count {
             showLyricsTranslation = true
             return
@@ -1204,6 +1275,7 @@ final class PlayerStore {
         let translated = await Task.detached(priority: .userInitiated) {
             core.translateLines(lines: texts, targetLang: "ru")
         }.value
+        guard lyricsGeneration == gen, currentTrack?.id == trackId else { return }
         if !translated.isEmpty {
             translatedLines = translated
             showLyricsTranslation = true
@@ -1529,4 +1601,16 @@ private struct PersistedPlayerState: Codable {
     let activeEqPresetName: String
     let eqBands: [Float]
     let censorBypassEnabled: Bool
+}
+
+private final class SwiftLyricsUpgradeListener: LyricsUpgradeListener, @unchecked Sendable {
+    private let handler: (String, FfiLyricsDocument) -> Void
+
+    init(handler: @escaping (String, FfiLyricsDocument) -> Void) {
+        self.handler = handler
+    }
+
+    func onLyricsUpgraded(trackId: String, document: FfiLyricsDocument) {
+        handler(trackId, document)
+    }
 }
