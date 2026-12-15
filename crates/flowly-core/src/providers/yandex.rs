@@ -912,15 +912,32 @@ impl YandexMusicProvider {
             .await;
     }
 
+    /// Finalizes a Rotor batch: deduplicates against `seen` without excluding liked tracks
+    /// genuinely recommended by Rotor, and returns an explicit error if empty (never falling back to library).
+    pub fn finalize_rotor_batch(
+        batch: &[Track],
+        seen: &mut std::collections::HashSet<String>,
+    ) -> Result<Vec<Track>, ProviderError> {
+        let mut collected = Vec::new();
+        for t in batch {
+            if seen.insert(t.id.clone()) {
+                collected.push(t.clone());
+            }
+        }
+        if collected.is_empty() {
+            return Err(ProviderError::Api(
+                "Моя волна не вернула новых рекомендаций".into(),
+            ));
+        }
+        Ok(collected)
+    }
+
     pub async fn fetch_wave_tracks_excluding(
         &mut self,
         exclude_ids: &std::collections::HashSet<String>,
         seed_track_id: Option<&str>,
     ) -> Result<Vec<Track>, ProviderError> {
-        use rand::seq::SliceRandom;
-
         let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
-        let mut collected: Vec<Track> = Vec::new();
         let mut seen = exclude_ids.clone();
         let current = seed_track_id.map(|s| s.trim_start_matches("ym:").to_string());
 
@@ -934,19 +951,22 @@ impl YandexMusicProvider {
                 queue.push(c.clone());
             }
         }
-        if let Ok((batch_id, batch)) = self.rotor_session_tracks(queue).await {
-            self.rotor_batch_id = Some(batch_id);
-            if let Some(c) = current.clone() {
-                self.rotor_prev = Some(c);
-            }
-            for t in &batch {
-                if seen.insert(t.id.clone()) {
-                    collected.push(t.clone());
-                }
+
+        // Ошибки Rotor пробрасываются наверх, никогда не подменяются медиатекой.
+        let (batch_id, batch) = self.rotor_session_tracks(queue).await?;
+        self.rotor_batch_id = Some(batch_id);
+        if let Some(c) = current.clone() {
+            self.rotor_prev = Some(c);
+        }
+
+        let mut collected = Vec::new();
+        for t in &batch {
+            if seen.insert(t.id.clone()) {
+                collected.push(t.clone());
             }
         }
 
-        // Добираем похожие треки и лайки только если ротор вернул совсем мало (< 4 треков)
+        // Добираем похожие треки только если Rotor вернул мало (< 4 треков), но не подменяем лайками.
         if collected.len() < 4 {
             let sim_seed = seed_track_id
                 .map(|s| s.trim_start_matches("ym:").to_string())
@@ -983,21 +1003,10 @@ impl YandexMusicProvider {
             }
         }
 
-        // Свои лайки берём только как крайний фолбэк, если Ротор вообще не дал ни одного нового трека
         if collected.is_empty() {
-            let mut liked = self.fetch_liked_tracks().await.unwrap_or_default();
-            {
-                let mut rng = rand::thread_rng();
-                liked.shuffle(&mut rng);
-            }
-            for t in liked {
-                if seen.insert(t.id.clone()) {
-                    collected.push(t);
-                    if collected.len() >= 24 {
-                        break;
-                    }
-                }
-            }
+            return Err(ProviderError::Api(
+                "Моя волна не вернула новых рекомендаций".into(),
+            ));
         }
 
         Ok(collected)
@@ -2039,5 +2048,28 @@ mod tests {
         );
         ym.invalidate_resolved_url("ym:999");
         assert!(!ym.resolve_cache.lock().unwrap().contains_key("999"));
+    }
+
+    #[test]
+    fn rotor_empty_or_invalid_response_never_falls_back_to_library() {
+        let empty_json = serde_json::json!({"result": {"batchId": "b1", "sequence": []}});
+        assert!(YandexMusicProvider::parse_rotor_batch(&empty_json).is_none());
+
+        let mut seen = std::collections::HashSet::new();
+        let err = YandexMusicProvider::finalize_rotor_batch(&[], &mut seen);
+        assert!(err.is_err());
+
+        // Valid track in Rotor batch is preserved even if caller also likes it.
+        let t = YandexMusicProvider::parse_track(&serde_json::json!({
+            "id": "123",
+            "title": "Wave Track",
+            "artists": [{"name": "Artist"}],
+            "albums": [{"title": "Album"}],
+            "durationMs": 180000
+        }))
+        .unwrap();
+        let ok = YandexMusicProvider::finalize_rotor_batch(&[t.clone(), t], &mut seen).unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].id, "ym:123");
     }
 }
