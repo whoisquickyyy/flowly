@@ -104,6 +104,7 @@ struct FullPlayerView: View {
 
     var playerNamespace: Namespace.ID? = nil
     var onDismiss: (() -> Void)? = nil
+    var onDismissProgress: ((CGFloat) -> Void)? = nil
 
     @State private var showLyrics = false
     @State private var showQueueSheet = false
@@ -507,6 +508,9 @@ struct FullPlayerView: View {
                 isMotionVideoReady = false
             }
         }
+        .onChange(of: dismissDragY) { _, newY in
+            onDismissProgress?(min(max(newY / 320.0, 0), 1.0))
+        }
         .onChange(of: showLyrics) { _, isLyrics in
             if isLyrics { hideChromeForVideo = false }
         }
@@ -792,58 +796,54 @@ struct FullPlayerView: View {
 
     @ViewBuilder
     private var artworkCard: some View {
-        let baseCard = ZStack {
-            if let prev = playerStore.previousArtwork {
-                Image(uiImage: prev)
-                    .resizable()
-                    .scaledToFill()
-                    .opacity(0.0)
-            }
-            if let art = playerStore.currentArtwork {
-                Image(uiImage: art)
-                    .resizable()
-                    .scaledToFill()
-                    .id(playerStore.currentTrack?.id ?? "art")
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else {
-                RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
-                    .fill(AtmospherePalette.surface)
-                    .overlay {
-                        Image(systemName: "music.note")
-                            .font(.system(size: 64))
-                            .foregroundStyle(AtmospherePalette.mutedText)
+        let baseCard = Color.clear
+            .aspectRatio(1, contentMode: .fit)
+            .frame(maxWidth: .infinity)
+            .overlay {
+                ZStack {
+                    if let art = playerStore.currentArtwork {
+                        Image(uiImage: art)
+                            .resizable()
+                            .scaledToFill()
+                            .id(playerStore.currentTrack?.id ?? "art")
+                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
+                    } else {
+                        AtmospherePalette.surface
+                            .overlay {
+                                Image(systemName: "music.note")
+                                    .font(.system(size: 64))
+                                    .foregroundStyle(AtmospherePalette.mutedText)
+                            }
                     }
+                }
             }
-        }
-        .aspectRatio(1, contentMode: .fit)
-        .frame(maxWidth: .infinity)
-        .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous))
-        .overlay {
-            RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
-                .stroke(.white.opacity(0.12), lineWidth: 0.6)
-        }
-        .background {
-            // Circular gradient halo strictly smaller than frame so it never clips into a rectangle
-            Circle()
-                .fill(
-                    RadialGradient(
-                        stops: [
-                            .init(color: playerStore.effectiveAccentColor.opacity(0.28), location: 0.0),
-                            .init(color: (playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(0.14), location: 0.45),
-                            .init(color: .clear, location: 1.0)
-                        ],
-                        center: .center,
-                        startRadius: 20,
-                        endRadius: 210
+            .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
+                    .stroke(.white.opacity(0.12), lineWidth: 0.6)
+            }
+            .shadow(color: .black.opacity(0.45), radius: 22, y: 12)
+            .background {
+                // Circular gradient halo strictly smaller than frame so it never clips into a rectangle
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            stops: [
+                                .init(color: playerStore.effectiveAccentColor.opacity(0.28), location: 0.0),
+                                .init(color: (playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(0.14), location: 0.45),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            center: .center,
+                            startRadius: 20,
+                            endRadius: 210
+                        )
                     )
-                )
-                .frame(width: 440, height: 440)
-                .offset(y: 10)
-                .allowsHitTesting(false)
-        }
-        .shadow(color: .black.opacity(0.45), radius: 22, y: 12)
-        .scaleEffect(audioEngine.isPlaying ? 1.0 : 0.90)
-        .animation(.spring(response: 0.45, dampingFraction: 0.76), value: audioEngine.isPlaying)
+                    .frame(width: 440, height: 440)
+                    .offset(y: 10)
+                    .allowsHitTesting(false)
+            }
+            .scaleEffect(audioEngine.isPlaying ? 1.0 : 0.90)
+            .animation(.spring(response: 0.45, dampingFraction: 0.76), value: audioEngine.isPlaying)
 
         if let playerNamespace {
             baseCard

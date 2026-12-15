@@ -71,6 +71,9 @@ struct DiagnosticExportReport: Codable {
     let waveDiagnostics: WaveDiagnosticsSnapshot
     let shadowTransitionDiagnostics: ShadowTransitionDiagnosticsSnapshot
     let autoMixExecutionDiagnostics: AutoMixExecutionDiagnosticsSnapshot
+    let autoMixReadiness: AutoMixReadinessSnapshot
+    let transitionHistory: [TransitionHistoryEntry]
+    let strategyDistribution: [String: Int]
     let smartPreloadDiagnostics: SmartPreloadDiagnosticsSnapshot
     let loudnessDiagnostics: LoudnessNormalizationDiagnosticsSnapshot
     let recentTrackedTasks: [TrackedTaskRecord]
@@ -211,14 +214,17 @@ struct PerformanceLabView: View {
 
                 Section("AutoMix 2.0 Execution") {
                     let am = perf.autoMixExecutionDiagnostics
+                    let rd = perf.autoMixReadiness
                     Toggle("Enable AutoMix 2.0 Execution", isOn: Binding(
                         get: { playerStore.useAutoMixV2Execution },
                         set: { playerStore.useAutoMixV2Execution = $0 }
                     ))
+                    row("Readiness (A/D/An/P/M)", "\(rd.audioReady ? "1" : "0")/\(rd.deckReady ? "1" : "0")/\(rd.analysisReady ? "1" : "0")/\(rd.transitionPlanReady ? "1" : "0")/\(rd.mixReady ? "1" : "0")")
                     row("Planned / Executed", "\(am.plannedStrategy) / \(am.executedStrategy)")
                     row("State", am.transitionState)
                     let startText = "\(am.plannedStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—") / \(am.actualStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—")"
                     row("Start (Plan / Actual)", startText)
+                    row("Skipped Out / In", String(format: "%.1f s / %.1f s", am.skippedOutroSec, am.skippedIntroSec))
                     row("Planned Lead Time", am.plannedLeadTimeSec.map { String(format: "%.2f s", $0) } ?? "—")
                     row("Start Timing Error", formatMs(am.startTimingErrorMs))
                     row("Beat Alignment Error", am.beatAlignmentErrorMs.map { String(format: "%.1f ms", $0) } ?? "N/A (non-beatmatch)")
@@ -227,8 +233,26 @@ struct PerformanceLabView: View {
                     row("Measured Peak", am.measuredPeakDbfs.map { String(format: "%.1f dBFS", $0) } ?? "Unavailable (tap off)")
                     row("Prep Latency", formatMs(am.preparationLatencyMs))
                     row("Completed / Cancelled", "\(am.completedCount) / \(am.cancelledCount)")
+                    if !perf.strategyDistribution.isEmpty {
+                        let distText = perf.strategyDistribution.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
+                        row("Strategy Dist", distText)
+                    }
                     if let reason = am.fallbackReason, !reason.isEmpty {
                         row("Fallback Reason", reason)
+                    }
+                }
+
+                if !perf.transitionHistory.isEmpty {
+                    Section("Transition History (Last \(perf.transitionHistory.count))") {
+                        ForEach(perf.transitionHistory.prefix(10)) { item in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("\(item.executedStrategy) • \(item.state) • \(Int((item.confidence * 100).rounded()))%")
+                                    .font(.caption.monospaced())
+                                Text(String(format: "dur=%.1fs skip=%.1f/%.1fs ratio=x%.3f err=%@", item.durationSec, item.skippedOutroSec, item.skippedIntroSec, item.tempoRatio, formatMs(item.startTimingErrorMs)))
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
                     }
                 }
 
@@ -403,6 +427,9 @@ struct PerformanceLabView: View {
             waveDiagnostics: perf.waveDiagnostics,
             shadowTransitionDiagnostics: perf.shadowTransitionDiagnostics,
             autoMixExecutionDiagnostics: perf.autoMixExecutionDiagnostics,
+            autoMixReadiness: perf.autoMixReadiness,
+            transitionHistory: perf.transitionHistory,
+            strategyDistribution: perf.strategyDistribution,
             smartPreloadDiagnostics: perf.smartPreloadDiagnostics,
             loudnessDiagnostics: perf.loudnessDiagnostics,
             recentTrackedTasks: perf.recentTrackedTasks,

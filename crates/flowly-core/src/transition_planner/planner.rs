@@ -172,6 +172,95 @@ fn best_tempo_match(
     }
 }
 
+fn select_musical_exit_end(
+    from_a: Option<&AudioAnalysisV2>,
+    from_pos: f64,
+    from_dur: f64,
+    duration_sec: f64,
+) -> f64 {
+    let min_end = (from_pos + duration_sec + 0.5).min(from_dur);
+    let Some(fa) = from_a else { return from_dur };
+    if from_dur < 35.0 || min_end >= from_dur - 1.5 {
+        return from_dur;
+    }
+
+    let mut candidates: Vec<(f64, f64)> = vec![(from_dur, 0.2)]; // (end_sec, score)
+
+    // Candidate from tail_cue_sec (energy drop / outro)
+    let tail_end = (fa.tail_cue_sec + duration_sec * 0.65).clamp(min_end, from_dur);
+    let tail_skip = (from_dur - tail_end).clamp(0.0, 32.0);
+    if tail_skip >= 4.0 && fa.tail_vocal < 0.45 {
+        let mut s = 0.55 + (tail_skip / 30.0).min(0.35);
+        if fa.tail_vocal < 0.25 {
+            s += 0.20;
+        }
+        candidates.push((tail_end, s));
+    }
+
+    // Candidates from phrase segments in the last 32 seconds
+    for seg in &fa.phrases {
+        let dist_from_end = from_dur - seg.start_sec;
+        if (10.0..=32.0).contains(&dist_from_end) && seg.start_sec + duration_sec >= min_end {
+            let cand_end = (seg.start_sec + duration_sec).clamp(min_end, from_dur);
+            if seg.label == "outro" || seg.label == "bridge" || seg.energy < 0.52 {
+                let mut s = 0.70 + (1.0 - seg.energy as f64) * 0.4;
+                if fa.tail_vocal < 0.30 {
+                    s += 0.15;
+                }
+                candidates.push((cand_end, s));
+            } else if seg.energy >= 0.72 {
+                // Penalize cutting high-energy chorus
+                candidates.push((cand_end, -0.5));
+            }
+        }
+    }
+
+    let best_end = candidates
+        .into_iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|c| c.0)
+        .unwrap_or(from_dur);
+
+    snap_to_beat_or_downbeat(best_end, Some(fa), 0.75).clamp(min_end, from_dur)
+}
+
+fn select_musical_entry_start(
+    to_a: Option<&AudioAnalysisV2>,
+    to_dur: f64,
+    duration_sec: f64,
+) -> f64 {
+    let Some(ta) = to_a else { return 0.0 };
+    let max_in = ((to_dur - duration_sec - 2.0).max(0.0)).min((to_dur * 0.24).min(24.0));
+    if max_in < 1.0 {
+        return 0.0;
+    }
+
+    let mut candidates: Vec<(f64, f64)> = vec![(0.0, 0.25)];
+
+    let head_cue = ta.head_cue_sec.clamp(0.0, max_in);
+    if head_cue >= 0.5 && ta.head_vocal < 0.40 {
+        candidates.push((head_cue, 0.65));
+    }
+
+    // Check if incoming track has a quiet intro phrase we can smoothly enter near its end
+    if let Some(first) = ta.phrases.first() {
+        if first.label == "intro" && first.energy < 0.48 && ta.head_vocal < 0.30 {
+            let entry = first.end_sec.clamp(0.0, max_in);
+            if entry >= 4.0 {
+                candidates.push((entry, 0.85));
+            }
+        }
+    }
+
+    let best_in = candidates
+        .into_iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|c| c.0)
+        .unwrap_or(0.0);
+
+    snap_to_beat_or_downbeat(best_in, Some(ta), 0.75).clamp(0.0, max_in)
+}
+
 pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
     let start_ts = Instant::now();
 
@@ -336,16 +425,26 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
                 target_tempo_ratio = ratio;
                 half_double_matched = hd;
 
-                // Pick bar duration (4 or 8 bars) clamped to remaining time & [2.5, 14.0]
+                // Pick bar duration (4, 8, or 16 bars) clamped to remaining time & [2.5, 16.0]
                 let bar_sec = 4.0 * (60.0 / fb);
-                let desired_bars = if key_compat == KeyCompatibilityLevel::HarmonicMatch
-                    && energy_delta.map(|d| d.abs() < 0.22).unwrap_or(true)
+                let low_vocal = from_a.map(|a| a.tail_vocal < 0.35).unwrap_or(false)
+                    && to_a.map(|a| a.head_vocal < 0.35).unwrap_or(false);
+                let desired_bars: u32 = if key_compat == KeyCompatibilityLevel::Clash {
+                    4
+                } else if key_compat == KeyCompatibilityLevel::HarmonicMatch
+                    && low_vocal
+                    && fb >= 135.0
+                {
+                    16
+                } else if key_compat == KeyCompatibilityLevel::HarmonicMatch
+                    || key_compat == KeyCompatibilityLevel::Compatible
+                    || energy_delta.map(|d| d.abs() < 0.22).unwrap_or(true)
                 {
                     8
                 } else {
                     4
                 };
-                let candidate_dur = (desired_bars as f64 * bar_sec).clamp(2.5, 14.0);
+                let candidate_dur = (desired_bars as f64 * bar_sec).clamp(2.5, 16.0);
                 let max_allowed = (remaining_sec * 0.8).max(2.0);
                 if candidate_dur <= max_allowed {
                     duration_sec = candidate_dur;
@@ -355,17 +454,9 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
                     duration_bars = Some(4);
                 }
 
-                // Cue point selection snapped to real beat grid
-                if let Some(ta) = to_a {
-                    let raw_in = ta.head_cue_sec.clamp(0.0, (to_dur * 0.15).min(12.0));
-                    in_start_source_sec = snap_to_beat_or_downbeat(raw_in, Some(ta), 0.75)
-                        .clamp(0.0, (to_dur - duration_sec - 1.0).max(0.0));
-                }
-                if let Some(fa) = from_a {
-                    let raw_end = (fa.tail_cue_sec + duration_sec * 0.5).clamp(from_pos + duration_sec, from_dur);
-                    out_end_source_sec = snap_to_beat_or_downbeat(raw_end, Some(fa), 0.75)
-                        .clamp(from_pos + duration_sec, from_dur);
-                }
+                // Multi-candidate musical entry & exit selection snapped to beat grid
+                in_start_source_sec = select_musical_entry_start(to_a, to_dur, duration_sec);
+                out_end_source_sec = select_musical_exit_end(from_a, from_pos, from_dur, duration_sec);
 
                 // Strategy choice based on phrase/energy/key
                 let high_energy = from_a.map(|a| a.average_energy >= 0.55).unwrap_or(false)
@@ -444,6 +535,8 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         dsp_latency_compensation_sec,
         duration_sec: (duration_sec * 1000.0).round() / 1000.0,
         duration_bars,
+        skipped_outro_sec: ((from_dur - out_end_source_sec).max(0.0) * 1000.0).round() / 1000.0,
+        skipped_intro_sec: (in_start_source_sec.max(0.0) * 1000.0).round() / 1000.0,
         from_bpm,
         to_bpm,
         target_tempo_ratio: sanitize_finite(target_tempo_ratio, 1.0).clamp(0.90, 1.10),

@@ -43,6 +43,7 @@ struct ContentView: View {
     @State private var selectedTab: FlowlyTab = .home
     @State private var activeSheet: ActiveSheet?
     @State private var showFullPlayer = false
+    @State private var fullPlayerDismissProgress: CGFloat = 0
     @State private var showProfileDrawer = false
     @Namespace private var playerTransition
 
@@ -85,14 +86,21 @@ struct ContentView: View {
                 }
             }
             .environment(\.atmosphereAnimationsPaused, showFullPlayer)
+            .opacity((showFullPlayer && fullPlayerDismissProgress <= 0.001) ? 0 : 1)
+            .allowsHitTesting(!showFullPlayer)
+            .accessibilityHidden(showFullPlayer)
 
             if showFullPlayer {
                 FullPlayerView(
                     playerNamespace: playerTransition,
                     onDismiss: {
                         withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.36, dampingFraction: 0.88)) {
+                            fullPlayerDismissProgress = 0
                             showFullPlayer = false
                         }
+                    },
+                    onDismissProgress: { progress in
+                        fullPlayerDismissProgress = progress
                     }
                 )
                 .transition(

@@ -97,10 +97,55 @@ struct ShadowTransitionDiagnosticsSnapshot: Codable {
     var planningTimeUs: UInt64 = 0
 }
 
+struct AutoMixReadinessSnapshot: Codable {
+    var audioReady: Bool = false
+    var deckReady: Bool = false
+    var analysisReady: Bool = false
+    var transitionPlanReady: Bool = false
+    var mixReady: Bool = false
+}
+
+struct TransitionHistoryEntry: Codable, Identifiable {
+    let id: UUID
+    let timestamp: String
+    let plannedStrategy: String
+    let executedStrategy: String
+    let state: String
+    let fromAnalysisReady: Bool
+    let toAnalysisReady: Bool
+    let fromBpm: Double?
+    let toBpm: Double?
+    let fromCamelot: String?
+    let toCamelot: String?
+    let confidence: Double
+    let plannedStartSourceSec: Double?
+    let actualStartSourceSec: Double?
+    let durationSec: Double
+    let skippedOutroSec: Double
+    let skippedIntroSec: Double
+    let tempoRatio: Double
+    let plannedLeadTimeSec: Double?
+    let preparationLatencyMs: Double?
+    let startTimingErrorMs: Double?
+    let beatAlignmentErrorMs: Double?
+    let outgoingGainLinear: Double
+    let incomingGainLinear: Double
+    let fallbackReason: String?
+    let performanceProfile: String
+}
+
 struct AutoMixExecutionDiagnosticsSnapshot: Codable {
+    var transitionId: UUID?
     var plannedStrategy: String = "—"
     var executedStrategy: String = "—"
     var transitionState: String = "Idle"
+    var fromAnalysisReady: Bool = false
+    var toAnalysisReady: Bool = false
+    var fromBpm: Double?
+    var toBpm: Double?
+    var fromCamelot: String?
+    var toCamelot: String?
+    var confidence: Double = 0
     var plannedStartSourceSec: Double?
     var actualStartSourceSec: Double?
     var startTimingErrorMs: Double?
@@ -109,6 +154,8 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var tempoRatio: Double = 1.0
     var dspLatencyMs: Double = 0
     var transitionDurationSec: Double = 0
+    var skippedOutroSec: Double = 0
+    var skippedIntroSec: Double = 0
     var outgoingGainLinear: Double = 1.0
     var incomingGainLinear: Double = 1.0
     var measuredPeakDbfs: Double?
@@ -240,8 +287,26 @@ final class PerformanceCoordinator {
     var waveDiagnostics = WaveDiagnosticsSnapshot()
     var shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
     var autoMixExecutionDiagnostics = AutoMixExecutionDiagnosticsSnapshot()
+    var autoMixReadiness = AutoMixReadinessSnapshot()
     var smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
     var loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot()
+    private(set) var transitionHistory: [TransitionHistoryEntry] = []
+
+    var strategyDistribution: [String: Int] {
+        var counts: [String: Int] = [:]
+        for item in transitionHistory where item.state == "Completed" {
+            counts[item.executedStrategy, default: 0] += 1
+        }
+        return counts
+    }
+
+    func recordTransitionHistory(_ entry: TransitionHistoryEntry) {
+        if transitionHistory.contains(where: { $0.id == entry.id }) { return }
+        transitionHistory.insert(entry, at: 0)
+        if transitionHistory.count > 20 {
+            transitionHistory.removeLast(transitionHistory.count - 20)
+        }
+    }
     var isAutoMixCriticalWindow: Bool = false
     var isFrequentSkipMode: Bool = false
     private(set) var recentTrackedTasks: [TrackedTaskRecord] = []

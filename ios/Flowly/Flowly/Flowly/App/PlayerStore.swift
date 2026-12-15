@@ -2241,7 +2241,7 @@ final class PlayerStore {
         }.value) ?? []
     }
 
-    func resolveTrackForTransition(_ track: FfiTrack) async -> (url: URL, analysis: TrackAudioAnalysis?)? {
+    func resolveTrackForTransition(_ track: FfiTrack, analyzeSynchronously: Bool = true) async -> (url: URL, analysis: TrackAudioAnalysis?)? {
         guard let core else { return nil }
         let targetId: String
         if censorBypassEnabled,
@@ -2254,7 +2254,9 @@ final class PlayerStore {
             try core.resolveAndCacheTrack(trackId: targetId)
         }).value else { return nil }
         let url = URL(fileURLWithPath: path)
-        let analysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url, priorityTrack: true)
+        let analysis: TrackAudioAnalysis? = analyzeSynchronously
+            ? await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url, priorityTrack: true)
+            : await TrackAnalyzer.shared.cached(track.id)
         return (url, analysis)
     }
 
@@ -2340,7 +2342,22 @@ final class PlayerStore {
             if let existingPath {
                 readyCount += 1
                 if offset == 0 {
+                    PerformanceCoordinator.shared.autoMixReadiness.audioReady = true
                     audioEngine.prepareInactiveDeck(url: URL(fileURLWithPath: existingPath))
+                    if shouldAnalyzeOnPreload {
+                        Task.detached(priority: .utility) { [weak self] in
+                            let cached = await TrackAnalyzer.shared.cached(id)
+                            if cached == nil {
+                                _ = await TrackAnalyzer.shared.analyze(
+                                    trackId: id,
+                                    fileURL: URL(fileURLWithPath: existingPath)
+                                )
+                            }
+                            await MainActor.run { [weak self] in
+                                self?.scheduleShadowTransitionPlanIfPossible()
+                            }
+                        }
+                    }
                 }
                 continue
             }
@@ -2452,7 +2469,16 @@ final class PlayerStore {
             defer {
                 PerformanceCoordinator.shared.endTrackedTask(prepTaskId, status: prepStatus, cancelReason: prepCancelReason)
             }
-            let resolved = await self.resolveTrackForTransition(nextTrack)
+            var nextURL: URL?
+            if let offlinePath = self.offlineFilePath(for: toId) {
+                nextURL = URL(fileURLWithPath: offlinePath)
+            } else if let cached = self.resolvedPathCache[toId], FileManager.default.fileExists(atPath: cached.path) {
+                nextURL = URL(fileURLWithPath: cached.path)
+            } else if let inflight = self.activePreloadTasks[toId], let path = await inflight.value {
+                nextURL = URL(fileURLWithPath: path)
+            } else if let resolved = await self.resolveTrackForTransition(nextTrack, analyzeSynchronously: false) {
+                nextURL = resolved.url
+            }
             guard !Task.isCancelled,
                   self.trackLoadGeneration == startGen,
                   self.currentTrack?.id == fromId,
@@ -2461,7 +2487,7 @@ final class PlayerStore {
                 prepCancelReason = "track_changed_or_stopped"
                 return
             }
-            guard let (nextURL, toAnalysisSwift) = resolved else {
+            guard let nextURL else {
                 prepStatus = "failed"
                 prepCancelReason = "incoming_resolution_failed"
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
@@ -2471,6 +2497,8 @@ final class PlayerStore {
 
             let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromId)
             let toAnalysis = core.getCachedAudioAnalysis(trackId: toId)
+            PerformanceCoordinator.shared.autoMixReadiness.audioReady = true
+            PerformanceCoordinator.shared.autoMixReadiness.analysisReady = (fromAnalysis != nil && toAnalysis != nil)
             let fromDur = self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(fromTrack.durationSec)
             let fromPos = self.audioEngine.liveCurrentTimeSec()
             let toDur = toAnalysis?.durationSec ?? Double(nextTrack.durationSec)
@@ -2530,7 +2558,7 @@ final class PlayerStore {
                 )
 
                 self.currentTrack = nextTrack
-                self.currentBpm = toAnalysis?.bpm ?? toAnalysisSwift?.detectedBpm
+                self.currentBpm = toAnalysis?.bpm
                 self.isCurrentLiked = self.likedTrackIds.contains(toId)
                 if self.loudnessNormalizationEnabled {
                     let gainDb = (20.0 * log10(max(plan.incomingGainLinear, 1e-4)) * 10.0).rounded() / 10.0
@@ -2749,6 +2777,8 @@ final class PlayerStore {
 
             await MainActor.run { [weak self] in
                 guard let self, self.shadowQueueGeneration == gen, self.currentTrack?.id == fromId else { return }
+                PerformanceCoordinator.shared.autoMixReadiness.analysisReady = (fromAnalysis != nil && toAnalysis != nil)
+                PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = true
                 let idealLead = max((fromDur - plan.outStartSourceSec) + 3.5, 8.0)
                 self.audioEngine.transitionPrepLeadSec = min(idealLead, max(fromDur - 6.0, 8.0))
                 PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot(

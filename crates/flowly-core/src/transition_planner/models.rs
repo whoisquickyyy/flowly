@@ -105,6 +105,8 @@ pub struct TransitionPlan {
 
     pub duration_sec: f64,
     pub duration_bars: Option<u32>,
+    pub skipped_outro_sec: f64,
+    pub skipped_intro_sec: f64,
 
     // Tempo & pitch
     pub from_bpm: Option<f64>,

@@ -543,4 +543,77 @@ mod tests {
         assert_eq!(report.overlap_frames, 0);
         assert_eq!(report.clipped_samples, 0);
     }
+
+    #[test]
+    fn early_musical_exit_and_nonzero_entry_skip_quiet_outer_phrases() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f = make_analysis("t1", Some(128.0), Some("8A"), Some(-14.0), 200.0);
+        f.tail_vocal = 0.15;
+        f.tail_cue_sec = 176.0;
+        f.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.4, label: "intro".into() },
+            TrackPhraseSegment { start_sec: 16.0, end_sec: 174.0, energy: 0.85, label: "chorus".into() },
+            TrackPhraseSegment { start_sec: 174.0, end_sec: 200.0, energy: 0.25, label: "outro".into() },
+        ];
+        let mut t = make_analysis("t2", Some(128.0), Some("8A"), Some(-14.0), 200.0);
+        t.head_vocal = 0.15;
+        t.head_cue_sec = 4.0;
+        t.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.30, label: "intro".into() },
+            TrackPhraseSegment { start_sec: 12.0, end_sec: 180.0, energy: 0.85, label: "chorus".into() },
+        ];
+
+        let mut req = base_req(Some(f), Some(t));
+        req.from_duration_sec = 200.0;
+        req.from_position_sec = 120.0;
+        req.to_duration_sec = 200.0;
+        let plan = engine.plan(&req);
+
+        assert!(plan.skipped_outro_sec >= 8.0, "expected early exit, skipped_outro={}", plan.skipped_outro_sec);
+        assert!(plan.skipped_intro_sec >= 8.0, "expected non-zero entry, skipped_intro={}", plan.skipped_intro_sec);
+    }
+
+    #[test]
+    fn protects_high_energy_chorus_and_vocal_intro() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f = make_analysis("t1", Some(128.0), Some("8A"), Some(-14.0), 200.0);
+        f.tail_vocal = 0.75;
+        f.tail_cue_sec = 192.0;
+        f.phrases = vec![
+            TrackPhraseSegment { start_sec: 170.0, end_sec: 200.0, energy: 0.90, label: "chorus".into() },
+        ];
+        let mut t = make_analysis("t2", Some(128.0), Some("8A"), Some(-14.0), 200.0);
+        t.head_vocal = 0.70;
+        t.head_cue_sec = 0.5;
+        t.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 14.0, energy: 0.35, label: "intro".into() },
+        ];
+
+        let mut req = base_req(Some(f), Some(t));
+        req.from_duration_sec = 200.0;
+        req.from_position_sec = 120.0;
+        req.to_duration_sec = 200.0;
+        let plan = engine.plan(&req);
+
+        assert!(plan.skipped_outro_sec < 6.0, "should not cut high-energy chorus");
+        assert!(plan.skipped_intro_sec < 2.0, "should not skip vocal intro");
+    }
+
+    #[test]
+    fn replan_after_analysis_ready_upgrades_from_smooth_fade() {
+        let engine = TransitionPlannerEngine::new();
+        let f = make_analysis("t1", Some(140.0), Some("8A"), Some(-14.0), 180.0);
+        let req_missing = base_req(Some(f.clone()), None);
+        let p_initial = engine.plan(&req_missing);
+        assert_eq!(p_initial.strategy, TransitionStrategy::SmoothFade);
+
+        let mut t = make_analysis("t2", Some(140.0), Some("8A"), Some(-14.0), 180.0);
+        t.head_vocal = 0.15;
+        let mut f2 = f;
+        f2.tail_vocal = 0.15;
+        let req_ready = base_req(Some(f2), Some(t));
+        let p_upgraded = engine.plan(&req_ready);
+        assert_eq!(p_upgraded.strategy, TransitionStrategy::PhraseMix);
+        assert_eq!(p_upgraded.duration_bars, Some(16));
+    }
 }

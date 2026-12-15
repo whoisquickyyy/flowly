@@ -3724,6 +3724,8 @@ public struct TransitionPlan {
     public var dspLatencyCompensationSec: Double
     public var durationSec: Double
     public var durationBars: UInt32?
+    public var skippedOutroSec: Double
+    public var skippedIntroSec: Double
     public var fromBpm: Double?
     public var toBpm: Double?
     public var targetTempoRatio: Double
@@ -3749,7 +3751,7 @@ public struct TransitionPlan {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, confidence: Double, reasons: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
+    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, confidence: Double, reasons: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
         self.schemaVersion = schemaVersion
         self.plannerVersion = plannerVersion
         self.fromTrackId = fromTrackId
@@ -3766,6 +3768,8 @@ public struct TransitionPlan {
         self.dspLatencyCompensationSec = dspLatencyCompensationSec
         self.durationSec = durationSec
         self.durationBars = durationBars
+        self.skippedOutroSec = skippedOutroSec
+        self.skippedIntroSec = skippedIntroSec
         self.fromBpm = fromBpm
         self.toBpm = toBpm
         self.targetTempoRatio = targetTempoRatio
@@ -3841,6 +3845,12 @@ extension TransitionPlan: Equatable, Hashable {
             return false
         }
         if lhs.durationBars != rhs.durationBars {
+            return false
+        }
+        if lhs.skippedOutroSec != rhs.skippedOutroSec {
+            return false
+        }
+        if lhs.skippedIntroSec != rhs.skippedIntroSec {
             return false
         }
         if lhs.fromBpm != rhs.fromBpm {
@@ -3929,6 +3939,8 @@ extension TransitionPlan: Equatable, Hashable {
         hasher.combine(dspLatencyCompensationSec)
         hasher.combine(durationSec)
         hasher.combine(durationBars)
+        hasher.combine(skippedOutroSec)
+        hasher.combine(skippedIntroSec)
         hasher.combine(fromBpm)
         hasher.combine(toBpm)
         hasher.combine(targetTempoRatio)
@@ -3978,6 +3990,8 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
                 dspLatencyCompensationSec: FfiConverterDouble.read(from: &buf), 
                 durationSec: FfiConverterDouble.read(from: &buf), 
                 durationBars: FfiConverterOptionUInt32.read(from: &buf), 
+                skippedOutroSec: FfiConverterDouble.read(from: &buf), 
+                skippedIntroSec: FfiConverterDouble.read(from: &buf), 
                 fromBpm: FfiConverterOptionDouble.read(from: &buf), 
                 toBpm: FfiConverterOptionDouble.read(from: &buf), 
                 targetTempoRatio: FfiConverterDouble.read(from: &buf), 
@@ -4020,6 +4034,8 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.dspLatencyCompensationSec, into: &buf)
         FfiConverterDouble.write(value.durationSec, into: &buf)
         FfiConverterOptionUInt32.write(value.durationBars, into: &buf)
+        FfiConverterDouble.write(value.skippedOutroSec, into: &buf)
+        FfiConverterDouble.write(value.skippedIntroSec, into: &buf)
         FfiConverterOptionDouble.write(value.fromBpm, into: &buf)
         FfiConverterOptionDouble.write(value.toBpm, into: &buf)
         FfiConverterDouble.write(value.targetTempoRatio, into: &buf)

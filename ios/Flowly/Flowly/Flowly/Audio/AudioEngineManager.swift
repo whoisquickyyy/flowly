@@ -163,6 +163,8 @@ final class AudioEngineManager {
     private var preparedDeckURL: URL?
     private var preparedDeckFile: AVAudioFile?
     private var preparedDeckDetails: AudioStreamDetails?
+    private var preparedDeckTask: Task<Void, Never>?
+    private var activeTransitionId: UUID?
     private(set) var lastPlayWasPreparedDeckHit: Bool = false
 
     private struct VisualizerTapSample: Sendable {
@@ -318,19 +320,31 @@ final class AudioEngineManager {
     func prepareInactiveDeck(url: URL) {
         guard !isCrossfading, transitionState != .scheduled, transitionState != .mixing else { return }
         if preparedDeckURL == url && preparedDeckFile != nil { return }
-        guard let file = try? AVAudioFile(forReading: url),
-              file.processingFormat.sampleRate > 0 else { return }
-        let dur = Double(file.length) / file.processingFormat.sampleRate
-        let details = AudioStreamDetails.inspect(url: url, file: file, durationSec: dur)
-        preparedDeckURL = url
-        preparedDeckFile = file
-        preparedDeckDetails = details
+        preparedDeckTask?.cancel()
+        preparedDeckTask = Task.detached(priority: .utility) { [weak self] in
+            guard !Task.isCancelled,
+                  let file = try? AVAudioFile(forReading: url),
+                  file.processingFormat.sampleRate > 0 else { return }
+            let dur = Double(file.length) / file.processingFormat.sampleRate
+            let details = AudioStreamDetails.inspect(url: url, file: file, durationSec: dur)
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, !self.isCrossfading, self.transitionState != .scheduled else { return }
+                self.preparedDeckURL = url
+                self.preparedDeckFile = file
+                self.preparedDeckDetails = details
+                PerformanceCoordinator.shared.autoMixReadiness.deckReady = true
+            }
+        }
     }
 
     func clearPreparedDeck() {
+        preparedDeckTask?.cancel()
+        preparedDeckTask = nil
         preparedDeckURL = nil
         preparedDeckFile = nil
         preparedDeckDetails = nil
+        PerformanceCoordinator.shared.autoMixReadiness.deckReady = false
     }
 
     func playLocalFile(
@@ -616,12 +630,49 @@ final class AudioEngineManager {
         if wasActive {
             transitionState = .cancelled
             PerformanceCoordinator.shared.isAutoMixCriticalWindow = false
+            PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.cancelled.rawValue
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelledCount += 1
             if let reason {
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = reason
             }
+            commitCurrentTransitionHistory(state: AutoMixTransitionState.cancelled.rawValue)
+            activeTransitionId = nil
         }
+    }
+
+    private func commitCurrentTransitionHistory(state: String) {
+        let diag = PerformanceCoordinator.shared.autoMixExecutionDiagnostics
+        guard let tid = diag.transitionId else { return }
+        let entry = TransitionHistoryEntry(
+            id: tid,
+            timestamp: ISO8601DateFormatter().string(from: Date()),
+            plannedStrategy: diag.plannedStrategy,
+            executedStrategy: diag.executedStrategy,
+            state: state,
+            fromAnalysisReady: diag.fromAnalysisReady,
+            toAnalysisReady: diag.toAnalysisReady,
+            fromBpm: diag.fromBpm,
+            toBpm: diag.toBpm,
+            fromCamelot: diag.fromCamelot,
+            toCamelot: diag.toCamelot,
+            confidence: diag.confidence,
+            plannedStartSourceSec: diag.plannedStartSourceSec,
+            actualStartSourceSec: diag.actualStartSourceSec,
+            durationSec: diag.transitionDurationSec,
+            skippedOutroSec: diag.skippedOutroSec,
+            skippedIntroSec: diag.skippedIntroSec,
+            tempoRatio: diag.tempoRatio,
+            plannedLeadTimeSec: diag.plannedLeadTimeSec,
+            preparationLatencyMs: diag.preparationLatencyMs,
+            startTimingErrorMs: diag.startTimingErrorMs,
+            beatAlignmentErrorMs: diag.beatAlignmentErrorMs,
+            outgoingGainLinear: diag.outgoingGainLinear,
+            incomingGainLinear: diag.incomingGainLinear,
+            fallbackReason: diag.fallbackReason,
+            performanceProfile: PerformanceCoordinator.shared.profile.rawValue
+        )
+        PerformanceCoordinator.shared.recordTransitionHistory(entry)
     }
 
     /// Sample-accurate hardware-scheduled AutoMix 2.0 execution using AVAudioTime and TimePitch.
@@ -636,6 +687,30 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.isAutoMixCriticalWindow = true
         defer { PerformanceCoordinator.shared.isAutoMixCriticalWindow = false }
 
+        let newTransitionId = UUID()
+        cancelScheduledTransition()
+        activeTransitionId = newTransitionId
+
+        // Reset ALL per-transition diagnostics immediately for this transitionId
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionId = newTransitionId
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStrategy = Self.strategyDisplayName(plan.strategy)
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = Self.strategyDisplayName(plan.strategy)
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromAnalysisReady = plan.fromAnalysisVersion > 0
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toAnalysisReady = plan.toAnalysisVersion > 0
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromBpm = plan.fromBpm
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toBpm = plan.toBpm
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromCamelot = plan.fromCamelot
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toCamelot = plan.toCamelot
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.confidence = plan.confidence
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStartSourceSec = plan.outStartSourceSec
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.actualStartSourceSec = nil
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.startTimingErrorMs = nil
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.beatAlignmentErrorMs = nil
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.measuredPeakDbfs = nil
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.skippedOutroSec = plan.skippedOutroSec
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.skippedIntroSec = plan.skippedIntroSec
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = plan.fallbackReason
+
         guard isPlaying,
               let outgoingFile = (activeDeck == .a ? fileA : fileB),
               let outgoingRenderTime = (activeDeck == .a ? deckA : deckB).lastRenderTime,
@@ -645,11 +720,11 @@ final class AudioEngineManager {
             transitionState = .fallback
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Outgoing render clock unavailable"
+            commitCurrentTransitionHistory(state: AutoMixTransitionState.fallback.rawValue)
             return false
         }
 
         let prepStart = CACurrentMediaTime()
-        cancelScheduledTransition()
         transitionState = .preparing
         let transGen = transitionGeneration
 
@@ -665,10 +740,17 @@ final class AudioEngineManager {
         let incomingPitch = incomingDeck == .a ? pitchA : pitchB
         let incomingVarispeed = incomingDeck == .a ? varispeedA : varispeedB
 
-        guard let incomingFile = try? AVAudioFile(forReading: url) else {
+        let incomingFile: AVAudioFile
+        if preparedDeckURL == url, let preFile = preparedDeckFile {
+            incomingFile = preFile
+            clearPreparedDeck()
+        } else if let opened = try? AVAudioFile(forReading: url) {
+            incomingFile = opened
+        } else {
             transitionState = .fallback
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Incoming audio file unreadable"
+            commitCurrentTransitionHistory(state: AutoMixTransitionState.fallback.rawValue)
             return false
         }
 
@@ -694,6 +776,7 @@ final class AudioEngineManager {
             transitionState = .fallback
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Insufficient lead time for hardware schedule"
+            commitCurrentTransitionHistory(state: AutoMixTransitionState.fallback.rawValue)
             return false
         }
 
@@ -741,11 +824,16 @@ final class AudioEngineManager {
         case .highPass: .highPass
         }
 
+        let isPhraseEntrySweep = plan.strategy == .phraseMix && fxMode == .none && plan.durationSec >= 3.0
         incomingEq.bands[0].gain = (plan.durationSec > 0.2 && eqMode != .none) ? -18.0 : 0.0
         incomingEq.bands[1].bypass = true
         if plan.durationSec > 0.2 && fxMode != .none {
             incomingEq.bands[1].filterType = (fxMode == .lowPass) ? .lowPass : .highPass
             incomingEq.bands[1].frequency = (fxMode == .lowPass) ? 500 : 3500
+            incomingEq.bands[1].bypass = false
+        } else if isPhraseEntrySweep {
+            incomingEq.bands[1].filterType = .highPass
+            incomingEq.bands[1].frequency = 260
             incomingEq.bands[1].bypass = false
         }
 
@@ -782,20 +870,16 @@ final class AudioEngineManager {
         transitionState = .scheduled
 
         let prepMs = (CACurrentMediaTime() - prepStart) * 1000.0
-        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStrategy = Self.strategyDisplayName(plan.strategy)
+        PerformanceCoordinator.shared.autoMixReadiness.mixReady = true
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = executedStrategyName
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.scheduled.rawValue
-        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStartSourceSec = plan.outStartSourceSec
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedLeadTimeSec = (rawDeltaSec * 1000.0).rounded() / 1000.0
-        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.startTimingErrorMs = nil
-        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.beatAlignmentErrorMs = nil
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.tempoRatio = Double(effectiveRatio)
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.dspLatencyMs = dspLatencySec * 1000.0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionDurationSec = plan.durationSec
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.outgoingGainLinear = plan.outgoingGainLinear
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.incomingGainLinear = plan.incomingGainLinear
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.preparationLatencyMs = prepMs
-        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = plan.fallbackReason
 
         let isBeatAlignedStrategy = plan.strategy == .beatBlend || plan.strategy == .phraseMix || plan.strategy == .bassSwap || plan.strategy == .manual
 
@@ -852,8 +936,11 @@ final class AudioEngineManager {
                     incomingEq.bands[0].gain = 0.0
                     incomingEq.bands[1].bypass = true
                     self.transitionState = .completed
+                    PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
                     PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.completed.rawValue
                     PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
+                    self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
+                    self.activeTransitionId = nil
                     return
                 }
 
@@ -914,7 +1001,11 @@ final class AudioEngineManager {
                             outgoingEq.bands[0].gain = Float(-24.0 * outBass)
                             incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
                         case .none:
-                            break
+                            if isPhraseEntrySweep {
+                                let sweep = min(max(t / 0.40, 0.0), 1.0)
+                                incomingEq.bands[1].frequency = Float(260.0 - sweep * 220.0)
+                                incomingEq.bands[1].bypass = sweep >= 1.0
+                            }
                         }
 
                         switch fxMode {
@@ -925,7 +1016,11 @@ final class AudioEngineManager {
                             outgoingEq.bands[1].frequency = Float(40 + t * 4460)
                             incomingEq.bands[1].frequency = Float(max(40, 4500 - t * 4460))
                         case .none:
-                            break
+                            if isPhraseEntrySweep {
+                                let sweep = min(max(t / 0.40, 0.0), 1.0)
+                                incomingEq.bands[1].frequency = Float(260.0 - sweep * 220.0)
+                                incomingEq.bands[1].bypass = sweep >= 1.0
+                            }
                         }
 
                         if usePitchLock {
@@ -952,8 +1047,11 @@ final class AudioEngineManager {
                             self.isCrossfading = false
                             self.crossfadeTimer = nil
                             self.transitionState = .completed
+                            PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
                             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.completed.rawValue
                             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
+                            self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
+                            self.activeTransitionId = nil
                         }
                     }
                 }
