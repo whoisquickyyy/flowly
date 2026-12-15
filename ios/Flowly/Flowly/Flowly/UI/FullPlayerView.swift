@@ -1,26 +1,62 @@
 import SwiftUI
 
-extension View {
-    @ViewBuilder
-    func flowlyGlass<S: Shape>(in shape: S, interactive: Bool = false) -> some View {
-        if #available(iOS 26.0, *) {
+private struct FlowlyVisualStyleKey: EnvironmentKey {
+    static let defaultValue: EffectiveVisualStyle = .glass
+}
+
+extension EnvironmentValues {
+    var flowlyVisualStyle: EffectiveVisualStyle {
+        get { self[FlowlyVisualStyleKey.self] }
+        set { self[FlowlyVisualStyleKey.self] = newValue }
+    }
+}
+
+private struct FlowlyGlassModifier<S: Shape>: ViewModifier {
+    @Environment(\.flowlyVisualStyle) private var visualStyle
+    let shape: S
+    let interactive: Bool
+
+    func body(content: Content) -> some View {
+        if visualStyle == .classic {
+            content
+                .background(AtmospherePalette.surface.opacity(0.94), in: shape)
+                .overlay {
+                    shape.stroke(Color.white.opacity(0.09), lineWidth: 0.5)
+                }
+        } else if #available(iOS 26.0, *) {
             if interactive {
-                self.glassEffect(.regular.interactive(), in: shape)
+                content.glassEffect(.regular.interactive(), in: shape)
             } else {
-                self.glassEffect(.regular, in: shape)
+                content.glassEffect(.regular, in: shape)
             }
         } else {
-            self.background(.ultraThinMaterial, in: shape)
+            content.background(.ultraThinMaterial, in: shape)
         }
     }
+}
 
-    @ViewBuilder
-    func flowlyGlassContainer(spacing: CGFloat = 10) -> some View {
-        if #available(iOS 26.0, *) {
-            GlassEffectContainer(spacing: spacing) { self }
+private struct FlowlyGlassContainerModifier: ViewModifier {
+    @Environment(\.flowlyVisualStyle) private var visualStyle
+    let spacing: CGFloat
+
+    func body(content: Content) -> some View {
+        if visualStyle == .classic {
+            content
+        } else if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { content }
         } else {
-            self
+            content
         }
+    }
+}
+
+extension View {
+    func flowlyGlass<S: Shape>(in shape: S, interactive: Bool = false) -> some View {
+        modifier(FlowlyGlassModifier(shape: shape, interactive: interactive))
+    }
+
+    func flowlyGlassContainer(spacing: CGFloat = 10) -> some View {
+        modifier(FlowlyGlassContainerModifier(spacing: spacing))
     }
 }
 

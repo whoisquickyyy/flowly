@@ -10,6 +10,27 @@ enum PerformanceProfile: String, CaseIterable, Codable {
     case thermal = "Thermal"
 }
 
+enum FlowlyVisualMode: String, CaseIterable, Identifiable, Codable {
+    case adaptive = "Adaptive"
+    case glass = "Atmosphere Glass"
+    case classic = "Atmosphere Classic"
+
+    var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .adaptive: return "Adaptive"
+        case .glass: return "Atmosphere Glass"
+        case .classic: return "Atmosphere Classic"
+        }
+    }
+}
+
+enum EffectiveVisualStyle: String, Codable {
+    case glass = "Glass"
+    case classic = "Classic"
+}
+
 struct DiagnosticEvent: Identifiable, Codable {
     let id: UUID
     let timestamp: Date
@@ -114,6 +135,30 @@ final class PerformanceCoordinator {
     private(set) var isReduceMotionEnabled: Bool = UIAccessibility.isReduceMotionEnabled
     private(set) var memoryWarningCount: Int = 0
     private(set) var isForeground: Bool = true
+    var visualMode: FlowlyVisualMode = FlowlyVisualMode(rawValue: UserDefaults.standard.string(forKey: "flowly_visual_mode") ?? "") ?? .adaptive {
+        didSet {
+            UserDefaults.standard.set(visualMode.rawValue, forKey: "flowly_visual_mode")
+            recomputeEffectiveVisualStyle()
+            recordEvent(category: "UI", message: "Visual mode -> \(visualMode.rawValue) (effective=\(effectiveVisualStyle.rawValue))")
+        }
+    }
+    private(set) var effectiveVisualStyle: EffectiveVisualStyle = .glass
+    let isClassicRecommendedDevice: Bool = {
+        var sysinfo = utsname()
+        uname(&sysinfo)
+        let machine = withUnsafePointer(to: &sysinfo.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) {
+                String(cString: $0)
+            }
+        }
+        let lowRam = ProcessInfo.processInfo.physicalMemory <= 4_500_000_000
+        // iPhone13,* = iPhone 12 family (A14, 4 GB RAM); iPhone12/11/10 = older generations
+        let legacyOrA14 = machine.hasPrefix("iPhone13,")
+            || machine.hasPrefix("iPhone12,")
+            || machine.hasPrefix("iPhone11,")
+            || machine.hasPrefix("iPhone10,")
+        return lowRam || legacyOrA14
+    }()
 
     var startupTimings = StartupTimingsSnapshot()
     var waveDiagnostics = WaveDiagnosticsSnapshot()
@@ -178,6 +223,7 @@ final class PerformanceCoordinator {
     private init() {
         observeSystemNotifications()
         recomputeProfile(immediate: true)
+        recomputeEffectiveVisualStyle()
     }
 
     private func observeSystemNotifications() {
@@ -227,7 +273,27 @@ final class PerformanceCoordinator {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.isReduceMotionEnabled = UIAccessibility.isReduceMotionEnabled
+                self?.recomputeEffectiveVisualStyle()
             }
+        }
+    }
+
+    private func recomputeEffectiveVisualStyle() {
+        let target: EffectiveVisualStyle
+        switch visualMode {
+        case .classic:
+            target = .classic
+        case .glass:
+            target = .glass
+        case .adaptive:
+            if isClassicRecommendedDevice || profile != .normal || isLowPowerMode || isReduceMotionEnabled {
+                target = .classic
+            } else {
+                target = .glass
+            }
+        }
+        if effectiveVisualStyle != target {
+            effectiveVisualStyle = target
         }
     }
 
@@ -320,6 +386,7 @@ final class PerformanceCoordinator {
             recoveryTask = nil
             let prev = profile
             profile = target
+            recomputeEffectiveVisualStyle()
             recordEvent(category: "Perf", message: "Profile \(prev.rawValue) -> \(target.rawValue)")
             return
         }
@@ -335,6 +402,7 @@ final class PerformanceCoordinator {
             if self.rank(verifiedTarget) < self.rank(self.profile) {
                 let prev = self.profile
                 self.profile = verifiedTarget
+                self.recomputeEffectiveVisualStyle()
                 self.recordEvent(category: "Perf", message: "Recovered \(prev.rawValue) -> \(verifiedTarget.rawValue)")
             }
         }

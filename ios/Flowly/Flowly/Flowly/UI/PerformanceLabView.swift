@@ -48,6 +48,8 @@ struct DiagnosticExportReport: Codable {
     let deviceModel: String
     let osVersion: String
     let performanceProfile: String
+    let visualMode: String
+    let effectiveVisualStyle: String
     let thermalState: String
     let lowPowerMode: Bool
     let reduceMotion: Bool
@@ -125,6 +127,7 @@ struct PerformanceLabView: View {
                     row("App", "\(appVersion) (\(appBuild))")
                     row("Device", "\(deviceMachineId) • \(ProcessInfo.processInfo.operatingSystemVersionString)")
                     row("Profile", perf.profile.rawValue)
+                    row("Visual Mode", "\(perf.visualMode.shortTitle) -> \(perf.effectiveVisualStyle.rawValue)\(perf.isClassicRecommendedDevice ? " (Rec: Classic)" : "")")
                     row("Thermal State", thermalLabel)
                     row("Low Power Mode", perf.isLowPowerMode ? "Enabled" : "Off")
                     row("Reduce Motion", perf.isReduceMotionEnabled ? "Enabled" : "Off")
@@ -307,6 +310,8 @@ struct PerformanceLabView: View {
             deviceModel: deviceMachineId,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             performanceProfile: perf.profile.rawValue,
+            visualMode: perf.visualMode.rawValue,
+            effectiveVisualStyle: perf.effectiveVisualStyle.rawValue,
             thermalState: thermalLabel,
             lowPowerMode: perf.isLowPowerMode,
             reduceMotion: perf.isReduceMotionEnabled,

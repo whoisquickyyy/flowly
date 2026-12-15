@@ -936,9 +936,23 @@ private struct NavigationAndHapticsSettingsView: View {
                     .tint(playerStore.brandAccentColor)
             }
 
-            Section("Оформление") {
+            Section {
+                @Bindable var perf = PerformanceCoordinator.shared
+                Picker("Визуальный режим", selection: $perf.visualMode) {
+                    ForEach(FlowlyVisualMode.allCases) { mode in
+                        Text(mode.shortTitle).tag(mode)
+                    }
+                }
+                .tint(playerStore.brandAccentColor)
+
                 Toggle("OLED-режим (чистый #000000)", isOn: $store.oledModeEnabled)
                     .tint(playerStore.brandAccentColor)
+            } header: {
+                Text("Оформление")
+            } footer: {
+                let perf = PerformanceCoordinator.shared
+                let rec = perf.isClassicRecommendedDevice ? " (рекомендовано Classic для этого устройства)" : ""
+                Text("Сейчас активно: \(perf.effectiveVisualStyle.rawValue)\(rec). Classic заменяет кастомный Glass, blur и волны на матовые поверхности; системный хром iOS TabView управляется системой.")
             }
 
             Section("Таб-бар") {

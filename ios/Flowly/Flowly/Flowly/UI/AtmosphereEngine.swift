@@ -162,6 +162,7 @@ struct AtmosphereBackground: View {
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.atmosphereAnimationsPaused) private var envPaused
+    @Environment(\.flowlyVisualStyle) private var visualStyle
 
     var mode: AtmosphereMode = .auto
     var intensity: AtmosphereIntensity = .high
@@ -216,6 +217,7 @@ struct AtmosphereBackground: View {
             || envPaused
             || !isVisible
             || scenePhase != .active
+            || visualStyle == .classic
             || PerformanceCoordinator.shared.shouldPauseDecorativeAnimations
             || mode == .minimal
             || intensity == .low
@@ -242,8 +244,8 @@ struct AtmosphereBackground: View {
                     )
                 }
 
-                // Layer 3: Expressive organic light waves
-                if showWaves, intensity.waveOpacity > 0 {
+                // Layer 3: Expressive organic light waves (disabled in Classic mode)
+                if showWaves, visualStyle != .classic, intensity.waveOpacity > 0 {
                     AtmosphereLightWaves(
                         accent: accent,
                         secondary: secondaryLightColor,
@@ -252,8 +254,8 @@ struct AtmosphereBackground: View {
                     .opacity(min(intensity.waveOpacity * 1.35, 0.85) * clampedAttenuation)
                 }
 
-                // Layer 4: Subtle cached film grain
-                if grainEnabled, !reduceTransparency {
+                // Layer 4: Subtle cached film grain (disabled in Classic mode)
+                if grainEnabled, visualStyle != .classic, !reduceTransparency {
                     AtmosphereGrainOverlay()
                         .opacity((intensity == .high ? 0.036 : 0.020) * clampedAttenuation)
                 }

@@ -81,6 +81,7 @@ struct ContentView: View {
             }
         }
         .environment(\.atmosphereAnimationsPaused, showFullPlayer)
+        .environment(\.flowlyVisualStyle, PerformanceCoordinator.shared.effectiveVisualStyle)
         .fullScreenCover(isPresented: $showFullPlayer) {
             FullPlayerView(
                 onDismiss: {
