@@ -393,11 +393,23 @@ pub trait FlowlyEventListener: Send + Sync {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWaveDiagnostics {
+    pub session_mode: String,
+    pub used_seeds: Vec<String>,
+    pub raw_count: u32,
+    pub accepted_count: u32,
+    pub excluded_queue_count: u32,
+    pub excluded_history_count: u32,
+    pub soft_history_relaxed: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiWaveBatch {
     pub session_id: String,
     pub batch_id: Option<String>,
     pub generation: u64,
     pub tracks: Vec<FfiTrack>,
+    pub diagnostics: FfiWaveDiagnostics,
 }
 
 #[derive(uniffi::Object)]
@@ -596,6 +608,15 @@ impl FlowlyCore {
                 batch_id: batch.session.batch_id,
                 generation: ym.wave_generation(),
                 tracks: batch.tracks.into_iter().map(FfiTrack::from).collect(),
+                diagnostics: FfiWaveDiagnostics {
+                    session_mode: batch.diagnostics.session_mode,
+                    used_seeds: batch.diagnostics.used_seeds,
+                    raw_count: batch.diagnostics.raw_count,
+                    accepted_count: batch.diagnostics.accepted_count,
+                    excluded_queue_count: batch.diagnostics.excluded_queue_count,
+                    excluded_history_count: batch.diagnostics.excluded_history_count,
+                    soft_history_relaxed: batch.diagnostics.soft_history_relaxed,
+                },
             })
         })
     }
@@ -628,30 +649,46 @@ impl FlowlyCore {
                 batch_id: batch.session.batch_id,
                 generation: ym.wave_generation(),
                 tracks: batch.tracks.into_iter().map(FfiTrack::from).collect(),
+                diagnostics: FfiWaveDiagnostics {
+                    session_mode: batch.diagnostics.session_mode,
+                    used_seeds: batch.diagnostics.used_seeds,
+                    raw_count: batch.diagnostics.raw_count,
+                    accepted_count: batch.diagnostics.accepted_count,
+                    excluded_queue_count: batch.diagnostics.excluded_queue_count,
+                    excluded_history_count: batch.diagnostics.excluded_history_count,
+                    soft_history_relaxed: batch.diagnostics.soft_history_relaxed,
+                },
             })
         })
     }
 
     /// Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
-    pub fn wave_track_started(&self, track_id: String) {
+    pub fn wave_track_started(&self, track_id: String) -> bool {
         self.rt.block_on(async {
             let req = {
                 let ym = self.yandex.read().await;
                 ym.prepare_track_started_request(&track_id)
             };
             if let Some((client, token, device_header, url, body)) = req {
-                let _ = client
+                if let Ok(resp) = client
                     .post(&url)
                     .header("Authorization", format!("OAuth {}", token))
                     .header("User-Agent", "Yandex-Music-API")
-                    .header("X-Yandex-Music-Client", "YandexMusicDesktop/5.0")
+                    .header(
+                        "X-Yandex-Music-Client",
+                        "YandexMusicDesktopAppWindows/5.126.1",
+                    )
                     .header("X-Yandex-Music-Device", device_header)
                     .header("X-Yandex-Music-Without-Invocation-Info", "1")
                     .json(&body)
                     .send()
-                    .await;
+                    .await
+                {
+                    return resp.status().is_success();
+                }
             }
-        });
+            false
+        })
     }
 
     /// Синхронно кладёт deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
