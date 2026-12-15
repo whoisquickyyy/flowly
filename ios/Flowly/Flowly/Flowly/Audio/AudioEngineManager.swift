@@ -15,8 +15,6 @@ final class AudioVisualizerState {
     var bands: [CGFloat] = [0.12, 0.18, 0.24, 0.20, 0.14, 0.10]
 }
 
-@MainActor
-@Observable
 struct AudioStreamDetails: Equatable {
     let codec: String
     let sampleRateHz: Int
@@ -89,7 +87,7 @@ struct AudioStreamDetails: Equatable {
         let sr = Int(file.fileFormat.sampleRate > 0 ? file.fileFormat.sampleRate : file.processingFormat.sampleRate)
         let ch = Int(file.processingFormat.channelCount)
         let bitDepth = (file.fileFormat.settings[AVLinearPCMBitDepthKey] as? Int)
-            .filter { $0 > 0 }
+            .flatMap { $0 > 0 ? $0 : nil }
 
         var bitrateKbps: Int? = nil
         if !isLossless,
@@ -118,6 +116,8 @@ struct AudioStreamDetails: Equatable {
     }
 }
 
+@MainActor
+@Observable
 final class AudioEngineManager {
     private let engine = AVAudioEngine()
     private let deckA = AVAudioPlayerNode()

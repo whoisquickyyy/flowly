@@ -43,6 +43,15 @@ struct SongDNAView: View {
         return nil
     }
 
+    private var uncutStatusLabel: String {
+        switch playerStore.uncutStatus {
+        case .confirmedUncut: return "Без цензуры (Uncut)"
+        case .censoredBySetting: return "Цензура по настройке"
+        case .uncutUnavailable: return "Оригинал недоступен"
+        case .unknownOriginal: return "Оригинал"
+        }
+    }
+
     private var streamDetails: AudioStreamDetails? {
         audioEngine.activeAudioDetails
     }
@@ -138,7 +147,7 @@ struct SongDNAView: View {
                                 dnaRow("Год", value: "\(year)")
                             }
                             dnaHairline()
-                            dnaRow("Flowly Uncut", value: playerStore.uncutStatus.shortBadge)
+                            dnaRow("Flowly Uncut", value: uncutStatusLabel)
                         }
 
                         // Artist Action
