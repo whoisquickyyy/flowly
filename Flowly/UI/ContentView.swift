@@ -1873,9 +1873,12 @@ struct ConnectDevicesSheet: View {
                     }
                 }
             }
+            .scrollContentBackground(.hidden)
+            .background(AtmospherePalette.oledBlack.ignoresSafeArea())
             .navigationTitle("Устройства")
             .navigationBarTitleDisplayMode(.inline)
         }
+        .preferredColorScheme(.dark)
     }
 }
 

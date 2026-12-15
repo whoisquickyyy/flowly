@@ -645,9 +645,14 @@ private struct LyricsLookSettingsView: View {
             .padding(.bottom, 32)
         }
         .background {
-            HomeDynamicBackdrop(
-                palette: playerStore.coverPalette,
-                accent: playerStore.effectiveAccentColor
+            AtmosphereBackground(
+                mode: playerStore.atmosphereMode,
+                intensity: .low,
+                coverPalette: playerStore.coverPalette,
+                accent: playerStore.brandAccentColor,
+                oledEnabled: true,
+                grainEnabled: playerStore.atmosphereGrainEnabled,
+                showWaves: false
             )
         }
         .navigationTitle("Тексты песен")
@@ -715,21 +720,51 @@ private struct NavigationAndHapticsSettingsView: View {
         @Bindable var store = playerStore
 
         Form {
+            Section("Атмосфера") {
+                Picker("Режим атмосферы", selection: $store.atmosphereMode) {
+                    ForEach(AtmosphereMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .tint(playerStore.brandAccentColor)
+
+                if playerStore.atmosphereMode == .manual {
+                    Picker("Время суток", selection: $store.atmosphereManualTime) {
+                        ForEach(AtmosphereTimeOfDay.allCases) { tod in
+                            Text(tod.title).tag(tod)
+                        }
+                    }
+                    .tint(playerStore.brandAccentColor)
+                }
+
+                Picker("Интенсивность", selection: $store.atmosphereIntensity) {
+                    ForEach(AtmosphereIntensity.allCases) { level in
+                        Text(level.title).tag(level)
+                    }
+                }
+                .tint(playerStore.brandAccentColor)
+
+                Toggle("Плёночное зерно", isOn: $store.atmosphereGrainEnabled)
+                    .tint(playerStore.brandAccentColor)
+            }
+
             Section("Оформление") {
                 Toggle("OLED-режим (чистый #000000)", isOn: $store.oledModeEnabled)
-                    .tint(playerStore.effectiveAccentColor)
+                    .tint(playerStore.brandAccentColor)
             }
 
             Section("Таб-бар") {
                 Toggle("Показывать подписи под иконками", isOn: $store.showTabLabels)
-                    .tint(playerStore.effectiveAccentColor)
+                    .tint(playerStore.brandAccentColor)
             }
 
             Section("Тактильный отклик") {
                 Toggle("Вибрации (Haptics)", isOn: $store.hapticsEnabled)
-                    .tint(playerStore.effectiveAccentColor)
+                    .tint(playerStore.brandAccentColor)
             }
         }
+        .scrollContentBackground(.hidden)
+        .background(AtmospherePalette.oledBlack.ignoresSafeArea())
         .navigationTitle("Оформление и вибрации")
     }
 }
