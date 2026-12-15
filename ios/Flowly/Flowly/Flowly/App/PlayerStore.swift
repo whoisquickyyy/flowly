@@ -403,12 +403,17 @@ final class PlayerStore {
                 await self?.playNext(finished: true, useCrossfade: false)
             }
         }
+        audioEngine.onPrepareAutoMixTransition = { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.useAutoMixV2Execution else { return }
+                await self.prepareAndScheduleAutoMixV2()
+            }
+        }
         audioEngine.onApproachingEnd = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.useAutoMixV2Execution {
-                    await self.prepareAndScheduleAutoMixV2()
-                } else {
+                // Legacy rollback OR fallback if AutoMix 2.0 did not schedule
+                if !self.useAutoMixV2Execution || self.audioEngine.transitionState == .fallback {
                     self.audioEngine.markApproachingTransitionStarted()
                     await self.playNext(finished: true, useCrossfade: true)
                 }
@@ -2210,10 +2215,24 @@ final class PlayerStore {
         let censorOn = censorBypassEnabled
         let shouldAnalyzeOnPreload = PerformanceCoordinator.shared.profile == .normal
         preloadTask = Task.detached(priority: .utility) { [weak self] in
-            await MainActor.run { PerformanceCoordinator.shared.beginTrackedTask() }
-            defer { Task { @MainActor in PerformanceCoordinator.shared.endTrackedTask() } }
+            let preloadTaskId = await MainActor.run {
+                PerformanceCoordinator.shared.beginTrackedTask(category: "Preload", reason: "upcoming_queue_tracks")
+            }
+            var wasCancelled = false
+            defer {
+                Task { @MainActor in
+                    PerformanceCoordinator.shared.endTrackedTask(
+                        preloadTaskId,
+                        status: wasCancelled ? "cancelled" : "completed",
+                        cancelReason: wasCancelled ? "track_or_queue_changed" : nil
+                    )
+                }
+            }
             for (offset, id) in upcomingIds.enumerated() {
-                if Task.isCancelled { break }
+                if Task.isCancelled {
+                    wasCancelled = true
+                    break
+                }
                 var chosenPath: String?
                 var wasClean = false
                 if censorOn, let cleanId = core.resolveCleanTrackId(trackId: id) {
@@ -2272,14 +2291,24 @@ final class PlayerStore {
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            let prepTaskId = PerformanceCoordinator.shared.beginTrackedTask(category: "AutoMixPrep", reason: "prepare_next_deck")
+            var prepStatus = "completed"
+            var prepCancelReason: String? = nil
+            defer {
+                PerformanceCoordinator.shared.endTrackedTask(prepTaskId, status: prepStatus, cancelReason: prepCancelReason)
+            }
             let resolved = await self.resolveTrackForTransition(nextTrack)
             guard !Task.isCancelled,
                   self.trackLoadGeneration == startGen,
                   self.currentTrack?.id == fromId,
                   self.audioEngine.isPlaying else {
+                prepStatus = "cancelled"
+                prepCancelReason = "track_changed_or_stopped"
                 return
             }
             guard let (nextURL, toAnalysisSwift) = resolved else {
+                prepStatus = "failed"
+                prepCancelReason = "incoming_resolution_failed"
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Incoming track resolution failed"
                 return
@@ -2316,7 +2345,11 @@ final class PlayerStore {
             )
             let plan = core.planTransition(req: req)
 
-            let scheduled = self.audioEngine.scheduleAutoMixTransition(url: nextURL, plan: plan) { [weak self] in
+            let scheduled = self.audioEngine.scheduleAutoMixTransition(
+                url: nextURL,
+                plan: plan,
+                outgoingBeatGridSec: fromAnalysis?.beatGridSec ?? []
+            ) { [weak self] in
                 guard let self,
                       self.trackLoadGeneration == startGen,
                       self.currentTrack?.id == fromId else { return }
@@ -2392,9 +2425,13 @@ final class PlayerStore {
             }
 
             if !scheduled {
-                // Safe legacy rollback if hardware schedule could not arm in time
-                self.audioEngine.markApproachingTransitionStarted()
-                await self.playNext(finished: true, useCrossfade: true)
+                prepStatus = "fallback"
+                prepCancelReason = PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason
+                // Safe legacy rollback only if we are already inside crossfadeLeadSec; otherwise onApproachingEnd will handle
+                if (fromDur - self.audioEngine.liveCurrentTimeSec()) <= self.audioEngine.crossfadeLeadSec {
+                    self.audioEngine.markApproachingTransitionStarted()
+                    await self.playNext(finished: true, useCrossfade: true)
+                }
             }
         }
         autoMixPrepTask = task
@@ -2485,6 +2522,8 @@ final class PlayerStore {
 
             await MainActor.run { [weak self] in
                 guard let self, self.shadowQueueGeneration == gen, self.currentTrack?.id == fromId else { return }
+                let idealLead = max((fromDur - plan.outStartSourceSec) + 3.5, 8.0)
+                self.audioEngine.transitionPrepLeadSec = min(idealLead, max(fromDur - 6.0, 8.0))
                 PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot(
                     fromTrackId: plan.fromTrackId,
                     toTrackId: plan.toTrackId,

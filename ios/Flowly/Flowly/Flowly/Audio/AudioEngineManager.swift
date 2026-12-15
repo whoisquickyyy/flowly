@@ -211,7 +211,9 @@ final class AudioEngineManager {
 
     var onTrackFinished: (() -> Void)?
     var onApproachingEnd: (() -> Void)?
+    var onPrepareAutoMixTransition: (() -> Void)?
     var crossfadeLeadSec: Double = 4.0
+    var transitionPrepLeadSec: Double = 12.0
     var basePlaybackRate: Float = 1.0
 
     private var playbackGeneration = 0
@@ -222,6 +224,7 @@ final class AudioEngineManager {
     private(set) var transitionState: AutoMixTransitionState = .idle
     private var scheduledDeck: Deck?
     private var approachingEndFired = false
+    private var prepTransitionFired = false
     private var wasPlayingBeforeInterruption = false
     private var isRecoveringConfiguration = false
 
@@ -335,6 +338,7 @@ final class AudioEngineManager {
         activeAudioDetails = AudioStreamDetails.inspect(url: url, file: file, durationSec: durationSec)
         currentTimeSec = startAtSec
         approachingEndFired = false
+        prepTransitionFired = false
         wasPlayingBeforeInterruption = false
         crossfadeTimer?.invalidate()
         crossfadeTimer = nil
@@ -572,6 +576,7 @@ final class AudioEngineManager {
 
         if wasActive {
             transitionState = .cancelled
+            PerformanceCoordinator.shared.isAutoMixCriticalWindow = false
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.cancelled.rawValue
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelledCount += 1
             if let reason {
@@ -584,9 +589,13 @@ final class AudioEngineManager {
     func scheduleAutoMixTransition(
         url: URL,
         plan: TransitionPlan,
+        outgoingBeatGridSec: [Double] = [],
         onTransitionStart: @escaping () -> Void
     ) -> Bool {
         ensureGraphConfigured()
+        PerformanceCoordinator.shared.isAutoMixCriticalWindow = true
+        defer { PerformanceCoordinator.shared.isAutoMixCriticalWindow = false }
+
         guard isPlaying,
               let outgoingFile = (activeDeck == .a ? fileA : fileB),
               let outgoingRenderTime = (activeDeck == .a ? deckA : deckB).lastRenderTime,
@@ -737,6 +746,9 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = executedStrategyName
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.scheduled.rawValue
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStartSourceSec = plan.outStartSourceSec
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedLeadTimeSec = (rawDeltaSec * 1000.0).rounded() / 1000.0
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.startTimingErrorMs = nil
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.beatAlignmentErrorMs = nil
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.tempoRatio = Double(effectiveRatio)
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.dspLatencyMs = dspLatencySec * 1000.0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionDurationSec = plan.durationSec
@@ -744,6 +756,8 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.incomingGainLinear = plan.incomingGainLinear
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.preparationLatencyMs = prepMs
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = plan.fallbackReason
+
+        let isBeatAlignedStrategy = plan.strategy == .beatBlend || plan.strategy == .phraseMix || plan.strategy == .bassSwap || plan.strategy == .manual
 
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + compensatedDeltaSec, leeway: .milliseconds(2))
@@ -762,8 +776,20 @@ final class AudioEngineManager {
                 }()
                 if let actualSourceSec {
                     PerformanceCoordinator.shared.autoMixExecutionDiagnostics.actualStartSourceSec = actualSourceSec
-                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.beatAlignmentErrorMs =
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.startTimingErrorMs =
                         (actualSourceSec - plan.outStartSourceSec) * 1000.0
+                    if isBeatAlignedStrategy && !outgoingBeatGridSec.isEmpty {
+                        var nearestDelta = Double.greatestFiniteMagnitude
+                        for b in outgoingBeatGridSec {
+                            let d = actualSourceSec - b
+                            if abs(d) < abs(nearestDelta) {
+                                nearestDelta = d
+                            }
+                        }
+                        if nearestDelta.isFinite && abs(nearestDelta) < 2.0 {
+                            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.beatAlignmentErrorMs = nearestDelta * 1000.0
+                        }
+                    }
                 }
 
                 self.activeDeck = incomingDeck
@@ -772,6 +798,7 @@ final class AudioEngineManager {
                 self.activeAudioDetails = AudioStreamDetails.inspect(url: url, file: incomingFile, durationSec: self.durationSec)
                 self.currentTimeSec = plan.inStartSourceSec
                 self.approachingEndFired = false
+                self.prepTransitionFired = false
                 onTransitionStart()
 
                 let inGain = Float(min(max(plan.incomingGainLinear, 0.25), 1.5))
@@ -1002,6 +1029,9 @@ final class AudioEngineManager {
         if durationSec > crossfadeLeadSec + 8, (durationSec - clamped) > crossfadeLeadSec {
             approachingEndFired = false
         }
+        if durationSec > transitionPrepLeadSec + 8, (durationSec - clamped) > transitionPrepLeadSec {
+            prepTransitionFired = false
+        }
 
         if remaining > 0 {
             node.scheduleSegment(
@@ -1140,8 +1170,18 @@ final class AudioEngineManager {
         }
 
         if isPlaying,
+           !prepTransitionFired,
+           transitionState == .idle || transitionState == .completed || transitionState == .cancelled || transitionState == .fallback,
+           durationSec > transitionPrepLeadSec + 6,
+           (durationSec - currentTimeSec) <= transitionPrepLeadSec {
+            prepTransitionFired = true
+            onPrepareAutoMixTransition?()
+        }
+
+        if isPlaying,
            crossfadeLeadSec > 0.3,
            !approachingEndFired,
+           transitionState != .scheduled && transitionState != .mixing && transitionState != .ready,
            durationSec > crossfadeLeadSec + 8,
            (durationSec - currentTimeSec) <= crossfadeLeadSec {
             approachingEndFired = true

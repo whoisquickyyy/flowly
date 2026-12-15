@@ -177,10 +177,11 @@ actor TrackAnalyzer {
             return await existing.task.value
         }
 
-        let shouldDefer = await MainActor.run {
-            PerformanceCoordinator.shared.shouldDeferHeavyAnalysis
+        let (shouldDefer, isCritical) = await MainActor.run {
+            let p = PerformanceCoordinator.shared
+            return (p.shouldDeferHeavyAnalysis, p.isAutoMixCriticalWindow)
         }
-        if shouldDefer && !priorityTrack {
+        if (shouldDefer || isCritical) && !priorityTrack {
             return nil
         }
 
@@ -195,10 +196,21 @@ actor TrackAnalyzer {
             defer { Task { await self.releaseWorkerSlot() } }
             guard !Task.isCancelled, let coreRef else { return nil }
 
-            await MainActor.run { PerformanceCoordinator.shared.beginTrackedTask() }
-            defer { Task { @MainActor in PerformanceCoordinator.shared.endTrackedTask() } }
-
-            return Self.runStreamingAnalysis(core: coreRef, trackId: trackId, url: fileURL)
+            let trackedId = await MainActor.run {
+                PerformanceCoordinator.shared.beginTrackedTask(
+                    category: "TrackAnalyzer",
+                    reason: priorityTrack ? "current_or_automix" : "preload_next"
+                )
+            }
+            let result = Self.runStreamingAnalysis(core: coreRef, trackId: trackId, url: fileURL, isPriority: priorityTrack)
+            await MainActor.run {
+                PerformanceCoordinator.shared.endTrackedTask(
+                    trackedId,
+                    status: Task.isCancelled ? "cancelled" : (result != nil ? "completed" : "failed"),
+                    cancelReason: Task.isCancelled ? "preempted_or_track_changed" : nil
+                )
+            }
+            return result
         }
 
         inFlight[trackId] = (priorityTrack, task)
@@ -214,7 +226,10 @@ actor TrackAnalyzer {
     private func acquireWorkerSlot(isPriority: Bool) async {
         let maxConcurrent = await MainActor.run {
             let perf = PerformanceCoordinator.shared
-            return (perf.profile == .normal && !perf.isLowPowerMode) ? 2 : 1
+            if perf.isClassicRecommendedDevice || perf.profile != .normal || perf.isLowPowerMode {
+                return 1
+            }
+            return 2
         }
         if activeWorkers < maxConcurrent {
             activeWorkers += 1
@@ -262,7 +277,8 @@ actor TrackAnalyzer {
     private static func runStreamingAnalysis(
         core: FlowlyCore,
         trackId: String,
-        url: URL
+        url: URL,
+        isPriority: Bool
     ) -> TrackAudioAnalysis? {
         guard !Task.isCancelled,
               let file = try? AVAudioFile(forReading: url) else {
@@ -290,6 +306,7 @@ actor TrackAnalyzer {
         }
 
         file.framePosition = 0
+        var chunkIndex = 0
         while file.framePosition < totalFrames {
             if Task.isCancelled {
                 session.cancel()
@@ -310,6 +327,10 @@ actor TrackAnalyzer {
                     ? Array(UnsafeBufferPointer(start: channelData[1], count: framesRead))
                     : nil
                 session.pushPlanarF32(left: left, right: right)
+            }
+            chunkIndex += 1
+            if !isPriority && chunkIndex % 8 == 0 {
+                Thread.sleep(forTimeInterval: 0.002)
             }
         }
 

@@ -103,7 +103,9 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var transitionState: String = "Idle"
     var plannedStartSourceSec: Double?
     var actualStartSourceSec: Double?
+    var startTimingErrorMs: Double?
     var beatAlignmentErrorMs: Double?
+    var plannedLeadTimeSec: Double?
     var tempoRatio: Double = 1.0
     var dspLatencyMs: Double = 0
     var transitionDurationSec: Double = 0
@@ -114,6 +116,15 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var fallbackReason: String?
     var cancelledCount: Int = 0
     var completedCount: Int = 0
+}
+
+struct TrackedTaskRecord: Codable, Identifiable {
+    let id: UUID
+    let category: String
+    let reason: String
+    let durationMs: Double
+    let status: String
+    let cancelReason: String?
 }
 
 struct MetricStats: Codable {
@@ -203,6 +214,9 @@ final class PerformanceCoordinator {
     var waveDiagnostics = WaveDiagnosticsSnapshot()
     var shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
     var autoMixExecutionDiagnostics = AutoMixExecutionDiagnosticsSnapshot()
+    var isAutoMixCriticalWindow: Bool = false
+    private(set) var recentTrackedTasks: [TrackedTaskRecord] = []
+    private var activeTaskStarts: [UUID: (category: String, reason: String, startTs: CFTimeInterval)] = [:]
 
     // Diagnostic session & bounded ring buffer (200 events max, 3600 samples = 60m max)
     private(set) var isDiagnosticSessionActive: Bool = false
@@ -357,6 +371,33 @@ final class PerformanceCoordinator {
 
     func endTrackedTask() {
         activeBackgroundTaskCount = max(0, activeBackgroundTaskCount - 1)
+    }
+
+    @discardableResult
+    func beginTrackedTask(category: String, reason: String) -> UUID {
+        activeBackgroundTaskCount += 1
+        let id = UUID()
+        activeTaskStarts[id] = (category, reason, CFAbsoluteTimeGetCurrent())
+        return id
+    }
+
+    func endTrackedTask(_ id: UUID, status: String = "completed", cancelReason: String? = nil) {
+        activeBackgroundTaskCount = max(0, activeBackgroundTaskCount - 1)
+        if let info = activeTaskStarts.removeValue(forKey: id) {
+            let durMs = (CFAbsoluteTimeGetCurrent() - info.startTs) * 1000.0
+            let rec = TrackedTaskRecord(
+                id: id,
+                category: info.category,
+                reason: info.reason,
+                durationMs: (durMs * 10.0).rounded() / 10.0,
+                status: status,
+                cancelReason: cancelReason
+            )
+            recentTrackedTasks.append(rec)
+            if recentTrackedTasks.count > 40 {
+                recentTrackedTasks.removeFirst(recentTrackedTasks.count - 40)
+            }
+        }
     }
 
     private func startSessionDisplayLink() {

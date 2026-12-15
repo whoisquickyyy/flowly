@@ -71,6 +71,7 @@ struct DiagnosticExportReport: Codable {
     let waveDiagnostics: WaveDiagnosticsSnapshot
     let shadowTransitionDiagnostics: ShadowTransitionDiagnosticsSnapshot
     let autoMixExecutionDiagnostics: AutoMixExecutionDiagnosticsSnapshot
+    let recentTrackedTasks: [TrackedTaskRecord]
     let sessionSummary: DiagnosticSessionSummary?
     let sessionTimeSeries: [DiagnosticSample]
     let recentEvents: [DiagnosticEvent]
@@ -216,7 +217,9 @@ struct PerformanceLabView: View {
                     row("State", am.transitionState)
                     let startText = "\(am.plannedStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—") / \(am.actualStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—")"
                     row("Start (Plan / Actual)", startText)
-                    row("Alignment Error", formatMs(am.beatAlignmentErrorMs))
+                    row("Planned Lead Time", am.plannedLeadTimeSec.map { String(format: "%.2f s", $0) } ?? "—")
+                    row("Start Timing Error", formatMs(am.startTimingErrorMs))
+                    row("Beat Alignment Error", am.beatAlignmentErrorMs.map { String(format: "%.1f ms", $0) } ?? "N/A (non-beatmatch)")
                     row("Tempo Ratio / DSP Lat", String(format: "x%.4f / %.1f ms", am.tempoRatio, am.dspLatencyMs))
                     row("Duration / Gains", String(format: "%.2f s / out=%.2f in=%.2f", am.transitionDurationSec, am.outgoingGainLinear, am.incomingGainLinear))
                     row("Measured Peak", am.measuredPeakDbfs.map { String(format: "%.1f dBFS", $0) } ?? "Unavailable (tap off)")
@@ -372,6 +375,7 @@ struct PerformanceLabView: View {
             waveDiagnostics: perf.waveDiagnostics,
             shadowTransitionDiagnostics: perf.shadowTransitionDiagnostics,
             autoMixExecutionDiagnostics: perf.autoMixExecutionDiagnostics,
+            recentTrackedTasks: perf.recentTrackedTasks,
             sessionSummary: perf.currentSessionSummary(),
             sessionTimeSeries: perf.sessionTimeSeries,
             recentEvents: Array(perf.events.suffix(100))
