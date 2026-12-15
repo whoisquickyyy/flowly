@@ -346,7 +346,9 @@ struct FullPlayerView: View {
                 LyricsView()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
-                VStack(spacing: 10) {
+                Spacer(minLength: 0)
+
+                VStack(alignment: .leading, spacing: 0) {
                     let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
                     ZStack {
                         if !showingMotionVideo {
@@ -370,6 +372,7 @@ struct FullPlayerView: View {
                                 .transition(.scale(scale: 0.4).combined(with: .opacity))
                         }
                     }
+                    .frame(maxWidth: .infinity)
                     .contentShape(Rectangle())
                     .onTapGesture(count: 2) {
                         Haptics.success()
@@ -392,7 +395,7 @@ struct FullPlayerView: View {
                         }
                     }
 
-                    // Compact centered Audio Quality + confirmed UNCUT row directly under artwork
+                    // Compact centered Audio Quality + confirmed UNCUT row directly under artwork (12 pt)
                     HStack(spacing: 10) {
                         if audioEngine.hasLoadedAudio {
                             Button {
@@ -440,17 +443,20 @@ struct FullPlayerView: View {
                             .accessibilityHint("Открыть объяснение Flowly Uncut")
                         }
                     }
+                    .frame(maxWidth: .infinity)
                     .frame(height: 24)
+                    .padding(.top, 12)
                     .opacity(hideChromeForVideo ? 0 : 1)
                     .allowsHitTesting(!hideChromeForVideo)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
 
-                trackInfoRow
-                    .padding(.horizontal, 24)
-                    .padding(.top, 16)
-                    .opacity(hideChromeForVideo ? 0 : 1)
-                    .allowsHitTesting(!hideChromeForVideo)
+                    trackInfoRow
+                        .padding(.horizontal, 24)
+                        .padding(.top, 16)
+                        .opacity(hideChromeForVideo ? 0 : 1)
+                        .allowsHitTesting(!hideChromeForVideo)
+                }
+
+                Spacer(minLength: 0)
             }
 
             PlayerScrubberSection()
@@ -506,7 +512,7 @@ struct FullPlayerView: View {
         }
         .background {
             ZStack {
-                AtmospherePalette.oledBlack.ignoresSafeArea()
+                AtmospherePalette.oledBlack
 
                 // Unified Atmosphere Artwork Layer (also seamless fallback while Motion loads)
                 AtmosphereBackground(
@@ -535,16 +541,14 @@ struct FullPlayerView: View {
                 }
 
                 if showLyrics {
-                    Color.black.opacity(0.36).ignoresSafeArea()
+                    Color.black.opacity(0.36)
                 }
             }
+            .ignoresSafeArea()
         }
-        .clipShape(
-            RoundedRectangle(
-                cornerRadius: (reduceMotion || visualStyle == .classic) ? 0 : min(max(dismissDragY / 320.0, 0), 1.0) * 36.0,
-                style: .continuous
-            )
-        )
+        .modifier(InteractiveDismissClipModifier(
+            cornerRadius: (reduceMotion || visualStyle == .classic) ? 0 : min(max(dismissDragY / 320.0, 0), 1.0) * 36.0
+        ))
         .scaleEffect(reduceMotion ? 1.0 : max(0.92, 1.0 - min(max(dismissDragY / 320.0, 0), 1.0) * 0.08))
         .offset(y: max(0, dismissDragY))
         .gesture(
@@ -1417,6 +1421,18 @@ private struct ProPill: View {
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(.white.opacity(0.12), in: Capsule())
+    }
+}
+
+private struct InteractiveDismissClipModifier: ViewModifier {
+    let cornerRadius: CGFloat
+
+    func body(content: Content) -> some View {
+        if cornerRadius > 0.5 {
+            content.clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+        } else {
+            content
+        }
     }
 }
 
