@@ -204,11 +204,14 @@ mod tests {
                 AnalysisReliability::Unavailable
             },
             tempo_stability: 0.92,
+            head_tempo_stability: 0.92,
+            tail_tempo_stability: 0.92,
             half_double_ambiguous: false,
             beat_grid_sec: beats,
             downbeats_sec: downbeats.clone(),
             first_downbeat_sec: downbeats.first().copied(),
             beat_grid_confidence: if bpm.is_some() { 0.82 } else { 0.0 },
+            downbeat_confidence: if bpm.is_some() { 0.80 } else { 0.0 },
             beat_grid_reliability: if bpm.is_some() {
                 AnalysisReliability::Reliable
             } else {
@@ -316,6 +319,7 @@ mod tests {
         let engine = TransitionPlannerEngine::new();
         let mut f = make_analysis("t1", Some(120.0), Some("8A"), Some(-14.0), 180.0);
         f.tempo_stability = 0.45;
+        f.tail_tempo_stability = 0.45;
         let t = make_analysis("t2", Some(120.0), Some("8A"), Some(-14.0), 180.0);
         let plan = engine.plan(&base_req(Some(f), Some(t)));
 

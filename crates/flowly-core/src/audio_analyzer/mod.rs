@@ -425,4 +425,154 @@ mod tests {
         assert!(cached.bpm.is_some());
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn synth_syncopated_trap_pcm(sr: u32, duration_sec: f64, bpm: f64) -> Vec<f32> {
+        let total = (sr as f64 * duration_sec) as usize;
+        let mut out = vec![0.0f32; total];
+        let beat_samples = (sr as f64 * 60.0 / bpm).round() as usize;
+        let eighth = beat_samples / 2;
+        let mut idx = 0usize;
+        let mut step = 0usize;
+        while idx < total {
+            let is_beat = step % 2 == 0;
+            let is_snare = step % 4 == 2;
+            let is_syncopated_hat = step % 3 == 1 || step % 2 == 1;
+            let burst_len = (sr as f64 * 0.045) as usize;
+            for k in 0..burst_len.min(total - idx) {
+                let t = k as f32 / sr as f32;
+                let env = (-t * 45.0).exp();
+                let mut sample = 0.0f32;
+                if is_beat {
+                    sample += (2.0 * std::f32::consts::PI * 62.0 * t).sin() * 0.65;
+                }
+                if is_snare {
+                    sample += (2.0 * std::f32::consts::PI * 210.0 * t).sin() * 0.40;
+                }
+                if is_syncopated_hat {
+                    sample += (2.0 * std::f32::consts::PI * 5200.0 * t).sin() * 0.22;
+                }
+                out[idx + k] += sample * env;
+            }
+            idx += eighth.max(1);
+            step += 1;
+        }
+        out
+    }
+
+    fn plan_from_analyses(from: AudioAnalysisV2, to: AudioAnalysisV2) -> crate::transition_planner::TransitionPlan {
+        use crate::transition_planner::planner::build_transition_plan;
+        use crate::transition_planner::{AutoMixSettingsInput, TransitionPlanRequest};
+        let req = TransitionPlanRequest {
+            from_track_id: from.track_id.clone(),
+            to_track_id: to.track_id.clone(),
+            from_duration_sec: from.duration_sec,
+            to_duration_sec: to.duration_sec,
+            from_position_sec: (from.duration_sec - 20.0).max(0.0),
+            from_analysis: Some(from),
+            to_analysis: Some(to),
+            settings: AutoMixSettingsInput {
+                enabled: true,
+                smart_automix_enabled: true,
+                preferred_crossfade_sec: 4.0,
+                target_lufs: -14.0,
+                preserve_pitch_tempo_sync: true,
+                max_tempo_shift_ratio: 0.06,
+            },
+            manual_override: None,
+            account_epoch: 1,
+            queue_generation: 1,
+        };
+        build_transition_plan(&req)
+    }
+
+    #[test]
+    fn pcm_to_planner_steady_and_syncopated_trap_succeed_with_beatmatch() {
+        use crate::transition_planner::TransitionStrategy;
+        let dir = temp_cache_dir("pcm_planner_trap");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+
+        let pcm_a = synth_beat_track(sr, 45.0, 120.0, true);
+        let s_a = engine.begin_session("pcm_steady_a".into(), sr, 2, 45.0);
+        feed_chunks(&s_a, &pcm_a, 16384);
+        let a = s_a.finish().expect("steady A");
+
+        let pcm_b = synth_syncopated_trap_pcm(sr, 45.0, 122.0);
+        let s_b = engine.begin_session("pcm_trap_b".into(), sr, 2, 45.0);
+        feed_chunks(&s_b, &pcm_b, 16384);
+        let b = s_b.finish().expect("trap B");
+
+        assert!(a.tempo_stability >= 0.65, "steady stability={}", a.tempo_stability);
+        assert!(b.tail_tempo_stability.max(b.tempo_stability) >= 0.65, "trap stability={}/{}", b.tempo_stability, b.head_tempo_stability);
+
+        let plan = plan_from_analyses(a, b);
+        assert!(
+            matches!(plan.strategy, TransitionStrategy::BeatBlend | TransitionStrategy::PhraseMix | TransitionStrategy::BassSwap),
+            "expected musical beatmatch, got {:?} ({:?})",
+            plan.strategy,
+            plan.failed_condition_detail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pcm_to_planner_half_double_and_quiet_intro_and_phrase_pauses() {
+        use crate::transition_planner::TransitionStrategy;
+        let dir = temp_cache_dir("pcm_planner_cases");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+
+        // Quiet 12s ambient intro + 36s steady 128 BPM beat
+        let mut quiet_intro_pcm = vec![0.002f32; (sr as f64 * 12.0) as usize];
+        quiet_intro_pcm.extend(synth_beat_track(sr, 36.0, 128.0, true));
+        let s_in = engine.begin_session("pcm_quiet_intro".into(), sr, 2, 48.0);
+        feed_chunks(&s_in, &quiet_intro_pcm, 16384);
+        let a_quiet_intro = s_in.finish().expect("quiet intro");
+
+        // Steady 64 BPM (half-time of 128 BPM) with a 4s phrase pause in the middle
+        let mut pause_pcm = synth_beat_track(sr, 22.0, 64.0, true);
+        pause_pcm.extend(vec![0.0f32; (sr as f64 * 4.0) as usize]);
+        pause_pcm.extend(synth_beat_track(sr, 22.0, 64.0, true));
+        let s_pause = engine.begin_session("pcm_pause_half".into(), sr, 2, 48.0);
+        feed_chunks(&s_pause, &pause_pcm, 16384);
+        let a_pause_half = s_pause.finish().expect("pause half");
+
+        let plan = plan_from_analyses(a_quiet_intro, a_pause_half);
+        assert!(
+            matches!(plan.strategy, TransitionStrategy::BeatBlend | TransitionStrategy::PhraseMix | TransitionStrategy::BassSwap),
+            "expected musical beatmatch across quiet intro + phrase pause + half/double, got {:?} ({:?})",
+            plan.strategy,
+            plan.failed_condition_detail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pcm_to_planner_varying_tempo_falls_back_with_diagnostic_detail() {
+        use crate::transition_planner::TransitionStrategy;
+        let dir = temp_cache_dir("pcm_planner_varying");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+
+        let mut var_pcm = synth_beat_track(sr, 18.0, 92.0, true);
+        var_pcm.extend(synth_beat_track(sr, 18.0, 142.0, true));
+        let s_var = engine.begin_session("pcm_var".into(), sr, 2, 36.0);
+        feed_chunks(&s_var, &var_pcm, 16384);
+        let a_var = s_var.finish().expect("varying tempo");
+
+        let steady_pcm = synth_beat_track(sr, 36.0, 120.0, true);
+        let s_st = engine.begin_session("pcm_steady".into(), sr, 2, 36.0);
+        feed_chunks(&s_st, &steady_pcm, 16384);
+        let a_st = s_st.finish().expect("steady");
+
+        let plan = plan_from_analyses(a_var, a_st);
+        assert!(
+            matches!(plan.strategy, TransitionStrategy::SmoothFade | TransitionStrategy::EnergyMatch),
+            "expected fallback strategy, got {:?}",
+            plan.strategy
+        );
+        assert!(plan.failed_condition_detail.is_some());
+        assert!(!plan.rejected_strategies.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

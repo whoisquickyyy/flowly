@@ -246,7 +246,7 @@ struct LibraryView: View {
                     if playerStore.currentContextName == "Любимые треки", playerStore.currentTrack != nil {
                         playerStore.togglePlayPause()
                     } else if let first = playerStore.likedTracks.first {
-                        Task { await playerStore.playTrack(first, queueContext: playerStore.likedTracks, contextName: "Любимые треки") }
+                        Task { await playerStore.playLikedTracks(startingAt: first, shuffled: false) }
                     }
                 } label: {
                     Label(isPlayingLiked ? "Пауза" : "Слушать", systemImage: isPlayingLiked ? "pause.fill" : "play.fill")
@@ -683,7 +683,9 @@ struct LikedTracksDetailView: View {
                     HStack(spacing: 10) {
                         Button {
                             Haptics.medium()
-                            if let first = displayedTracks.first {
+                            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && sortOrder == .recent {
+                                Task { await playerStore.playLikedTracks(startingAt: displayedTracks.first, shuffled: false) }
+                            } else if let first = displayedTracks.first {
                                 Task { await playerStore.playTrack(first, queueContext: displayedTracks, contextName: "Любимые треки") }
                             }
                         } label: {
@@ -700,7 +702,11 @@ struct LikedTracksDetailView: View {
 
                         Button {
                             Haptics.medium()
-                            Task { await playerStore.playShuffled(tracks: displayedTracks, contextName: "Любимые треки") }
+                            if searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                Task { await playerStore.playLikedTracks(shuffled: true) }
+                            } else {
+                                Task { await playerStore.playShuffled(tracks: displayedTracks, contextName: "Любимые треки") }
+                            }
                         } label: {
                             Label("Перемешать", systemImage: "shuffle")
                                 .font(.subheadline.bold())

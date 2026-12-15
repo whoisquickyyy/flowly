@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const AUDIO_ANALYSIS_SCHEMA_VERSION: u32 = 2;
+pub const AUDIO_ANALYSIS_SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum AnalysisReliability {
@@ -30,6 +30,10 @@ pub struct AudioAnalysisV2 {
     pub bpm_confidence: f64,
     pub bpm_reliability: AnalysisReliability,
     pub tempo_stability: f64,
+    #[serde(default)]
+    pub head_tempo_stability: f64,
+    #[serde(default)]
+    pub tail_tempo_stability: f64,
     pub half_double_ambiguous: bool,
 
     // Beat grid & downbeats
@@ -37,6 +41,8 @@ pub struct AudioAnalysisV2 {
     pub downbeats_sec: Vec<f64>,
     pub first_downbeat_sec: Option<f64>,
     pub beat_grid_confidence: f64,
+    #[serde(default)]
+    pub downbeat_confidence: f64,
     pub beat_grid_reliability: AnalysisReliability,
 
     // Harmonic key

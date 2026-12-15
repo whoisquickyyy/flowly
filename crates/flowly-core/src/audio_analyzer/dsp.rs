@@ -362,6 +362,20 @@ impl StreamingAnalyzerState {
                 (Vec::new(), Vec::new(), None, 0.0, AnalysisReliability::Unavailable)
             };
 
+        let downbeat_confidence = if beat_grid_sec.len() >= 8 && !downbeats_sec.is_empty() {
+            let expected_bars = (beat_grid_sec.len() as f64 / 4.0).max(1.0);
+            let coverage = (downbeats_sec.len() as f64 / expected_bars).clamp(0.0, 1.0);
+            ((beat_grid_confidence * 0.7 + coverage * 0.3) * 100.0).round() / 100.0
+        } else {
+            0.0
+        };
+
+        let (head_tempo_stability, tail_tempo_stability) = if let Some(bpm_val) = bpm {
+            estimate_head_tail_tempo_stability(&self.onset_frames, frame_rate, bpm_val, tempo_stability)
+        } else {
+            (0.0, 0.0)
+        };
+
         // Harmonic Key & Camelot
         let (key_name, camelot_key, key_confidence, key_reliability) =
             if is_silent || actual_duration_sec < 3.0 || self.chroma_weight_sum < 1e-6 {
@@ -390,11 +404,14 @@ impl StreamingAnalyzerState {
             bpm_confidence,
             bpm_reliability,
             tempo_stability,
+            head_tempo_stability,
+            tail_tempo_stability,
             half_double_ambiguous,
             beat_grid_sec,
             downbeats_sec,
             first_downbeat_sec,
             beat_grid_confidence,
+            downbeat_confidence,
             beat_grid_reliability,
             key_name,
             camelot_key,
@@ -788,6 +805,70 @@ fn estimate_bpm(
     )
 }
 
+fn window_tempo_deviation(
+    sub: &[f64],
+    frame_rate: f64,
+    global_bpm: f64,
+    min_lag: usize,
+    max_lag: usize,
+) -> Option<f64> {
+    let local_max_lag = max_lag.min(sub.len() / 2);
+    if min_lag >= local_max_lag {
+        return None;
+    }
+    let acf = normalized_autocorrelation(sub, min_lag, local_max_lag);
+    let mut best_l = min_lag;
+    let mut best_v = -1.0f64;
+    for l in min_lag..=local_max_lag {
+        if acf[l] > best_v {
+            best_v = acf[l];
+            best_l = l;
+        }
+    }
+    if best_v <= 0.05 {
+        return None;
+    }
+
+    // Check if the global pulse (1x, 2x, 0.5x) has strong support in this window
+    // even when syncopation/trap hi-hats produce a slightly taller sub-harmonic peak.
+    let mut min_dev = f64::INFINITY;
+    for mult in [1.0, 2.0, 0.5] {
+        let target_bpm = global_bpm * mult;
+        let target_lag = (60.0 * frame_rate / target_bpm).round() as usize;
+        if target_lag >= min_lag && target_lag <= local_max_lag {
+            let lo = target_lag.saturating_sub(2).max(min_lag);
+            let hi = (target_lag + 2).min(local_max_lag);
+            let mut local_peak_l = target_lag;
+            let mut local_peak_v = -1.0f64;
+            for l in lo..=hi {
+                if acf[l] > local_peak_v {
+                    local_peak_v = acf[l];
+                    local_peak_l = l;
+                }
+            }
+            if local_peak_v >= best_v * 0.70 {
+                let candidate_bpm = 60.0 * frame_rate / local_peak_l as f64;
+                let dev = (candidate_bpm - target_bpm).abs() / target_bpm;
+                if dev < min_dev {
+                    min_dev = dev;
+                }
+            }
+        }
+    }
+
+    if min_dev.is_finite() {
+        return Some(min_dev);
+    }
+
+    let local_bpm = 60.0 * frame_rate / best_l as f64;
+    let devs = [
+        (local_bpm - global_bpm).abs() / global_bpm,
+        (local_bpm * 2.0 - global_bpm).abs() / global_bpm,
+        (local_bpm * 0.5 - global_bpm).abs() / global_bpm,
+    ];
+    Some(devs.into_iter().fold(f64::INFINITY, f64::min))
+}
+
 fn estimate_tempo_stability(
     env: &[f64],
     frame_rate: f64,
@@ -795,43 +876,92 @@ fn estimate_tempo_stability(
     min_lag: usize,
     max_lag: usize,
 ) -> f64 {
-    if env.len() < 2400 || global_bpm <= 0.0 {
+    if env.len() < 1600 || global_bpm <= 0.0 {
         return 1.0;
     }
-    let win = env.len() / 2;
-    let starts = [0, env.len() / 4, env.len() - win];
-    let mut max_dev = 0.0f64;
-
-    for &s in &starts {
-        let sub = &env[s..s + win];
-        let local_max_lag = max_lag.min(sub.len() / 2);
-        if min_lag >= local_max_lag {
-            continue;
+    let win = (env.len() / 3).max(1200).min(env.len());
+    let step = ((env.len() - win) / 3).max(1);
+    let mut starts = vec![0usize];
+    while let Some(&last) = starts.last() {
+        let next = last + step;
+        if next + win <= env.len() && starts.len() < 4 {
+            starts.push(next);
+        } else {
+            break;
         }
-        let acf = normalized_autocorrelation(sub, min_lag, local_max_lag);
-        let mut best_l = min_lag;
-        let mut best_v = -1.0f64;
-        for l in min_lag..=local_max_lag {
-            if acf[l] > best_v {
-                best_v = acf[l];
-                best_l = l;
-            }
-        }
-        let local_bpm = 60.0 * frame_rate / best_l as f64;
-        // Compare modulo half/double tempo
-        let devs = [
-            (local_bpm - global_bpm).abs() / global_bpm,
-            (local_bpm * 2.0 - global_bpm).abs() / global_bpm,
-            (local_bpm * 0.5 - global_bpm).abs() / global_bpm,
-        ];
-        let dev = devs.into_iter().fold(f64::INFINITY, f64::min);
-        if dev > max_dev {
-            max_dev = dev;
+    }
+    if let Some(&last) = starts.last() {
+        if last + win < env.len() {
+            starts.push(env.len() - win);
         }
     }
 
-    let stability = (1.0 - (max_dev / 0.12)).clamp(0.0, 1.0);
+    // Filter out quiet/ambient windows (< 22% of median window energy)
+    let energies: Vec<f64> = starts
+        .iter()
+        .map(|&s| {
+            let sub = &env[s..s + win];
+            sub.iter().sum::<f64>() / sub.len().max(1) as f64
+        })
+        .collect();
+    let mut sorted_e = energies.clone();
+    sorted_e.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_e = sorted_e[sorted_e.len() / 2].max(1e-9);
+
+    let mut devs = Vec::new();
+    for (&s, &e) in starts.iter().zip(energies.iter()) {
+        if e < med_e * 0.22 {
+            continue;
+        }
+        if let Some(d) = window_tempo_deviation(&env[s..s + win], frame_rate, global_bpm, min_lag, max_lag) {
+            devs.push(d);
+        }
+    }
+
+    if devs.is_empty() {
+        return 0.75;
+    }
+    devs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    // Use upper-quartile (p75) deviation so a single breakdown doesn't veto an otherwise steady track
+    let p75_idx = ((devs.len() - 1) * 3) / 4;
+    let rep_dev = devs[p75_idx];
+
+    let stability = (1.0 - (rep_dev / 0.12)).clamp(0.0, 1.0);
     (stability * 100.0).round() / 100.0
+}
+
+fn estimate_head_tail_tempo_stability(
+    frames: &[OnsetFrame],
+    frame_rate: f64,
+    global_bpm: f64,
+    fallback_global: f64,
+) -> (f64, f64) {
+    let (env, _) = build_onset_envelope(frames);
+    if env.len() < 1200 || global_bpm <= 0.0 {
+        return (fallback_global, fallback_global);
+    }
+    let min_lag = ((frame_rate * 60.0 / 195.0).round() as usize).max(10);
+    let max_lag = ((frame_rate * 60.0 / 60.0).round() as usize).min(env.len() / 2);
+    if min_lag >= max_lag {
+        return (fallback_global, fallback_global);
+    }
+    let region_len = ((frame_rate * 36.0).round() as usize)
+        .min(env.len() / 2)
+        .max(1000.min(env.len()));
+
+    // For head, skip an initial quiet intro up to 16s if the drop starts later in the first 36s
+    let head_slice = &env[..region_len];
+    let head_stab = window_tempo_deviation(head_slice, frame_rate, global_bpm, min_lag, max_lag)
+        .map(|d| ((1.0 - (d / 0.12)).clamp(0.0, 1.0) * 100.0).round() / 100.0)
+        .unwrap_or(fallback_global);
+
+    let tail_start = env.len().saturating_sub(region_len);
+    let tail_slice = &env[tail_start..];
+    let tail_stab = window_tempo_deviation(tail_slice, frame_rate, global_bpm, min_lag, max_lag)
+        .map(|d| ((1.0 - (d / 0.12)).clamp(0.0, 1.0) * 100.0).round() / 100.0)
+        .unwrap_or(fallback_global);
+
+    (head_stab.max(fallback_global * 0.85), tail_stab.max(fallback_global * 0.85))
 }
 
 fn track_beats_and_downbeats(

@@ -670,6 +670,19 @@ final class AudioEngineManager {
             outgoingGainLinear: diag.outgoingGainLinear,
             incomingGainLinear: diag.incomingGainLinear,
             fallbackReason: diag.fallbackReason,
+            fromGlobalTempoStability: diag.fromGlobalTempoStability,
+            toGlobalTempoStability: diag.toGlobalTempoStability,
+            fromLocalTempoStability: diag.fromLocalTempoStability,
+            toLocalTempoStability: diag.toLocalTempoStability,
+            fromBpmConfidence: diag.fromBpmConfidence,
+            toBpmConfidence: diag.toBpmConfidence,
+            fromBeatGridConfidence: diag.fromBeatGridConfidence,
+            toBeatGridConfidence: diag.toBeatGridConfidence,
+            fromDownbeatConfidence: diag.fromDownbeatConfidence,
+            toDownbeatConfidence: diag.toDownbeatConfidence,
+            halfDoubleInterpretation: diag.halfDoubleInterpretation,
+            failedConditionDetail: diag.failedConditionDetail,
+            rejectedStrategies: diag.rejectedStrategies,
             performanceProfile: PerformanceCoordinator.shared.profile.rawValue
         )
         PerformanceCoordinator.shared.recordTransitionHistory(entry)
@@ -710,6 +723,19 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.skippedOutroSec = plan.skippedOutroSec
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.skippedIntroSec = plan.skippedIntroSec
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = plan.fallbackReason
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromGlobalTempoStability = plan.fromGlobalTempoStability
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toGlobalTempoStability = plan.toGlobalTempoStability
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromLocalTempoStability = plan.fromLocalTempoStability
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toLocalTempoStability = plan.toLocalTempoStability
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromBpmConfidence = plan.fromBpmConfidence
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toBpmConfidence = plan.toBpmConfidence
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromBeatGridConfidence = plan.fromBeatGridConfidence
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toBeatGridConfidence = plan.toBeatGridConfidence
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromDownbeatConfidence = plan.fromDownbeatConfidence
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toDownbeatConfidence = plan.toDownbeatConfidence
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.halfDoubleInterpretation = plan.halfDoubleInterpretation
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.failedConditionDetail = plan.failedConditionDetail
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.rejectedStrategies = plan.rejectedStrategies
 
         guard isPlaying,
               let outgoingFile = (activeDeck == .a ? fileA : fileB),
@@ -804,7 +830,10 @@ final class AudioEngineManager {
 
         let dspLatencySec = usePitchLock ? min(max(incomingPitch.latency, 0.0), 0.15) : 0.0
         let compensatedDeltaSec = max(0.02, rawDeltaSec - dspLatencySec)
-        let targetHostTime = outgoingRenderTime.hostTime + AVAudioTime.hostTime(forSeconds: compensatedDeltaSec)
+        let hostNow = mach_absolute_time()
+        let renderAgeSec = AVAudioTime.seconds(forHostTime: hostNow) - AVAudioTime.seconds(forHostTime: outgoingRenderTime.hostTime)
+        let anchorHostTime = (renderAgeSec > 0.05 || renderAgeSec < -0.25) ? hostNow : outgoingRenderTime.hostTime
+        let targetHostTime = anchorHostTime + AVAudioTime.hostTime(forSeconds: compensatedDeltaSec)
         let scheduledAudioTime = AVAudioTime(hostTime: targetHostTime)
 
         let eqMode: TransitionEqMode = switch plan.eqMode {
@@ -883,8 +912,12 @@ final class AudioEngineManager {
 
         let isBeatAlignedStrategy = plan.strategy == .beatBlend || plan.strategy == .phraseMix || plan.strategy == .bassSwap || plan.strategy == .manual
 
+        let timerDeltaSec = max(
+            0.01,
+            AVAudioTime.seconds(forHostTime: targetHostTime) - AVAudioTime.seconds(forHostTime: mach_absolute_time())
+        )
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + compensatedDeltaSec, leeway: .milliseconds(2))
+        timer.schedule(deadline: .now() + timerDeltaSec, leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
                 guard let self,

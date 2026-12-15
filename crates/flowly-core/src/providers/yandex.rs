@@ -151,6 +151,7 @@ pub struct YandexMusicProvider {
     uid: std::sync::Mutex<Option<u64>>,
     auth_epoch: std::sync::atomic::AtomicU64,
     liked_cache: std::sync::Mutex<Option<(std::time::Instant, u64, Vec<Track>)>>,
+    liked_ids_cache: std::sync::Mutex<Option<(std::time::Instant, u64, Vec<String>)>>,
     /// Живая ротор-сессия волны (radioSessionId): держим между пакетами
     rotor_session: Option<String>,
     /// Предыдущий трек для rotor-queue ([prev, current], как у оригинала)
@@ -213,6 +214,7 @@ impl YandexMusicProvider {
             uid: std::sync::Mutex::new(None),
             auth_epoch: std::sync::atomic::AtomicU64::new(1),
             liked_cache: std::sync::Mutex::new(None),
+            liked_ids_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -390,6 +392,7 @@ impl YandexMusicProvider {
         self.account_name = account_name;
         *self.uid.lock().unwrap_or_else(|e| e.into_inner()) = uid;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub async fn fetch_account_status_with_client(
@@ -590,6 +593,145 @@ impl YandexMusicProvider {
         })
     }
 
+    /// Быстро получает полный упорядоченный список ID всех любимых треков (один HTTP-запрос).
+    pub async fn fetch_liked_track_ids(&self) -> Result<Vec<String>, ProviderError> {
+        let start_epoch = self.auth_epoch();
+        {
+            let guard = self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, cached_epoch, ref cached)) = *guard {
+                if cached_epoch == start_epoch
+                    && ts.elapsed() < std::time::Duration::from_secs(120)
+                    && !cached.is_empty()
+                {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        {
+            let guard = self.liked_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, cached_epoch, ref cached)) = *guard {
+                if cached_epoch == start_epoch
+                    && ts.elapsed() < std::time::Duration::from_secs(120)
+                    && !cached.is_empty()
+                {
+                    return Ok(cached.iter().map(|t| t.id.clone()).collect());
+                }
+            }
+        }
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+
+        let likes_url = format!("https://api.music.yandex.net/users/{}/likes/tracks", uid);
+        let likes_resp = send_idempotent_with_retry(2, || {
+            self.client
+                .get(&likes_url)
+                .header("Authorization", format!("OAuth {}", token))
+                .send()
+        })
+        .await?
+        .error_for_status()?;
+
+        let likes_json: Value = likes_resp.json().await?;
+        let track_ids: Vec<String> = likes_json["result"]["library"]["tracks"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item["id"]
+                            .as_str()
+                            .map(String::from)
+                            .or_else(|| item["id"].as_u64().map(|n| n.to_string()))
+                    })
+                    .map(|raw| {
+                        if raw.starts_with("ym:") {
+                            raw
+                        } else {
+                            format!("ym:{}", raw)
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if self.auth_epoch() == start_epoch {
+            *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((std::time::Instant::now(), start_epoch, track_ids.clone()));
+        }
+        Ok(track_ids)
+    }
+
+    /// Лениво загружает метаданные только для указанного списка ID (чанки по 100, порядок сохраняется).
+    pub async fn fetch_tracks_by_ids(&self, track_ids: &[String]) -> Result<Vec<Track>, ProviderError> {
+        if track_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let raw_ids: Vec<String> = track_ids
+            .iter()
+            .map(|id| id.strip_prefix("ym:").unwrap_or(id).to_string())
+            .collect();
+
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(6));
+        let mut set = tokio::task::JoinSet::new();
+        let total_chunks = raw_ids.chunks(100).len();
+        for chunk in raw_ids.chunks(100) {
+            let client = self.client.clone();
+            let tok = token.clone();
+            let sem = sem.clone();
+            let form_body = format!("track-ids={}", chunk.join(","));
+            set.spawn(async move {
+                let _permit = sem.acquire_owned().await.ok()?;
+                let resp = client
+                    .post("https://api.music.yandex.net/tracks")
+                    .header("Authorization", format!("OAuth {}", tok))
+                    .header("Content-Type", "application/x-www-form-urlencoded")
+                    .body(form_body)
+                    .send()
+                    .await
+                    .ok()?
+                    .error_for_status()
+                    .ok()?;
+                let json: Value = resp.json().await.ok()?;
+                let tracks: Vec<Track> = json["result"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(Self::parse_track).collect())
+                    .unwrap_or_default();
+                Some(tracks)
+            });
+        }
+
+        let mut map = std::collections::HashMap::with_capacity(track_ids.len());
+        let mut failed_chunks = 0usize;
+        while let Some(res) = set.join_next().await {
+            match res {
+                Ok(Some(tracks)) => {
+                    for t in tracks {
+                        map.insert(t.id.clone(), t);
+                    }
+                }
+                _ => failed_chunks += 1,
+            }
+        }
+        if total_chunks > 0 && failed_chunks == total_chunks {
+            return Err(ProviderError::Api(
+                "Не удалось загрузить метаданные треков".into(),
+            ));
+        }
+
+        let mut ordered = Vec::with_capacity(track_ids.len());
+        for id in track_ids {
+            let norm = if id.starts_with("ym:") {
+                id.clone()
+            } else {
+                format!("ym:{}", id)
+            };
+            if let Some(t) = map.get(&norm) {
+                ordered.push(t.clone());
+            }
+        }
+        Ok(ordered)
+    }
+
     pub async fn fetch_liked_tracks(&self) -> Result<Vec<Track>, ProviderError> {
         let start_epoch = self.auth_epoch();
         {
@@ -630,6 +772,21 @@ impl YandexMusicProvider {
                     .collect()
             })
             .unwrap_or_default();
+
+        if self.auth_epoch() == start_epoch {
+            let norm_ids: Vec<String> = track_ids
+                .iter()
+                .map(|raw| {
+                    if raw.starts_with("ym:") {
+                        raw.clone()
+                    } else {
+                        format!("ym:{}", raw)
+                    }
+                })
+                .collect();
+            *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some((std::time::Instant::now(), start_epoch, norm_ids));
+        }
 
         if track_ids.is_empty() {
             if self.auth_epoch() == start_epoch {
@@ -1619,6 +1776,7 @@ impl YandexMusicProvider {
         let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
         let uid = self.ensure_uid().await?;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let raw_id = track_id.strip_prefix("ym:").unwrap_or(track_id);
         let url = format!(
             "https://api.music.yandex.net/users/{}/dislikes/tracks/add",
@@ -1698,6 +1856,7 @@ impl YandexMusicProvider {
 
         if resp.status().is_success() {
             *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Ok(());
         }
 
@@ -1720,6 +1879,7 @@ impl YandexMusicProvider {
             .await?
             .error_for_status()?;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
 

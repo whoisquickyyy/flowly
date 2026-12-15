@@ -795,12 +795,12 @@ private struct HomeView: View {
                     .contextMenu {
                         if let first = playerStore.likedTracks.first {
                             Button {
-                                Task { await playerStore.playTrack(first, queueContext: playerStore.likedTracks, contextName: "Любимые треки") }
+                                Task { await playerStore.playLikedTracks(startingAt: first, shuffled: false) }
                             } label: {
                                 Label("Слушать по порядку", systemImage: "play.fill")
                             }
                             Button {
-                                Task { await playerStore.playShuffled(tracks: playerStore.likedTracks, contextName: "Любимые треки") }
+                                Task { await playerStore.playLikedTracks(shuffled: true) }
                             } label: {
                                 Label("Перемешать любимые", systemImage: "shuffle")
                             }

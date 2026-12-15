@@ -809,6 +809,22 @@ impl FlowlyCore {
         })
     }
 
+    pub fn fetch_liked_track_ids(&self) -> Result<Vec<String>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let ids = ym.fetch_liked_track_ids().await?;
+            Ok(ids)
+        })
+    }
+
+    pub fn fetch_tracks_by_ids(&self, track_ids: Vec<String>) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let tracks = ym.fetch_tracks_by_ids(&track_ids).await?;
+            Ok(tracks.into_iter().map(FfiTrack::from).collect())
+        })
+    }
+
     pub fn fetch_playlists(&self) -> Result<Vec<FfiPlaylist>, FlowlyError> {
         self.rt.block_on(async {
             let ym = self.yandex.read().await;

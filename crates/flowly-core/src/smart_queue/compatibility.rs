@@ -61,11 +61,23 @@ pub fn score_candidate_pair(
             } else {
                 18.0
             };
-            if fa.tempo_stability < 0.65 || ta.tempo_stability < 0.65 {
-                s *= 0.65;
+            let from_eff_stab = if fa.tail_tempo_stability > 0.0 {
+                fa.tail_tempo_stability.max(fa.tempo_stability)
+            } else {
+                fa.tempo_stability
+            };
+            let to_eff_stab = if ta.head_tempo_stability > 0.0 {
+                ta.head_tempo_stability.max(ta.tempo_stability)
+            } else {
+                ta.tempo_stability
+            };
+            if from_eff_stab < 0.65 || to_eff_stab < 0.65 {
+                s *= 0.60;
             }
             if fa.beat_grid_reliability == AnalysisReliability::Unavailable
                 || ta.beat_grid_reliability == AnalysisReliability::Unavailable
+                || fa.beat_grid_confidence < 0.35
+                || ta.beat_grid_confidence < 0.35
             {
                 s *= 0.70;
             }

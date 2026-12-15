@@ -170,17 +170,19 @@ actor TrackAnalyzer {
     }
 
     func analyze(trackId: String, fileURL: URL, priorityTrack: Bool = false) async -> TrackAudioAnalysis? {
+        let (shouldDefer, isCritical) = await MainActor.run {
+            let p = PerformanceCoordinator.shared
+            return (p.shouldDeferHeavyAnalysis, p.isAutoMixCriticalWindow)
+        }
         if let hit = cached(trackId) {
-            return hit
+            if hit.schemaVersion >= 3 || shouldDefer || isCritical {
+                return hit
+            }
         }
         if let existing = inFlight[trackId] {
             return await existing.task.value
         }
 
-        let (shouldDefer, isCritical) = await MainActor.run {
-            let p = PerformanceCoordinator.shared
-            return (p.shouldDeferHeavyAnalysis, p.isAutoMixCriticalWindow)
-        }
         if (shouldDefer || isCritical) && !priorityTrack {
             return nil
         }
@@ -226,7 +228,10 @@ actor TrackAnalyzer {
     private func acquireWorkerSlot(isPriority: Bool) async {
         let maxConcurrent = await MainActor.run {
             let perf = PerformanceCoordinator.shared
-            if perf.isClassicRecommendedDevice || perf.profile != .normal || perf.isLowPowerMode {
+            if ProcessInfo.processInfo.physicalMemory <= 4_500_000_000
+                || perf.isClassicRecommendedDevice
+                || perf.profile != .normal
+                || perf.isLowPowerMode {
                 return 1
             }
             return 2
@@ -299,7 +304,7 @@ actor TrackAnalyzer {
             durationSec: durationSec
         )
 
-        let chunkCapacity: AVAudioFrameCount = 16_384
+        let chunkCapacity: AVAudioFrameCount = 65_536
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCapacity) else {
             session.cancel()
             return nil

@@ -131,6 +131,19 @@ struct TransitionHistoryEntry: Codable, Identifiable {
     let outgoingGainLinear: Double
     let incomingGainLinear: Double
     let fallbackReason: String?
+    let fromGlobalTempoStability: Double?
+    let toGlobalTempoStability: Double?
+    let fromLocalTempoStability: Double?
+    let toLocalTempoStability: Double?
+    let fromBpmConfidence: Double?
+    let toBpmConfidence: Double?
+    let fromBeatGridConfidence: Double?
+    let toBeatGridConfidence: Double?
+    let fromDownbeatConfidence: Double?
+    let toDownbeatConfidence: Double?
+    let halfDoubleInterpretation: String?
+    let failedConditionDetail: String?
+    let rejectedStrategies: [String]?
     let performanceProfile: String
 }
 
@@ -161,6 +174,19 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var measuredPeakDbfs: Double?
     var preparationLatencyMs: Double?
     var fallbackReason: String?
+    var fromGlobalTempoStability: Double?
+    var toGlobalTempoStability: Double?
+    var fromLocalTempoStability: Double?
+    var toLocalTempoStability: Double?
+    var fromBpmConfidence: Double?
+    var toBpmConfidence: Double?
+    var fromBeatGridConfidence: Double?
+    var toBeatGridConfidence: Double?
+    var fromDownbeatConfidence: Double?
+    var toDownbeatConfidence: Double?
+    var halfDoubleInterpretation: String = "—"
+    var failedConditionDetail: String?
+    var rejectedStrategies: [String] = []
     var cancelledCount: Int = 0
     var completedCount: Int = 0
 }
@@ -215,6 +241,7 @@ struct SmartQueueDiagnosticsSnapshot: Codable {
     var predictedStrategy: String = "—"
     var executedStrategy: String = "—"
     var selectionReason: String = "—"
+    var candidateSource: String = "—"
     var planningLatencyUs: UInt64 = 0
     var fallbackReason: String?
 }
@@ -223,8 +250,12 @@ struct ShuffleDiagnosticsSnapshot: Codable {
     var shuffleState: String = "Off"
     var queueMode: String = "Original"
     var collectionTotalCount: Int = 0
+    var availableTrackIdsCount: Int = 0
+    var initialPlaybackQueueCount: Int = 0
     var loadedTrackCount: Int = 0
     var isPartialCollection: Bool = false
+    var partialSnapshotUsed: Bool = false
+    var queueSource: String = "—"
     var shuffledQueueCount: Int = 0
     var playedCount: Int = 0
     var remainingCount: Int = 0
@@ -614,6 +645,9 @@ final class PerformanceCoordinator {
                 self.profile = verifiedTarget
                 self.recomputeEffectiveVisualStyle()
                 self.recordEvent(category: "Perf", message: "Recovered \(prev.rawValue) -> \(verifiedTarget.rawValue)")
+                if verifiedTarget == .normal {
+                    NotificationCenter.default.post(name: Notification.Name("flowlyPerfProfileRecoveredToNormal"), object: nil)
+                }
             }
         }
     }

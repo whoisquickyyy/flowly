@@ -320,7 +320,32 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
 
     let mut reasons: Vec<String> = Vec::new();
     let mut fallback_reason: Option<String> = None;
+    let mut failed_condition_detail: Option<String> = None;
+    let mut rejected_strategies: Vec<String> = Vec::new();
     let fallback_strategy = TransitionStrategy::SmoothFade;
+
+    let from_global_tempo_stability = from_a.map(|a| a.tempo_stability);
+    let to_global_tempo_stability = to_a.map(|a| a.tempo_stability);
+    let from_local_tempo_stability = from_a.map(|a| {
+        if a.tail_tempo_stability > 0.0 {
+            a.tail_tempo_stability.max(a.tempo_stability)
+        } else {
+            a.tempo_stability
+        }
+    });
+    let to_local_tempo_stability = to_a.map(|a| {
+        if a.head_tempo_stability > 0.0 {
+            a.head_tempo_stability.max(a.tempo_stability)
+        } else {
+            a.tempo_stability
+        }
+    });
+    let from_bpm_confidence = from_a.map(|a| a.bpm_confidence);
+    let to_bpm_confidence = to_a.map(|a| a.bpm_confidence);
+    let from_beat_grid_confidence = from_a.map(|a| a.beat_grid_confidence);
+    let to_beat_grid_confidence = to_a.map(|a| a.beat_grid_confidence);
+    let from_downbeat_confidence = from_a.map(|a| a.downbeat_confidence);
+    let to_downbeat_confidence = to_a.map(|a| a.downbeat_confidence);
 
     let mut strategy = TransitionStrategy::SmoothFade;
     let mut duration_sec = pref_fade;
@@ -391,8 +416,8 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         // 4. Intelligent AutoMix selection
         let bpm_reliable = from_a.map(|a| a.bpm_reliability != AnalysisReliability::Unavailable).unwrap_or(false)
             && to_a.map(|a| a.bpm_reliability != AnalysisReliability::Unavailable).unwrap_or(false);
-        let tempo_stable = from_a.map(|a| a.tempo_stability >= 0.65).unwrap_or(false)
-            && to_a.map(|a| a.tempo_stability >= 0.65).unwrap_or(false);
+        let tempo_stable = from_local_tempo_stability.map(|s| s >= 0.65).unwrap_or(false)
+            && to_local_tempo_stability.map(|s| s >= 0.65).unwrap_or(false);
         let beatgrid_reliable = from_a.map(|a| a.beat_grid_reliability != AnalysisReliability::Unavailable).unwrap_or(false)
             && to_a.map(|a| a.beat_grid_reliability != AnalysisReliability::Unavailable).unwrap_or(false);
 
@@ -402,6 +427,23 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
             eq_mode = TransitionEqPlanMode::None;
             confidence = 0.75;
             reasons.push("Standard crossfade mode".to_string());
+        } else if from_a.is_none() || to_a.is_none() {
+            strategy = if energy_delta.map(|d| d.abs() < 0.25).unwrap_or(false) {
+                TransitionStrategy::EnergyMatch
+            } else {
+                TransitionStrategy::SmoothFade
+            };
+            duration_sec = pref_fade.min(remaining_sec * 0.8);
+            eq_mode = TransitionEqPlanMode::None;
+            fallback_reason = Some("Audio analysis not ready: beatmatching skipped".to_string());
+            failed_condition_detail = Some(format!(
+                "analysis_missing (from_ready={}, to_ready={})",
+                from_a.is_some(),
+                to_a.is_some()
+            ));
+            rejected_strategies.push("PhraseMix/BeatBlend/BassSwap: audio analysis unavailable".to_string());
+            confidence = 0.40;
+            reasons.push(fallback_reason.clone().unwrap());
         } else if !bpm_reliable || !beatgrid_reliable {
             strategy = if energy_delta.map(|d| d.abs() < 0.25).unwrap_or(false) {
                 TransitionStrategy::EnergyMatch
@@ -411,6 +453,16 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
             duration_sec = pref_fade.min(remaining_sec * 0.8);
             eq_mode = TransitionEqPlanMode::None;
             fallback_reason = Some("Low BPM or beat grid reliability: beatmatching skipped".to_string());
+            failed_condition_detail = Some(format!(
+                "bpm_reliable={} (from={:.2}, to={:.2}), beatgrid_reliable={} (from={:.2}, to={:.2})",
+                bpm_reliable,
+                from_bpm_confidence.unwrap_or(0.0),
+                to_bpm_confidence.unwrap_or(0.0),
+                beatgrid_reliable,
+                from_beat_grid_confidence.unwrap_or(0.0),
+                to_beat_grid_confidence.unwrap_or(0.0)
+            ));
+            rejected_strategies.push("PhraseMix/BeatBlend/BassSwap: BPM or beat grid unavailable".to_string());
             confidence = 0.45;
             reasons.push(fallback_reason.clone().unwrap());
         } else if !tempo_stable {
@@ -418,6 +470,14 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
             duration_sec = pref_fade.min(remaining_sec * 0.8);
             eq_mode = TransitionEqPlanMode::None;
             fallback_reason = Some("Unstable tempo detected: safe smooth fade selected".to_string());
+            failed_condition_detail = Some(format!(
+                "local_tempo_stability < 0.65 (from_local={:.2}/global={:.2}, to_local={:.2}/global={:.2})",
+                from_local_tempo_stability.unwrap_or(0.0),
+                from_global_tempo_stability.unwrap_or(0.0),
+                to_local_tempo_stability.unwrap_or(0.0),
+                to_global_tempo_stability.unwrap_or(0.0)
+            ));
+            rejected_strategies.push("PhraseMix/BeatBlend/BassSwap: local transition tempo stability < 0.65".to_string());
             confidence = 0.50;
             reasons.push(fallback_reason.clone().unwrap());
         } else if let (Some(fb), Some(tb)) = (from_bpm, to_bpm) {
@@ -506,6 +566,14 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
                 duration_sec = pref_fade.min(remaining_sec * 0.8);
                 eq_mode = TransitionEqPlanMode::None;
                 fallback_reason = Some("Tempo difference too large for beatmatching".to_string());
+                failed_condition_detail = Some(format!(
+                    "tempo_delta > max_shift ({:.1}% vs max {:.1}%): from={:.1} BPM, to={:.1} BPM",
+                    ((fb - tb).abs() / tb.max(1.0)) * 100.0,
+                    max_shift * 100.0,
+                    fb,
+                    tb
+                ));
+                rejected_strategies.push("PhraseMix/BeatBlend/BassSwap: BPM delta exceeds max_tempo_shift_ratio".to_string());
                 confidence = 0.55;
                 reasons.push(fallback_reason.clone().unwrap());
             }
@@ -555,6 +623,27 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         headroom_db,
         confidence: (sanitize_finite(confidence, 0.5).clamp(0.0, 1.0) * 100.0).round() / 100.0,
         reasons,
+        from_global_tempo_stability,
+        to_global_tempo_stability,
+        from_local_tempo_stability,
+        to_local_tempo_stability,
+        from_bpm_confidence,
+        to_bpm_confidence,
+        from_beat_grid_confidence,
+        to_beat_grid_confidence,
+        from_downbeat_confidence,
+        to_downbeat_confidence,
+        half_double_interpretation: if half_double_matched {
+            "Half/Double 2x".to_string()
+        } else if from_a.map(|a| a.half_double_ambiguous).unwrap_or(false)
+            || to_a.map(|a| a.half_double_ambiguous).unwrap_or(false)
+        {
+            "Ambiguous (1:1 used)".to_string()
+        } else {
+            "Direct 1:1".to_string()
+        },
+        failed_condition_detail,
+        rejected_strategies,
         planning_time_us: start_ts.elapsed().as_micros() as u64,
         account_epoch: req.account_epoch,
         queue_generation: req.queue_generation,

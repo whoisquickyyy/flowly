@@ -1273,18 +1273,27 @@ private struct TaurusQueueSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 HStack(spacing: 8) {
-                    if !isEditing {
+                    if !isEditing && !playerStore.playbackContext.isWave {
                         Button {
                             Haptics.light()
-                            Task { await playerStore.appendSimilarToQueue() }
+                            Task { await playerStore.regenerateSmartQueue() }
                         } label: {
-                            Image(systemName: playerStore.isAppendingSimilar ? "hourglass" : "sparkles")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundStyle(.white.opacity(0.85))
-                                .frame(width: 34, height: 34)
-                                .background(.white.opacity(0.1), in: Circle())
+                            Group {
+                                if playerStore.isGeneratingSmartQueue {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                        .tint(.white)
+                                } else {
+                                    Image(systemName: "sparkles")
+                                        .font(.subheadline.weight(.semibold))
+                                        .foregroundStyle(playerStore.playbackOrderMode == .smartMix ? playerStore.effectiveAccentColor : .white.opacity(0.85))
+                                }
+                            }
+                            .frame(width: 34, height: 34)
+                            .background(.white.opacity(0.1), in: Circle())
                         }
-                        .accessibilityLabel("Добавить похожие")
+                        .disabled(playerStore.isGeneratingSmartQueue)
+                        .accessibilityLabel("Сгенерировать Smart Queue")
                     }
 
                     if !isEditing && playerStore.queue.count > 1 {

@@ -64,6 +64,51 @@ pub fn merge_paginated_into_shuffled_tail<T: Clone>(
     out
 }
 
+/// Resolves the authoritative queue IDs from the full collection when available,
+/// falling back to the UI snapshot only if full IDs are unavailable.
+pub fn resolve_collection_queue_ids<T: Clone>(
+    full_collection_ids: &[T],
+    ui_snapshot_ids: &[T],
+    shuffled: bool,
+    seed: u64,
+) -> Vec<T> {
+    let source = if !full_collection_ids.is_empty() {
+        full_collection_ids
+    } else {
+        ui_snapshot_ids
+    };
+    let mut out = source.to_vec();
+    if shuffled {
+        fisher_yates_shuffle(&mut out, seed);
+    }
+    out
+}
+
+/// Selects representative indices across the entire remaining collection before applying
+/// the bounded Smart Queue window (`window_size`), preventing recent-only bias.
+pub fn sample_representative_candidate_indices(
+    total_remaining: usize,
+    window_size: usize,
+    seed: u64,
+) -> Vec<usize> {
+    if total_remaining == 0 || window_size == 0 {
+        return Vec::new();
+    }
+    if total_remaining <= window_size {
+        return (0..total_remaining).collect();
+    }
+    let mut rng = SplitMix64::new(seed);
+    let mut indices = Vec::with_capacity(window_size);
+    for stratum in 0..window_size {
+        let start = stratum * total_remaining / window_size;
+        let end = ((stratum + 1) * total_remaining / window_size).max(start + 1);
+        let span = end - start;
+        let picked = start + rng.gen_range(span);
+        indices.push(picked);
+    }
+    indices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,5 +183,54 @@ mod tests {
         fisher_yates_shuffle(&mut b, 12345);
         assert_eq!(a, b);
         assert_ne!(a, (0..500).collect::<Vec<usize>>());
+    }
+
+    #[test]
+    fn regression_3163_collection_with_150_partial_snapshot() {
+        let full_collection_ids: Vec<u32> = (0..3163).collect();
+        let partial_ui_snapshot_ids: Vec<u32> = (0..150).collect();
+
+        // 1. Original Order uses full 3163 sequence
+        let original = resolve_collection_queue_ids(
+            &full_collection_ids,
+            &partial_ui_snapshot_ids,
+            false,
+            42,
+        );
+        assert_eq!(original.len(), 3163);
+        assert_eq!(original, full_collection_ids);
+
+        // 2. Shuffle shuffles full 3163 IDs without recent-150 bias
+        let shuffled = resolve_collection_queue_ids(
+            &full_collection_ids,
+            &partial_ui_snapshot_ids,
+            true,
+            1337,
+        );
+        assert_eq!(shuffled.len(), 3163);
+        let unique: HashSet<u32> = shuffled.iter().copied().collect();
+        assert_eq!(unique.len(), 3163);
+        let non_recent_in_first_150 = shuffled[..150].iter().filter(|&&id| id >= 150).count();
+        assert!(
+            non_recent_in_first_150 >= 120,
+            "shuffled queue biased to recent 150 snapshot: non_recent_in_first_150={}",
+            non_recent_in_first_150
+        );
+
+        // 3. Smart Mix bounded window (12) samples across entire 3163 collection, not just 0..150
+        let candidate_indices = sample_representative_candidate_indices(3163, 12, 2026);
+        assert_eq!(candidate_indices.len(), 12);
+        let outside_recent_snapshot = candidate_indices.iter().filter(|&&idx| idx >= 150).count();
+        let deep_collection = candidate_indices.iter().filter(|&&idx| idx >= 1500).count();
+        assert!(
+            outside_recent_snapshot >= 10,
+            "Smart Mix candidates trapped in recent 150: {:?}",
+            candidate_indices
+        );
+        assert!(
+            deep_collection >= 5,
+            "Smart Mix candidates missing older half of collection: {:?}",
+            candidate_indices
+        );
     }
 }

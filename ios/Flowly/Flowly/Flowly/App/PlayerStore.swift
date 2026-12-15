@@ -214,6 +214,7 @@ final class PlayerStore {
     private(set) var isDownloadingOffline = false
     private(set) var offlineDownloadProgress: String?
     private(set) var isAppendingSimilar = false
+    private(set) var isGeneratingSmartQueue = false
 
     private(set) var currentBpm: Double?
 
@@ -278,6 +279,7 @@ final class PlayerStore {
     var eqEnabled = false {
         didSet {
             syncEQToEngine()
+        updateShuffleDiagnostics()
             saveState()
         }
     }
@@ -331,10 +333,38 @@ final class PlayerStore {
     private(set) var searchResults: [FfiTrack] = []
     private(set) var isSearching = false
     private(set) var likedTracks: [FfiTrack] = []
+    private(set) var orderedLikedTrackIds: [String] = []
+    private var likedTracksById: [String: FfiTrack] = [:]
     private(set) var likedTrackIds: Set<String> = []
     private(set) var totalLikedCount: Int = 0
     private(set) var isLibraryPartialFromCache: Bool = false
-    var displayedLikedCount: Int { max(likedTracks.count, totalLikedCount) }
+    var displayedLikedCount: Int { max(likedTracks.count, orderedLikedTrackIds.count, totalLikedCount) }
+    private var metadataHydrationTask: Task<Void, Never>?
+    private var lastQueueSource: String = "—"
+    private var lastInitialQueueCount: Int = 0
+    private var lastPartialSnapshotUsed: Bool = false
+    private(set) var queueEntryIds: [String] = []
+    private(set) var currentQueueIndex: Int? = nil
+    private(set) var committedFrontierIndex: Int = 0
+
+    private var resolvedCurrentQueueIndex: Int? {
+        if let idx = currentQueueIndex,
+           queue.indices.contains(idx),
+           queue[idx].id == currentTrack?.id {
+            return idx
+        }
+        return currentTrack.flatMap { cur in queue.firstIndex(where: { $0.id == cur.id }) }
+    }
+
+    private func rebuildQueueEntryIds(matching tracks: [FfiTrack]) {
+        queueEntryIds = tracks.map { _ in UUID().uuidString }
+    }
+
+    private func syncQueueEntryIdsIfNeeded() {
+        if queueEntryIds.count != queue.count {
+            rebuildQueueEntryIds(matching: queue)
+        }
+    }
     private(set) var playlists: [FfiPlaylist] = []
     private(set) var isLoadingLibrary = false
 
@@ -481,6 +511,21 @@ final class PlayerStore {
         self.nowPlaying = nowPlaying ?? NowPlayingService()
         self.launchSignpost = launchSignpost
         configureRemoteCommands()
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name("flowlyPerfProfileRecoveredToNormal"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let cur = self.currentTrack,
+                   let path = self.offlineFilePath(for: cur.id) ?? self.resolvedPathCache[cur.id]?.path {
+                    _ = await TrackAnalyzer.shared.analyze(trackId: cur.id, fileURL: URL(fileURLWithPath: path), priorityTrack: true)
+                }
+                self.preloadNextTrack()
+                self.scheduleShadowTransitionPlanIfPossible()
+            }
+        }
         audioEngine.crossfadeLeadSec = crossfadeSec
         audioEngine.onTrackFinished = { [weak self] in
             Task { @MainActor [weak self] in
@@ -565,9 +610,15 @@ final class PlayerStore {
                 self.accountName = name
             }
             self.likedTracks = snap.likedTracks.map { $0.toFfi() }
-            self.totalLikedCount = max(snap.totalLikedCount, self.likedTracks.count)
+            self.likedTracksById = Dictionary(uniqueKeysWithValues: self.likedTracks.map { ($0.id, $0) })
+            if let ordered = snap.orderedLikedTrackIds, !ordered.isEmpty {
+                self.orderedLikedTrackIds = ordered
+            } else {
+                self.orderedLikedTrackIds = self.likedTracks.map(\.id)
+            }
+            self.totalLikedCount = max(snap.totalLikedCount, self.orderedLikedTrackIds.count, self.likedTracks.count)
             self.isLibraryPartialFromCache = snap.isLikedPartial
-            self.likedTrackIds = Set(snap.likedTrackIds)
+            self.likedTrackIds = Set(snap.likedTrackIds).union(self.orderedLikedTrackIds)
             self.playlists = snap.playlists.map { $0.toFfi() }
             if self.chartTracks.isEmpty {
                 self.chartTracks = snap.chartTracks.map { $0.toFfi() }
@@ -710,15 +761,24 @@ final class PlayerStore {
             // If we switched to an existing stable UID snapshot not yet loaded in memory, load it now.
             if self.likedTracks.isEmpty, let existingSnap = HomeSnapshotStore.load(for: stableKey) {
                 self.likedTracks = existingSnap.likedTracks.map { $0.toFfi() }
-                self.totalLikedCount = max(existingSnap.totalLikedCount, self.likedTracks.count)
+                self.likedTracksById = Dictionary(uniqueKeysWithValues: self.likedTracks.map { ($0.id, $0) })
+                if let ordered = existingSnap.orderedLikedTrackIds, !ordered.isEmpty {
+                    self.orderedLikedTrackIds = ordered
+                } else {
+                    self.orderedLikedTrackIds = self.likedTracks.map(\.id)
+                }
+                self.totalLikedCount = max(existingSnap.totalLikedCount, self.orderedLikedTrackIds.count, self.likedTracks.count)
                 self.isLibraryPartialFromCache = existingSnap.isLikedPartial
-                self.likedTrackIds = Set(existingSnap.likedTrackIds)
+                self.likedTrackIds = Set(existingSnap.likedTrackIds).union(self.orderedLikedTrackIds)
                 self.playlists = existingSnap.playlists.map { $0.toFfi() }
                 if self.chartTracks.isEmpty {
                     self.chartTracks = existingSnap.chartTracks.map { $0.toFfi() }
                 }
             } else {
                 persistHomeSnapshot()
+            }
+            if isBackgroundValidation || self.isLibraryPartialFromCache || self.orderedLikedTrackIds.count < self.totalLikedCount {
+                Task { await self.loadLibrary() }
             }
         } catch {
             guard self.authGeneration == gen else { return }
@@ -763,6 +823,8 @@ final class PlayerStore {
         shadowPlanTask = nil
         smartQueueTask?.cancel()
         smartQueueTask = nil
+        metadataHydrationTask?.cancel()
+        metadataHydrationTask = nil
         manualPinnedTrackIds.removeAll()
         deferredTrackCounts.removeAll()
         PerformanceCoordinator.shared.smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot()
@@ -806,9 +868,17 @@ final class PlayerStore {
 
     private func resetAccountScopedState(clearingHash hash: String?) {
         likedTracks = []
+        orderedLikedTrackIds = []
+        likedTracksById = [:]
         likedTrackIds = []
         totalLikedCount = 0
         isLibraryPartialFromCache = false
+        lastQueueSource = "—"
+        lastInitialQueueCount = 0
+        lastPartialSnapshotUsed = false
+        queueEntryIds = []
+        currentQueueIndex = nil
+        committedFrontierIndex = 0
         isCurrentLiked = false
         playlists = []
         searchResults = []
@@ -832,6 +902,7 @@ final class PlayerStore {
             totalLikedCount: displayedLikedCount,
             isLikedPartial: isLibraryPartialFromCache,
             likedTrackIds: likedTrackIds,
+            orderedLikedTrackIds: orderedLikedTrackIds,
             playlists: playlists,
             chartTracks: chartTracks
         )
@@ -1148,9 +1219,130 @@ final class PlayerStore {
         }
     }
 
+    private static func isPlaceholderTrack(_ track: FfiTrack) -> Bool {
+        track.artist.isEmpty && track.durationSec == 0 && track.title == "Загрузка..."
+    }
+
+    private static func placeholderTrack(id: String) -> FfiTrack {
+        FfiTrack(
+            id: id,
+            title: "Загрузка...",
+            artist: "",
+            album: "",
+            artworkUrl: "",
+            durationSec: 0,
+            genre: nil,
+            releaseYear: nil,
+            externalUrl: "",
+            accentColor: "#E03A4B",
+            isAi: false,
+            hasCleanVersion: false,
+            backgroundVideoUrl: nil
+        )
+    }
+
+    func buildFullLikedTracksQueue() -> (tracks: [FfiTrack], source: String, partialSnapshotUsed: Bool) {
+        if orderedLikedTrackIds.count > likedTracks.count {
+            var seen = Set<String>()
+            var result: [FfiTrack] = []
+            result.reserveCapacity(orderedLikedTrackIds.count)
+            for id in orderedLikedTrackIds where seen.insert(id).inserted {
+                result.append(likedTracksById[id] ?? Self.placeholderTrack(id: id))
+            }
+            return (result, "Full Collection IDs (Lazy)", false)
+        }
+        let deduped = deduplicatedTracks(likedTracks)
+        let isPartial = isLibraryPartialFromCache && totalLikedCount > deduped.count
+        let source = isPartial ? "Partial Snapshot (\(deduped.count))" : "Full Loaded Library"
+        return (deduped, source, isPartial)
+    }
+
+    private func hydrateUpcomingPlaceholders(aroundIndex startIdx: Int, limit: Int = 24) {
+        guard let core, !queue.isEmpty else { return }
+        let safeStart = max(0, min(startIdx, queue.count - 1))
+        let endIdx = min(queue.count, safeStart + limit)
+        let missingIds = queue[safeStart..<endIdx]
+            .filter { Self.isPlaceholderTrack($0) }
+            .map(\.id)
+        guard !missingIds.isEmpty else { return }
+        let qGen = queueGeneration
+        metadataHydrationTask?.cancel()
+        metadataHydrationTask = Task.detached(priority: .utility) { [weak self] in
+            guard let resolved = try? core.fetchTracksByIds(trackIds: missingIds),
+                  !resolved.isEmpty,
+                  !Task.isCancelled else { return }
+            let byId = Dictionary(uniqueKeysWithValues: resolved.map { ($0.id, $0) })
+            await MainActor.run { [weak self] in
+                guard let self, self.queueGeneration == qGen else { return }
+                for (id, track) in byId {
+                    self.likedTracksById[id] = track
+                }
+                for i in self.queue.indices {
+                    if let updated = byId[self.queue[i].id] {
+                        self.queue[i] = updated
+                    }
+                }
+                for i in self.unshuffledQueue.indices {
+                    if let updated = byId[self.unshuffledQueue[i].id] {
+                        self.unshuffledQueue[i] = updated
+                    }
+                }
+                if let cur = self.currentTrack, Self.isPlaceholderTrack(cur), let updated = byId[cur.id] {
+                    self.currentTrack = updated
+                    self.artworkGeneration &+= 1
+                    let artGen = self.artworkGeneration
+                    self.artworkTask?.cancel()
+                    self.artworkTask = Task { await self.loadArtwork(for: updated, generation: artGen) }
+                }
+            }
+        }
+    }
+
+    func playLikedTracks(startingAt track: FfiTrack? = nil, shuffled: Bool) async {
+        if orderedLikedTrackIds.isEmpty, let core {
+            if let ids = try? await Task.detached(operation: { try core.fetchLikedTrackIds() }).value, !ids.isEmpty {
+                self.orderedLikedTrackIds = ids
+                self.totalLikedCount = max(self.totalLikedCount, ids.count)
+                self.likedTrackIds.formUnion(ids)
+            }
+        }
+        let built = buildFullLikedTracksQueue()
+        guard !built.tracks.isEmpty else { return }
+        lastQueueSource = built.source
+        lastInitialQueueCount = built.tracks.count
+        lastPartialSnapshotUsed = built.partialSnapshotUsed
+        if shuffled {
+            playbackOrderMode = .shuffle
+            var copy = built.tracks
+            if let track, let idx = copy.firstIndex(where: { $0.id == track.id }) {
+                let chosen = copy.remove(at: idx)
+                Self.fisherYatesShuffle(&copy)
+                let finalQueue = [chosen] + copy
+                await playTrack(chosen, queueContext: finalQueue, contextName: "Любимые треки", preserveUnshuffledQueue: built.tracks)
+            } else {
+                Self.fisherYatesShuffle(&copy)
+                guard let first = copy.first else { return }
+                await playTrack(first, queueContext: copy, contextName: "Любимые треки", preserveUnshuffledQueue: built.tracks)
+            }
+        } else {
+            let startTrack = track ?? built.tracks.first!
+            await playTrack(startTrack, queueContext: built.tracks, contextName: "Любимые треки", preserveUnshuffledQueue: built.tracks)
+        }
+    }
+
     func playShuffled(tracks: [FfiTrack], contextName: String) async {
+        if contextName == "Любимые треки",
+           tracks.count < max(orderedLikedTrackIds.count, likedTracks.count, totalLikedCount) {
+            await playLikedTracks(shuffled: true)
+            return
+        }
         let unique = deduplicatedTracks(tracks)
         guard !unique.isEmpty else { return }
+        lastQueueSource = contextName == "Любимые треки"
+            ? (isLibraryPartialFromCache && totalLikedCount > unique.count ? "Partial Snapshot (\(unique.count))" : "Full Loaded Library")
+            : "Context Array"
+        lastInitialQueueCount = unique.count
+        lastPartialSnapshotUsed = (contextName == "Любимые треки" && isLibraryPartialFromCache && totalLikedCount > unique.count)
         playbackOrderMode = .shuffle
         var shuffled = unique
         Self.fisherYatesShuffle(&shuffled)
@@ -1164,7 +1356,9 @@ final class PlayerStore {
         contextName: String? = nil,
         useCrossfade: Bool = false,
         startAtOverride: Double? = nil,
-        preserveUnshuffledQueue: [FfiTrack]? = nil
+        preserveUnshuffledQueue: [FfiTrack]? = nil,
+        targetQueueIndex: Int? = nil,
+        isTimelineNavigation: Bool = false
     ) async {
         guard let core else { return }
         if let contextName {
@@ -1201,10 +1395,54 @@ final class PlayerStore {
                     self.queue = queueContext
                 }
             }
+            if lastInitialQueueCount == 0 || lastQueueSource == "—" {
+                lastInitialQueueCount = self.queue.count
+                lastQueueSource = (contextName == "Любимые треки") ? "Context Array" : (contextName ?? "Queue")
+                lastPartialSnapshotUsed = (contextName == "Любимые треки" && isLibraryPartialFromCache && totalLikedCount > self.queue.count)
+            }
+            rebuildQueueEntryIds(matching: self.queue)
+            let startIdx = self.queue.firstIndex(where: { $0.id == track.id }) ?? 0
+            self.currentQueueIndex = startIdx
+            self.committedFrontierIndex = startIdx
+        } else if let targetQueueIndex, self.queue.indices.contains(targetQueueIndex) {
+            syncQueueEntryIdsIfNeeded()
+            self.currentQueueIndex = targetQueueIndex
+            if targetQueueIndex > self.committedFrontierIndex {
+                self.committedFrontierIndex = targetQueueIndex
+            }
+        } else if let idx = self.queue.firstIndex(where: { $0.id == track.id }) {
+            syncQueueEntryIdsIfNeeded()
+            self.currentQueueIndex = idx
+            if idx > self.committedFrontierIndex {
+                self.committedFrontierIndex = idx
+            }
         }
-        if let prev = currentTrack, prev.id != track.id {
+        var activeTrack = track
+        if Self.isPlaceholderTrack(activeTrack) {
+            if let resolved = try? await Task.detached(priority: .userInitiated, operation: {
+                try core.fetchTracksByIds(trackIds: [activeTrack.id])
+            }).value.first {
+                activeTrack = resolved
+                self.likedTracksById[resolved.id] = resolved
+                if let qIdx = self.queue.firstIndex(where: { $0.id == resolved.id }) {
+                    self.queue[qIdx] = resolved
+                }
+                if let uIdx = self.unshuffledQueue.firstIndex(where: { $0.id == resolved.id }) {
+                    self.unshuffledQueue[uIdx] = resolved
+                }
+            }
+        }
+        if let curIdx = self.resolvedCurrentQueueIndex {
+            hydrateUpcomingPlaceholders(aroundIndex: curIdx + 1)
+        }
+        self.updateShuffleDiagnostics()
+        let track = activeTrack
+        if !isTimelineNavigation, let prev = currentTrack, prev.id != track.id {
             history.append(prev)
             if history.count > 50 { history.removeFirst() }
+        } else if isTimelineNavigation, let curIdx = self.currentQueueIndex, curIdx > 0 {
+            let sliceStart = max(0, curIdx - 50)
+            history = Array(self.queue[sliceStart..<curIdx])
         }
 
         let prevTrackId = currentTrack?.id
@@ -1489,13 +1727,12 @@ final class PlayerStore {
         }
 
         if repeatMode == .one, finished, let currentTrack {
-            await playTrack(currentTrack, useCrossfade: useCrossfade)
+            await playTrack(currentTrack, useCrossfade: useCrossfade, targetQueueIndex: resolvedCurrentQueueIndex, isTimelineNavigation: true)
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx, skipRotorQueue: skipRotorFeedback)
             return
         }
 
-        guard let currentTrack,
-              let idx = queue.firstIndex(where: { $0.id == currentTrack.id }) else {
+        guard let idx = resolvedCurrentQueueIndex else {
             if playbackContext.isWave {
                 await continueWave(prevTrack: prevTrack, prevPlayed: prevPlayed, finished: finished, skipRotorFeedback: skipRotorFeedback)
                 reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx, skipRotorQueue: true)
@@ -1521,13 +1758,13 @@ final class PlayerStore {
                 // Start adaptive replenishment BEFORE awaiting audio download of upcomingTrack.
                 ensureWavePrefetchIfNeeded(nextIdx: nextIdx, upcomingTrackId: upcomingTrack.id)
             }
-            await playTrack(upcomingTrack, useCrossfade: useCrossfade)
+            await playTrack(upcomingTrack, useCrossfade: useCrossfade, targetQueueIndex: nextIdx, isTimelineNavigation: true)
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx, skipRotorQueue: prevCtx.isWave || skipRotorFeedback)
         } else if playbackContext.isWave {
             await continueWave(prevTrack: prevTrack, prevPlayed: prevPlayed, finished: finished, skipRotorFeedback: skipRotorFeedback)
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx, skipRotorQueue: true)
         } else if repeatMode == .all, let first = queue.first {
-            await playTrack(first, useCrossfade: useCrossfade)
+            await playTrack(first, useCrossfade: useCrossfade, targetQueueIndex: 0, isTimelineNavigation: true)
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx)
         } else {
             if audioEngine.isPlaying {
@@ -1562,12 +1799,22 @@ final class PlayerStore {
 
     func playPrevious() async {
         recordSkipAndUpdateFrequentMode()
-        if audioEngine.currentTimeSec > 3 || history.isEmpty {
+        if audioEngine.currentTimeSec > 3 {
             audioEngine.seek(to: 0)
             return
         }
-        let prev = history.removeLast()
-        await playTrack(prev)
+        if let idx = resolvedCurrentQueueIndex, idx > 0 {
+            let prevIdx = idx - 1
+            let prevTrack = queue[prevIdx]
+            await playTrack(prevTrack, targetQueueIndex: prevIdx, isTimelineNavigation: true)
+            return
+        }
+        if !history.isEmpty {
+            let prev = history.removeLast()
+            await playTrack(prev, isTimelineNavigation: true)
+        } else {
+            audioEngine.seek(to: 0)
+        }
     }
 
     func togglePlayPause() {
@@ -1790,6 +2037,7 @@ final class PlayerStore {
         eqBands = bands
         eqEnabled = (name != "Flat")
         syncEQToEngine()
+        updateShuffleDiagnostics()
         saveState()
     }
 
@@ -1799,6 +2047,7 @@ final class PlayerStore {
         activeEqPresetName = "Custom"
         if !eqEnabled { eqEnabled = true }
         syncEQToEngine()
+        updateShuffleDiagnostics()
         saveState()
     }
 
@@ -1871,6 +2120,7 @@ final class PlayerStore {
             break
         }
         syncEQToEngine()
+        updateShuffleDiagnostics()
     }
 
     func resetVitrineDSP() {
@@ -1885,6 +2135,7 @@ final class PlayerStore {
         stereoPan = 0
         applyEqPreset(name: "Flat", bands: Array(repeating: 0, count: 10))
         syncEQToEngine()
+        updateShuffleDiagnostics()
     }
 
     // MARK: - Trends, Search, Library
@@ -1952,21 +2203,41 @@ final class PlayerStore {
             }
             StartupTelemetry.endInterval("LibrarySync", signpost)
         }
-        async let liked = Task.detached { try? core.fetchLikedTracks() }.value
-        async let pls = Task.detached { try? core.fetchPlaylists() }.value
-        let (fetchedLiked, fetchedPlaylists) = await (liked, pls)
+        let idsTask = Task.detached { try? core.fetchLikedTrackIds() }
+        let likedTask = Task.detached { try? core.fetchLikedTracks() }
+        let plsTask = Task.detached { try? core.fetchPlaylists() }
+
+        if let ids = await idsTask.value, !ids.isEmpty {
+            guard self.authGeneration == authGen, self.librarySyncGeneration == syncGen else { return }
+            self.orderedLikedTrackIds = ids
+            self.totalLikedCount = max(self.totalLikedCount, ids.count)
+            self.likedTrackIds.formUnion(ids)
+            self.updateShuffleDiagnostics()
+            self.persistHomeSnapshot()
+        }
+
+        let (fetchedLiked, fetchedPlaylists) = await (likedTask.value, plsTask.value)
         guard self.authGeneration == authGen, self.librarySyncGeneration == syncGen else { return }
 
         if let likedTracks = fetchedLiked {
             self.likedTracks = likedTracks
-            self.totalLikedCount = likedTracks.count
+            self.likedTracksById = Dictionary(uniqueKeysWithValues: likedTracks.map { ($0.id, $0) })
+            if self.orderedLikedTrackIds.isEmpty {
+                self.orderedLikedTrackIds = likedTracks.map(\.id)
+            }
+            self.totalLikedCount = max(likedTracks.count, self.orderedLikedTrackIds.count)
             self.isLibraryPartialFromCache = false
-            self.likedTrackIds = Set(likedTracks.map(\.id))
+            self.likedTrackIds = Set(likedTracks.map(\.id)).union(self.orderedLikedTrackIds)
             if let current = currentTrack {
                 self.isCurrentLiked = self.likedTrackIds.contains(current.id)
             }
-            // If user started Shuffle (or playing) Liked Tracks from partial snapshot, merge newly loaded tracks fairly!
+            // Replace placeholders and merge newly loaded tracks fairly!
             if playbackContext == .likedTracks, !likedTracks.isEmpty {
+                for i in self.queue.indices {
+                    if let real = self.likedTracksById[self.queue[i].id] {
+                        self.queue[i] = real
+                    }
+                }
                 let existingIds = Set(self.queue.map(\.id))
                 let newlyLoaded = deduplicatedTracks(likedTracks).filter { !existingIds.contains($0.id) }
                 self.unshuffledQueue = deduplicatedTracks(likedTracks)
@@ -1985,6 +2256,9 @@ final class PlayerStore {
                         self.queue = combined
                     } else {
                         self.queue.append(contentsOf: newlyLoaded)
+                    }
+                    if smartMixQueueEnabled {
+                        self.evaluateSmartQueueIfNeeded()
                     }
                     self.preloadNextTrack()
                 }
@@ -2005,13 +2279,23 @@ final class PlayerStore {
             Task { await playTrack(track, queueContext: [track]) }
             return
         }
-        queue.removeAll { $0.id == track.id && $0.id != currentTrack?.id }
+        syncQueueEntryIdsIfNeeded()
+        queueGeneration &+= 1
+        smartQueueTask?.cancel()
         manualPinnedTrackIds.insert(track.id)
-        if let current = currentTrack,
-           let idx = queue.firstIndex(where: { $0.id == current.id }) {
-            queue.insert(track, at: idx + 1)
+        if let idx = resolvedCurrentQueueIndex {
+            let insertPos = min(idx + 1, queue.count)
+            queue.insert(track, at: insertPos)
+            queueEntryIds.insert(UUID().uuidString, at: insertPos)
+            if committedFrontierIndex < insertPos {
+                committedFrontierIndex = insertPos
+            } else {
+                committedFrontierIndex += 1
+            }
         } else {
             queue.insert(track, at: 0)
+            queueEntryIds.insert(UUID().uuidString, at: 0)
+            currentQueueIndex = 0
         }
         preloadNextTrack()
         saveState()
@@ -2023,25 +2307,41 @@ final class PlayerStore {
             Task { await playTrack(track, queueContext: [track]) }
             return
         }
+        syncQueueEntryIdsIfNeeded()
         if !queue.contains(where: { $0.id == track.id }) {
             queue.append(track)
+            queueEntryIds.append(UUID().uuidString)
             saveState()
         }
     }
 
     func moveQueue(from source: IndexSet, to destination: Int) {
+        syncQueueEntryIdsIfNeeded()
         queueGeneration &+= 1
         smartQueueTask?.cancel()
         queue.move(fromOffsets: source, toOffset: destination)
+        queueEntryIds.move(fromOffsets: source, toOffset: destination)
+        if let cur = currentTrack, let newIdx = queue.firstIndex(where: { $0.id == cur.id }) {
+            currentQueueIndex = newIdx
+        }
         preloadNextTrack()
         updateShuffleDiagnostics()
         saveState()
     }
 
     func removeFromQueue(at offsets: IndexSet) {
+        syncQueueEntryIdsIfNeeded()
         queueGeneration &+= 1
         smartQueueTask?.cancel()
         queue.remove(atOffsets: offsets)
+        queueEntryIds.remove(atOffsets: offsets)
+        if let cur = currentTrack, let newIdx = queue.firstIndex(where: { $0.id == cur.id }) {
+            currentQueueIndex = newIdx
+            committedFrontierIndex = min(committedFrontierIndex, max(0, queue.count - 1))
+        } else {
+            currentQueueIndex = nil
+            committedFrontierIndex = 0
+        }
         preloadNextTrack()
         updateShuffleDiagnostics()
         saveState()
@@ -2206,11 +2506,202 @@ final class PlayerStore {
     }
 
     func clearQueue() {
+        queueGeneration &+= 1
+        smartQueueTask?.cancel()
         if let currentTrack {
             queue = [currentTrack]
+            rebuildQueueEntryIds(matching: queue)
+            currentQueueIndex = 0
+            committedFrontierIndex = 0
         } else {
             queue = []
+            queueEntryIds = []
+            currentQueueIndex = nil
+            committedFrontierIndex = 0
         }
+        updateShuffleDiagnostics()
+        saveState()
+    }
+
+    /// Принудительная генерация новой Smart Queue по всей текущей коллекции (кнопка Sparkles).
+    /// Работает даже если очередь была очищена до текущего трека или пуста; не затрагивает Rotor.
+    func regenerateSmartQueue() async {
+        guard !playbackContext.isWave, !isGeneratingSmartQueue else { return }
+        isGeneratingSmartQueue = true
+        defer { isGeneratingSmartQueue = false }
+
+        // 1. Определяем источник кандидатов из текущей коллекции (не из пустой очереди!)
+        var sourcePool: [FfiTrack] = []
+        var sourceLabel = "Collection"
+        if playbackContext == .likedTracks {
+            if orderedLikedTrackIds.isEmpty, let core {
+                if let ids = try? await Task.detached(operation: { try core.fetchLikedTrackIds() }).value, !ids.isEmpty {
+                    self.orderedLikedTrackIds = ids
+                    self.totalLikedCount = max(self.totalLikedCount, ids.count)
+                    self.likedTrackIds.formUnion(ids)
+                }
+            }
+            let built = buildFullLikedTracksQueue()
+            sourcePool = built.tracks
+            sourceLabel = built.source
+        } else if !unshuffledQueue.isEmpty {
+            sourcePool = deduplicatedTracks(unshuffledQueue)
+            sourceLabel = "Context Unshuffled (\(sourcePool.count))"
+        } else if !orderedLikedTrackIds.isEmpty || !likedTracks.isEmpty {
+            let built = buildFullLikedTracksQueue()
+            sourcePool = built.tracks
+            sourceLabel = built.source
+        }
+
+        // Исключаем текущий трек и уже пройденную историю
+        let curIdx = resolvedCurrentQueueIndex
+        var excludedIds = Set<String>()
+        if let cur = currentTrack {
+            excludedIds.insert(cur.id)
+        }
+        if let curIdx, curIdx > 0 {
+            for t in queue[..<curIdx] { excludedIds.insert(t.id) }
+        }
+        for h in history { excludedIds.insert(h.id) }
+
+        var candidatesPool = deduplicatedTracks(sourcePool).filter { !excludedIds.contains($0.id) }
+        if candidatesPool.isEmpty, let core, let seed = currentTrack {
+            if let similar = try? await Task.detached(priority: .userInitiated, operation: {
+                try core.similarTracks(trackId: seed.id)
+            }).value {
+                candidatesPool = deduplicatedTracks(similar).filter { !excludedIds.contains($0.id) }
+                sourceLabel = "Similar Fallback (\(candidatesPool.count))"
+            }
+        }
+        guard !candidatesPool.isEmpty else { return }
+
+        // 2. Перемешиваем кандидатов по всей коллекции для стратифицированного выбора без recent-bias
+        Self.fisherYatesShuffle(&candidatesPool)
+
+        // 3. Оцениваем музыкальную совместимость с текущим треком (без скачивания/анализа всей медиатеки)
+        let orderedFuture: [FfiTrack]
+        if let core, let cur = currentTrack {
+            let sampleLimit = min(candidatesPool.count, 16)
+            let sampleSlice = Array(candidatesPool.prefix(sampleLimit))
+            let recentArtists = history.suffix(4).map(\.artist)
+            let recentIds = history.suffix(6).map(\.id)
+            let fromDur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(cur.durationSec)
+            let settings = AutoMixSettingsInput(
+                enabled: crossfadeSec > 0 || smartAutoMixEnabled,
+                smartAutomixEnabled: smartAutoMixEnabled,
+                preferredCrossfadeSec: max(crossfadeSec, 2.0),
+                targetLufs: loudnessNormalizationMode.targetLufs,
+                preservePitchTempoSync: true,
+                maxTempoShiftRatio: 0.06
+            )
+            let qGen = queueGeneration &+ 1
+            let epoch = UInt64(authGeneration)
+
+            let decision = await Task.detached(priority: .userInitiated) {
+                let curAnalysis = core.getCachedAudioAnalysis(trackId: cur.id)
+                let mixInputs: [MixCandidateInput] = sampleSlice.enumerated().map { idx, t in
+                    let a = core.getCachedAudioAnalysis(trackId: t.id)
+                    return MixCandidateInput(
+                        trackId: t.id,
+                        artist: t.artist,
+                        originalIndex: UInt32(idx),
+                        analysis: a,
+                        durationSec: a?.durationSec ?? Double(t.durationSec),
+                        isManualPinned: false,
+                        deferredCount: 0
+                    )
+                }
+                let req = SmartQueueRequest(
+                    currentTrackId: cur.id,
+                    currentArtist: cur.artist,
+                    currentAnalysis: curAnalysis,
+                    currentDurationSec: fromDur,
+                    candidates: mixInputs,
+                    recentArtists: recentArtists,
+                    recentTrackIds: recentIds,
+                    settings: settings,
+                    weights: nil,
+                    windowSize: UInt32(sampleLimit),
+                    lookaheadDepth: 2,
+                    accountEpoch: epoch,
+                    queueGeneration: qGen,
+                    isProtectedContext: false
+                )
+                return core.planSmartQueue(req: req)
+            }.value
+
+            var byId = Dictionary(uniqueKeysWithValues: candidatesPool.map { ($0.id, $0) })
+            var front: [FfiTrack] = []
+            for id in decision.reorderedTrackIds {
+                if let t = byId.removeValue(forKey: id) {
+                    front.append(t)
+                }
+            }
+            for t in candidatesPool where byId[t.id] != nil {
+                front.append(t)
+            }
+            orderedFuture = front
+
+            let sel = decision.selectedScore
+            let orig = decision.originalNextScore
+            PerformanceCoordinator.shared.smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot(
+                smartMixEnabled: true,
+                state: decision.fallbackReason != nil ? "Fallback" : "Active",
+                candidateCount: Int(decision.candidateCount),
+                analyzedCandidateCount: Int(decision.analyzedCandidateCount),
+                selectedCandidatePos: Int(decision.selectedOriginalIndex) + 1,
+                compatibilityScore: sel?.totalScore,
+                compatibilityConfidence: sel?.confidence,
+                tempoScore: sel?.tempoScore,
+                harmonicScore: sel?.harmonicScore,
+                energyScore: sel?.energyScore,
+                originalNextScore: orig?.totalScore,
+                predictedStrategy: sel.map { Self.strategyLabel($0.predictedStrategy) } ?? "—",
+                executedStrategy: PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy,
+                selectionReason: decision.selectionReason,
+                candidateSource: "Sparkles Regen (\(sourceLabel))",
+                planningLatencyUs: decision.planningTimeUs,
+                fallbackReason: decision.fallbackReason
+            )
+        } else {
+            orderedFuture = candidatesPool
+        }
+
+        // 4. Обновляем будущую очередь, сохраняя текущий трек, позицию и историю
+        smartQueueTask?.cancel()
+        queueGeneration &+= 1
+        playbackOrderMode = .smartMix
+
+        if let curIdx, queue.indices.contains(curIdx) {
+            let lockedPrefix = Array(queue[...curIdx])
+            let lockedPrefixIds = (queueEntryIds.count == queue.count)
+                ? Array(queueEntryIds[...curIdx])
+                : lockedPrefix.map { _ in UUID().uuidString }
+            queue = lockedPrefix + orderedFuture
+            queueEntryIds = lockedPrefixIds + orderedFuture.map { _ in UUID().uuidString }
+            currentQueueIndex = curIdx
+            committedFrontierIndex = curIdx
+            hydrateUpcomingPlaceholders(aroundIndex: curIdx + 1)
+        } else if let cur = currentTrack {
+            queue = [cur] + orderedFuture
+            rebuildQueueEntryIds(matching: queue)
+            currentQueueIndex = 0
+            committedFrontierIndex = 0
+            hydrateUpcomingPlaceholders(aroundIndex: 1)
+        } else {
+            queue = orderedFuture
+            rebuildQueueEntryIds(matching: queue)
+            currentQueueIndex = nil
+            committedFrontierIndex = 0
+            hydrateUpcomingPlaceholders(aroundIndex: 0)
+        }
+
+        lastQueueSource = "Sparkles Regen (\(sourceLabel))"
+        lastInitialQueueCount = queue.count
+        preloadNextTrack()
+        updateShuffleDiagnostics()
+        saveState()
+        Haptics.success()
     }
 
     func reshuffleUpcoming() {
@@ -2294,29 +2785,48 @@ final class PlayerStore {
             PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled"
         case .shuffle:
             smartQueueTask?.cancel()
+            queueGeneration &+= 1
             PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = false
             PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Disabled (Shuffle)"
             if unshuffledQueue.isEmpty {
                 unshuffledQueue = queue
             }
-            if let current = currentTrack,
-               let idx = queue.firstIndex(where: { $0.id == current.id }) {
+            syncQueueEntryIdsIfNeeded()
+            if let idx = resolvedCurrentQueueIndex {
+                let lockedEnd = max(idx, min(committedFrontierIndex, queue.count - 1))
+                let prefix = Array(queue[...lockedEnd])
+                let prefixIds = Array(queueEntryIds[...lockedEnd])
+                let rest = Array(queue[(lockedEnd + 1)...])
+                let restIds = Array(queueEntryIds[(lockedEnd + 1)...])
+                let paired = Array(zip(rest, restIds))
+                var pinned = paired.filter { manualPinnedTrackIds.contains($0.0.id) }
+                var unpinned = paired.filter { !manualPinnedTrackIds.contains($0.0.id) }
+                Self.fisherYatesShuffle(&unpinned)
+                pinned.append(contentsOf: unpinned)
+                queue = prefix + pinned.map(\.0)
+                queueEntryIds = prefixIds + pinned.map(\.1)
+            } else {
+                var paired = Array(zip(queue, queueEntryIds))
+                Self.fisherYatesShuffle(&paired)
+                queue = paired.map(\.0)
+                queueEntryIds = paired.map(\.1)
+            }
+        case .smartMix:
+            if unshuffledQueue.isEmpty {
+                unshuffledQueue = queue
+            }
+            // If switching into Smart Mix from Original Order on a large collection,
+            // diversify the unplayed tail across the full collection instead of locking onto recent-only tracks.
+            if prev == .original,
+               let current = currentTrack,
+               let idx = queue.firstIndex(where: { $0.id == current.id }),
+               idx + 13 < queue.count {
                 let prefix = Array(queue[...idx])
                 let rest = Array(queue[(idx + 1)...])
                 let pinned = rest.filter { manualPinnedTrackIds.contains($0.id) }
                 var unpinned = rest.filter { !manualPinnedTrackIds.contains($0.id) }
                 Self.fisherYatesShuffle(&unpinned)
                 queue = prefix + pinned + unpinned
-            } else {
-                var copy = queue
-                Self.fisherYatesShuffle(&copy)
-                queue = copy
-            }
-        case .smartMix:
-            if prev == .shuffle {
-                restoreUnshuffledQueueKeepingCurrent()
-            } else if unshuffledQueue.isEmpty {
-                unshuffledQueue = queue
             }
             evaluateSmartQueueIfNeeded()
         }
@@ -2352,11 +2862,25 @@ final class PlayerStore {
         }
 
         let isLikedCtx = playbackContext == .likedTracks
-        let isPartial = isLikedCtx && isLibraryPartialFromCache && totalLikedCount > likedTracks.count
-        let totalCount = isLikedCtx ? max(totalLikedCount, queue.count) : queue.count
+        let availableIds = isLikedCtx ? max(orderedLikedTrackIds.count, likedTracks.count) : queue.count
+        let isPartial = isLikedCtx && isLibraryPartialFromCache && totalLikedCount > availableIds
+        let totalCount = isLikedCtx ? max(totalLikedCount, availableIds, queue.count) : queue.count
         let loadedCount = isLikedCtx ? likedTracks.count : queue.count
+        let effectivePartialUsed = lastPartialSnapshotUsed || (isLikedCtx && isLibraryPartialFromCache && queue.count < totalCount)
 
-        let curIdx = currentTrack.flatMap { cur in queue.firstIndex(where: { $0.id == cur.id }) }
+        if !playbackContext.isWave {
+            if smartMixQueueEnabled {
+                PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = true
+                let curState = PerformanceCoordinator.shared.smartQueueDiagnostics.state
+                if curState == "Disabled (Shuffle)" || curState == "Disabled" {
+                    PerformanceCoordinator.shared.smartQueueDiagnostics.state = queue.count > 2 ? "Ready" : "Idle (Short Queue)"
+                }
+            } else {
+                PerformanceCoordinator.shared.smartQueueDiagnostics.smartMixEnabled = false
+            }
+        }
+
+        let curIdx = resolvedCurrentQueueIndex
         let playedCount = curIdx.map { $0 + 1 } ?? 0
         let remainingCount = max(0, queue.count - playedCount)
         let uniqueCount = Set(queue.map(\.id)).count
@@ -2366,8 +2890,12 @@ final class PlayerStore {
             shuffleState: shuffleEnabled ? (isPartial ? "Partial" : "Active") : "Off",
             queueMode: mode,
             collectionTotalCount: totalCount,
+            availableTrackIdsCount: availableIds,
+            initialPlaybackQueueCount: lastInitialQueueCount > 0 ? lastInitialQueueCount : queue.count,
             loadedTrackCount: loadedCount,
             isPartialCollection: isPartial,
+            partialSnapshotUsed: effectivePartialUsed,
+            queueSource: lastQueueSource != "—" ? lastQueueSource : playbackContext.redactedType,
             shuffledQueueCount: shuffleEnabled ? queue.count : 0,
             playedCount: playedCount,
             remainingCount: remainingCount,
@@ -2720,6 +3248,7 @@ final class PlayerStore {
             let toAnalysis = core.getCachedAudioAnalysis(trackId: toId)
             PerformanceCoordinator.shared.autoMixReadiness.audioReady = true
             PerformanceCoordinator.shared.autoMixReadiness.analysisReady = (fromAnalysis != nil && toAnalysis != nil)
+            PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = true
             let fromDur = self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(fromTrack.durationSec)
             let fromPos = self.audioEngine.liveCurrentTimeSec()
             let toDur = toAnalysis?.durationSec ?? Double(nextTrack.durationSec)
@@ -2929,6 +3458,7 @@ final class PlayerStore {
         }()
         if playbackContext.isWave || isProtectedAlbum {
             PerformanceCoordinator.shared.smartQueueDiagnostics.state = "Protected"
+            PerformanceCoordinator.shared.smartQueueDiagnostics.candidateSource = "Protected (\(playbackContext.redactedType))"
             PerformanceCoordinator.shared.smartQueueDiagnostics.fallbackReason = playbackContext.isWave ? "Rotor Wave order preserved" : "Album order preserved"
             return
         }
@@ -2936,7 +3466,8 @@ final class PlayerStore {
             return
         }
         guard let current = currentTrack,
-              let idx = queue.firstIndex(where: { $0.id == current.id }),
+              let idx = resolvedCurrentQueueIndex,
+              idx >= committedFrontierIndex,
               idx + 2 < queue.count else {
             return
         }
@@ -2944,14 +3475,55 @@ final class PlayerStore {
         let perf = PerformanceCoordinator.shared
         let windowSize: UInt32 = (perf.profile == .normal && !perf.isLowPowerMode) ? 12 : 4
         let lookahead: UInt32 = (perf.profile == .normal && !perf.isLowPowerMode) ? 2 : 1
+        let pinned = manualPinnedTrackIds
         let tailTracks = Array(queue[(idx + 1)...])
         let windowCount = min(tailTracks.count, Int(windowSize))
+        let isStratified = tailTracks.count > windowCount
+        let candidateSourceLabel = isStratified
+            ? "Full Collection Stratified (\(tailTracks.count))"
+            : "Queue Window (\(tailTracks.count))"
+
+        // Form a representative candidate pool across the entire remaining collection
+        // BEFORE applying the bounded Smart Queue window.
+        let representativeTracks: [FfiTrack] = {
+            guard isStratified else { return tailTracks }
+            var selected: [FfiTrack] = []
+            selected.reserveCapacity(windowCount)
+            var seenIds = Set<String>()
+            // 1. Preserve manually pinned Play Next tracks at front
+            for t in tailTracks where pinned.contains(t.id) {
+                if selected.count < windowCount, seenIds.insert(t.id).inserted {
+                    selected.append(t)
+                }
+            }
+            // 2. Stratified sampling across the entire remaining collection
+            let remainingSlots = windowCount - selected.count
+            if remainingSlots > 0 {
+                for stratum in 0..<remainingSlots {
+                    let start = stratum * tailTracks.count / remainingSlots
+                    let end = max(start + 1, (stratum + 1) * tailTracks.count / remainingSlots)
+                    let idxPick = Int.random(in: start..<end)
+                    let t = tailTracks[idxPick]
+                    if seenIds.insert(t.id).inserted {
+                        selected.append(t)
+                    }
+                }
+            }
+            // 3. Top up if duplicates occurred
+            if selected.count < windowCount {
+                for t in tailTracks where seenIds.insert(t.id).inserted {
+                    selected.append(t)
+                    if selected.count >= windowCount { break }
+                }
+            }
+            return selected
+        }()
+
         let qGen = queueGeneration
         let epoch = UInt64(authGeneration)
         let fromId = current.id
         let fromArtist = current.artist
         let fromDur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(current.durationSec)
-        let pinned = manualPinnedTrackIds
         let deferred = deferredTrackCounts
         let recentArtists = history.suffix(4).map(\.artist)
         let recentIds = history.suffix(6).map(\.id)
@@ -2968,8 +3540,8 @@ final class PlayerStore {
             guard !Task.isCancelled else { return }
             let curAnalysis = core.getCachedAudioAnalysis(trackId: fromId)
             var candidates: [MixCandidateInput] = []
-            candidates.reserveCapacity(windowCount)
-            for (i, t) in tailTracks.prefix(windowCount).enumerated() {
+            candidates.reserveCapacity(representativeTracks.count)
+            for (i, t) in representativeTracks.enumerated() {
                 if Task.isCancelled { return }
                 let a = core.getCachedAudioAnalysis(trackId: t.id)
                 candidates.append(MixCandidateInput(
@@ -3020,20 +3592,35 @@ final class PlayerStore {
                     self.deferredTrackCounts.removeValue(forKey: selectedId)
 
                     let tail = Array(self.queue[(curIdx + 1)...])
-                    var map: [String: FfiTrack] = [:]
-                    for t in tail { map[t.id] = t }
-                    var newTail: [FfiTrack] = []
-                    newTail.reserveCapacity(tail.count)
-                    for id in decision.reorderedTrackIds {
-                        if let t = map.removeValue(forKey: id) {
-                            newTail.append(t)
+                    let tailIds = (self.queueEntryIds.count == self.queue.count)
+                        ? Array(self.queueEntryIds[(curIdx + 1)...])
+                        : tail.map { _ in UUID().uuidString }
+                    var map: [String: (FfiTrack, String)] = [:]
+                    for (t, eid) in zip(tail, tailIds) {
+                        if map[t.id] == nil {
+                            map[t.id] = (t, eid)
                         }
                     }
-                    for t in tail where map[t.id] != nil {
+                    var newTail: [FfiTrack] = []
+                    var newTailIds: [String] = []
+                    newTail.reserveCapacity(tail.count)
+                    newTailIds.reserveCapacity(tail.count)
+                    for id in decision.reorderedTrackIds {
+                        if let pair = map.removeValue(forKey: id) {
+                            newTail.append(pair.0)
+                            newTailIds.append(pair.1)
+                        }
+                    }
+                    for (t, eid) in zip(tail, tailIds) where map[t.id] != nil {
                         newTail.append(t)
+                        newTailIds.append(eid)
                     }
                     if newTail.count == tail.count {
                         self.queue.replaceSubrange((curIdx + 1)..., with: newTail)
+                        if self.queueEntryIds.count == self.queue.count {
+                            self.queueEntryIds.replaceSubrange((curIdx + 1)..., with: newTailIds)
+                        }
+                        self.hydrateUpcomingPlaceholders(aroundIndex: curIdx + 1)
                         self.scheduleShadowTransitionPlanIfPossible()
                     }
                 }
@@ -3055,9 +3642,11 @@ final class PlayerStore {
                     predictedStrategy: sel.map { Self.strategyLabel($0.predictedStrategy) } ?? "—",
                     executedStrategy: PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy,
                     selectionReason: decision.selectionReason,
+                    candidateSource: candidateSourceLabel,
                     planningLatencyUs: decision.planningTimeUs,
                     fallbackReason: decision.fallbackReason
                 )
+                self.updateShuffleDiagnostics()
             }
         }
     }
@@ -3325,14 +3914,28 @@ final class PlayerStore {
     }
 
     func saveState() {
+        syncQueueEntryIdsIfNeeded()
+        let curIdx = resolvedCurrentQueueIndex ?? 0
+        let windowStart = max(0, curIdx - 50)
+        let windowEnd = min(queue.count, windowStart + 200)
+        let savedQueue = Array(queue[windowStart..<windowEnd]).map(PersistedTrack.init)
+        let savedEntryIds = Array(queueEntryIds[windowStart..<windowEnd])
+        let relativeCurIdx = queue.isEmpty ? nil : max(0, min(curIdx - windowStart, savedQueue.count - 1))
+        let relativeFrontier = queue.isEmpty ? 0 : max(0, min(committedFrontierIndex - windowStart, savedQueue.count - 1))
+
         let state = PersistedPlayerState(
+            accountKey: activeAccountHash,
             currentTrack: currentTrack.map(PersistedTrack.init),
             currentTimeSec: audioEngine.currentTimeSec,
-            queue: Array(queue.prefix(60)).map(PersistedTrack.init),
+            queue: savedQueue,
+            queueEntryIds: savedEntryIds,
+            currentQueueIndex: relativeCurIdx,
+            committedFrontierIndex: relativeFrontier,
             history: Array(history.suffix(50)).map(PersistedTrack.init),
             currentContextName: currentContextName,
             selectedWaveSeed: selectedWaveSeed,
             shuffleEnabled: shuffleEnabled,
+            playbackOrderModeRaw: playbackOrderMode.rawValue,
             repeatMode: repeatMode.rawValue,
             eqEnabled: eqEnabled,
             activeEqPresetName: activeEqPresetName,
@@ -3348,13 +3951,34 @@ final class PlayerStore {
     }
 
     private func applyPersistedPlayerState(_ state: PersistedPlayerState) {
+        if let savedAcct = state.accountKey, let active = activeAccountHash, savedAcct != active {
+            return
+        }
         self.queue = state.queue.map { $0.toFfi() }
+        if let savedIds = state.queueEntryIds, savedIds.count == self.queue.count {
+            self.queueEntryIds = savedIds
+        } else {
+            rebuildQueueEntryIds(matching: self.queue)
+        }
+        if let relIdx = state.currentQueueIndex, self.queue.indices.contains(relIdx) {
+            self.currentQueueIndex = relIdx
+        } else {
+            self.currentQueueIndex = state.currentTrack.flatMap { ct in self.queue.firstIndex(where: { $0.id == ct.id }) }
+        }
+        self.committedFrontierIndex = min(
+            max(state.committedFrontierIndex ?? (self.currentQueueIndex ?? 0), self.currentQueueIndex ?? 0),
+            max(0, self.queue.count - 1)
+        )
         self.unshuffledQueue = self.queue
         self.history = state.history.map { $0.toFfi() }
         self.playbackContext = PlaybackContext.from(title: state.currentContextName, seed: state.selectedWaveSeed)
         self.isWaveConfirmedActive = false
         self.selectedWaveSeed = state.selectedWaveSeed
-        self.shuffleEnabled = state.shuffleEnabled
+        if let rawMode = state.playbackOrderModeRaw, let mode = PlaybackOrderMode(rawValue: rawMode) {
+            self.playbackOrderMode = mode
+        } else {
+            self.shuffleEnabled = state.shuffleEnabled
+        }
         self.repeatMode = RepeatMode(rawValue: state.repeatMode) ?? .all
         self.censorBypassEnabled = state.censorBypassEnabled
         self.activeEqPresetName = state.activeEqPresetName
@@ -3363,6 +3987,7 @@ final class PlayerStore {
         }
         self.eqEnabled = state.eqEnabled
         syncEQToEngine()
+        updateShuffleDiagnostics()
 
         if let restored = state.currentTrack?.toFfi() {
             self.currentTrack = restored
@@ -3379,13 +4004,18 @@ final class PlayerStore {
 }
 
 private struct PersistedPlayerState: Codable {
+    let accountKey: String?
     let currentTrack: PersistedTrack?
     let currentTimeSec: Double
     let queue: [PersistedTrack]
+    let queueEntryIds: [String]?
+    let currentQueueIndex: Int?
+    let committedFrontierIndex: Int?
     let history: [PersistedTrack]
     let currentContextName: String
     let selectedWaveSeed: String?
     let shuffleEnabled: Bool
+    let playbackOrderModeRaw: String?
     let repeatMode: String
     let eqEnabled: Bool
     let activeEqPresetName: String

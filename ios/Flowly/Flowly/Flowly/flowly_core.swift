@@ -758,6 +758,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func fetchChartTracks() throws  -> [FfiTrack]
     
+    func fetchLikedTrackIds() throws  -> [String]
+    
     func fetchLikedTracks() throws  -> [FfiTrack]
     
     func fetchLyrics(track: FfiTrack)  -> FfiLyricsResponse
@@ -767,6 +769,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     func fetchPlaylists() throws  -> [FfiPlaylist]
     
     func fetchTrackVideoshot(trackId: String)  -> String?
+    
+    func fetchTracksByIds(trackIds: [String]) throws  -> [FfiTrack]
     
     func getCachedAudioAnalysis(trackId: String)  -> AudioAnalysisV2?
     
@@ -1003,6 +1007,13 @@ open func fetchChartTracks()throws  -> [FfiTrack] {
 })
 }
     
+open func fetchLikedTrackIds()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_liked_track_ids(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func fetchLikedTracks()throws  -> [FfiTrack] {
     return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_fetch_liked_tracks(self.uniffiClonePointer(),$0
@@ -1039,6 +1050,14 @@ open func fetchTrackVideoshot(trackId: String) -> String? {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_fetch_track_videoshot(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+open func fetchTracksByIds(trackIds: [String])throws  -> [FfiTrack] {
+    return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_tracks_by_ids(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(trackIds),$0
     )
 })
 }
@@ -1379,11 +1398,14 @@ public struct AudioAnalysisV2 {
     public var bpmConfidence: Double
     public var bpmReliability: AnalysisReliability
     public var tempoStability: Double
+    public var headTempoStability: Double
+    public var tailTempoStability: Double
     public var halfDoubleAmbiguous: Bool
     public var beatGridSec: [Double]
     public var downbeatsSec: [Double]
     public var firstDownbeatSec: Double?
     public var beatGridConfidence: Double
+    public var downbeatConfidence: Double
     public var beatGridReliability: AnalysisReliability
     public var keyName: String?
     public var camelotKey: String?
@@ -1409,7 +1431,7 @@ public struct AudioAnalysisV2 {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(schemaVersion: UInt32, trackId: String, durationSec: Double, sampleRateHz: UInt32, channels: UInt16, bpm: Double?, bpmConfidence: Double, bpmReliability: AnalysisReliability, tempoStability: Double, halfDoubleAmbiguous: Bool, beatGridSec: [Double], downbeatsSec: [Double], firstDownbeatSec: Double?, beatGridConfidence: Double, beatGridReliability: AnalysisReliability, keyName: String?, camelotKey: String?, keyConfidence: Double, keyReliability: AnalysisReliability, integratedLufs: Double?, loudnessRangeLu: Double?, samplePeakDb: Double?, loudnessReliability: AnalysisReliability, waveformOverview: [Float], waveformDetail: [Float], headPeaks: [Float], tailPeaks: [Float], energyCurve: [Float], averageEnergy: Double, headVocal: Double, tailVocal: Double, phrases: [TrackPhraseSegment], headCueSec: Double, tailCueSec: Double, cueReliability: AnalysisReliability, limitations: [String]) {
+    public init(schemaVersion: UInt32, trackId: String, durationSec: Double, sampleRateHz: UInt32, channels: UInt16, bpm: Double?, bpmConfidence: Double, bpmReliability: AnalysisReliability, tempoStability: Double, headTempoStability: Double, tailTempoStability: Double, halfDoubleAmbiguous: Bool, beatGridSec: [Double], downbeatsSec: [Double], firstDownbeatSec: Double?, beatGridConfidence: Double, downbeatConfidence: Double, beatGridReliability: AnalysisReliability, keyName: String?, camelotKey: String?, keyConfidence: Double, keyReliability: AnalysisReliability, integratedLufs: Double?, loudnessRangeLu: Double?, samplePeakDb: Double?, loudnessReliability: AnalysisReliability, waveformOverview: [Float], waveformDetail: [Float], headPeaks: [Float], tailPeaks: [Float], energyCurve: [Float], averageEnergy: Double, headVocal: Double, tailVocal: Double, phrases: [TrackPhraseSegment], headCueSec: Double, tailCueSec: Double, cueReliability: AnalysisReliability, limitations: [String]) {
         self.schemaVersion = schemaVersion
         self.trackId = trackId
         self.durationSec = durationSec
@@ -1419,11 +1441,14 @@ public struct AudioAnalysisV2 {
         self.bpmConfidence = bpmConfidence
         self.bpmReliability = bpmReliability
         self.tempoStability = tempoStability
+        self.headTempoStability = headTempoStability
+        self.tailTempoStability = tailTempoStability
         self.halfDoubleAmbiguous = halfDoubleAmbiguous
         self.beatGridSec = beatGridSec
         self.downbeatsSec = downbeatsSec
         self.firstDownbeatSec = firstDownbeatSec
         self.beatGridConfidence = beatGridConfidence
+        self.downbeatConfidence = downbeatConfidence
         self.beatGridReliability = beatGridReliability
         self.keyName = keyName
         self.camelotKey = camelotKey
@@ -1480,6 +1505,12 @@ extension AudioAnalysisV2: Equatable, Hashable {
         if lhs.tempoStability != rhs.tempoStability {
             return false
         }
+        if lhs.headTempoStability != rhs.headTempoStability {
+            return false
+        }
+        if lhs.tailTempoStability != rhs.tailTempoStability {
+            return false
+        }
         if lhs.halfDoubleAmbiguous != rhs.halfDoubleAmbiguous {
             return false
         }
@@ -1493,6 +1524,9 @@ extension AudioAnalysisV2: Equatable, Hashable {
             return false
         }
         if lhs.beatGridConfidence != rhs.beatGridConfidence {
+            return false
+        }
+        if lhs.downbeatConfidence != rhs.downbeatConfidence {
             return false
         }
         if lhs.beatGridReliability != rhs.beatGridReliability {
@@ -1574,11 +1608,14 @@ extension AudioAnalysisV2: Equatable, Hashable {
         hasher.combine(bpmConfidence)
         hasher.combine(bpmReliability)
         hasher.combine(tempoStability)
+        hasher.combine(headTempoStability)
+        hasher.combine(tailTempoStability)
         hasher.combine(halfDoubleAmbiguous)
         hasher.combine(beatGridSec)
         hasher.combine(downbeatsSec)
         hasher.combine(firstDownbeatSec)
         hasher.combine(beatGridConfidence)
+        hasher.combine(downbeatConfidence)
         hasher.combine(beatGridReliability)
         hasher.combine(keyName)
         hasher.combine(camelotKey)
@@ -1621,11 +1658,14 @@ public struct FfiConverterTypeAudioAnalysisV2: FfiConverterRustBuffer {
                 bpmConfidence: FfiConverterDouble.read(from: &buf), 
                 bpmReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
                 tempoStability: FfiConverterDouble.read(from: &buf), 
+                headTempoStability: FfiConverterDouble.read(from: &buf), 
+                tailTempoStability: FfiConverterDouble.read(from: &buf), 
                 halfDoubleAmbiguous: FfiConverterBool.read(from: &buf), 
                 beatGridSec: FfiConverterSequenceDouble.read(from: &buf), 
                 downbeatsSec: FfiConverterSequenceDouble.read(from: &buf), 
                 firstDownbeatSec: FfiConverterOptionDouble.read(from: &buf), 
                 beatGridConfidence: FfiConverterDouble.read(from: &buf), 
+                downbeatConfidence: FfiConverterDouble.read(from: &buf), 
                 beatGridReliability: FfiConverterTypeAnalysisReliability.read(from: &buf), 
                 keyName: FfiConverterOptionString.read(from: &buf), 
                 camelotKey: FfiConverterOptionString.read(from: &buf), 
@@ -1661,11 +1701,14 @@ public struct FfiConverterTypeAudioAnalysisV2: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.bpmConfidence, into: &buf)
         FfiConverterTypeAnalysisReliability.write(value.bpmReliability, into: &buf)
         FfiConverterDouble.write(value.tempoStability, into: &buf)
+        FfiConverterDouble.write(value.headTempoStability, into: &buf)
+        FfiConverterDouble.write(value.tailTempoStability, into: &buf)
         FfiConverterBool.write(value.halfDoubleAmbiguous, into: &buf)
         FfiConverterSequenceDouble.write(value.beatGridSec, into: &buf)
         FfiConverterSequenceDouble.write(value.downbeatsSec, into: &buf)
         FfiConverterOptionDouble.write(value.firstDownbeatSec, into: &buf)
         FfiConverterDouble.write(value.beatGridConfidence, into: &buf)
+        FfiConverterDouble.write(value.downbeatConfidence, into: &buf)
         FfiConverterTypeAnalysisReliability.write(value.beatGridReliability, into: &buf)
         FfiConverterOptionString.write(value.keyName, into: &buf)
         FfiConverterOptionString.write(value.camelotKey, into: &buf)
@@ -4404,6 +4447,19 @@ public struct TransitionPlan {
     public var headroomDb: Double
     public var confidence: Double
     public var reasons: [String]
+    public var fromGlobalTempoStability: Double?
+    public var toGlobalTempoStability: Double?
+    public var fromLocalTempoStability: Double?
+    public var toLocalTempoStability: Double?
+    public var fromBpmConfidence: Double?
+    public var toBpmConfidence: Double?
+    public var fromBeatGridConfidence: Double?
+    public var toBeatGridConfidence: Double?
+    public var fromDownbeatConfidence: Double?
+    public var toDownbeatConfidence: Double?
+    public var halfDoubleInterpretation: String
+    public var failedConditionDetail: String?
+    public var rejectedStrategies: [String]
     public var planningTimeUs: UInt64
     public var accountEpoch: UInt64
     public var queueGeneration: UInt64
@@ -4411,7 +4467,7 @@ public struct TransitionPlan {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, confidence: Double, reasons: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
+    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, confidence: Double, reasons: [String], fromGlobalTempoStability: Double?, toGlobalTempoStability: Double?, fromLocalTempoStability: Double?, toLocalTempoStability: Double?, fromBpmConfidence: Double?, toBpmConfidence: Double?, fromBeatGridConfidence: Double?, toBeatGridConfidence: Double?, fromDownbeatConfidence: Double?, toDownbeatConfidence: Double?, halfDoubleInterpretation: String, failedConditionDetail: String?, rejectedStrategies: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
         self.schemaVersion = schemaVersion
         self.plannerVersion = plannerVersion
         self.fromTrackId = fromTrackId
@@ -4448,6 +4504,19 @@ public struct TransitionPlan {
         self.headroomDb = headroomDb
         self.confidence = confidence
         self.reasons = reasons
+        self.fromGlobalTempoStability = fromGlobalTempoStability
+        self.toGlobalTempoStability = toGlobalTempoStability
+        self.fromLocalTempoStability = fromLocalTempoStability
+        self.toLocalTempoStability = toLocalTempoStability
+        self.fromBpmConfidence = fromBpmConfidence
+        self.toBpmConfidence = toBpmConfidence
+        self.fromBeatGridConfidence = fromBeatGridConfidence
+        self.toBeatGridConfidence = toBeatGridConfidence
+        self.fromDownbeatConfidence = fromDownbeatConfidence
+        self.toDownbeatConfidence = toDownbeatConfidence
+        self.halfDoubleInterpretation = halfDoubleInterpretation
+        self.failedConditionDetail = failedConditionDetail
+        self.rejectedStrategies = rejectedStrategies
         self.planningTimeUs = planningTimeUs
         self.accountEpoch = accountEpoch
         self.queueGeneration = queueGeneration
@@ -4567,6 +4636,45 @@ extension TransitionPlan: Equatable, Hashable {
         if lhs.reasons != rhs.reasons {
             return false
         }
+        if lhs.fromGlobalTempoStability != rhs.fromGlobalTempoStability {
+            return false
+        }
+        if lhs.toGlobalTempoStability != rhs.toGlobalTempoStability {
+            return false
+        }
+        if lhs.fromLocalTempoStability != rhs.fromLocalTempoStability {
+            return false
+        }
+        if lhs.toLocalTempoStability != rhs.toLocalTempoStability {
+            return false
+        }
+        if lhs.fromBpmConfidence != rhs.fromBpmConfidence {
+            return false
+        }
+        if lhs.toBpmConfidence != rhs.toBpmConfidence {
+            return false
+        }
+        if lhs.fromBeatGridConfidence != rhs.fromBeatGridConfidence {
+            return false
+        }
+        if lhs.toBeatGridConfidence != rhs.toBeatGridConfidence {
+            return false
+        }
+        if lhs.fromDownbeatConfidence != rhs.fromDownbeatConfidence {
+            return false
+        }
+        if lhs.toDownbeatConfidence != rhs.toDownbeatConfidence {
+            return false
+        }
+        if lhs.halfDoubleInterpretation != rhs.halfDoubleInterpretation {
+            return false
+        }
+        if lhs.failedConditionDetail != rhs.failedConditionDetail {
+            return false
+        }
+        if lhs.rejectedStrategies != rhs.rejectedStrategies {
+            return false
+        }
         if lhs.planningTimeUs != rhs.planningTimeUs {
             return false
         }
@@ -4619,6 +4727,19 @@ extension TransitionPlan: Equatable, Hashable {
         hasher.combine(headroomDb)
         hasher.combine(confidence)
         hasher.combine(reasons)
+        hasher.combine(fromGlobalTempoStability)
+        hasher.combine(toGlobalTempoStability)
+        hasher.combine(fromLocalTempoStability)
+        hasher.combine(toLocalTempoStability)
+        hasher.combine(fromBpmConfidence)
+        hasher.combine(toBpmConfidence)
+        hasher.combine(fromBeatGridConfidence)
+        hasher.combine(toBeatGridConfidence)
+        hasher.combine(fromDownbeatConfidence)
+        hasher.combine(toDownbeatConfidence)
+        hasher.combine(halfDoubleInterpretation)
+        hasher.combine(failedConditionDetail)
+        hasher.combine(rejectedStrategies)
         hasher.combine(planningTimeUs)
         hasher.combine(accountEpoch)
         hasher.combine(queueGeneration)
@@ -4670,6 +4791,19 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
                 headroomDb: FfiConverterDouble.read(from: &buf), 
                 confidence: FfiConverterDouble.read(from: &buf), 
                 reasons: FfiConverterSequenceString.read(from: &buf), 
+                fromGlobalTempoStability: FfiConverterOptionDouble.read(from: &buf), 
+                toGlobalTempoStability: FfiConverterOptionDouble.read(from: &buf), 
+                fromLocalTempoStability: FfiConverterOptionDouble.read(from: &buf), 
+                toLocalTempoStability: FfiConverterOptionDouble.read(from: &buf), 
+                fromBpmConfidence: FfiConverterOptionDouble.read(from: &buf), 
+                toBpmConfidence: FfiConverterOptionDouble.read(from: &buf), 
+                fromBeatGridConfidence: FfiConverterOptionDouble.read(from: &buf), 
+                toBeatGridConfidence: FfiConverterOptionDouble.read(from: &buf), 
+                fromDownbeatConfidence: FfiConverterOptionDouble.read(from: &buf), 
+                toDownbeatConfidence: FfiConverterOptionDouble.read(from: &buf), 
+                halfDoubleInterpretation: FfiConverterString.read(from: &buf), 
+                failedConditionDetail: FfiConverterOptionString.read(from: &buf), 
+                rejectedStrategies: FfiConverterSequenceString.read(from: &buf), 
                 planningTimeUs: FfiConverterUInt64.read(from: &buf), 
                 accountEpoch: FfiConverterUInt64.read(from: &buf), 
                 queueGeneration: FfiConverterUInt64.read(from: &buf), 
@@ -4714,6 +4848,19 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.headroomDb, into: &buf)
         FfiConverterDouble.write(value.confidence, into: &buf)
         FfiConverterSequenceString.write(value.reasons, into: &buf)
+        FfiConverterOptionDouble.write(value.fromGlobalTempoStability, into: &buf)
+        FfiConverterOptionDouble.write(value.toGlobalTempoStability, into: &buf)
+        FfiConverterOptionDouble.write(value.fromLocalTempoStability, into: &buf)
+        FfiConverterOptionDouble.write(value.toLocalTempoStability, into: &buf)
+        FfiConverterOptionDouble.write(value.fromBpmConfidence, into: &buf)
+        FfiConverterOptionDouble.write(value.toBpmConfidence, into: &buf)
+        FfiConverterOptionDouble.write(value.fromBeatGridConfidence, into: &buf)
+        FfiConverterOptionDouble.write(value.toBeatGridConfidence, into: &buf)
+        FfiConverterOptionDouble.write(value.fromDownbeatConfidence, into: &buf)
+        FfiConverterOptionDouble.write(value.toDownbeatConfidence, into: &buf)
+        FfiConverterString.write(value.halfDoubleInterpretation, into: &buf)
+        FfiConverterOptionString.write(value.failedConditionDetail, into: &buf)
+        FfiConverterSequenceString.write(value.rejectedStrategies, into: &buf)
         FfiConverterUInt64.write(value.planningTimeUs, into: &buf)
         FfiConverterUInt64.write(value.accountEpoch, into: &buf)
         FfiConverterUInt64.write(value.queueGeneration, into: &buf)
@@ -6579,6 +6726,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_chart_tracks() != 47988) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_track_ids() != 32884) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_tracks() != 21484) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6592,6 +6742,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_track_videoshot() != 32937) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_tracks_by_ids() != 43078) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_get_cached_audio_analysis() != 49275) {

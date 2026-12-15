@@ -2,6 +2,7 @@ pub mod compatibility;
 pub mod models;
 pub mod queue_engine;
 pub mod shuffle;
+pub mod timeline;
 
 pub use models::{
     CompatibilityWeights, MixCandidateInput, MixCompatibilityScore, SmartQueueDecision,
@@ -62,11 +63,14 @@ mod tests {
                 AnalysisReliability::Unavailable
             },
             tempo_stability: 0.92,
+            head_tempo_stability: 0.92,
+            tail_tempo_stability: 0.92,
             half_double_ambiguous: false,
             beat_grid_sec: beats,
             downbeats_sec: downbeats.clone(),
             first_downbeat_sec: downbeats.first().copied(),
             beat_grid_confidence: conf,
+            downbeat_confidence: conf,
             beat_grid_reliability: if bpm.is_some() && conf >= 0.30 {
                 AnalysisReliability::Reliable
             } else {

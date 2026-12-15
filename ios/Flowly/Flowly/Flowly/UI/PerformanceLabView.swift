@@ -45,6 +45,7 @@ struct DiagnosticExportReport: Codable {
     let generatedAt: String
     let appVersion: String
     let appBuild: String
+    let buildIdentifier: String
     let deviceModel: String
     let osVersion: String
     let performanceProfile: String
@@ -134,7 +135,7 @@ struct PerformanceLabView: View {
         NavigationStack {
             List {
                 Section("Система и профиль") {
-                    row("App", "\(appVersion) (\(appBuild))")
+                    row("App", "\(appVersion) (\(appBuild)) • 12C.2.2")
                     row("Device", "\(deviceMachineId) • \(ProcessInfo.processInfo.operatingSystemVersionString)")
                     row("Profile", perf.profile.rawValue)
                     row("Visual Mode", "\(perf.visualMode.shortTitle) -> \(perf.effectiveVisualStyle.rawValue)\(perf.isClassicRecommendedDevice ? " (Rec: Classic)" : "")")
@@ -242,6 +243,17 @@ struct PerformanceLabView: View {
                     if let reason = am.fallbackReason, !reason.isEmpty {
                         row("Fallback Reason", reason)
                     }
+                    let stabText = "G:\(am.fromGlobalTempoStability.map { String(format: "%.2f", $0) } ?? "?")/\(am.toGlobalTempoStability.map { String(format: "%.2f", $0) } ?? "?") L:\(am.fromLocalTempoStability.map { String(format: "%.2f", $0) } ?? "?")/\(am.toLocalTempoStability.map { String(format: "%.2f", $0) } ?? "?")"
+                    row("Stability (Out/In)", stabText)
+                    let confText = "B:\(am.fromBpmConfidence.map { String(format: "%.2f", $0) } ?? "?")/\(am.toBpmConfidence.map { String(format: "%.2f", $0) } ?? "?") G:\(am.fromBeatGridConfidence.map { String(format: "%.2f", $0) } ?? "?")/\(am.toBeatGridConfidence.map { String(format: "%.2f", $0) } ?? "?") D:\(am.fromDownbeatConfidence.map { String(format: "%.2f", $0) } ?? "?")/\(am.toDownbeatConfidence.map { String(format: "%.2f", $0) } ?? "?")"
+                    row("Conf (BPM/Grid/DB)", confText)
+                    row("Half/Double", am.halfDoubleInterpretation)
+                    if let detail = am.failedConditionDetail, !detail.isEmpty {
+                        row("Failed Condition", detail)
+                    }
+                    if !am.rejectedStrategies.isEmpty {
+                        row("Rejected", am.rejectedStrategies.joined(separator: "; "))
+                    }
                 }
 
                 if !perf.transitionHistory.isEmpty {
@@ -262,6 +274,7 @@ struct PerformanceLabView: View {
                     let sq = perf.smartQueueDiagnostics
                     row("Smart Mix / State", "\(sq.smartMixEnabled ? "On" : "Off") / \(sq.state)")
                     row("Candidates (Total / Analyzed)", "\(sq.candidateCount) / \(sq.analyzedCandidateCount)")
+                    row("Candidate Source", sq.candidateSource)
                     row("Selected Pos", sq.selectedCandidatePos > 0 ? "#\(sq.selectedCandidatePos)" : "—")
                     let scoreText = sq.compatibilityScore.map { String(format: "%.1f", $0) } ?? "—"
                     let origText = sq.originalNextScore.map { String(format: "%.1f", $0) } ?? "—"
@@ -279,7 +292,8 @@ struct PerformanceLabView: View {
                 Section("Shuffle Engine") {
                     let sh = perf.shuffleDiagnostics
                     row("Mode / Shuffle State", "\(sh.queueMode) / \(sh.shuffleState)")
-                    row("Collection (Loaded / Total)", "\(sh.loadedTrackCount) / \(sh.collectionTotalCount)\(sh.isPartialCollection ? " (Partial)" : "")")
+                    row("Collection (Loaded / IDs / Total)", "\(sh.loadedTrackCount) / \(sh.availableTrackIdsCount) / \(sh.collectionTotalCount)\(sh.isPartialCollection ? " (Partial)" : "")")
+                    row("Queue Source", "\(sh.queueSource) (init=\(sh.initialPlaybackQueueCount), partialSnap=\(sh.partialSnapshotUsed ? "Yes" : "No"))")
                     row("Queue / Played / Rem", "\(sh.shuffledQueueCount) / \(sh.playedCount) / \(sh.remainingCount)")
                     row("Duplicates / Gen", "\(sh.duplicateCount) / \(sh.queueGeneration)")
                 }
@@ -429,6 +443,7 @@ struct PerformanceLabView: View {
             generatedAt: ISO8601DateFormatter().string(from: Date()),
             appVersion: appVersion,
             appBuild: appBuild,
+            buildIdentifier: "\(appVersion) (\(appBuild)) • Phase 12C.2.2",
             deviceModel: deviceMachineId,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             performanceProfile: perf.profile.rawValue,

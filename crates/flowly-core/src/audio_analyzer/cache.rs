@@ -13,6 +13,7 @@ const DISK_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024; // 32 MB
 
 pub struct AnalysisCache {
     dir: PathBuf,
+    legacy_v2_dir: PathBuf,
     ram: Mutex<RamLru>,
     disk_lock: Mutex<()>,
 }
@@ -69,38 +70,56 @@ impl RamLru {
 impl AnalysisCache {
     pub fn new(cache_root: &Path) -> Self {
         let dir = cache_root.join(format!("audio_analysis_v{}", AUDIO_ANALYSIS_SCHEMA_VERSION));
+        let legacy_v2_dir = cache_root.join("audio_analysis_v2");
         let _ = std::fs::create_dir_all(&dir);
         Self {
             dir,
+            legacy_v2_dir,
             ram: Mutex::new(RamLru::new()),
             disk_lock: Mutex::new(()),
         }
     }
 
-    fn file_path(&self, track_id: &str) -> PathBuf {
+    fn file_path_in(dir: &Path, track_id: &str) -> PathBuf {
         let mut hasher = Sha256::new();
         hasher.update(track_id.as_bytes());
         let hash = hasher.finalize();
         let hex: String = hash.iter().map(|b| format!("{:02x}", b)).collect();
-        self.dir.join(format!("{}.json", hex))
+        dir.join(format!("{}.json", hex))
+    }
+
+    fn file_path(&self, track_id: &str) -> PathBuf {
+        Self::file_path_in(&self.dir, track_id)
     }
 
     pub fn get(&self, track_id: &str) -> Option<AudioAnalysisV2> {
         if let Ok(mut ram) = self.ram.lock() {
             if let Some(hit) = ram.get(track_id) {
-                if hit.schema_version == AUDIO_ANALYSIS_SCHEMA_VERSION {
+                if hit.schema_version >= 2 {
                     return Some(hit);
                 }
             }
         }
 
         let path = self.file_path(track_id);
-        let bytes = std::fs::read(&path).ok()?;
-        let parsed: AudioAnalysisV2 = serde_json::from_slice(&bytes).ok()?;
-        if parsed.schema_version != AUDIO_ANALYSIS_SCHEMA_VERSION || parsed.track_id != track_id {
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
+        let parsed: Option<AudioAnalysisV2> = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .filter(|p: &AudioAnalysisV2| p.schema_version == AUDIO_ANALYSIS_SCHEMA_VERSION && p.track_id == track_id);
+
+        let parsed = match parsed {
+            Some(p) => p,
+            None => {
+                // Fallback to v2 cache so Thermal/Eco preserves cached loudness, BPM, and key
+                let v2_path = Self::file_path_in(&self.legacy_v2_dir, track_id);
+                let v2_bytes = std::fs::read(&v2_path).ok()?;
+                let v2: AudioAnalysisV2 = serde_json::from_slice(&v2_bytes).ok()?;
+                if v2.schema_version != 2 || v2.track_id != track_id {
+                    return None;
+                }
+                v2
+            }
+        };
 
         if let Ok(mut ram) = self.ram.lock() {
             ram.insert(track_id.to_string(), parsed.clone());

@@ -115,6 +115,7 @@ struct HomeLibrarySnapshot: Codable {
     let isLikedPartial: Bool
     let likedTracks: [PersistedTrack]
     let likedTrackIds: [String]
+    let orderedLikedTrackIds: [String]?
     let playlists: [PersistedPlaylist]
     let chartTracks: [PersistedTrack]
 }
@@ -187,11 +188,12 @@ enum HomeSnapshotStore {
         totalLikedCount: Int,
         isLikedPartial: Bool,
         likedTrackIds: Set<String>,
+        orderedLikedTrackIds: [String] = [],
         playlists: [FfiPlaylist],
         chartTracks: [FfiTrack]
     ) {
         let cappedLiked = Array(likedTracks.prefix(150)).map(PersistedTrack.init)
-        let effectiveTotal = max(totalLikedCount, likedTracks.count)
+        let effectiveTotal = max(totalLikedCount, orderedLikedTrackIds.count, likedTracks.count)
         let partialFlag = isLikedPartial || (effectiveTotal > cappedLiked.count)
         let snapshot = HomeLibrarySnapshot(
             schemaVersion: HomeLibrarySnapshot.currentSchemaVersion,
@@ -202,6 +204,7 @@ enum HomeSnapshotStore {
             isLikedPartial: partialFlag,
             likedTracks: cappedLiked,
             likedTrackIds: Array(likedTrackIds.prefix(5000)),
+            orderedLikedTrackIds: Array(orderedLikedTrackIds.prefix(20000)),
             playlists: Array(playlists.prefix(60)).map(PersistedPlaylist.init),
             chartTracks: Array(chartTracks.prefix(50)).map(PersistedTrack.init)
         )

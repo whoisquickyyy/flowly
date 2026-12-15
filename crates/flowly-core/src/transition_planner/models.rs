@@ -133,6 +133,19 @@ pub struct TransitionPlan {
     // Diagnostics
     pub confidence: f64,
     pub reasons: Vec<String>,
+    pub from_global_tempo_stability: Option<f64>,
+    pub to_global_tempo_stability: Option<f64>,
+    pub from_local_tempo_stability: Option<f64>,
+    pub to_local_tempo_stability: Option<f64>,
+    pub from_bpm_confidence: Option<f64>,
+    pub to_bpm_confidence: Option<f64>,
+    pub from_beat_grid_confidence: Option<f64>,
+    pub to_beat_grid_confidence: Option<f64>,
+    pub from_downbeat_confidence: Option<f64>,
+    pub to_downbeat_confidence: Option<f64>,
+    pub half_double_interpretation: String,
+    pub failed_condition_detail: Option<String>,
+    pub rejected_strategies: Vec<String>,
     pub planning_time_us: u64,
 
     // Cache invalidation metadata
