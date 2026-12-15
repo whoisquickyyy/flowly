@@ -335,7 +335,7 @@ final class PlayerStore {
             case "Волна по треку": return .wave(seed: seed ?? "track:")
             case "Любимые треки": return .likedTracks
             case "Поиск": return .search
-            case "Чарт": return .chart
+            case "Чарт", "Чарт ЯМ", "Тренды ЯМ", "Тренды": return .chart
             case "": return .custom("Очередь")
             default: return .custom(trimmed)
             }

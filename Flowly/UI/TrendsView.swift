@@ -32,7 +32,7 @@ struct TrendsView: View {
     ]
 
     private var isPlayingTrends: Bool {
-        audioEngine.isPlaying && playerStore.currentContextName == "Тренды ЯМ"
+        audioEngine.isPlaying && playerStore.playbackContext == .chart
     }
 
     var body: some View {
@@ -193,7 +193,7 @@ struct TrendsView: View {
                                         await playerStore.playTrack(
                                             track,
                                             queueContext: playerStore.chartTracks,
-                                            contextName: "Тренды ЯМ"
+                                            contextName: PlayerStore.PlaybackContext.chart.displayTitle
                                         )
                                     }
                                 },
@@ -387,10 +387,10 @@ struct TrendsView: View {
             HStack(spacing: 10) {
                 Button {
                     Haptics.medium()
-                    if playerStore.currentContextName == "Тренды ЯМ", playerStore.currentTrack != nil {
+                    if playerStore.playbackContext == .chart, playerStore.currentTrack != nil {
                         playerStore.togglePlayPause()
                     } else if let first = playerStore.chartTracks.first {
-                        Task { await playerStore.playTrack(first, queueContext: playerStore.chartTracks, contextName: "Тренды ЯМ") }
+                        Task { await playerStore.playTrack(first, queueContext: playerStore.chartTracks, contextName: PlayerStore.PlaybackContext.chart.displayTitle) }
                     }
                 } label: {
                     Label(isPlayingTrends ? "Пауза" : "Слушать", systemImage: isPlayingTrends ? "pause.fill" : "play.fill")
@@ -408,7 +408,7 @@ struct TrendsView: View {
                     Haptics.medium()
                     let shuffled = playerStore.chartTracks.shuffled()
                     if let pick = shuffled.first {
-                        Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: "Тренды ЯМ") }
+                        Task { await playerStore.playTrack(pick, queueContext: shuffled, contextName: PlayerStore.PlaybackContext.chart.displayTitle) }
                     }
                 } label: {
                     Label("Перемешать", systemImage: "shuffle")

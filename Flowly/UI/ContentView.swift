@@ -1415,7 +1415,7 @@ private struct ChartEditorialSection: View {
                         let isLiked = playerStore.isLiked(track.id)
 
                         Button {
-                            Task { await playerStore.playTrack(track, queueContext: tracks, contextName: "Чарт ЯМ") }
+                            Task { await playerStore.playTrack(track, queueContext: tracks, contextName: PlayerStore.PlaybackContext.chart.displayTitle) }
                         } label: {
                             ZStack(alignment: .bottomLeading) {
                                 CachedAsyncImage(url: URL(string: track.artworkUrl), targetSize: CGSize(width: 164, height: 204)) {

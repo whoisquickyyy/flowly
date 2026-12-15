@@ -191,7 +191,13 @@ struct SearchView: View {
                                 isLiked: playerStore.likedTrackIds.contains(track.id),
                                 accent: playerStore.effectiveAccentColor,
                                 onTap: {
-                                    Task { await playerStore.playTrack(track, queueContext: playerStore.chartTracks) }
+                                    Task {
+                                        await playerStore.playTrack(
+                                            track,
+                                            queueContext: playerStore.chartTracks,
+                                            contextName: PlayerStore.PlaybackContext.chart.displayTitle
+                                        )
+                                    }
                                 },
                                 onToggleLike: {
                                     Task { await playerStore.toggleLike(track: track) }
@@ -317,7 +323,13 @@ struct SearchView: View {
                                     isLiked: playerStore.likedTrackIds.contains(track.id),
                                     accent: playerStore.effectiveAccentColor,
                                     onTap: {
-                                        Task { await playerStore.playTrack(track, queueContext: playerStore.searchResults) }
+                                        Task {
+                                            await playerStore.playTrack(
+                                                track,
+                                                queueContext: playerStore.searchResults,
+                                                contextName: PlayerStore.PlaybackContext.search.displayTitle
+                                            )
+                                        }
                                     },
                                     onToggleLike: {
                                         Task { await playerStore.toggleLike(track: track) }
@@ -380,7 +392,13 @@ struct SearchView: View {
 
                 Button {
                     Haptics.medium()
-                    Task { await playerStore.playTrack(track, queueContext: playerStore.searchResults) }
+                    Task {
+                        await playerStore.playTrack(
+                            track,
+                            queueContext: playerStore.searchResults,
+                            contextName: PlayerStore.PlaybackContext.search.displayTitle
+                        )
+                    }
                 } label: {
                     Image(systemName: "play.fill")
                         .font(.body.bold())
@@ -399,7 +417,13 @@ struct SearchView: View {
             }
             .contentShape(Rectangle())
             .onTapGesture {
-                Task { await playerStore.playTrack(track, queueContext: playerStore.searchResults) }
+                Task {
+                    await playerStore.playTrack(
+                        track,
+                        queueContext: playerStore.searchResults,
+                        contextName: PlayerStore.PlaybackContext.search.displayTitle
+                    )
+                }
             }
             .contextMenu {
                 Button {
