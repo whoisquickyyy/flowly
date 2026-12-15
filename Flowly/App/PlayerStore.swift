@@ -24,6 +24,7 @@ final class PlayerStore {
     private(set) var accountName: String?
     private var activeAccountHash: String?
     private var authGeneration: UInt64 = 0
+    private var waveGeneration: UInt64 = 0
     private var searchGeneration: UInt64 = 0
     private var librarySyncGeneration: UInt64 = 0
     private var launchSignpost: OSSignpostIntervalState?
@@ -589,10 +590,17 @@ final class PlayerStore {
 
     func startWave(seed: String? = nil) async {
         guard let core else { return }
+        waveGeneration &+= 1
+        let myWaveGen = waveGeneration
+        let myAuthGen = authGeneration
         selectedWaveSeed = seed
         isLoadingWave = true
         errorMessage = nil
-        defer { isLoadingWave = false }
+        defer {
+            if self.waveGeneration == myWaveGen {
+                isLoadingWave = false
+            }
+        }
 
         do {
             let tracks = try await Task.detached {
@@ -603,16 +611,32 @@ final class PlayerStore {
                 }
                 return try core.waveNext()
             }.value
+            guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
+            guard let first = tracks.first else {
+                self.errorMessage = "Не удалось получить рекомендации Моей волны"
+                PerformanceCoordinator.shared.recordEvent(
+                    category: "Queue",
+                    message: "Wave returned empty queue (preserving current session)"
+                )
+                return
+            }
             self.currentContextName = "Моя волна"
             self.shuffleEnabled = false
             self.unshuffledQueue = tracks
             self.queue = tracks
+            PerformanceCoordinator.shared.recordEvent(
+                category: "Queue",
+                message: "Wave started (source=rotor, context=Моя волна, count=\(tracks.count))"
+            )
             Task { await checkAi(tracks: tracks) }
-            if let first = tracks.first {
-                await playTrack(first, queueContext: tracks, contextName: "Моя волна")
-            }
+            await playTrack(first, queueContext: tracks, contextName: "Моя волна")
         } catch {
-            self.errorMessage = error.localizedDescription
+            guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
+            self.errorMessage = "Ошибка Моей волны: \(error.localizedDescription)"
+            PerformanceCoordinator.shared.recordEvent(
+                category: "Queue",
+                message: "Wave failed (preserving current session)"
+            )
         }
     }
 

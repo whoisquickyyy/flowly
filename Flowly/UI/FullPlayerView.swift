@@ -44,7 +44,13 @@ struct FullPlayerView: View {
     @State private var selectedArtistToOpen: String?
     @State private var showSongDNA = false
     @State private var dismissDragY: CGFloat = 0
+    @State private var activeSwipeAxis: SwipeAxis?
     @State private var isMotionVideoReady = false
+
+    private enum SwipeAxis {
+        case horizontal
+        case vertical
+    }
 
     private func closePlayer() {
         if let onDismiss {
@@ -222,13 +228,26 @@ struct FullPlayerView: View {
                         }
                     }
                     .gesture(
-                        DragGesture(minimumDistance: 24)
+                        DragGesture(minimumDistance: 20)
                             .onChanged { val in
-                                guard abs(val.translation.width) > abs(val.translation.height) else { return }
-                                coverDragX = val.translation.width * 0.85
+                                let dx = val.translation.width
+                                let dy = val.translation.height
+                                if activeSwipeAxis == nil, abs(dx) >= 14 || abs(dy) >= 14 {
+                                    if abs(dx) > abs(dy) * 1.25 {
+                                        activeSwipeAxis = .horizontal
+                                    } else if abs(dy) > abs(dx) * 1.25 {
+                                        activeSwipeAxis = .vertical
+                                    }
+                                }
+                                guard activeSwipeAxis == .horizontal else { return }
+                                coverDragX = dx * 0.85
                             }
                             .onEnded { val in
-                                guard abs(val.translation.width) > abs(val.translation.height) else {
+                                let wasHorizontal = (activeSwipeAxis == .horizontal)
+                                if activeSwipeAxis == .horizontal {
+                                    activeSwipeAxis = nil
+                                }
+                                guard wasHorizontal else {
                                     withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                                         coverDragX = 0
                                     }
@@ -356,14 +375,26 @@ struct FullPlayerView: View {
         .simultaneousGesture(
             DragGesture(minimumDistance: 24)
                 .onChanged { val in
-                    guard !showLyrics,
-                          val.translation.height > 0,
-                          val.translation.height > abs(val.translation.width) * 1.25 else { return }
-                    dismissDragY = val.translation.height
+                    guard !showLyrics else { return }
+                    let dx = val.translation.width
+                    let dy = val.translation.height
+                    if activeSwipeAxis == nil, abs(dx) >= 14 || abs(dy) >= 14 {
+                        if dy > 0 && dy > abs(dx) * 1.35 {
+                            activeSwipeAxis = .vertical
+                        } else if abs(dx) > abs(dy) * 1.2 {
+                            activeSwipeAxis = .horizontal
+                        }
+                    }
+                    guard activeSwipeAxis == .vertical, dy > 0 else { return }
+                    dismissDragY = dy
                 }
                 .onEnded { val in
-                    guard !showLyrics else {
-                        dismissDragY = 0
+                    let wasVertical = (activeSwipeAxis == .vertical)
+                    activeSwipeAxis = nil
+                    guard !showLyrics, wasVertical, dismissDragY > 20 else {
+                        withAnimation(AtmosphereMotion.snappy) {
+                            dismissDragY = 0
+                        }
                         return
                     }
                     if dismissDragY > 110 || val.predictedEndTranslation.height > 190 {
