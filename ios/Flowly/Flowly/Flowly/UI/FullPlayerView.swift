@@ -229,6 +229,7 @@ struct FullPlayerView: View {
                         } label: {
                             Label("Не нравится (пропустить)", systemImage: "hand.thumbsdown")
                         }
+                        .disabled(playerStore.isProcessingDislike)
                     }
                 } label: {
                     Image(systemName: "ellipsis")
@@ -685,6 +686,22 @@ struct FullPlayerView: View {
                 }
             }
             Spacer()
+
+            if playerStore.playbackContext.isWave {
+                Button {
+                    Haptics.light()
+                    Task { await playerStore.dislikeAndSkipCurrent() }
+                } label: {
+                    Image(systemName: "hand.thumbsdown")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(AtmospherePalette.primaryText.opacity(playerStore.isProcessingDislike ? 0.35 : 0.78))
+                        .frame(width: 38, height: 38)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .disabled(playerStore.isProcessingDislike)
+                .accessibilityLabel("Не нравится")
+            }
 
             Button {
                 Haptics.light()

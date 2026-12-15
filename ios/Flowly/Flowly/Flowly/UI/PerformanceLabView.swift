@@ -172,7 +172,11 @@ struct PerformanceLabView: View {
                     row("Last Batch", "raw=\(wd.lastRawCount) -> acc=\(wd.lastAcceptedCount)")
                     row("Excluded", "queue=\(wd.lastExcludedQueueCount), hist=\(wd.lastExcludedHistoryCount)\(wd.softHistoryRelaxed ? " (relaxed)" : "")")
                     row("Feedback", "q=\(wd.feedbackQueuedCount) ok=\(wd.feedbackSentCount) fail=\(wd.feedbackFailedCount)")
-                    row("Prefetch / Err", "pref=\(wd.prefetchCount) err=\(wd.retryOrErrorCount)")
+                    row("Prefetch / Err", "pref=\(wd.prefetchCount) hit=\(wd.prefetchHitCount) miss=\(wd.prefetchMissCount) starv=\(wd.queueStarvationCount) err=\(wd.retryOrErrorCount)")
+                    row(
+                        "Latencies (ms)",
+                        "rotor=\(formatMs(wd.lastRotorLatencyMs)) url=\(formatMs(wd.lastUrlResolveMs)) prep=\(formatMs(wd.lastAudioPrepMs))"
+                    )
                     if let err = wd.lastError, !err.isEmpty {
                         row("Last Error", err)
                     }

@@ -42,6 +42,12 @@ struct WaveDiagnosticsSnapshot: Codable {
     var lastExcludedHistoryCount: Int = 0
     var softHistoryRelaxed: Bool = false
     var prefetchCount: Int = 0
+    var prefetchHitCount: Int = 0
+    var prefetchMissCount: Int = 0
+    var queueStarvationCount: Int = 0
+    var lastRotorLatencyMs: Double?
+    var lastUrlResolveMs: Double?
+    var lastAudioPrepMs: Double?
     var feedbackQueuedCount: Int = 0
     var feedbackSentCount: Int = 0
     var feedbackFailedCount: Int = 0
