@@ -42,6 +42,7 @@ struct ContentView: View {
     @State private var activeSheet: ActiveSheet?
     @State private var showFullPlayer = false
     @State private var showProfileDrawer = false
+    @Namespace private var playerTransition
 
     private var showConnectBinding: Binding<Bool> {
         Binding(
@@ -77,11 +78,15 @@ struct ContentView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             VStack(spacing: 6) {
-                MiniPlayerBar(showConnectSheet: showConnectBinding, showFullPlayer: $showFullPlayer)
+                MiniPlayerBar(
+                    showConnectSheet: showConnectBinding,
+                    showFullPlayer: $showFullPlayer,
+                    playerNamespace: playerTransition
+                )
                 FlowlyTabBar(selectedTab: $selectedTab, accent: playerStore.effectiveAccentColor)
             }
-            .padding(.horizontal, 12)
-            .padding(.bottom, -6)
+            .padding(.horizontal, 14)
+            .padding(.bottom, -4)
             .background(alignment: .bottom) {
                 let bg = AtmospherePalette.oledBlack
                 LinearGradient(
@@ -93,7 +98,7 @@ struct ContentView: View {
                     startPoint: .top,
                     endPoint: .bottom
                 )
-                .frame(height: 162)
+                .frame(height: 152)
                 .ignoresSafeArea(edges: .bottom)
                 .allowsHitTesting(false)
             }
@@ -110,9 +115,22 @@ struct ContentView: View {
                 ))
                 .zIndex(999)
             }
-        }
-        .fullScreenCover(isPresented: $showFullPlayer) {
-            FullPlayerView()
+
+            if showFullPlayer {
+                FullPlayerView(
+                    playerNamespace: playerTransition,
+                    onDismiss: {
+                        withAnimation(AtmosphereMotion.organic) {
+                            showFullPlayer = false
+                        }
+                    }
+                )
+                .transition(.asymmetric(
+                    insertion: .move(edge: .bottom).combined(with: .opacity),
+                    removal: .move(edge: .bottom).combined(with: .opacity)
+                ))
+                .zIndex(1000)
+            }
         }
         .sheet(item: $activeSheet) { sheet in
             switch sheet {
@@ -171,21 +189,21 @@ private struct FlowlyTabBar: View {
     private let mainTabs: [ContentView.FlowlyTab] = [.home, .trends, .library]
 
     var body: some View {
-        HStack(spacing: 10) {
-            HStack(spacing: 4) {
+        HStack(spacing: 8) {
+            HStack(spacing: 2) {
                 ForEach(mainTabs, id: \.self) { tab in
                     let isSelected = (selectedTab == tab)
                     Button {
                         if selectedTab != tab {
                             Haptics.light()
-                            withAnimation(.spring(response: 0.34, dampingFraction: 0.78)) {
+                            withAnimation(AtmosphereMotion.snappy) {
                                 selectedTab = tab
                             }
                         }
                     } label: {
                         VStack(spacing: 2) {
                             Image(systemName: tab.icon)
-                                .font(.system(size: playerStore.showTabLabels ? 16 : 19, weight: isSelected ? .semibold : .regular))
+                                .font(.system(size: playerStore.showTabLabels ? 15 : 17, weight: isSelected ? .semibold : .regular))
                                 .symbolEffect(.bounce, value: isSelected)
                             if playerStore.showTabLabels {
                                 Text(tab.title)
@@ -193,43 +211,49 @@ private struct FlowlyTabBar: View {
                                     .lineLimit(1)
                             }
                         }
-                        .foregroundStyle(isSelected ? accent : .white.opacity(0.68))
+                        .foregroundStyle(isSelected ? accent : AtmospherePalette.primaryText.opacity(0.62))
                         .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(.white.opacity(0.14))
-                                        .matchedGeometryEffect(id: "activeTabPill", in: tabNamespace)
-                                }
+                        .frame(height: 38)
+                        .background {
+                            if isSelected {
+                                Capsule()
+                                    .fill(.white.opacity(0.09))
+                                    .matchedGeometryEffect(id: "activeTabPill", in: tabNamespace)
                             }
-                            .contentShape(Rectangle())
+                        }
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(tab.title)
                 }
             }
-            .padding(4)
+            .padding(3)
             .flowlyGlass(in: Capsule(), interactive: true)
+            .overlay {
+                Capsule().stroke(.white.opacity(0.10), lineWidth: 0.5)
+            }
 
             let isSearchSelected = (selectedTab == .search)
             Button {
                 Haptics.light()
-                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                withAnimation(AtmosphereMotion.snappy) {
                     selectedTab = .search
                 }
             } label: {
                 Image(systemName: ContentView.FlowlyTab.search.icon)
-                    .font(.system(size: 19, weight: isSearchSelected ? .semibold : .regular))
-                    .foregroundStyle(isSearchSelected ? accent : .white.opacity(0.75))
-                    .frame(width: 52, height: 52)
+                    .font(.system(size: 17, weight: isSearchSelected ? .semibold : .regular))
+                    .foregroundStyle(isSearchSelected ? accent : AtmospherePalette.primaryText.opacity(0.75))
+                    .frame(width: 44, height: 44)
                     .background {
                         if isSearchSelected {
                             Circle()
-                                .fill(.white.opacity(0.14))
+                                .fill(.white.opacity(0.09))
                         }
                     }
                     .flowlyGlass(in: Circle(), interactive: true)
+                    .overlay {
+                        Circle().stroke(.white.opacity(0.10), lineWidth: 0.5)
+                    }
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
@@ -1410,6 +1434,7 @@ private struct MiniPlayerBar: View {
     @Environment(FlowlyConnectService.self) private var connectService
     @Binding var showConnectSheet: Bool
     @Binding var showFullPlayer: Bool
+    let playerNamespace: Namespace.ID
 
     var body: some View {
         VStack(spacing: 0) {
@@ -1420,33 +1445,34 @@ private struct MiniPlayerBar: View {
                             .resizable()
                             .scaledToFill()
                     } else {
-                        Circle()
-                            .fill(.white.opacity(0.12))
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(.white.opacity(0.08))
                             .overlay {
                                 Image(systemName: "music.note")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .font(.caption2)
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
                             }
                     }
                 }
-                .frame(width: 38, height: 38)
-                .clipShape(Circle())
+                .frame(width: 36, height: 36)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .matchedGeometryEffect(id: "playerArtwork", in: playerNamespace, isSource: !showFullPlayer)
 
                 Group {
                     if let track = playerStore.currentTrack {
-                        Text("\(track.title) • ")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
+                        Text("\(track.title) · ")
+                            .font(AtmosphereTypography.ui(size: 13.5, weight: .semibold))
+                            .foregroundStyle(AtmospherePalette.primaryText)
                         + Text(track.artist)
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.65))
+                            .font(AtmosphereTypography.ui(size: 13.5, weight: .regular))
+                            .foregroundStyle(AtmospherePalette.secondaryText)
                     } else {
-                        Text("Flowly • ")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.white)
+                        Text("Flowly · ")
+                            .font(AtmosphereTypography.ui(size: 13.5, weight: .semibold))
+                            .foregroundStyle(AtmospherePalette.primaryText)
                         + Text("Яндекс Музыка")
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.65))
+                            .font(AtmosphereTypography.ui(size: 13.5, weight: .regular))
+                            .foregroundStyle(AtmospherePalette.secondaryText)
                     }
                 }
                 .lineLimit(1)
@@ -1458,13 +1484,13 @@ private struct MiniPlayerBar: View {
                     showConnectSheet = true
                 } label: {
                     Image(systemName: "headphones")
-                        .font(.body.weight(.semibold))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(
                             connectService.connectedDeviceName != nil || playerStore.eqEnabled
                                 ? playerStore.effectiveAccentColor
-                                : .white.opacity(0.8)
+                                : AtmospherePalette.primaryText.opacity(0.75)
                         )
-                        .frame(width: 36, height: 36)
+                        .frame(width: 32, height: 32)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1473,10 +1499,10 @@ private struct MiniPlayerBar: View {
                     Button {
                         Task { await playerStore.toggleLikeCurrent() }
                     } label: {
-                        Image(systemName: playerStore.isCurrentLiked ? "checkmark.circle.fill" : "plus.circle")
-                            .font(.title3)
-                            .foregroundStyle(playerStore.isCurrentLiked ? playerStore.effectiveAccentColor : .white.opacity(0.85))
-                            .frame(width: 36, height: 36)
+                        Image(systemName: playerStore.isCurrentLiked ? "heart.fill" : "heart")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(playerStore.isCurrentLiked ? playerStore.effectiveAccentColor : AtmospherePalette.primaryText.opacity(0.75))
+                            .frame(width: 32, height: 32)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -1493,30 +1519,40 @@ private struct MiniPlayerBar: View {
                     if playerStore.isLoadingTrack {
                         ProgressView()
                             .tint(.white)
-                            .frame(width: 36, height: 36)
+                            .scaleEffect(0.8)
+                            .frame(width: 32, height: 32)
                     } else {
                         Image(systemName: audioEngine.isPlaying ? "pause.fill" : "play.fill")
-                            .font(.title3)
-                            .foregroundStyle(.white)
-                            .frame(width: 36, height: 36)
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(AtmospherePalette.primaryText)
+                            .frame(width: 32, height: 32)
                             .contentShape(Rectangle())
                     }
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
 
             if playerStore.miniPlayerProgressBar {
-                MiniPlayerProgressTrack(progress: audioEngine.progress)
+                MiniPlayerProgressTrack(
+                    progress: audioEngine.progress,
+                    accent: playerStore.effectiveAccentColor
+                )
             }
         }
-        .flowlyGlass(in: RoundedRectangle(cornerRadius: FlowlyTokens.radiusXl, style: .continuous), interactive: true)
-        .shadow(color: .black.opacity(0.45), radius: 14, y: 6)
+        .flowlyGlass(in: RoundedRectangle(cornerRadius: 20, style: .continuous), interactive: true)
+        .overlay {
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(.white.opacity(0.11), lineWidth: 0.5)
+        }
+        .shadow(color: .black.opacity(0.32), radius: 10, y: 4)
         .contentShape(Rectangle())
         .onTapGesture {
             Haptics.light()
-            showFullPlayer = true
+            withAnimation(AtmosphereMotion.organic) {
+                showFullPlayer = true
+            }
         }
         .gesture(
             DragGesture(minimumDistance: 28)
@@ -1540,6 +1576,7 @@ private struct MiniPlayerBar: View {
 
 private struct MiniPlayerProgressTrack: View {
     let progress: PlaybackProgress
+    let accent: Color
 
     var body: some View {
         let ratio = progress.durationSec > 0
@@ -1548,15 +1585,16 @@ private struct MiniPlayerProgressTrack: View {
 
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                Rectangle()
-                    .fill(.white.opacity(0.15))
-                Rectangle()
-                    .fill(.white.opacity(0.9))
+                Capsule()
+                    .fill(.white.opacity(0.12))
+                Capsule()
+                    .fill(accent.opacity(0.9))
                     .frame(width: geo.size.width * ratio)
             }
         }
         .frame(height: 2)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
+        .padding(.bottom, 2)
     }
 }
 

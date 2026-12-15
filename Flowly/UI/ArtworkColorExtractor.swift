@@ -64,10 +64,16 @@ nonisolated enum ArtworkColorExtractor {
             UIColor(red: r, green: g, blue: b, alpha: 1.0)
                 .getHue(&hue, saturation: &sat, brightness: &bri, alpha: &alpha)
 
-            // Keep colors vibrant yet dark enough for crisp white typography
-            let tunedSat = min(max(sat * 1.25, 0.25), 0.92)
-            let tunedBri = min(max(bri * 0.78, 0.14), 0.62)
-            colors.append(Color(hue: hue, saturation: tunedSat, brightness: tunedBri))
+            // Keep colors vibrant yet dark enough for crisp white typography.
+            // Avoid flat gray/muddy stops on white or monochrome covers by falling back to rich crimson tones.
+            if sat < 0.14 {
+                let fallbackColor = defaultPalette[colors.count % defaultPalette.count]
+                colors.append(fallbackColor)
+            } else {
+                let tunedSat = min(max(sat * 1.35, 0.38), 0.96)
+                let tunedBri = min(max(bri * 0.72, 0.16), 0.58)
+                colors.append(Color(hue: hue, saturation: tunedSat, brightness: tunedBri))
+            }
         }
 
         let resolved = colors.isEmpty ? defaultPalette : colors
