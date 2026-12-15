@@ -796,18 +796,30 @@ struct FullPlayerView: View {
 
     @ViewBuilder
     private var artworkCard: some View {
+        let simplified = (PerformanceCoordinator.shared.effectiveVisualStyle == .classic || PerformanceCoordinator.shared.profile != .normal || reduceMotion)
+        let isMixing = audioEngine.transitionState == .mixing
+        let artDur: Double = simplified
+            ? 0.22
+            : (isMixing ? max(0.35, min(audioEngine.activeTransitionDurationSec, 2.5)) : 0.26)
+
         let baseCard = Color.clear
             .aspectRatio(1, contentMode: .fit)
             .frame(maxWidth: .infinity)
             .overlay {
                 ZStack {
+                    if let prev = playerStore.previousArtwork, playerStore.currentArtwork == nil || isMixing {
+                        Image(uiImage: prev)
+                            .resizable()
+                            .scaledToFill()
+                            .opacity(playerStore.currentArtwork == nil ? 0.92 : 0.0)
+                    }
                     if let art = playerStore.currentArtwork {
                         Image(uiImage: art)
                             .resizable()
                             .scaledToFill()
                             .id(playerStore.currentTrack?.id ?? "art")
-                            .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                    } else {
+                            .transition(simplified ? .opacity : .opacity.combined(with: .scale(scale: 0.975)))
+                    } else if playerStore.previousArtwork == nil {
                         AtmospherePalette.surface
                             .overlay {
                                 Image(systemName: "music.note")
@@ -816,6 +828,8 @@ struct FullPlayerView: View {
                             }
                     }
                 }
+                .animation(reduceMotion ? nil : .easeInOut(duration: artDur), value: playerStore.currentTrack?.id)
+                .animation(reduceMotion ? nil : .easeInOut(duration: artDur), value: playerStore.currentArtwork != nil)
             }
             .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous))
             .overlay {
@@ -829,8 +843,8 @@ struct FullPlayerView: View {
                     .fill(
                         RadialGradient(
                             stops: [
-                                .init(color: playerStore.effectiveAccentColor.opacity(0.28), location: 0.0),
-                                .init(color: (playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(0.14), location: 0.45),
+                                .init(color: playerStore.effectiveAccentColor.opacity(simplified ? 0.18 : 0.28), location: 0.0),
+                                .init(color: (playerStore.coverPalette.first ?? playerStore.effectiveAccentColor).opacity(simplified ? 0.08 : 0.14), location: 0.45),
                                 .init(color: .clear, location: 1.0)
                             ],
                             center: .center,
@@ -841,6 +855,7 @@ struct FullPlayerView: View {
                     .frame(width: 440, height: 440)
                     .offset(y: 10)
                     .allowsHitTesting(false)
+                    .animation(simplified ? nil : .easeInOut(duration: artDur), value: playerStore.effectiveAccentColor)
             }
             .scaleEffect(audioEngine.isPlaying ? 1.0 : 0.90)
             .animation(.spring(response: 0.45, dampingFraction: 0.76), value: audioEngine.isPlaying)
@@ -861,6 +876,8 @@ struct FullPlayerView: View {
                     .foregroundStyle(AtmospherePalette.primaryText)
                     .lineLimit(1)
                     .minimumScaleFactor(0.76)
+                    .id("title_\(playerStore.currentTrack?.id ?? "")")
+                    .transition(.opacity)
 
                 let artists = splitArtists(playerStore.currentTrack?.artist ?? "")
                 if artists.count > 1 {
@@ -1169,6 +1186,21 @@ private struct PlayerScrubberSection: View {
                         }
                     }
                     .frame(width: fillWidth, height: barHeight)
+
+                    if let cue = playerStore.activeTransitionCue, duration > 10, cue.outStartSourceSec < duration {
+                        let startRatio = min(max(cue.outStartSourceSec / duration, 0), 1)
+                        let endRatio = min(max((cue.outStartSourceSec + cue.durationSec) / duration, startRatio), 1)
+                        let zoneWidth = max(2, width * (endRatio - startRatio))
+                        RoundedRectangle(cornerRadius: barHeight / 2, style: .continuous)
+                            .fill(accent.opacity(0.30))
+                            .frame(width: zoneWidth, height: barHeight)
+                            .offset(x: width * startRatio)
+
+                        Capsule()
+                            .fill(Color.white.opacity(0.90))
+                            .frame(width: 2.2, height: barHeight + 2)
+                            .offset(x: max(0, min(width - 2.2, width * startRatio - 1.1)))
+                    }
                 }
                 .clipShape(Capsule())
                 .frame(height: barHeight)
@@ -1212,6 +1244,22 @@ private struct PlayerScrubberSection: View {
                 Text(formatTime(displayed))
                     .foregroundStyle(isDraggingScrubber ? accent : Color.white.opacity(0.65))
                     .fontWeight(isDraggingScrubber ? .semibold : .regular)
+                Spacer()
+                if let cue = playerStore.activeTransitionCue, duration > 10 {
+                    let toCue = cue.outStartSourceSec - displayed
+                    if audioEngine.transitionState == .mixing || (toCue <= 0 && displayed <= cue.outStartSourceSec + cue.durationSec) {
+                        Text("MIXING")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(accent.opacity(0.16), in: Capsule())
+                    } else if toCue > 0 && toCue <= 30 {
+                        Text("MIX −\(Int(ceil(toCue)))s")
+                            .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            .foregroundStyle(accent.opacity(0.9))
+                    }
+                }
                 Spacer()
                 Text(showTotalDuration ? formatTime(duration) : "-\(formatTime(max(duration - displayed, 0)))")
                     .foregroundStyle(Color.white.opacity(0.65))

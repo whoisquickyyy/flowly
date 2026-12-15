@@ -140,6 +140,24 @@ actor TrackAnalyzer {
     private var waiters: [(id: UUID, isPriority: Bool, continuation: CheckedContinuation<Void, Never>)] = []
 
     private let maxRamEntries = 120
+    private var indexedTrackIds: Set<String> = {
+        let arr = UserDefaults.standard.stringArray(forKey: "flowly_analyzed_track_ids") ?? []
+        return Set(arr)
+    }()
+
+    func knownAnalyzedTrackIds() -> Set<String> {
+        indexedTrackIds
+    }
+
+    private func recordAnalyzedId(_ trackId: String) {
+        if indexedTrackIds.insert(trackId).inserted {
+            if indexedTrackIds.count > 4000 {
+                let trimmed = Array(indexedTrackIds.prefix(3500))
+                indexedTrackIds = Set(trimmed)
+            }
+            UserDefaults.standard.set(Array(indexedTrackIds), forKey: "flowly_analyzed_track_ids")
+        }
+    }
 
     func configure(core: FlowlyCore?) {
         self.core = core
@@ -148,11 +166,13 @@ actor TrackAnalyzer {
     func cached(_ trackId: String) -> TrackAudioAnalysis? {
         if let hit = ramCache[trackId] {
             touchRam(trackId)
+            recordAnalyzedId(trackId)
             return hit
         }
         if let ffi = core?.getCachedAudioAnalysis(trackId: trackId) {
             let mapped = TrackAudioAnalysis(ffi: ffi)
             insertRam(mapped)
+            recordAnalyzedId(trackId)
             return mapped
         }
         return nil
@@ -221,6 +241,7 @@ actor TrackAnalyzer {
 
         if let result {
             insertRam(result)
+            recordAnalyzedId(trackId)
         }
         return result
     }

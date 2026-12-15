@@ -229,6 +229,7 @@ final class AudioEngineManager {
     private var crossfadeTimer: Timer?
     private var scheduledTransitionTimer: DispatchSourceTimer?
     private(set) var transitionState: AutoMixTransitionState = .idle
+    private(set) var activeTransitionDurationSec: Double = 0
     private var scheduledDeck: Deck?
     private var approachingEndFired = false
     private var prepTransitionFired = false
@@ -897,6 +898,8 @@ final class AudioEngineManager {
         incomingNode.play()
         scheduledDeck = incomingDeck
         transitionState = .scheduled
+        activeTransitionDurationSec = plan.durationSec
+        PerformanceCoordinator.shared.autoMixReadiness.deckReady = true
 
         let prepMs = (CACurrentMediaTime() - prepStart) * 1000.0
         PerformanceCoordinator.shared.autoMixReadiness.mixReady = true
@@ -969,7 +972,9 @@ final class AudioEngineManager {
                     incomingEq.bands[0].gain = 0.0
                     incomingEq.bands[1].bypass = true
                     self.transitionState = .completed
+                    self.activeTransitionDurationSec = 0
                     PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
+                    PerformanceCoordinator.shared.autoMixReadiness.deckReady = self.hasInactiveDeckFile
                     PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.completed.rawValue
                     PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
                     self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
@@ -1080,7 +1085,9 @@ final class AudioEngineManager {
                             self.isCrossfading = false
                             self.crossfadeTimer = nil
                             self.transitionState = .completed
+                            self.activeTransitionDurationSec = 0
                             PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
+                            PerformanceCoordinator.shared.autoMixReadiness.deckReady = self.hasInactiveDeckFile
                             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.completed.rawValue
                             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
                             self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)

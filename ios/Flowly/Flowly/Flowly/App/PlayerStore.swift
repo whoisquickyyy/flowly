@@ -4,6 +4,7 @@ import OSLog
 import SwiftUI
 import UIKit
 import AVFAudio
+import Network
 
 enum PlaybackOrderMode: String, CaseIterable, Codable, Identifiable {
     case original = "original"
@@ -215,6 +216,16 @@ final class PlayerStore {
     private(set) var offlineDownloadProgress: String?
     private(set) var isAppendingSimilar = false
     private(set) var isGeneratingSmartQueue = false
+
+    struct AutoMixCueInfo: Equatable {
+        let outStartSourceSec: Double
+        let durationSec: Double
+        let strategy: String
+        let isScheduled: Bool
+    }
+    private(set) var activeTransitionCue: AutoMixCueInfo?
+    private var networkMonitor: NWPathMonitor?
+    private var wasNetworkSatisfied = true
 
     private(set) var currentBpm: Double?
 
@@ -511,6 +522,7 @@ final class PlayerStore {
         self.nowPlaying = nowPlaying ?? NowPlayingService()
         self.launchSignpost = launchSignpost
         configureRemoteCommands()
+        startNetworkMonitor()
         NotificationCenter.default.addObserver(
             forName: Notification.Name("flowlyPerfProfileRecoveredToNormal"),
             object: nil,
@@ -855,6 +867,7 @@ final class PlayerStore {
         queue = []
         unshuffledQueue = []
         currentTrack = nil
+        activeTransitionCue = nil
         currentArtwork = nil
         previousArtwork = nil
         nowPlaying.resetForTrackSwitch(trackId: "", generation: artworkGeneration)
@@ -1456,8 +1469,12 @@ final class PlayerStore {
         let myArtGen = artworkGeneration
 
         currentTrack = track
+        activeTransitionCue = nil
         manualPinnedTrackIds.remove(track.id)
         deferredTrackCounts.removeValue(forKey: track.id)
+        if prevTrackId != track.id {
+            previousArtwork = currentArtwork
+        }
         currentArtwork = nil
         currentBpm = nil
         isCurrentLiked = likedTrackIds.contains(track.id)
@@ -1846,8 +1863,34 @@ final class PlayerStore {
         }
     }
 
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            let satisfied = path.status == .satisfied
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let recovered = !self.wasNetworkSatisfied && satisfied
+                self.wasNetworkSatisfied = satisfied
+                if recovered {
+                    if self.currentTrack != nil {
+                        self.preloadNextTrack()
+                    }
+                    if self.isAuthorized && self.isLibraryPartialFromCache {
+                        Task { await self.loadLibrary() }
+                    }
+                }
+            }
+        }
+        monitor.start(queue: DispatchQueue(label: "flowly.network.monitor", qos: .utility))
+        self.networkMonitor = monitor
+    }
+
     func seek(to seconds: Double) {
         audioEngine.seek(to: seconds)
+        if audioEngine.transitionState == .cancelled || audioEngine.transitionState == .idle {
+            activeTransitionCue = nil
+            scheduleShadowTransitionPlanIfPossible()
+        }
         if let track = currentTrack {
             nowPlaying.update(
                 title: track.title,
@@ -2575,8 +2618,22 @@ final class PlayerStore {
         }
         guard !candidatesPool.isEmpty else { return }
 
-        // 2. Перемешиваем кандидатов по всей коллекции для стратифицированного выбора без recent-bias
+        // 2. Перемешиваем кандидатов по всей коллекции и приоритизируем уже проанализированные треки
         Self.fisherYatesShuffle(&candidatesPool)
+        let analyzedIds = Set(UserDefaults.standard.stringArray(forKey: "flowly_analyzed_track_ids") ?? [])
+        if !analyzedIds.isEmpty {
+            let analyzedCands = candidatesPool.filter { analyzedIds.contains($0.id) }
+            let unanalyzedCands = candidatesPool.filter { !analyzedIds.contains($0.id) }
+            var interleaved: [FfiTrack] = []
+            interleaved.reserveCapacity(candidatesPool.count)
+            let frontAnalyzed = Array(analyzedCands.prefix(8))
+            interleaved.append(contentsOf: frontAnalyzed)
+            interleaved.append(contentsOf: unanalyzedCands)
+            if analyzedCands.count > 8 {
+                interleaved.append(contentsOf: analyzedCands.dropFirst(8))
+            }
+            candidatesPool = interleaved
+        }
 
         // 3. Оцениваем музыкальную совместимость с текущим треком (без скачивания/анализа всей медиатеки)
         let orderedFuture: [FfiTrack]
@@ -3278,6 +3335,12 @@ final class PlayerStore {
             )
             let plan = core.planTransition(req: req)
 
+            self.activeTransitionCue = AutoMixCueInfo(
+                outStartSourceSec: plan.outStartSourceSec,
+                durationSec: plan.durationSec,
+                strategy: Self.strategyLabel(plan.strategy),
+                isScheduled: true
+            )
             let scheduled = self.audioEngine.scheduleAutoMixTransition(
                 url: nextURL,
                 plan: plan,
@@ -3307,7 +3370,16 @@ final class PlayerStore {
                     skipRotorQueue: ctx.isWave
                 )
 
+                if let nextIdx = self.queue.firstIndex(where: { $0.id == toId }) {
+                    self.currentQueueIndex = nextIdx
+                    if nextIdx > self.committedFrontierIndex {
+                        self.committedFrontierIndex = nextIdx
+                    }
+                    self.history = Array(self.queue[max(0, nextIdx - 50)..<nextIdx])
+                }
+                self.previousArtwork = self.currentArtwork
                 self.currentTrack = nextTrack
+                self.activeTransitionCue = nil
                 self.manualPinnedTrackIds.remove(toId)
                 self.deferredTrackCounts.removeValue(forKey: toId)
                 self.currentBpm = toAnalysis?.bpm
@@ -3483,6 +3555,8 @@ final class PlayerStore {
             ? "Full Collection Stratified (\(tailTracks.count))"
             : "Queue Window (\(tailTracks.count))"
 
+        let analyzedIds = Set(UserDefaults.standard.stringArray(forKey: "flowly_analyzed_track_ids") ?? [])
+
         // Form a representative candidate pool across the entire remaining collection
         // BEFORE applying the bounded Smart Queue window.
         let representativeTracks: [FfiTrack] = {
@@ -3496,7 +3570,23 @@ final class PlayerStore {
                     selected.append(t)
                 }
             }
-            // 2. Stratified sampling across the entire remaining collection
+            // 2. Prioritize up to half of window from already-analyzed tracks across the collection
+            let analyzedTarget = max(0, (windowCount - selected.count) / 2)
+            if analyzedTarget > 0 && !analyzedIds.isEmpty {
+                let analyzedPool = tailTracks.filter { analyzedIds.contains($0.id) && !seenIds.contains($0.id) }
+                if !analyzedPool.isEmpty {
+                    let takeCount = min(analyzedTarget, analyzedPool.count)
+                    for step in 0..<takeCount {
+                        let start = step * analyzedPool.count / takeCount
+                        let end = max(start + 1, (step + 1) * analyzedPool.count / takeCount)
+                        let t = analyzedPool[Int.random(in: start..<end)]
+                        if seenIds.insert(t.id).inserted {
+                            selected.append(t)
+                        }
+                    }
+                }
+            }
+            // 3. Stratified sampling across the entire remaining collection for discovery
             let remainingSlots = windowCount - selected.count
             if remainingSlots > 0 {
                 for stratum in 0..<remainingSlots {
@@ -3509,7 +3599,7 @@ final class PlayerStore {
                     }
                 }
             }
-            // 3. Top up if duplicates occurred
+            // 4. Top up if duplicates occurred
             if selected.count < windowCount {
                 for t in tailTracks where seenIds.insert(t.id).inserted {
                     selected.append(t)
@@ -3737,6 +3827,12 @@ final class PlayerStore {
                 guard let self, self.shadowQueueGeneration == gen, self.currentTrack?.id == fromId else { return }
                 PerformanceCoordinator.shared.autoMixReadiness.analysisReady = (fromAnalysis != nil && toAnalysis != nil)
                 PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = true
+                self.activeTransitionCue = AutoMixCueInfo(
+                    outStartSourceSec: plan.outStartSourceSec,
+                    durationSec: plan.durationSec,
+                    strategy: Self.strategyLabel(plan.strategy),
+                    isScheduled: self.audioEngine.transitionState == .scheduled || self.audioEngine.transitionState == .mixing
+                )
                 let idealLead = max((fromDur - plan.outStartSourceSec) + 3.5, 8.0)
                 self.audioEngine.transitionPrepLeadSec = min(idealLead, max(fromDur - 6.0, 8.0))
                 PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot(
