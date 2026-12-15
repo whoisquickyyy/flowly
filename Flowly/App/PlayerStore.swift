@@ -1,5 +1,6 @@
 import Foundation
 import Observation
+import OSLog
 import SwiftUI
 import UIKit
 import AVFAudio
@@ -15,9 +16,18 @@ final class PlayerStore {
     private var core: FlowlyCore?
     private var authPollTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
+    private var searchTask: Task<Void, Never>?
 
-    private(set) var isAuthorized = false
+    private(set) var authState: AuthSessionState = .guest
+    var isAuthorized: Bool { authState.isAuthorizedForUI }
+    private(set) var isInitialRestoreReady = false
     private(set) var accountName: String?
+    private var activeAccountHash: String?
+    private var authGeneration: UInt64 = 0
+    private var searchGeneration: UInt64 = 0
+    private var librarySyncGeneration: UInt64 = 0
+    private var launchSignpost: OSSignpostIntervalState?
+    private var firstHomeRendered = false
     private(set) var queue: [FfiTrack] = []
     private(set) var history: [FfiTrack] = []
     private(set) var currentTrack: FfiTrack?
@@ -241,9 +251,14 @@ final class PlayerStore {
     private var videoshotTask: Task<Void, Never>?
     private var resolvedPathCache: [String: (path: String, isClean: Bool)] = [:]
 
-    init(audioEngine: AudioEngineManager, nowPlaying: NowPlayingService? = nil) {
+    init(
+        audioEngine: AudioEngineManager,
+        nowPlaying: NowPlayingService? = nil,
+        launchSignpost: OSSignpostIntervalState? = nil
+    ) {
         self.audioEngine = audioEngine
         self.nowPlaying = nowPlaying ?? NowPlayingService()
+        self.launchSignpost = launchSignpost
         configureRemoteCommands()
         audioEngine.crossfadeLeadSec = crossfadeSec
         audioEngine.onTrackFinished = { [weak self] in
@@ -258,34 +273,111 @@ final class PlayerStore {
                 await self.playNext(finished: true, useCrossfade: true)
             }
         }
-        restoreState()
+
+        migrateLegacyOfflinePaths()
+
+        let credSignpost = StartupTelemetry.beginInterval("CredentialRestoration")
+        let savedToken = KeychainHelper.load(key: Self.tokenKey)
+        if let savedToken, !savedToken.isEmpty {
+            KeychainHelper.ensureDeviceOnlyAccessibility(key: Self.tokenKey)
+            let hash = HomeSnapshotStore.accountHash(for: savedToken)
+            self.activeAccountHash = hash
+            HomeSnapshotStore.lastActiveAccountHash = hash
+            self.authState = .restoringSession
+        } else {
+            self.authState = .guest
+        }
+        StartupTelemetry.endInterval("CredentialRestoration", credSignpost)
+
         Task {
-            await setupCoreAsync()
+            await restoreStartupStateAsync(accountHash: activeAccountHash)
+            await setupCoreAsync(savedToken: savedToken)
         }
     }
 
-    private func setupCoreAsync() async {
+    func markFirstHomeRendered() {
+        guard !firstHomeRendered else { return }
+        firstHomeRendered = true
+        if let launchSignpost {
+            StartupTelemetry.endInterval("AppLaunchToFirstHomeRender", launchSignpost)
+            self.launchSignpost = nil
+        }
+    }
+
+    private func restoreStartupStateAsync(accountHash: String?) async {
+        let snapshotSignpost = StartupTelemetry.beginInterval("SnapshotLoading")
+        let stateURL = stateFileURL
+        let (decodedState, decodedSnapshot) = await Task.detached(priority: .userInitiated) { () -> (PersistedPlayerState?, HomeLibrarySnapshot?) in
+            let pState: PersistedPlayerState? = {
+                guard let data = try? Data(contentsOf: stateURL) else { return nil }
+                return try? JSONDecoder().decode(PersistedPlayerState.self, from: data)
+            }()
+            let snap: HomeLibrarySnapshot? = accountHash.flatMap { HomeSnapshotStore.load(for: $0) }
+            return (pState, snap)
+        }.value
+        StartupTelemetry.endInterval("SnapshotLoading", snapshotSignpost)
+
+        if let state = decodedState {
+            applyPersistedPlayerState(state)
+        }
+
+        if let snap = decodedSnapshot, activeAccountHash == snap.accountIdHash {
+            if let name = snap.accountName, !name.isEmpty {
+                self.accountName = name
+            }
+            self.likedTracks = snap.likedTracks.map { $0.toFfi() }
+            self.likedTrackIds = Set(snap.likedTrackIds)
+            self.playlists = snap.playlists.map { $0.toFfi() }
+            if self.chartTracks.isEmpty {
+                self.chartTracks = snap.chartTracks.map { $0.toFfi() }
+            }
+            if let current = self.currentTrack {
+                self.isCurrentLiked = self.likedTrackIds.contains(current.id)
+            }
+            if self.authState == .restoringSession {
+                self.authState = .cachedAwaitingValidation
+            }
+        } else if self.authState == .restoringSession {
+            // Even without a prior snapshot, keep cachedAwaitingValidation if token exists
+            // or stay restoringSession briefly until core verifies.
+            self.authState = .cachedAwaitingValidation
+        }
+
+        self.isInitialRestoreReady = true
+    }
+
+    private func setupCoreAsync(savedToken: String?) async {
         let fm = FileManager.default
         let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let caches = fm.urls(for: .cachesDirectory, in: .userDomainMask).first!
         let dataDir = appSupport.appendingPathComponent("flowly", isDirectory: true).path
         let cacheDir = caches.appendingPathComponent("flowly", isDirectory: true).path
 
+        let coreSignpost = StartupTelemetry.beginInterval("CoreInit")
         do {
             let instance = try await Task.detached(priority: .userInitiated) {
                 try FlowlyCore(dataDir: dataDir, cacheDir: cacheDir)
             }.value
+            StartupTelemetry.endInterval("CoreInit", coreSignpost)
+
             instance.setAudioQuality(quality: audioQuality)
             self.core = instance
             Task.detached(priority: .utility) {
                 instance.warmCensorCache()
             }
 
-            if let savedToken = KeychainHelper.load(key: Self.tokenKey) {
-                await verifyAndSignIn(token: savedToken)
+            let tokenToVerify = savedToken ?? KeychainHelper.load(key: Self.tokenKey)
+            if let tokenToVerify, !tokenToVerify.isEmpty {
+                await verifyAndSignIn(token: tokenToVerify, isBackgroundValidation: true)
+            } else if authState == .restoringSession {
+                authState = .guest
             }
         } catch {
+            StartupTelemetry.endInterval("CoreInit", coreSignpost)
             self.errorMessage = "Не удалось инициализировать ядро: \(error.localizedDescription)"
+            if authState == .restoringSession {
+                authState = .offlineAuthenticated
+            }
         }
     }
 
@@ -338,39 +430,115 @@ final class PlayerStore {
         deviceAuth = nil
     }
 
-    func verifyAndSignIn(token: String) async {
+    func verifyAndSignIn(token: String, isBackgroundValidation: Bool = false) async {
         guard let core else { return }
+        let gen = authGeneration
+        let verifySignpost = StartupTelemetry.beginInterval("YandexAuthValidation")
+        defer { StartupTelemetry.endInterval("YandexAuthValidation", verifySignpost) }
+
         do {
             let info = try await Task.detached {
                 try core.verifyYandexToken(token: token)
             }.value
-            KeychainHelper.save(key: Self.tokenKey, value: token)
+            guard self.authGeneration == gen else { return }
+            let newHash = HomeSnapshotStore.accountHash(for: token)
+            if let oldHash = self.activeAccountHash, oldHash != newHash {
+                // Account switch: reset previous account's in-memory and private cached state.
+                resetAccountScopedState(clearingHash: oldHash)
+            }
+            _ = KeychainHelper.save(key: Self.tokenKey, value: token)
+            self.activeAccountHash = newHash
+            HomeSnapshotStore.lastActiveAccountHash = newHash
             self.accountName = info.accountName
-            self.isAuthorized = true
+            self.authState = .authenticated
             self.errorMessage = nil
+            persistHomeSnapshot()
         } catch {
-            self.errorMessage = error.localizedDescription
+            guard self.authGeneration == gen else { return }
+            let msg = error.localizedDescription.lowercased()
+            let isExplicitAuthRejection = msg.contains("401")
+                || msg.contains("unauthorized")
+                || msg.contains("invalid_token")
+                || msg.contains("revoked")
+                || msg.contains("expired")
+            if isBackgroundValidation && !isExplicitAuthRejection {
+                // Temporary network/offline failure must not log the user out.
+                self.authState = .offlineAuthenticated
+            } else if isExplicitAuthRejection {
+                self.authState = .expiredOrRevoked
+                self.errorMessage = error.localizedDescription
+            } else {
+                self.errorMessage = error.localizedDescription
+            }
         }
     }
 
     func signOut() {
+        authGeneration &+= 1
+        searchGeneration &+= 1
+        librarySyncGeneration &+= 1
+        trackLoadGeneration += 1
+        artworkGeneration &+= 1
+        lyricsGeneration &+= 1
+
+        searchTask?.cancel()
+        searchTask = nil
+        preloadTask?.cancel()
+        preloadTask = nil
+        artworkTask?.cancel()
+        artworkTask = nil
+        videoshotTask?.cancel()
+        videoshotTask = nil
+        lyricsTask?.cancel()
+        lyricsTask = nil
+
+        let previousHash = activeAccountHash ?? HomeSnapshotStore.lastActiveAccountHash
         KeychainHelper.delete(key: Self.tokenKey)
         core?.setYandexCredentials(token: nil, accountName: nil, uid: nil)
-        isAuthorized = false
+
+        resetAccountScopedState(clearingHash: previousHash)
+        activeAccountHash = nil
+        HomeSnapshotStore.lastActiveAccountHash = nil
+        authState = .guest
         accountName = nil
         queue = []
+        unshuffledQueue = []
         currentTrack = nil
-        artworkTask?.cancel()
-        videoshotTask?.cancel()
-        artworkGeneration &+= 1
         currentArtwork = nil
+        previousArtwork = nil
         nowPlaying.resetForTrackSwitch(trackId: "", generation: artworkGeneration)
-        lyricsTask?.cancel()
-        lyricsGeneration &+= 1
         currentLyricsDocument = nil
         lyricsUserOffsetMs = 0
+        errorMessage = nil
+    }
+
+    private func resetAccountScopedState(clearingHash hash: String?) {
         likedTracks = []
+        likedTrackIds = []
+        isCurrentLiked = false
         playlists = []
+        searchResults = []
+        resolvedPathCache.removeAll()
+        aiTrackIds.removeAll()
+        ImageMemoryCache.shared.removeAll()
+        if let hash {
+            HomeSnapshotStore.clear(for: hash)
+            Task {
+                await ImageDiskCache.shared.clearAccountScope(hash)
+            }
+        }
+    }
+
+    private func persistHomeSnapshot() {
+        guard let hash = activeAccountHash else { return }
+        HomeSnapshotStore.save(
+            accountHash: hash,
+            accountName: accountName,
+            likedTracks: likedTracks,
+            likedTrackIds: likedTrackIds,
+            playlists: playlists,
+            chartTracks: chartTracks
+        )
     }
 
     // MARK: - Wave & Playback
@@ -973,54 +1141,86 @@ final class PlayerStore {
 
     // MARK: - Trends, Search, Library
 
-    func loadTrends() async {
-        guard let core, chartTracks.isEmpty else { return }
+    func loadTrends(forceRefresh: Bool = false) async {
+        guard let core, (forceRefresh || chartTracks.isEmpty) else { return }
+        let signpost = StartupTelemetry.beginInterval("ChartSync")
         isLoadingTrends = true
-        defer { isLoadingTrends = false }
+        defer {
+            isLoadingTrends = false
+            StartupTelemetry.endInterval("ChartSync", signpost)
+        }
         do {
             let tracks = try await Task.detached {
                 try core.fetchChartTracks()
             }.value
             chartTracks = tracks
+            persistHomeSnapshot()
             Task { await checkAi(tracks: tracks) }
         } catch {
-            errorMessage = error.localizedDescription
+            if chartTracks.isEmpty {
+                errorMessage = error.localizedDescription
+            }
         }
     }
 
     func search(query: String) async {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        searchGeneration &+= 1
+        let gen = searchGeneration
+        searchTask?.cancel()
+
         guard let core, !trimmed.isEmpty else {
             searchResults = []
+            isSearching = false
             return
         }
         isSearching = true
-        defer { isSearching = false }
+        let task = Task.detached(priority: .userInitiated) { () throws -> [FfiTrack] in
+            try core.searchTracks(query: trimmed)
+        }
+        searchTask = task
         do {
-            let tracks = try await Task.detached {
-                try core.searchTracks(query: trimmed)
-            }.value
+            let tracks = try await task.value
+            guard self.searchGeneration == gen, !Task.isCancelled else { return }
             searchResults = tracks
+            isSearching = false
         } catch {
+            guard self.searchGeneration == gen, !Task.isCancelled else { return }
+            isSearching = false
             errorMessage = error.localizedDescription
         }
     }
 
     func loadLibrary() async {
         guard let core, isAuthorized else { return }
+        librarySyncGeneration &+= 1
+        let syncGen = librarySyncGeneration
+        let authGen = authGeneration
+        let signpost = StartupTelemetry.beginInterval("LibrarySync")
         isLoadingLibrary = true
-        defer { isLoadingLibrary = false }
+        defer {
+            if self.librarySyncGeneration == syncGen {
+                isLoadingLibrary = false
+            }
+            StartupTelemetry.endInterval("LibrarySync", signpost)
+        }
         async let liked = Task.detached { try? core.fetchLikedTracks() }.value
         async let pls = Task.detached { try? core.fetchPlaylists() }.value
-        if let likedTracks = await liked {
+        let (fetchedLiked, fetchedPlaylists) = await (liked, pls)
+        guard self.authGeneration == authGen, self.librarySyncGeneration == syncGen else { return }
+
+        if let likedTracks = fetchedLiked {
             self.likedTracks = likedTracks
             self.likedTrackIds = Set(likedTracks.map(\.id))
             if let current = currentTrack {
                 self.isCurrentLiked = self.likedTrackIds.contains(current.id)
             }
         }
-        if let playlists = await pls {
+        if let playlists = fetchedPlaylists {
             self.playlists = playlists
+        }
+        if fetchedLiked != nil || fetchedPlaylists != nil {
+            persistHomeSnapshot()
         }
     }
 
@@ -1090,10 +1290,64 @@ final class PlayerStore {
         return dir
     }
 
+    /// Validates a relative offline filename and prevents path traversal.
+    private func safeOfflineURL(for relativeOrLegacyPath: String) -> (url: URL, relativeName: String)? {
+        let fileName: String
+        if relativeOrLegacyPath.hasPrefix("/") {
+            fileName = URL(fileURLWithPath: relativeOrLegacyPath).lastPathComponent
+        } else {
+            fileName = relativeOrLegacyPath
+        }
+        guard !fileName.isEmpty,
+              !fileName.contains("/"),
+              !fileName.contains("\\"),
+              !fileName.contains(".."),
+              fileName != "." else {
+            return nil
+        }
+        let baseStd = offlineDirectory.standardizedFileURL
+        let candidate = offlineDirectory.appendingPathComponent(fileName, isDirectory: false).standardizedFileURL
+        guard candidate.deletingLastPathComponent().path == baseStd.path else {
+            return nil
+        }
+        return (candidate, fileName)
+    }
+
+    private func migrateLegacyOfflinePaths() {
+        var updated = offlineTrackPaths
+        var changed = false
+        for (trackId, stored) in offlineTrackPaths {
+            guard stored.hasPrefix("/") else { continue }
+            if let resolved = safeOfflineURL(for: stored),
+               FileManager.default.fileExists(atPath: resolved.url.path) {
+                updated[trackId] = resolved.relativeName
+                changed = true
+            } else if FileManager.default.fileExists(atPath: stored) {
+                // Legacy path exists outside expected container; keep until moved/removed.
+                continue
+            } else {
+                updated.removeValue(forKey: trackId)
+                changed = true
+            }
+        }
+        if changed {
+            offlineTrackPaths = updated
+        }
+    }
+
     func offlineFilePath(for trackId: String) -> String? {
-        guard let path = offlineTrackPaths[trackId],
-              FileManager.default.fileExists(atPath: path) else { return nil }
-        return path
+        guard let stored = offlineTrackPaths[trackId] else { return nil }
+        if let resolved = safeOfflineURL(for: stored),
+           FileManager.default.fileExists(atPath: resolved.url.path) {
+            if stored != resolved.relativeName {
+                offlineTrackPaths[trackId] = resolved.relativeName
+            }
+            return resolved.url.path
+        }
+        if stored.hasPrefix("/"), FileManager.default.fileExists(atPath: stored) {
+            return stored
+        }
+        return nil
     }
 
     func isDownloadedOffline(_ trackId: String) -> Bool {
@@ -1101,8 +1355,12 @@ final class PlayerStore {
     }
 
     func removeOfflineTrack(_ trackId: String) {
-        if let path = offlineTrackPaths[trackId] {
-            try? FileManager.default.removeItem(atPath: path)
+        if let stored = offlineTrackPaths[trackId] {
+            if let resolved = safeOfflineURL(for: stored) {
+                try? FileManager.default.removeItem(at: resolved.url)
+            } else if stored.hasPrefix("/") {
+                try? FileManager.default.removeItem(atPath: stored)
+            }
         }
         offlineTrackPaths.removeValue(forKey: trackId)
     }
@@ -1123,12 +1381,16 @@ final class PlayerStore {
 
         let srcURL = URL(fileURLWithPath: tempPath)
         let ext = srcURL.pathExtension.isEmpty ? "mp3" : srcURL.pathExtension
-        let safeId = track.id.replacingOccurrences(of: "/", with: "_")
-        let dstURL = offlineDirectory.appendingPathComponent("\(safeId).\(ext)")
-        try? FileManager.default.removeItem(at: dstURL)
+        let safeId = track.id
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "..", with: "_")
+            .replacingOccurrences(of: "\\", with: "_")
+        let relativeName = "\(safeId).\(ext)"
+        guard let resolved = safeOfflineURL(for: relativeName) else { return false }
+        try? FileManager.default.removeItem(at: resolved.url)
         do {
-            try FileManager.default.copyItem(at: srcURL, to: dstURL)
-            offlineTrackPaths[track.id] = dstURL.path
+            try FileManager.default.copyItem(at: srcURL, to: resolved.url)
+            offlineTrackPaths[track.id] = resolved.relativeName
             return true
         } catch {
             return false
@@ -1539,11 +1801,7 @@ final class PlayerStore {
         }
     }
 
-    private func restoreState() {
-        guard let data = try? Data(contentsOf: stateFileURL),
-              let state = try? JSONDecoder().decode(PersistedPlayerState.self, from: data) else {
-            return
-        }
+    private func applyPersistedPlayerState(_ state: PersistedPlayerState) {
         self.queue = state.queue.map { $0.toFfi() }
         self.unshuffledQueue = self.queue
         self.history = state.history.map { $0.toFfi() }
@@ -1570,56 +1828,6 @@ final class PlayerStore {
                 await loadArtwork(for: restored, generation: gen)
             }
         }
-    }
-}
-
-private struct PersistedTrack: Codable {
-    let id: String
-    let title: String
-    let artist: String
-    let album: String
-    let artworkUrl: String
-    let durationSec: UInt32
-    let genre: String?
-    let releaseYear: UInt16?
-    let externalUrl: String
-    let accentColor: String
-    let isAi: Bool
-    let hasCleanVersion: Bool
-    let backgroundVideoUrl: String?
-
-    init(_ t: FfiTrack) {
-        self.id = t.id
-        self.title = t.title
-        self.artist = t.artist
-        self.album = t.album
-        self.artworkUrl = t.artworkUrl
-        self.durationSec = t.durationSec
-        self.genre = t.genre
-        self.releaseYear = t.releaseYear
-        self.externalUrl = t.externalUrl
-        self.accentColor = t.accentColor
-        self.isAi = t.isAi
-        self.hasCleanVersion = t.hasCleanVersion
-        self.backgroundVideoUrl = t.backgroundVideoUrl
-    }
-
-    func toFfi() -> FfiTrack {
-        FfiTrack(
-            id: id,
-            title: title,
-            artist: artist,
-            album: album,
-            artworkUrl: artworkUrl,
-            durationSec: durationSec,
-            genre: genre,
-            releaseYear: releaseYear,
-            externalUrl: externalUrl,
-            accentColor: accentColor,
-            isAi: isAi,
-            hasCleanVersion: hasCleanVersion,
-            backgroundVideoUrl: backgroundVideoUrl
-        )
     }
 }
 
