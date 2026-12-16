@@ -2177,9 +2177,8 @@
   }
 
   async function handleDislikeTrack(track: Track) {
-    if (waveActive) {
-      api.reportWaveFeedback(track, false, undefined, 'dislike');
-    }
+    // dislike_track в Rust сам фиксирует событие дизлайка и ставит его в rotor_deferred,
+    // чтобы не дублировать запись в WaveRecorder.
     const token = ++switchToken;
     const nextLiked = new Set(likedIds);
     nextLiked.delete(track.id);

@@ -736,7 +736,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
                 .map(|t| t.id.clone());
             let mut ex: std::collections::HashSet<String> =
                 player.queue.iter().map(|t| t.id.clone()).collect();
-            for h in state.play_history.read().await.iter() {
+            for h in state.play_history.read().await.iter().rev().take(60) {
                 ex.insert(h.id.clone());
             }
             (need, player.queue_generation, seed, ex, at_boundary)
@@ -755,9 +755,12 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     }
     let wave_src = *state.wave_source.read().await;
     let weights_snap = state.wave_weights.read().await.clone();
-    let prev_hist_set: std::collections::HashSet<String> = {
+    let (prev_hist_set, start_epoch): (std::collections::HashSet<String>, u64) = {
         let reg = state.registry.read().await;
-        reg.yandex.export_wave_history().into_iter().collect()
+        (
+            reg.yandex.export_wave_history().into_iter().collect(),
+            reg.yandex.auth_epoch(),
+        )
     };
     let fetch_started = std::time::Instant::now();
     let (mut more, mut raw_more) = match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
@@ -806,26 +809,42 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         }
     };
     if at_boundary && more.is_empty() {
-        let relaxed_exclude = {
-            let player = state.player.read().await;
-            let mut ex: std::collections::HashSet<String> =
-                player.queue.iter().map(|t| t.id.clone()).collect();
-            let vault = state.vault.read().await;
-            ex.extend(vault.data.disliked_ids.iter().cloned());
-            ex
-        };
-        if let Ok((m2, r2)) = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
-            &state.registry,
-            wave_src,
-            &relaxed_exclude,
-            ym_seed.as_deref(),
-            &weights_snap,
-        )
-        .await
-        {
-            exclude_ids = relaxed_exclude;
-            more = m2;
-            raw_more = r2;
+        // Ограниченное восстановление (до 2 дополнительных попыток с backoff + контролируемый reset_rotor)
+        for attempt in 0..2 {
+            tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt as u64 + 1))).await;
+            if attempt == 1 {
+                let mut reg = state.registry.write().await;
+                if reg.yandex.auth_epoch() == start_epoch {
+                    reg.yandex.reset_rotor();
+                }
+            }
+            let relaxed_exclude = {
+                let player = state.player.read().await;
+                if player.queue_generation != start_gen || !player.playback_context.is_wave() {
+                    return Ok(false);
+                }
+                let mut ex: std::collections::HashSet<String> =
+                    player.queue.iter().map(|t| t.id.clone()).collect();
+                let vault = state.vault.read().await;
+                ex.extend(vault.data.disliked_ids.iter().cloned());
+                ex
+            };
+            if let Ok((m2, r2)) = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
+                &state.registry,
+                wave_src,
+                &relaxed_exclude,
+                ym_seed.as_deref(),
+                &weights_snap,
+            )
+            .await
+            {
+                if !m2.is_empty() {
+                    exclude_ids = relaxed_exclude;
+                    more = m2;
+                    raw_more = r2;
+                    break;
+                }
+            }
         }
     }
     let fetch_ms = fetch_started.elapsed().as_millis() as u64;
@@ -2090,9 +2109,12 @@ pub async fn start_my_wave(
         }
         registry.yandex.auth_epoch()
     };
-    let prev_hist_set: std::collections::HashSet<String> = {
+    let (prev_hist_set, start_epoch): (std::collections::HashSet<String>, u64) = {
         let reg = state.registry.read().await;
-        reg.yandex.export_wave_history().into_iter().collect()
+        (
+            reg.yandex.export_wave_history().into_iter().collect(),
+            reg.yandex.auth_epoch(),
+        )
     };
     let fetch_started = std::time::Instant::now();
     let (wave_tracks, raw_wave_tracks) = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
@@ -3230,9 +3252,10 @@ pub async fn report_wave_feedback(
             } else {
                 false
             };
-            let prep = registry.yandex.prepare_play_report_request(
+            let prep = registry.yandex.prepare_play_report_request_with_duration(
                 &track.id,
                 played,
+                Some(track.duration as f64),
                 positive,
                 ctx_pair.0,
                 &ctx_pair.1,
@@ -4005,6 +4028,34 @@ mod wave_regression_tests {
             classify_feedback_result(false, Some(&Err("HTTP 400: bad".into()))),
             "failed (HTTP 400: bad)"
         );
+    }
+
+    #[test]
+    fn wave_plays_payload_has_play_id_iso_timestamp_and_track_length() {
+        let ym = flowly_core::providers::yandex::YandexMusicProvider::new(
+            flowly_core::models::ProxyConfig::direct(),
+            Some("test-token".into()),
+            None,
+        );
+        let (_client, url, _tok, _dev, body) = ym
+            .prepare_play_report_request_with_duration(
+                "ym:12345",
+                42.5,
+                Some(210.0),
+                false,
+                "radio",
+                "user:onyourwave",
+                true,
+            )
+            .expect("prepared request");
+        assert!(url.contains("/plays?clientNow="));
+        let play = &body["plays"][0];
+        assert_eq!(play["trackId"], "12345");
+        assert!(play["playId"].as_str().unwrap_or("").len() >= 32);
+        assert_eq!(play["trackLengthSeconds"], 210.0);
+        assert_eq!(play["totalPlayedSeconds"], 42.5);
+        assert!(play["timestamp"].as_str().unwrap_or("").ends_with('Z'));
+        assert_eq!(play["changeReason"], "skip");
     }
 
     #[test]
