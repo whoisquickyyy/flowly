@@ -262,6 +262,7 @@ pub struct DiagnosticsRecorders {
     queue_played: Vec<QueuePlayedEntry>,
     prev_session_top50: HashSet<String>,
     queue_dirty: bool,
+    analysis_snapshot: Option<(u64, usize, u64, u64, u64, Option<String>)>,
 }
 
 impl DiagnosticsRecorders {
@@ -306,7 +307,19 @@ impl DiagnosticsRecorders {
             queue_played: Vec::new(),
             prev_session_top50,
             queue_dirty: false,
+            analysis_snapshot: None,
         }
+    }
+
+    pub fn update_analysis_snapshot(&mut self, stats: &crate::analysis_v2::MusicIndexStats) {
+        self.analysis_snapshot = Some((
+            stats.diagnostics.requested_count,
+            stats.diagnostics.pending_cache_count + stats.diagnostics.queue_depth,
+            stats.diagnostics.analyzed_tracks_count,
+            stats.diagnostics.failed_count,
+            stats.diagnostics.cache_hits,
+            stats.diagnostics.last_failure_reason.clone(),
+        ));
     }
 
     pub fn logs_dir(&self) -> &Path {
@@ -600,12 +613,12 @@ impl DiagnosticsRecorders {
             near_tie_selections_count: near_ties,
             storage_bytes: dir_size_bytes(&self.queue_dir),
             session_file: self.queue_file.to_string_lossy().to_string(),
-            analysis_requested_count: 0,
-            analysis_pending_count: 0,
-            analysis_completed_count: 0,
-            analysis_failed_count: 0,
-            analysis_cache_hits: 0,
-            analysis_last_failure_reason: None,
+            analysis_requested_count: self.analysis_snapshot.as_ref().map_or(0, |s| s.0),
+            analysis_pending_count: self.analysis_snapshot.as_ref().map_or(0, |s| s.1),
+            analysis_completed_count: self.analysis_snapshot.as_ref().map_or(0, |s| s.2),
+            analysis_failed_count: self.analysis_snapshot.as_ref().map_or(0, |s| s.3),
+            analysis_cache_hits: self.analysis_snapshot.as_ref().map_or(0, |s| s.4),
+            analysis_last_failure_reason: self.analysis_snapshot.as_ref().and_then(|s| s.5.clone()),
         }
     }
 
@@ -766,14 +779,20 @@ fn enforce_retention(automix_dir: &Path, queue_dir: &Path) {
     }
 }
 
-pub fn spawn_diagnostics_flusher(recorders: Arc<Mutex<DiagnosticsRecorders>>) {
+pub fn spawn_diagnostics_flusher(
+    recorders: Arc<Mutex<DiagnosticsRecorders>>,
+    analysis_v2: Arc<crate::analysis_v2::AnalysisCoordinator>,
+) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
         loop {
             interval.tick().await;
             let rec = Arc::clone(&recorders);
+            let av2 = Arc::clone(&analysis_v2);
             let _ = tokio::task::spawn_blocking(move || {
+                let stats = av2.stats();
                 if let Ok(mut guard) = rec.lock() {
+                    guard.update_analysis_snapshot(&stats);
                     guard.flush_dirty();
                 }
             })

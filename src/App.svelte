@@ -2189,16 +2189,21 @@
           setTimeout(() => {
             if (switchToken !== preloadGen || preloadedForTrackId === preloadTrackId) return;
             if (!player.is_playing || player.current_track?.id !== preloadTrackId) return;
-            preloadedForTrackId = preloadTrackId;
-            void api.protectNextQueueEntry();
             const preloadStartMs = performance.now();
             void api.preloadNextTrack().then((nextTr) => {
-              if (!nextTr || preloadedForTrackId !== preloadTrackId) return;
+              if (!nextTr || player.current_track?.id !== preloadTrackId) return;
+              hybridPreloadedNextTrack = nextTr;
+              if (automixPlannerMode === 'hybrid' && mixConfig.enabled) {
+                scheduleHybridPlanForPair(player.current_track, nextTr, false);
+              }
+              if (preloadedForTrackId === preloadTrackId) return;
               const nextReplacement = censorSourceFor(nextTr);
               const nextRaw = nextReplacement ?? nextTr.playbackUrl;
               if (!nextRaw) return;
               const inactive = activeDeck === 'A' ? audioB : audioA;
               if (!inactive || !inactive.paused) return;
+              preloadedForTrackId = preloadTrackId;
+              void api.protectNextQueueEntry();
               const nextProxy =
                 audioProxyPort > 0 && nextRaw.startsWith('local://')
                   ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(nextRaw.slice(8))}`
@@ -2254,12 +2259,6 @@
                   },
                   { once: true },
                 );
-              }
-              if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track?.id === preloadTrackId) {
-                hybridPreloadedNextTrack = nextTr;
-                scheduleHybridPlanForPair(player.current_track, nextTr, false);
-              } else {
-                hybridPreloadedNextTrack = nextTr;
               }
             }).catch(() => {});
           }, 1500);
@@ -3432,17 +3431,21 @@
       el.duration > 18 &&
       el.duration - el.currentTime <= 14
     ) {
-      preloadedForTrackId = trackId;
-      void api.protectNextQueueEntry();
       api
         .preloadNextTrack()
         .then((nextTr) => {
-          if (!nextTr || preloadedForTrackId !== trackId) return;
+          if (!nextTr || player.current_track?.id !== trackId) return;
+          hybridPreloadedNextTrack = nextTr;
+          if (automixPlannerMode === 'hybrid' && mixConfig.enabled) {
+            scheduleHybridPlanForPair(player.current_track, nextTr, false);
+          }
           const nextReplacement = censorSourceFor(nextTr);
           const nextRaw = nextReplacement ?? nextTr.playbackUrl;
-          if (!nextRaw || preloadedForTrackId !== trackId) return;
+          if (!nextRaw) return;
           const inactive = activeDeck === 'A' ? audioB : audioA;
           if (!inactive || !inactive.paused) return;
+          preloadedForTrackId = trackId;
+          void api.protectNextQueueEntry();
           const nextProxy =
             audioProxyPort > 0 && nextRaw.startsWith('local://')
               ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(nextRaw.slice(8))}`

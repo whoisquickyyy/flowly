@@ -318,6 +318,9 @@ pub async fn run_proxy_server(
             if let Some((cached_path, cached_mime)) =
                 cache.get_cached_scoped(&scoped_key, &url, allow_legacy)
             {
+                if let Some(ref av2) = analysis_v2 {
+                    av2.on_cache_committed(&scoped_key, &cached_path);
+                }
                 let _protect_guard = cache.protect_guard(cached_path.clone());
                 serve_local_file(
                     &cached_path.to_string_lossy(),
@@ -444,7 +447,10 @@ pub async fn run_proxy_server(
                 None
             };
 
-            let should_cache = (status.as_u16() == 200 && range_header.is_none() || is_full_206)
+            let is_full_200_range = range_header
+                .as_deref()
+                .is_none_or(|r| r.trim().eq_ignore_ascii_case("bytes=0-"));
+            let should_cache = (status.as_u16() == 200 && is_full_200_range || is_full_206)
                 && cache.is_enabled()
                 && source_str.as_deref() != Some("video");
             let mut stream_writer = if should_cache {

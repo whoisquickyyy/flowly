@@ -251,7 +251,10 @@ pub fn run() {
             let (listener, proxy_port) = proxy_server::bind_proxy_listener()
                 .expect("failed to bind local audio proxy");
             let state = AppState::new(data_dir, proxy_port);
-            diagnostics_recorders::spawn_diagnostics_flusher(state.diagnostics_recorders.clone());
+            diagnostics_recorders::spawn_diagnostics_flusher(
+                state.diagnostics_recorders.clone(),
+                Arc::clone(&state.analysis_v2),
+            );
             state.analysis_v2.set_app_handle(app.handle().clone());
             let registry = Arc::clone(&state.registry);
             let track_cache = state.track_cache.clone();
