@@ -937,6 +937,9 @@
         : isDevBuild
       : isDevBuild
   );
+  let showDebugHud = $state<boolean>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_debug_hud_enabled') === '1'
+  );
   let hybridDiag = $state<import('../types').AutoMixHybridDiagnostics | null>(
     typeof window !== 'undefined'
       ? ((window as unknown as Record<string, unknown>).__flowlyHybridDiag as import('../types').AutoMixHybridDiagnostics | null) ?? null
@@ -952,16 +955,21 @@
     const onInd = (ev: Event) => {
       showAutomixIndicator = Boolean((ev as CustomEvent<boolean>).detail);
     };
+    const onHud = (ev: Event) => {
+      showDebugHud = Boolean((ev as CustomEvent<boolean>).detail);
+    };
     window.addEventListener('flowly:hybrid-diag-updated', onDiag);
     window.addEventListener('flowly:automix-indicator-changed', onInd);
+    window.addEventListener('flowly:debug-hud-changed', onHud);
     return () => {
       window.removeEventListener('flowly:hybrid-diag-updated', onDiag);
       window.removeEventListener('flowly:automix-indicator-changed', onInd);
+      window.removeEventListener('flowly:debug-hud-changed', onHud);
     };
   });
 
   $effect(() => {
-    if (!showAutomixIndicator || !hybridDiag?.mixingActive || !isPlaying || typeof window === 'undefined') {
+    if (!showDebugHud || !showAutomixIndicator || !hybridDiag?.mixingActive || !isPlaying || typeof window === 'undefined') {
       mixingProgressPct = 0;
       return;
     }
@@ -1880,8 +1888,8 @@
             durationSec={track.duration}
             {isPlaying}
             {onSeek}
-            mixMarkerSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
-            mixActive={Boolean(showAutomixIndicator && hybridDiag?.mixingActive)}
+            mixMarkerSec={showDebugHud && showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
+            mixActive={Boolean(showDebugHud && showAutomixIndicator && hybridDiag?.mixingActive)}
           />
 
           <button
@@ -2086,7 +2094,7 @@
           </div>
         </div>
 
-        {#if showAutomixIndicator && mix?.enabled && hybridDiag}
+        {#if showDebugHud && showAutomixIndicator && mix?.enabled && hybridDiag}
           {@const remToMix =
             hybridDiag.plannedTriggerSec !== null && !hybridDiag.mixingActive
               ? Math.max(0, Math.round(hybridDiag.plannedTriggerSec - positionSec))

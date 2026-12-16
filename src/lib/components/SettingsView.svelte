@@ -196,6 +196,18 @@
         : isDevBuild
       : isDevBuild
   );
+  let debugHudEnabled = $state<boolean>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_debug_hud_enabled') === '1'
+  );
+  function toggleDebugHud(next: boolean) {
+    debugHudEnabled = next;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_debug_hud_enabled', next ? '1' : '0');
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('flowly:debug-hud-changed', { detail: next }));
+    }
+  }
   function toggleAutomixIndicator(next: boolean) {
     automixIndicatorEnabled = next;
     if (typeof localStorage !== 'undefined') {
@@ -256,7 +268,7 @@
   }
 
   $effect(() => {
-    if (audioEngineBackend !== 'native') {
+    if (!debugHudEnabled || audioEngineBackend !== 'native') {
       nativeAudioDiag = null;
       return;
     }
@@ -1867,6 +1879,19 @@
         </div>
       </div>
       <div class="cache-row">
+        <div class="cache-row-left"><span>Показывать Debug HUD</span></div>
+        <div class="cache-row-right">
+          <button
+            type="button"
+            class="btn-sm"
+            style={debugHudEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => toggleDebugHud(!debugHudEnabled)}
+          >
+            {debugHudEnabled ? 'Вкл' : 'Выкл'}
+          </button>
+        </div>
+      </div>
+      <div class="cache-row">
         <div class="cache-row-left"><span>Audio Engine (Experimental)</span></div>
         <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
           <button
@@ -1887,7 +1912,7 @@
           </button>
         </div>
       </div>
-      {#if audioEngineBackend === 'native' && nativeAudioDiag}
+      {#if debugHudEnabled && audioEngineBackend === 'native' && nativeAudioDiag}
         <div class="cache-row">
           <div class="cache-row-left"><span>Native Audio · State / Device</span></div>
           <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
@@ -1921,7 +1946,7 @@
           </button>
         </div>
       </div>
-      {#if hybridDiag}
+      {#if debugHudEnabled && hybridDiag}
         <div class="cache-row">
           <div class="cache-row-left"><span>Requested / Executed · Status</span></div>
           <div class="cache-row-right"><span class="cache-size">{hybridDiag.requestedPlanner} → {hybridDiag.executedPlanner} · {hybridDiag.planStatus} ({hybridDiag.planningTimeUs ?? '—'} µs)</span></div>
@@ -2544,6 +2569,19 @@
         </div>
       </div>
       <div class="cache-row">
+        <div class="cache-row-left"><span>Показывать Debug HUD</span></div>
+        <div class="cache-row-right">
+          <button
+            type="button"
+            class="btn-sm"
+            style={debugHudEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => toggleDebugHud(!debugHudEnabled)}
+          >
+            {debugHudEnabled ? 'Вкл' : 'Выкл'}
+          </button>
+        </div>
+      </div>
+      <div class="cache-row">
         <div class="cache-row-left"><span>Audio Engine (Experimental)</span></div>
         <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
           <button
@@ -2564,7 +2602,7 @@
           </button>
         </div>
       </div>
-      {#if audioEngineBackend === 'native' && nativeAudioDiag}
+      {#if debugHudEnabled && audioEngineBackend === 'native' && nativeAudioDiag}
         <div class="cache-row">
           <div class="cache-row-left"><span>Native Audio · State / Device</span></div>
           <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
@@ -2598,7 +2636,7 @@
           </button>
         </div>
       </div>
-      {#if hybridDiag}
+      {#if debugHudEnabled && hybridDiag}
         <div class="cache-row">
           <div class="cache-row-left"><span>Requested / Executed · Status</span></div>
           <div class="cache-row-right"><span class="cache-size">{hybridDiag.requestedPlanner} → {hybridDiag.executedPlanner} · {hybridDiag.planStatus} ({hybridDiag.planningTimeUs ?? '—'} µs)</span></div>

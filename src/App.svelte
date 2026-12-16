@@ -218,6 +218,33 @@
       : 'webaudio'
   );
   let nativeEofAdvanceTrackId = '';
+  let nativeLoadSeq = 0;
+  let nativeClockTrackId = '';
+  let nativeClockAnchorPosSec = 0;
+  let nativeClockAnchorPerfMs = 0;
+  let nativeClockPlaying = false;
+  let nativeSeekGuardUntilMs = 0;
+
+  function stopAndClearWebAudioDecks() {
+    clearDeckTimers('A');
+    clearDeckTimers('B');
+    clearHybridTriggerTimer('backend_switch');
+    hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'mode_change');
+    pendingHybridPlan = null;
+    lastLoadedUrl = null;
+    for (const el of [audioA, audioB]) {
+      if (!el) continue;
+      try {
+        audioEngine.cancelBeatmatch(el);
+        el.pause();
+        el.removeAttribute('src');
+        el.load();
+      } catch {
+        // ignore
+      }
+    }
+    void audioEngine.suspend();
+  }
   let hybridPlanSlots = createInitialHybridPlanSlotState();
   let pendingHybridPlan = $state<HybridTransitionPlan | null>(null);
   let hybridPlanInFlightKey = '';
@@ -510,23 +537,71 @@
 
   $effect(() => {
     if (audioEngineBackend !== 'native' || !api.isTauri()) return;
-    const timer = setInterval(async () => {
-      if (!player.is_playing || !player.current_track) return;
+    let rafId = 0;
+    let stopped = false;
+
+    const syncFromRustClock = async () => {
+      if (stopped || audioEngineBackend !== 'native') return;
+      const trackId = player.current_track?.id ?? '';
+      if (!trackId) return;
+      const seqAtCall = nativeLoadSeq;
       const diag = await api.getNativeAudioDiagnostics();
+      if (stopped || audioEngineBackend !== 'native') return;
       if (!diag || diag.backend !== 'native') return;
-      const sec = Math.max(0, Math.floor(diag.positionSec));
-      if (player.position_sec !== sec) {
-        player.position_sec = sec;
+      if (seqAtCall !== nativeLoadSeq || (player.current_track?.id ?? '') !== trackId) return;
+
+      const nowMs = performance.now();
+      const diagPlaying = diag.state === 'Playing' && player.is_playing;
+      nativeClockPlaying = diagPlaying;
+
+      if (nowMs >= nativeSeekGuardUntilMs) {
+        nativeClockTrackId = trackId;
+        nativeClockAnchorPosSec = Number.isFinite(diag.positionSec) ? Math.max(0, diag.positionSec) : 0;
+        nativeClockAnchorPerfMs = nowMs;
+        if (!diagPlaying) {
+          const rounded = Math.round(nativeClockAnchorPosSec * 20) / 20;
+          if (Math.abs(player.position_sec - rounded) >= 0.05) {
+            player.position_sec = rounded;
+          }
+        }
       }
+
       if (
+        player.is_playing &&
         (diag.eof || (diag.durationSec > 1 && diag.positionSec >= diag.durationSec - 0.15)) &&
-        nativeEofAdvanceTrackId !== player.current_track.id
+        nativeEofAdvanceTrackId !== trackId
       ) {
-        nativeEofAdvanceTrackId = player.current_track.id;
+        nativeEofAdvanceTrackId = trackId;
         void handleNext(false);
       }
-    }, 350);
-    return () => clearInterval(timer);
+    };
+
+    const tickRaf = () => {
+      if (stopped || audioEngineBackend !== 'native') return;
+      if (player.is_playing && nativeClockPlaying && nativeClockTrackId === (player.current_track?.id ?? '')) {
+        const elapsed = Math.max(0, (performance.now() - nativeClockAnchorPerfMs) / 1000);
+        const dur = player.current_track?.duration ?? 0;
+        const est = nativeClockAnchorPosSec + elapsed;
+        const clamped = dur > 0 ? Math.min(dur, est) : est;
+        const rounded = Math.round(clamped * 20) / 20;
+        if (Math.abs(player.position_sec - rounded) >= 0.05) {
+          player.position_sec = rounded;
+        }
+      }
+      rafId = requestAnimationFrame(tickRaf);
+    };
+
+    void syncFromRustClock();
+    const timer = setInterval(() => {
+      void syncFromRustClock();
+    }, 300);
+    rafId = requestAnimationFrame(tickRaf);
+
+    return () => {
+      stopped = true;
+      clearInterval(timer);
+      if (rafId) cancelAnimationFrame(rafId);
+    };
   });
 
   $effect(() => {
@@ -560,16 +635,12 @@
     const onBackendChange = async (ev: Event) => {
       const nextBackend: AudioEngineBackend =
         (ev as CustomEvent<AudioEngineBackend>).detail === 'native' ? 'native' : 'webaudio';
+      if (nextBackend === audioEngineBackend) return;
       audioEngineBackend = nextBackend;
-      await api.setAudioEngineBackend(nextBackend);
+      nativeLoadSeq += 1;
       if (nextBackend === 'native') {
-        clearDeckTimers('A');
-        clearDeckTimers('B');
-        audioA?.pause();
-        audioA?.removeAttribute('src');
-        audioB?.pause();
-        audioB?.removeAttribute('src');
-        void audioEngine.suspend();
+        stopAndClearWebAudioDecks();
+        await api.setAudioEngineBackend('native');
         const tr = player.current_track;
         const rawUrl = tr?.playbackUrl;
         if (tr && rawUrl) {
@@ -581,12 +652,19 @@
                 : rawUrl;
           lastLoadedUrl = proxied;
           const resumeSec = Number(player.position_sec ?? 0);
+          const seq = nativeLoadSeq;
+          nativeClockTrackId = tr.id;
+          nativeClockAnchorPosSec = resumeSec;
+          nativeClockAnchorPerfMs = performance.now();
+          nativeSeekGuardUntilMs = performance.now() + 700;
           await api.nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing).catch(() => {});
-          if (resumeSec > 1) {
+          if (seq === nativeLoadSeq && audioEngineBackend === 'native' && resumeSec > 1) {
             await api.nativeAudioSeek(resumeSec);
           }
         }
       } else {
+        await api.setAudioEngineBackend('webaudio');
+        nativeClockPlaying = false;
         void audioEngine.resume();
         if (player.current_track?.playbackUrl && audioA && audioB) {
           lastLoadedUrl = null;
@@ -596,6 +674,7 @@
     };
     window.addEventListener('flowly:audio-engine-backend-changed', onBackendChange);
     if (audioEngineBackend === 'native') {
+      stopAndClearWebAudioDecks();
       void api.setAudioEngineBackend('native');
     }
 
@@ -1061,27 +1140,6 @@
     if (typeof localStorage === 'undefined') return 'default';
     return localStorage.getItem('flowly_audio_output_id') || 'default';
   }
-
-  $effect(() => {
-    if (audioEngineBackend !== 'native' || !api.isTauri()) return;
-    const timer = setInterval(async () => {
-      if (!player.is_playing || !player.current_track) return;
-      const diag = await api.getNativeAudioDiagnostics();
-      if (!diag || diag.backend !== 'native') return;
-      const sec = Math.max(0, Math.floor(diag.positionSec));
-      if (player.position_sec !== sec) {
-        player.position_sec = sec;
-      }
-      if (
-        (diag.eof || (diag.durationSec > 1 && diag.positionSec >= diag.durationSec - 0.15)) &&
-        nativeEofAdvanceTrackId !== player.current_track.id
-      ) {
-        nativeEofAdvanceTrackId = player.current_track.id;
-        void handleNext(false);
-      }
-    }, 350);
-    return () => clearInterval(timer);
-  });
 
   $effect(() => {
     if (typeof window === 'undefined') return;
@@ -1641,6 +1699,12 @@
     // Сторож дек: «играющий» плеер без продвижения позиции — зависшая загрузка
     // (умерший поток прокси, протухший подписанный URL). Восстанавливаем деку.
     const stallWatchdog = setInterval(() => {
+      if (audioEngineBackend === 'native') {
+        stallWatchLastTime = -1;
+        stallWatchFrozenTicks = 0;
+        stallPausedTicks = 0;
+        return;
+      }
       const cur = getActiveAudio();
       const tr = player.current_track;
       if (!cur || !tr?.playbackUrl || !player.is_playing || advanceInFlight) {
@@ -2389,20 +2453,22 @@
 
       if (url) {
         if (audioEngineBackend === 'native') {
+          stopAndClearWebAudioDecks();
           lastLoadedUrl = url;
-          clearDeckTimers('A');
-          clearDeckTimers('B');
-          audioA.pause();
-          audioA.removeAttribute('src');
-          audioB.pause();
-          audioB.removeAttribute('src');
-          void audioEngine.suspend();
+          const seq = ++nativeLoadSeq;
+          const trackId = player.current_track?.id ?? '';
           const resumeAt = resumeSeekArmed ? Number(player.position_sec ?? 0) : 0;
           resumeSeekArmed = false;
           nativeEofAdvanceTrackId = '';
+          nativeClockTrackId = trackId;
+          nativeClockAnchorPosSec = resumeAt > 3 ? resumeAt : 0;
+          nativeClockAnchorPerfMs = performance.now();
+          nativeClockPlaying = player.is_playing;
+          nativeSeekGuardUntilMs = performance.now() + 700;
           void api
             .nativeAudioLoadAndPlay(url, player.volume, player.is_playing)
             .then(() => {
+              if (seq !== nativeLoadSeq || audioEngineBackend !== 'native') return;
               if (resumeAt > 3) {
                 return api.nativeAudioSeek(resumeAt);
               }
@@ -2966,6 +3032,8 @@
       }
     } else if (url) {
       if (audioEngineBackend === 'native') {
+        nativeClockPlaying = player.is_playing;
+        nativeClockAnchorPerfMs = performance.now();
         void api.nativeAudioSetPlaying(player.is_playing);
         return;
       }
@@ -2993,8 +3061,11 @@
   });
 
   function applyStatePreservingPosition(next: PlayerState) {
-    const hasActiveAudio = Boolean(player.current_track?.playbackUrl && getActiveAudio());
     const prevCur = player.current_track;
+    const hasActiveAudio =
+      audioEngineBackend === 'native'
+        ? Boolean(prevCur?.id && next.current_track?.id === prevCur.id)
+        : Boolean(player.current_track?.playbackUrl && getActiveAudio());
     const prevNextId = (() => {
       if (!prevCur) return null;
       const idx = player.queue.findIndex((t) => t.id === prevCur.id);
@@ -3425,6 +3496,7 @@
   let stallAttempts: Record<string, number> = {};
 
   async function handleDeckStall(deck: 'A' | 'B', reason: string) {
+    if (audioEngineBackend === 'native') return;
     const cur = deck === 'A' ? audioA : audioB;
     const tr = player.current_track;
     if (!cur || !player.is_playing || !tr?.playbackUrl) return;
@@ -3534,6 +3606,7 @@
   }
 
   async function handleTrackEnded(deck: 'A' | 'B') {
+    if (audioEngineBackend === 'native') return;
     if (deck !== activeDeck) return;
     if (sleepOnTrackEnd) {
       clearSleepTimer(true);
@@ -3591,6 +3664,7 @@
   };
 
   function handleDeckTimeUpdate(deck: 'A' | 'B', el: HTMLAudioElement) {
+    if (audioEngineBackend === 'native') return;
     if (deck !== activeDeck || Number.isNaN(el.currentTime)) return;
     if (abLoop.a !== null && abLoop.b !== null && abLoop.b > abLoop.a + 0.3 && el.currentTime >= abLoop.b) {
       el.currentTime = abLoop.a;
@@ -3865,22 +3939,28 @@
       }
     }
     if (audioEngineBackend === 'native') {
+      nativeSeekGuardUntilMs = performance.now() + 700;
+      nativeClockAnchorPosSec = val;
+      nativeClockAnchorPerfMs = performance.now();
+      player.position_sec = Math.max(0, val);
       void api.nativeAudioSeek(val);
     } else {
       const cur = getActiveAudio();
       if (cur && player.current_track?.playbackUrl) {
         cur.currentTime = val;
       }
-    }
-    const sec = Math.max(0, Math.floor(val));
-    if (player.position_sec !== sec) {
-      player.position_sec = sec;
+      const sec = Math.max(0, Math.floor(val));
+      if (player.position_sec !== sec) {
+        player.position_sec = sec;
+      }
     }
     if (seekSaveTimer) clearTimeout(seekSaveTimer);
     seekSaveTimer = setTimeout(async () => {
       try {
         const next = await api.seekTo(val);
-        player.position_sec = next.position_sec;
+        if (audioEngineBackend !== 'native') {
+          player.position_sec = next.position_sec;
+        }
         if (jamRoom.connected && jamRoom.isHost) {
           jam.pushState(false);
         }

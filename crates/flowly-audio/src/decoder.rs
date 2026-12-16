@@ -20,7 +20,7 @@ use crate::source::{open_media_source, AudioSourceKind};
 use crate::EngineError;
 
 const NO_PENDING_SEEK: u64 = u64::MAX;
-const PREBUFFER_FRAMES: usize = 2048;
+const PREBUFFER_FRAMES: usize = 8192;
 
 #[derive(Debug, Clone)]
 pub struct TrackMediaInfo {
