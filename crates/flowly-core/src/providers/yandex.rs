@@ -1625,6 +1625,78 @@ impl YandexMusicProvider {
         self.rotor_session.is_some()
     }
 
+    /// Builds an HTTP `/plays` request without holding any provider lock across `.await`.
+    pub fn prepare_play_report_request(
+        &self,
+        track_id: &str,
+        played_sec: f64,
+        finished: bool,
+        context: &str,
+        context_item: &str,
+        is_wave: bool,
+    ) -> Option<(Client, String, String, String, serde_json::Value)> {
+        let token = self.token.clone()?;
+        let raw = track_id.trim_start_matches("ym:").to_string();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64();
+        let mut play = serde_json::json!({
+            "trackId": raw,
+            "from": if is_wave {
+                "desktop-wave_landing_screen-my_wave-radio-default"
+            } else {
+                "desktop-flowly-player"
+            },
+            "totalPlayedSeconds": (played_sec.max(0.0).min(3600.0) * 1000.0).round() / 1000.0,
+            "endPositionSeconds": (played_sec.max(0.0).min(3600.0) * 1000.0).round() / 1000.0,
+            "timestamp": now,
+            "context": context,
+            "contextItem": context_item,
+            "audioOutputType": "Speaker",
+            "maxPlayerStage": "play",
+            "changeReason": if finished { "finish" } else { "skip" },
+            "isFromAutoflow": false,
+            "isFromPumpkin": false,
+        });
+        if is_wave {
+            if let Some(ref bid) = self.rotor_batch_id {
+                play["batchId"] = serde_json::json!(bid);
+            }
+            if let Some(ref sid) = self.rotor_session {
+                play["radioSessionId"] = serde_json::json!(sid);
+            }
+        }
+        let url = format!("{}/plays?clientNow={}", self.rotor_base_url, now as i64);
+        Some((
+            self.client.clone(),
+            url,
+            token,
+            self.device_header(),
+            serde_json::json!({ "plays": [play] }),
+        ))
+    }
+
+    /// Executes a prepared `/plays` or `/feedback/` POST request lock-free.
+    pub async fn send_prepared_post(
+        client: Client,
+        url: String,
+        token: String,
+        device_header: String,
+        body: serde_json::Value,
+    ) {
+        let _ = client
+            .post(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", DESKTOP_CLIENT)
+            .header("X-Yandex-Music-Device", device_header)
+            .header("X-Yandex-Music-Without-Invocation-Info", "1")
+            .json(&body)
+            .send()
+            .await;
+    }
+
     /// Отправка `/plays` с реальным контекстом воспроизведения.
     /// События Rotor (`radioSessionId`, `batchId`, `rotor_deferred`) добавляются ТОЛЬКО в контексте `is_wave`.
     pub async fn report_play_with_context(

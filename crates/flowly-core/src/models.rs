@@ -187,6 +187,110 @@ impl Default for AudioEffectsConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PlaybackContext {
+    Neutral,
+    WavePersonal,
+    WaveArtist {
+        artist_id: String,
+        artist_name: String,
+    },
+    WaveTrack {
+        track_id: String,
+        title: String,
+    },
+    WaveStation {
+        tag: String,
+        title: String,
+    },
+    LikedTracks,
+    Playlist {
+        id: String,
+        title: String,
+    },
+    Album {
+        id: String,
+        title: String,
+    },
+    Artist {
+        id: String,
+        name: String,
+    },
+    Search {
+        query: String,
+    },
+    Chart,
+    LocalLibrary,
+    Together {
+        room_id: String,
+    },
+    Custom {
+        label: String,
+    },
+}
+
+impl Default for PlaybackContext {
+    fn default() -> Self {
+        Self::Neutral
+    }
+}
+
+impl PlaybackContext {
+    pub fn is_wave(&self) -> bool {
+        matches!(
+            self,
+            Self::WavePersonal
+                | Self::WaveArtist { .. }
+                | Self::WaveTrack { .. }
+                | Self::WaveStation { .. }
+        )
+    }
+
+    /// Stable machine key independent of display title.
+    pub fn context_key(&self) -> String {
+        match self {
+            Self::Neutral => "neutral".to_string(),
+            Self::WavePersonal => "wave:personal".to_string(),
+            Self::WaveArtist { artist_id, .. } => format!("wave:artist:{artist_id}"),
+            Self::WaveTrack { track_id, .. } => format!("wave:track:{track_id}"),
+            Self::WaveStation { tag, .. } => format!("wave:station:{tag}"),
+            Self::LikedTracks => "liked".to_string(),
+            Self::Playlist { id, .. } => format!("playlist:{id}"),
+            Self::Album { id, .. } => format!("album:{id}"),
+            Self::Artist { id, .. } => format!("artist:{id}"),
+            Self::Search { query } => format!("search:{query}"),
+            Self::Chart => "chart".to_string(),
+            Self::LocalLibrary => "local".to_string(),
+            Self::Together { room_id } => format!("together:{room_id}"),
+            Self::Custom { label } => format!("custom:{label}"),
+        }
+    }
+
+    /// Yandex `/plays` context + contextItem pair.
+    pub fn yandex_play_context(&self) -> (&'static str, String) {
+        match self {
+            Self::WavePersonal => ("radio", "user:onyourwave".to_string()),
+            Self::WaveArtist { artist_id, .. } => ("radio", format!("artist:{artist_id}")),
+            Self::WaveTrack { track_id, .. } => {
+                let raw = track_id.strip_prefix("ym:").unwrap_or(track_id);
+                ("radio", format!("track:{raw}"))
+            }
+            Self::WaveStation { tag, .. } => ("radio", tag.clone()),
+            Self::LikedTracks => ("library", "liked".to_string()),
+            Self::Playlist { id, .. } => ("playlist", id.clone()),
+            Self::Album { id, .. } => ("album", id.clone()),
+            Self::Artist { id, .. } => ("artist", id.clone()),
+            Self::Search { query } => ("search", query.clone()),
+            Self::Chart => ("chart", "chart".to_string()),
+            Self::LocalLibrary => ("local", "local".to_string()),
+            Self::Together { room_id } => ("together", room_id.clone()),
+            Self::Custom { label } => ("custom", label.clone()),
+            Self::Neutral => ("various", "player".to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlayerState {
     pub current_track: Option<Track>,
@@ -198,6 +302,10 @@ pub struct PlayerState {
     pub queue: Vec<Track>,
     #[serde(default)]
     pub shuffle_order: Vec<String>,
+    #[serde(default)]
+    pub playback_context: PlaybackContext,
+    #[serde(default)]
+    pub queue_generation: u64,
 }
 
 impl Default for PlayerState {
@@ -211,6 +319,8 @@ impl Default for PlayerState {
             repeat: RepeatMode::All,
             queue: Vec::new(),
             shuffle_order: Vec::new(),
+            playback_context: PlaybackContext::Neutral,
+            queue_generation: 0,
         }
     }
 }
