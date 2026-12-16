@@ -3,6 +3,7 @@ use flowly_core as _;
 
 mod activity;
 mod ai;
+mod analysis_v2;
 mod auth;
 mod landing;
 pub mod together;
@@ -420,6 +421,9 @@ pub fn run() {
             commands::get_track_lyrics,
             commands::get_lyrics_offset,
             commands::set_lyrics_offset,
+            commands::analyze_track_v2,
+            commands::get_music_index_stats,
+            commands::shadow_compare_transition,
             commands::get_artist_yandex_info,
             commands::get_artist_preview_track,
             commands::get_yandex_album_tracks,

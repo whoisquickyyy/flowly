@@ -399,3 +399,49 @@ export interface PlayerState {
   playback_context?: PlaybackContext;
   queue_generation?: number;
 }
+
+export type ConfidenceTier = 'confirmed' | 'estimated' | 'unknown';
+
+export interface LegacyAnalysisSnapshot {
+  trackId: string;
+  bpm: number;
+  headCueSec: number;
+  headVocal: number;
+  tailVocal: number;
+  integratedLufs: number | null;
+  camelotKey: string | null;
+  confidenceTier: ConfidenceTier;
+}
+
+export interface AnalysisDiagnostics {
+  lastDurationMs: number;
+  avgDurationMs: number;
+  queueDepth: number;
+  activeWorkers: number;
+  cacheHits: number;
+  cacheMisses: number;
+  cancelledTasks: number;
+  analyzedTracksCount: number;
+  peakDecodedBufferBytes: number;
+  extraDownloadsCount: number;
+}
+
+export interface MusicIndexStats {
+  schemaVersion: number;
+  indexedTracks: number;
+  confirmedTracks: number;
+  estimatedTracks: number;
+  diagnostics: AnalysisDiagnostics;
+}
+
+export interface ShadowComparisonReport {
+  fromTrackId: string;
+  toTrackId: string;
+  coreStrategy: string;
+  coreDurationSec: number;
+  coreBpmFrom: number | null;
+  coreBpmTo: number | null;
+  coreTempoRatio: number;
+  coreConfidence: number;
+  fallbackReason: string | null;
+}

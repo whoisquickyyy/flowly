@@ -33,6 +33,7 @@ pub struct AppState {
     pub lyrics_token: Arc<RwLock<Option<String>>>,
     pub lyrics_engine: Arc<flowly_core::lyrics_v2::LyricsEngine>,
     pub active_lyrics_fetch: Arc<tokio::sync::Mutex<(u64, Option<flowly_core::lyrics_v2::LyricsFetchToken>)>>,
+    pub analysis_v2: Arc<crate::analysis_v2::AnalysisCoordinator>,
 }
 
 impl AppState {
@@ -145,6 +146,7 @@ impl AppState {
         let sc_oauth = SoundCloudOAuthState::from_secrets(&store.data);
         let lyrics_token = Arc::new(RwLock::new(store.data.yandex_token.clone()));
         let lyrics_engine = crate::lyrics::build_desktop_lyrics_engine(&app_data_dir, Arc::clone(&lyrics_token));
+        let analysis_v2 = Arc::new(crate::analysis_v2::AnalysisCoordinator::new(&app_data_dir));
 
         Self {
             player: Arc::new(RwLock::new(player)),
@@ -169,6 +171,7 @@ impl AppState {
             lyrics_token,
             lyrics_engine,
             active_lyrics_fetch: Arc::new(tokio::sync::Mutex::new((0, None))),
+            analysis_v2,
         }
     }
 }

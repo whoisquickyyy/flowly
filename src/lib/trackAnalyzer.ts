@@ -3,6 +3,8 @@
 // и долю вокального диапазона (300–3400 Гц) в начале и конце трека,
 // чтобы планировщик переходов не накладывал вокал на вокал.
 
+import type { LegacyAnalysisSnapshot } from './types';
+
 export interface TrackAudioAnalysis {
   trackId: string;
   bpm: number;
@@ -54,6 +56,18 @@ function saveToCache(entry: TrackAudioAnalysis) {
 
 export function getStoredTrackAnalysis(trackId: string): TrackAudioAnalysis | null {
   return loadCache()[trackId] ?? null;
+}
+
+export function injectV2AnalysisSnapshot(snap: LegacyAnalysisSnapshot): void {
+  if (!snap?.trackId) return;
+  saveToCache({
+    trackId: snap.trackId,
+    bpm: Math.round(snap.bpm || 0),
+    headCueSec: snap.headCueSec || 0,
+    headVocal: snap.headVocal ?? 0.25,
+    tailVocal: snap.tailVocal ?? 0.25,
+    analyzedAt: Date.now(),
+  });
 }
 
 function estimateBpmFromSamples(mono: Float32Array, sampleRate: number): number {

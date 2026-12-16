@@ -78,7 +78,7 @@
   import { extractCoverPalette, normalizeAccentHex, getOnAccentColor, getAccentTextColor, type CoverPalette } from './lib/colorExtract';
   import { refreshActiveAutoEqForDevice } from './lib/autoeq';
   import { planAutoTransition } from './lib/transitionPlanner';
-  import { analyzeTrackAudio } from './lib/trackAnalyzer';
+  import { analyzeTrackAudio, injectV2AnalysisSnapshot } from './lib/trackAnalyzer';
   import * as api from './lib/api';
   import type {
     AudioEffectsConfig,
@@ -1761,12 +1761,76 @@
       }      stallAttempts = {};
 
       if (url && player.current_track?.id && mixConfig.enabled && mixConfig.preset === 'auto') {
-        void analyzeTrackAudio(player.current_track.id, url);
+        const curTr = player.current_track;
+        const analyzeGen = switchToken;
+        setTimeout(() => {
+          if (switchToken !== analyzeGen || player.current_track?.id !== curTr.id) return;
+          void api
+            .analyzeTrackV2(curTr, 'current')
+            .then((snap) => {
+              if (snap) {
+                injectV2AnalysisSnapshot(snap);
+              } else {
+                void analyzeTrackAudio(curTr.id, url);
+              }
+            })
+            .catch(() => {
+              void analyzeTrackAudio(curTr.id, url);
+            });
+        }, 2000);
       }
+
+      if (url && player.is_playing && !ramSaverEnabled && !(jamRoom.connected && !jamRoom.isHost) && player.repeat !== 'one') {
+        const preloadTrackId = player.current_track?.id ?? '';
+        const preloadGen = switchToken;
+        if (preloadTrackId && preloadedForTrackId !== preloadTrackId) {
+          setTimeout(() => {
+            if (switchToken !== preloadGen || preloadedForTrackId === preloadTrackId) return;
+            if (!player.is_playing || player.current_track?.id !== preloadTrackId) return;
+            preloadedForTrackId = preloadTrackId;
+            const preloadStartMs = performance.now();
+            void api.preloadNextTrack().then((nextTr) => {
+              if (!nextTr || preloadedForTrackId !== preloadTrackId) return;
+              const nextReplacement = censorSourceFor(nextTr);
+              const nextRaw = nextReplacement ?? nextTr.playbackUrl;
+              if (!nextRaw) return;
+              const inactive = activeDeck === 'A' ? audioB : audioA;
+              if (!inactive || !inactive.paused) return;
+              const nextProxy =
+                audioProxyPort > 0 && nextRaw.startsWith('local://')
+                  ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(nextRaw.slice(8))}`
+                  : audioProxyPort > 0 && nextRaw.startsWith('http')
+                    ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${nextTr.source}&url=${encodeURIComponent(nextRaw)}`
+                    : nextRaw;
+              if (inactive.src !== nextProxy) {
+                inactive.preload = 'auto';
+                inactive.src = nextProxy;
+                inactive.addEventListener(
+                  'canplay',
+                  () => {
+                    skipTelemetry.deckReadyMs = Math.round(performance.now() - preloadStartMs);
+                  },
+                  { once: true },
+                );
+              }
+            }).catch(() => {});
+          }, 1500);
+        }
+      }
+
+      const isManualSkipHandoff =
+        !naturalEnd &&
+        pendingManualSkipAt > 0 &&
+        mixConfig.enabled &&
+        Boolean(lastLoadedUrl) &&
+        Boolean(url) &&
+        Boolean(prevDeck && !prevDeck.paused);
 
       if (url) {
         const targetDeck: 'A' | 'B' =
-          canCrossfade && prevDeck && !prevDeck.paused ? (activeDeck === 'A' ? 'B' : 'A') : activeDeck;
+          (canCrossfade || isManualSkipHandoff) && prevDeck && !prevDeck.paused
+            ? (activeDeck === 'A' ? 'B' : 'A')
+            : activeDeck;
         const outgoingDeck: 'A' | 'B' = targetDeck === 'A' ? 'B' : 'A';
         clearDeckTimers(targetDeck);
         activeDeck = targetDeck;
@@ -1775,6 +1839,45 @@
         const outgoing = targetDeck === 'A' ? audioB : audioA;
 
         const wasPreloaded = incoming.src === url;
+        if (pendingManualSkipAt > 0) {
+          skipTelemetry.preloadTotal += 1;
+          if (wasPreloaded && incoming.readyState >= 2) {
+            skipTelemetry.preloadHits += 1;
+          }
+          skipTelemetry.preloadHitRate =
+            skipTelemetry.preloadTotal > 0
+              ? Math.round((skipTelemetry.preloadHits / skipTelemetry.preloadTotal) * 100) / 100
+              : 0;
+          const srcSetAt = performance.now();
+          if (wasPreloaded && incoming.readyState >= 2) {
+            skipTelemetry.timeToFirstByteMs = 0;
+          } else {
+            incoming.addEventListener(
+              'loadeddata',
+              () => {
+                skipTelemetry.timeToFirstByteMs = Math.round(performance.now() - srcSetAt);
+              },
+              { once: true },
+            );
+          }
+          incoming.addEventListener(
+            'playing',
+            () => {
+              if (pendingManualSkipAt > 0) {
+                const nowMs = performance.now();
+                skipTelemetry.skipToAudioMs = Math.round(nowMs - pendingManualSkipAt);
+                skipTelemetry.silenceGapMs =
+                  pendingDuckAt > 0 ? Math.round(nowMs - pendingDuckAt) : 0;
+                pendingManualSkipAt = 0;
+                pendingDuckAt = 0;
+                (window as unknown as Record<string, unknown>).__flowlySkipMetrics = {
+                  ...skipTelemetry,
+                };
+              }
+            },
+            { once: true },
+          );
+        }
         if (!wasPreloaded) {
           incoming.src = url;
           // Восстановление позиции после перезапуска (player.position_sec ≠ 0 только
@@ -1811,6 +1914,9 @@
           if (isAuto && outgoingTrackForMix && player.current_track) {
             // Умный планировщик (Inzx / BitChord): учёт spoken/live, BPM, вокала и Camelot
             const plan = planAutoTransition(outgoingTrackForMix, player.current_track, baseXf);
+            void api
+              .shadowCompareTransition(outgoingTrackForMix, player.current_track, baseXf)
+              .catch(() => {});
             chosenPreset = plan.preset;
             chosenCurve = plan.curve;
             xfTargetSec = plan.sec;
@@ -1847,6 +1953,41 @@
 
           activeDjPreset = chosenPreset;
           audioEngine.crossfadeTo(targetDeck, xfTargetSec, chosenPreset, chosenCurve, beatDelaySec);
+        } else if (isManualSkipHandoff) {
+          activeDjPreset = mixConfig.preset;
+          audioEngine.cancelBeatmatch(incoming);
+          audioEngine.holdManualSkipIncoming(targetDeck);
+          const skipGen = switchToken;
+          let handoffDone = false;
+          const runHandoff = () => {
+            if (handoffDone) return;
+            handoffDone = true;
+            if (skipGen !== switchToken || activeDeck !== targetDeck) {
+              audioEngine.restoreDeck(targetDeck);
+              audioEngine.restoreDeck(outgoingDeck);
+              return;
+            }
+            const handoffSec = audioEngine.handoffManualSkip(targetDeck, mixConfig.preset, outgoing);
+            if (outgoing && !outgoing.paused) {
+              clearDeckTimers(outgoingDeck);
+              deckCleanupTimers[outgoingDeck] = setTimeout(() => {
+                deckCleanupTimers[outgoingDeck] = null;
+                if (activeDeck === targetDeck && !outgoing.paused) {
+                  outgoing.pause();
+                  outgoing.removeAttribute('src');
+                }
+              }, (handoffSec + 0.08) * 1000);
+            }
+          };
+          const onSkipError = () => {
+            if (handoffDone) return;
+            handoffDone = true;
+            audioEngine.restoreDeck(targetDeck);
+            audioEngine.restoreDeck(outgoingDeck);
+          };
+          incoming.addEventListener('playing', runHandoff, { once: true });
+          incoming.addEventListener('error', onSkipError, { once: true });
+          cleanupSec = -1; // управляемая очистка после handoffManualSkip
         } else {
           activeDjPreset = mixConfig.preset;
           audioEngine.cancelBeatmatch(incoming);
@@ -1870,7 +2011,7 @@
           });
         }
 
-        if (cleanupSec <= 0 && outgoing && !outgoing.paused) {
+        if (cleanupSec === 0 && outgoing && !outgoing.paused) {
           clearDeckTimers(outgoingDeck);
           outgoing.pause();
           outgoing.removeAttribute('src');
@@ -2045,6 +2186,19 @@
     }
   }
 
+  let pendingManualSkipAt = 0;
+  let pendingDuckAt = 0;
+  const skipTelemetry = {
+    skipToAudioMs: 0,
+    urlResolveMs: 0,
+    timeToFirstByteMs: 0,
+    deckReadyMs: 0,
+    preloadHits: 0,
+    preloadTotal: 0,
+    preloadHitRate: 0,
+    silenceGapMs: 0,
+  };
+
   async function handleNext(manual = false) {
     if (jamRoom.connected) {
       if (jamRoom.isHost && jamRoom.queue.length > 0) {
@@ -2060,16 +2214,32 @@
       const positive = isNaturalEndTransition || share >= 0.7;
       api.reportWaveFeedback(player.current_track, positive, Math.round(cur?.currentTime ?? 0));
     }
-    // Ручной скип: мягкое приглушение уходящей деки на время резолва
-    if (manual && mixConfig.enabled) {
-      audioEngine.prepareManualSkipDuck(activeDeck, mixConfig.preset);
+    const inactive = activeDeck === 'A' ? audioB : audioA;
+    const inactiveReady = Boolean(inactive && inactive.src && inactive.readyState >= 2);
+    if (manual) {
+      pendingManualSkipAt = performance.now();
+      pendingDuckAt = 0;
+      // Не приглушаем уходящую деку до тишины, пока входящая не готова к воспроизведению
+      if (mixConfig.enabled && inactiveReady) {
+        pendingDuckAt = performance.now();
+        audioEngine.prepareManualSkipDuck(activeDeck, mixConfig.preset);
+      }
     }
     const token = ++switchToken;
     advanceInFlight = true;
     try {
       const prevLen = player.queue.length;
+      const ipcStart = performance.now();
       const next = await api.nextTrack(manual);
+      if (manual) {
+        skipTelemetry.urlResolveMs = Math.round(performance.now() - ipcStart);
+      }
       if (token !== switchToken) {
+        if (manual) {
+          pendingManualSkipAt = 0;
+          pendingDuckAt = 0;
+          audioEngine.restoreDeck(activeDeck);
+        }
         console.info(`[advance] результат ${token} отброшен — пришёл более новый запрос`);
         return;
       }

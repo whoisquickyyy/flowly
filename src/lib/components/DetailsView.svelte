@@ -966,6 +966,7 @@
     if (!mix?.enabled || !track || upNext.length === 0) return null;
     const fA = getTrackAudioFeatures(track);
     const fB = getTrackAudioFeatures(upNext[0]);
+    if (!fA.analyzed || !fB.analyzed) return null;
     const compat = camelotCompatibility(fA.camelot, fB.camelot);
     const tone = compat >= 0.88 ? 'emerald' : compat >= 0.55 ? 'sky' : 'amber';
     const hint =

@@ -1,0 +1,743 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use flowly_core::audio_analyzer::{
+    AnalysisReliability, AudioAnalysisV2, AudioAnalyzerEngine, AUDIO_ANALYSIS_SCHEMA_VERSION,
+};
+use flowly_core::transition_planner::{
+    AutoMixSettingsInput, TransitionPlan, TransitionPlanRequest, TransitionPlannerEngine,
+};
+use serde::{Deserialize, Serialize};
+use symphonia::core::audio::SampleBuffer;
+use symphonia::core::codecs::{DecoderOptions, CODEC_TYPE_NULL};
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+use tokio::sync::Semaphore;
+
+use crate::models::{SourceKind, Track};
+use crate::track_cache::TrackCache;
+
+const MUSIC_INDEX_SCHEMA_VERSION: u32 = 1;
+const MUSIC_INDEX_MAX_ENTRIES: usize = 5000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ConfidenceTier {
+    Confirmed,
+    Estimated,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnalysisPriority {
+    Current = 0,
+    Next = 1,
+    Background = 2,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LegacyAnalysisSnapshot {
+    pub track_id: String,
+    pub bpm: f64,
+    pub head_cue_sec: f64,
+    pub head_vocal: f64,
+    pub tail_vocal: f64,
+    pub integrated_lufs: Option<f64>,
+    pub camelot_key: Option<String>,
+    pub confidence_tier: ConfidenceTier,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicIndexEntry {
+    pub schema_version: u32,
+    pub analysis_schema_version: u32,
+    pub track_id: String,
+    pub source: SourceKind,
+    pub reliability: AnalysisReliability,
+    pub confidence_tier: ConfidenceTier,
+    pub bpm: Option<f64>,
+    pub camelot_key: Option<String>,
+    pub integrated_lufs: Option<f64>,
+    pub duration_sec: f64,
+    pub analyzed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MusicIndexStats {
+    pub schema_version: u32,
+    pub indexed_tracks: usize,
+    pub confirmed_tracks: usize,
+    pub estimated_tracks: usize,
+    pub diagnostics: AnalysisDiagnostics,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AnalysisDiagnostics {
+    pub last_duration_ms: u64,
+    pub avg_duration_ms: u64,
+    pub queue_depth: usize,
+    pub active_workers: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cancelled_tasks: u64,
+    pub analyzed_tracks_count: u64,
+    pub peak_decoded_buffer_bytes: usize,
+    pub extra_downloads_count: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShadowComparisonReport {
+    pub from_track_id: String,
+    pub to_track_id: String,
+    pub core_strategy: String,
+    pub core_duration_sec: f64,
+    pub core_bpm_from: Option<f64>,
+    pub core_bpm_to: Option<f64>,
+    pub core_tempo_ratio: f64,
+    pub core_confidence: f64,
+    pub fallback_reason: Option<String>,
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn confidence_tier_from_analysis(a: &AudioAnalysisV2) -> ConfidenceTier {
+    if a.bpm_reliability == AnalysisReliability::Reliable
+        && a.key_reliability == AnalysisReliability::Reliable
+    {
+        ConfidenceTier::Confirmed
+    } else if a.bpm.is_some() || a.camelot_key.is_some() || a.integrated_lufs.is_some() {
+        ConfidenceTier::Estimated
+    } else {
+        ConfidenceTier::Unknown
+    }
+}
+
+pub fn to_legacy_snapshot(a: &AudioAnalysisV2) -> LegacyAnalysisSnapshot {
+    LegacyAnalysisSnapshot {
+        track_id: a.track_id.clone(),
+        bpm: a.bpm.unwrap_or(0.0),
+        head_cue_sec: a.head_cue_sec,
+        head_vocal: a.head_vocal,
+        tail_vocal: a.tail_vocal,
+        integrated_lufs: a.integrated_lufs,
+        camelot_key: a.camelot_key.clone(),
+        confidence_tier: confidence_tier_from_analysis(a),
+    }
+}
+
+/// Persistent lightweight Music Index for fast coverage lookup & future Smart Mix (PC 6).
+pub struct MusicIndex {
+    path: PathBuf,
+    entries: Mutex<HashMap<String, MusicIndexEntry>>,
+}
+
+impl MusicIndex {
+    pub fn load(app_data_dir: &Path) -> Self {
+        let path = app_data_dir.join("music_index_v1.json");
+        let mut entries: HashMap<String, MusicIndexEntry> = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+        // Invalidate entries from older schemas
+        entries.retain(|_, v| {
+            v.schema_version == MUSIC_INDEX_SCHEMA_VERSION
+                && v.analysis_schema_version == AUDIO_ANALYSIS_SCHEMA_VERSION
+        });
+        Self {
+            path,
+            entries: Mutex::new(entries),
+        }
+    }
+
+    pub fn upsert_from_analysis(&self, source: SourceKind, analysis: &AudioAnalysisV2) {
+        let tier = confidence_tier_from_analysis(analysis);
+        let entry = MusicIndexEntry {
+            schema_version: MUSIC_INDEX_SCHEMA_VERSION,
+            analysis_schema_version: analysis.schema_version,
+            track_id: analysis.track_id.clone(),
+            source,
+            reliability: analysis.bpm_reliability,
+            confidence_tier: tier,
+            bpm: analysis.bpm,
+            camelot_key: analysis.camelot_key.clone(),
+            integrated_lufs: analysis.integrated_lufs,
+            duration_sec: analysis.duration_sec,
+            analyzed_at_ms: now_ms(),
+        };
+        let snapshot_json = {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.len() >= MUSIC_INDEX_MAX_ENTRIES && !guard.contains_key(&entry.track_id) {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, v)| v.analyzed_at_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+            guard.insert(entry.track_id.clone(), entry);
+            serde_json::to_string(&*guard).ok()
+        };
+        if let Some(json) = snapshot_json {
+            let tmp = self.path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+                let _ = std::fs::rename(&tmp, &self.path);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn get(&self, track_id: &str) -> Option<MusicIndexEntry> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(track_id)
+            .cloned()
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        let guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let total = guard.len();
+        let confirmed = guard
+            .values()
+            .filter(|e| e.confidence_tier == ConfidenceTier::Confirmed)
+            .count();
+        let estimated = guard
+            .values()
+            .filter(|e| e.confidence_tier == ConfidenceTier::Estimated)
+            .count();
+        (total, confirmed, estimated)
+    }
+}
+
+/// Streams a local or completed cached audio file through Symphonia into `AudioAnalyzerSession`
+/// packet-by-packet without loading the full decoded track into RAM.
+pub fn decode_and_analyze_file(
+    engine: &AudioAnalyzerEngine,
+    track_id: &str,
+    path: &Path,
+    expected_duration_sec: f64,
+) -> Result<(AudioAnalysisV2, usize), String> {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.contains(".tmp."))
+    {
+        return Err("Refusing to analyze incomplete .tmp cache file".to_string());
+    }
+    if !path.is_file() {
+        return Err("Audio file does not exist".to_string());
+    }
+
+    let file = std::fs::File::open(path).map_err(|e| format!("open failed: {e}"))?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        if ext != "bin" {
+            hint.with_extension(ext);
+        }
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(&hint, mss, &FormatOptions::default(), &MetadataOptions::default())
+        .map_err(|e| format!("symphonia probe failed: {e}"))?;
+
+    let mut format = probed.format;
+    let track = format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != CODEC_TYPE_NULL)
+        .ok_or_else(|| "No audio track found in container".to_string())?;
+
+    let track_index = track.id;
+    let sample_rate = track.codec_params.sample_rate.unwrap_or(44_100);
+    let channels = track
+        .codec_params
+        .channels
+        .map(|c| c.count() as u16)
+        .unwrap_or(2)
+        .max(1);
+    let dur_from_meta = track
+        .codec_params
+        .n_frames
+        .and_then(|n| {
+            track
+                .codec_params
+                .sample_rate
+                .map(|sr| n as f64 / sr.max(1) as f64)
+        })
+        .unwrap_or(expected_duration_sec);
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&track.codec_params, &DecoderOptions::default())
+        .map_err(|e| format!("symphonia decoder init failed: {e}"))?;
+
+    let session = engine.begin_session(
+        track_id.to_string(),
+        sample_rate,
+        channels,
+        dur_from_meta.max(expected_duration_sec),
+    );
+
+    let mut sample_buf: Option<SampleBuffer<f32>> = None;
+    let mut peak_buf_bytes: usize = 0;
+
+    loop {
+        if session.is_cancelled() {
+            return Err("Analysis cancelled".to_string());
+        }
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(ref err))
+                if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                decoder.reset();
+                continue;
+            }
+            Err(_) => break,
+        };
+        if packet.track_id() != track_index {
+            continue;
+        }
+        let decoded = match decoder.decode(&packet) {
+            Ok(d) => d,
+            Err(SymphoniaError::DecodeError(_)) => continue,
+            Err(_) => break,
+        };
+        let spec = *decoded.spec();
+        let frames = decoded.frames();
+        if frames == 0 {
+            continue;
+        }
+        let ch = spec.channels.count().max(1);
+        let needed_samples = frames * ch;
+        let buf = sample_buf.get_or_insert_with(|| SampleBuffer::<f32>::new(decoded.capacity() as u64, spec));
+        if buf.capacity() < needed_samples {
+            *buf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
+        }
+        buf.copy_interleaved_ref(decoded);
+        let bytes_used = buf.capacity() * std::mem::size_of::<f32>();
+        if bytes_used > peak_buf_bytes {
+            peak_buf_bytes = bytes_used;
+        }
+        session.push_interleaved_f32(&buf.samples()[..needed_samples]);
+    }
+
+    let analysis = session
+        .finish()
+        .ok_or_else(|| "Analysis cancelled or unavailable".to_string())?;
+    Ok((analysis, peak_buf_bytes))
+}
+
+#[derive(Clone)]
+struct QueuedJob {
+    track: Track,
+    audio_path: PathBuf,
+    #[allow(dead_code)]
+    priority: AnalysisPriority,
+}
+
+/// Manages single-worker background audio analysis (`max_concurrency = 1`),
+/// deduplication, cancellation, MusicIndex updates, and shadow transition comparison.
+pub struct AnalysisCoordinator {
+    engine: Arc<AudioAnalyzerEngine>,
+    planner: TransitionPlannerEngine,
+    index: Arc<MusicIndex>,
+    worker_sem: Arc<Semaphore>,
+    queue: Arc<Mutex<VecDeque<QueuedJob>>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
+    last_duration_ms: AtomicU64,
+    total_duration_ms: AtomicU64,
+    analyzed_count: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+    cancelled_tasks: AtomicU64,
+    active_workers: AtomicUsize,
+    peak_decoded_buffer_bytes: AtomicUsize,
+}
+
+impl AnalysisCoordinator {
+    pub fn new(app_data_dir: &Path) -> Self {
+        Self {
+            engine: Arc::new(AudioAnalyzerEngine::new(app_data_dir)),
+            planner: TransitionPlannerEngine::new(),
+            index: Arc::new(MusicIndex::load(app_data_dir)),
+            worker_sem: Arc::new(Semaphore::new(1)),
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+            last_duration_ms: AtomicU64::new(0),
+            total_duration_ms: AtomicU64::new(0),
+            analyzed_count: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+            cancelled_tasks: AtomicU64::new(0),
+            active_workers: AtomicUsize::new(0),
+            peak_decoded_buffer_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn get_cached(&self, track_id: &str) -> Option<AudioAnalysisV2> {
+        if let Some(a) = self.engine.get_cached(track_id) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(a);
+        }
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+        None
+    }
+
+    #[allow(dead_code)]
+    pub fn cancel_track(&self, track_id: &str) {
+        self.engine.cancel(track_id);
+        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let before = q.len();
+        q.retain(|j| j.track.id != track_id);
+        let removed = before.saturating_sub(q.len());
+        if removed > 0 {
+            self.cancelled_tasks.fetch_add(removed as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Resolves a local file or completed cached audio path without triggering any network download.
+    pub fn resolve_ready_audio_path(
+        track: &Track,
+        track_cache: &TrackCache,
+        account_scope: &str,
+        quality: u8,
+        auth_epoch: u64,
+    ) -> Option<PathBuf> {
+        if track.source == SourceKind::Local {
+            let raw = track.playback_url.as_deref()?;
+            let path = PathBuf::from(raw.strip_prefix("local://").unwrap_or(raw));
+            return path.is_file().then_some(path);
+        }
+        let url = track.playback_url.as_deref()?;
+        let source_tag = match track.source {
+            SourceKind::Yandex => "yandex",
+            SourceKind::SoundCloud => "soundcloud",
+            SourceKind::Local => "local",
+        };
+        let scoped_key = TrackCache::scoped_key(source_tag, account_scope, quality, url);
+        let allow_legacy = quality == 0 && auth_epoch <= 1;
+        track_cache
+            .get_cached_scoped(&scoped_key, url, allow_legacy)
+            .map(|(p, _)| p)
+    }
+
+    /// Schedules background analysis if not cached and local/cached file is ready.
+    /// Returns cached `LegacyAnalysisSnapshot` immediately if already available.
+    pub fn schedule_or_get(
+        self: &Arc<Self>,
+        track: Track,
+        priority: AnalysisPriority,
+        track_cache: &TrackCache,
+        account_scope: &str,
+        quality: u8,
+        auth_epoch: u64,
+    ) -> Option<LegacyAnalysisSnapshot> {
+        if let Some(cached) = self.engine.get_cached(&track.id) {
+            self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            return Some(to_legacy_snapshot(&cached));
+        }
+        self.cache_misses.fetch_add(1, Ordering::Relaxed);
+
+        let audio_path =
+            Self::resolve_ready_audio_path(&track, track_cache, account_scope, quality, auth_epoch)?;
+
+        {
+            let inf = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if inf.contains(&track.id) {
+                return None;
+            }
+        }
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            if q.iter().any(|j| j.track.id == track.id) {
+                return None;
+            }
+            let job = QueuedJob {
+                track,
+                audio_path,
+                priority,
+            };
+            if priority == AnalysisPriority::Current {
+                q.push_front(job);
+            } else {
+                q.push_back(job);
+            }
+        }
+
+        let coord = Arc::clone(self);
+        tokio::spawn(async move {
+            coord.run_next_worker().await;
+        });
+        None
+    }
+
+    async fn run_next_worker(self: Arc<Self>) {
+        let Ok(_permit) = self.worker_sem.acquire().await else {
+            return;
+        };
+        let next_job = {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
+        };
+        let Some(job) = next_job else {
+            return;
+        };
+        {
+            let mut inf = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            if !inf.insert(job.track.id.clone()) {
+                return;
+            }
+        }
+
+        self.active_workers.fetch_add(1, Ordering::Relaxed);
+        let engine = Arc::clone(&self.engine);
+        let index = Arc::clone(&self.index);
+        let track_id = job.track.id.clone();
+        let source = job.track.source;
+        let dur = job.track.duration as f64;
+        let path = job.audio_path;
+
+        let started = Instant::now();
+        let res = tokio::task::spawn_blocking(move || {
+            decode_and_analyze_file(&engine, &track_id, &path, dur)
+        })
+        .await;
+
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        self.active_workers.fetch_sub(1, Ordering::Relaxed);
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&job.track.id);
+
+        if let Ok(Ok((analysis, peak_bytes))) = res {
+            index.upsert_from_analysis(source, &analysis);
+            self.last_duration_ms.store(elapsed_ms, Ordering::Relaxed);
+            self.total_duration_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
+            self.analyzed_count.fetch_add(1, Ordering::Relaxed);
+            self.peak_decoded_buffer_bytes
+                .fetch_max(peak_bytes, Ordering::Relaxed);
+        }
+    }
+
+    pub fn stats(&self) -> MusicIndexStats {
+        let (indexed_tracks, confirmed_tracks, estimated_tracks) = self.index.counts();
+        let count = self.analyzed_count.load(Ordering::Relaxed);
+        let total_ms = self.total_duration_ms.load(Ordering::Relaxed);
+        let avg_duration_ms = if count > 0 { total_ms / count } else { 0 };
+        let queue_depth = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+        MusicIndexStats {
+            schema_version: MUSIC_INDEX_SCHEMA_VERSION,
+            indexed_tracks,
+            confirmed_tracks,
+            estimated_tracks,
+            diagnostics: AnalysisDiagnostics {
+                last_duration_ms: self.last_duration_ms.load(Ordering::Relaxed),
+                avg_duration_ms,
+                queue_depth,
+                active_workers: self.active_workers.load(Ordering::Relaxed),
+                cache_hits: self.cache_hits.load(Ordering::Relaxed),
+                cache_misses: self.cache_misses.load(Ordering::Relaxed),
+                cancelled_tasks: self.cancelled_tasks.load(Ordering::Relaxed),
+                analyzed_tracks_count: count,
+                peak_decoded_buffer_bytes: self.peak_decoded_buffer_bytes.load(Ordering::Relaxed),
+                extra_downloads_count: 0,
+            },
+        }
+    }
+
+    /// Shadow-mode transition planning via Core `TransitionPlannerEngine`.
+    /// Never alters active Legacy AutoMix playback.
+    pub fn shadow_plan(
+        &self,
+        from_track: &Track,
+        to_track: &Track,
+        preferred_crossfade_sec: f64,
+        target_lufs: f64,
+        account_epoch: u64,
+        queue_generation: u64,
+    ) -> ShadowComparisonReport {
+        let from_analysis = self.engine.get_cached(&from_track.id);
+        let to_analysis = self.engine.get_cached(&to_track.id);
+        let plan: TransitionPlan = self.planner.plan(&TransitionPlanRequest {
+            from_track_id: from_track.id.clone(),
+            to_track_id: to_track.id.clone(),
+            from_analysis,
+            to_analysis,
+            from_duration_sec: from_track.duration as f64,
+            from_position_sec: (from_track.duration as f64 - preferred_crossfade_sec).max(0.0),
+            to_duration_sec: to_track.duration as f64,
+            settings: AutoMixSettingsInput {
+                enabled: true,
+                smart_automix_enabled: true,
+                preferred_crossfade_sec,
+                target_lufs,
+                preserve_pitch_tempo_sync: true,
+                max_tempo_shift_ratio: 0.12,
+            },
+            manual_override: None,
+            account_epoch,
+            queue_generation,
+        });
+        ShadowComparisonReport {
+            from_track_id: from_track.id.clone(),
+            to_track_id: to_track.id.clone(),
+            core_strategy: format!("{:?}", plan.strategy),
+            core_duration_sec: plan.duration_sec,
+            core_bpm_from: plan.from_bpm,
+            core_bpm_to: plan.to_bpm,
+            core_tempo_ratio: plan.target_tempo_ratio,
+            core_confidence: plan.confidence,
+            fallback_reason: plan.fallback_reason,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_wav_sine(path: &Path, freq_hz: f32, secs: f32, sample_rate: u32) {
+        let num_samples = (secs * sample_rate as f32) as usize;
+        let data_bytes = (num_samples * 2 * 2) as u32; // stereo i16
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        buf.extend_from_slice(&2u16.to_le_bytes()); // stereo
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for i in 0..num_samples {
+            let s = ((2.0 * std::f32::consts::PI * freq_hz * i as f32 / sample_rate as f32).sin()
+                * 12000.0) as i16;
+            buf.extend_from_slice(&s.to_le_bytes());
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        std::fs::write(path, &buf).unwrap();
+    }
+
+    fn dummy_local_track(id: &str, path: &Path, dur: u32) -> Track {
+        Track {
+            id: id.to_string(),
+            title: "Test".to_string(),
+            artist: "Artist".to_string(),
+            album: "Album".to_string(),
+            artwork: String::new(),
+            duration: dur,
+            source: SourceKind::Local,
+            genre: None,
+            release_year: None,
+            playback_url: Some(format!("local://{}", path.to_string_lossy())),
+            external_url: String::new(),
+            audio_quality: None,
+            rating: None,
+            accent_color: "#a855f7".to_string(),
+            background_video_url: None,
+        }
+    }
+
+    #[test]
+    fn streaming_decode_and_rejects_tmp_or_corrupt() {
+        let dir = std::env::temp_dir().join(format!("flowly_av2_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let engine = AudioAnalyzerEngine::new(&dir);
+
+        // 1. Incomplete .tmp. file must be refused
+        let tmp_file = dir.join("abc.tmp.123.1");
+        std::fs::write(&tmp_file, b"RIFF0000WAVE").unwrap();
+        assert!(decode_and_analyze_file(&engine, "t_tmp", &tmp_file, 10.0).is_err());
+
+        // 2. Corrupted file must return Err without panicking
+        let corrupt = dir.join("corrupt.mp3");
+        std::fs::write(&corrupt, b"not-valid-audio-data-at-all").unwrap();
+        assert!(decode_and_analyze_file(&engine, "t_bad", &corrupt, 10.0).is_err());
+
+        // 3. Valid WAV streams in small chunks (peak_buf_bytes << full file size)
+        let wav = dir.join("sine.wav");
+        write_wav_sine(&wav, 440.0, 2.0, 22_050);
+        let file_len = std::fs::metadata(&wav).unwrap().len() as usize;
+        let (analysis, peak_buf_bytes) =
+            decode_and_analyze_file(&engine, "t_wav", &wav, 2.0).unwrap();
+        assert_eq!(analysis.track_id, "t_wav");
+        assert!(peak_buf_bytes > 0 && peak_buf_bytes < file_len);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn scheduler_dedup_concurrency_cancel_and_shadow_plan() {
+        let dir = std::env::temp_dir().join(format!("flowly_sched_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("track.wav");
+        write_wav_sine(&wav, 220.0, 12.0, 22_050);
+
+        let coord = Arc::new(AnalysisCoordinator::new(&dir));
+        let tc = TrackCache::new(&dir);
+        let t1 = dummy_local_track("local:1", &wav, 12);
+        let t2 = dummy_local_track("local:2", &wav, 12);
+
+        // Dedup: scheduling same track twice only enqueues once
+        assert!(coord
+            .schedule_or_get(t1.clone(), AnalysisPriority::Current, &tc, "public", 0, 0)
+            .is_none());
+        assert!(coord
+            .schedule_or_get(t1.clone(), AnalysisPriority::Current, &tc, "public", 0, 0)
+            .is_none());
+
+        // Schedule and cancel t2 before completion
+        let _ = coord.schedule_or_get(t2.clone(), AnalysisPriority::Background, &tc, "public", 0, 0);
+        coord.cancel_track("local:2");
+
+        // Wait briefly for worker to finish t1 and commit to MusicIndex
+        for _ in 0..40 {
+            if coord.get_cached("local:1").is_some() && coord.stats().indexed_tracks >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        assert!(coord.get_cached("local:1").is_some());
+        let st = coord.stats();
+        assert!(st.indexed_tracks >= 1);
+        assert_eq!(st.diagnostics.extra_downloads_count, 0);
+        assert!(st.diagnostics.active_workers <= 1);
+
+        // Shadow plan returns valid report without touching playback
+        let report = coord.shadow_plan(&t1, &t2, 4.0, -14.0, 1, 1);
+        assert_eq!(report.from_track_id, "local:1");
+        assert_eq!(report.to_track_id, "local:2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

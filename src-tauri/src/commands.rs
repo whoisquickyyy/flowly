@@ -2485,6 +2485,61 @@ pub async fn set_lyrics_offset(
 }
 
 #[tauri::command]
+pub async fn analyze_track_v2(
+    state: State<'_, AppState>,
+    track: Track,
+    priority: Option<crate::analysis_v2::AnalysisPriority>,
+) -> Result<Option<crate::analysis_v2::LegacyAnalysisSnapshot>, String> {
+    let (account_scope, quality, auth_epoch) = if track.source == SourceKind::Yandex {
+        let reg = state.registry.read().await;
+        (
+            reg.yandex.account_scope(),
+            reg.yandex.quality(),
+            reg.yandex.auth_epoch(),
+        )
+    } else if track.source == SourceKind::SoundCloud {
+        ("sc".to_string(), 0, 0)
+    } else {
+        ("local".to_string(), 0, 0)
+    };
+    Ok(state.analysis_v2.schedule_or_get(
+        track,
+        priority.unwrap_or(crate::analysis_v2::AnalysisPriority::Current),
+        &state.track_cache,
+        &account_scope,
+        quality,
+        auth_epoch,
+    ))
+}
+
+#[tauri::command]
+pub async fn get_music_index_stats(
+    state: State<'_, AppState>,
+) -> Result<crate::analysis_v2::MusicIndexStats, String> {
+    Ok(state.analysis_v2.stats())
+}
+
+#[tauri::command]
+pub async fn shadow_compare_transition(
+    state: State<'_, AppState>,
+    from_track: Track,
+    to_track: Track,
+    preferred_crossfade_sec: f64,
+) -> Result<crate::analysis_v2::ShadowComparisonReport, String> {
+    let target_lufs = state.effects.read().await.loudness_target_lufs;
+    let auth_epoch = state.registry.read().await.yandex.auth_epoch();
+    let queue_gen = state.player.read().await.queue_generation;
+    Ok(state.analysis_v2.shadow_plan(
+        &from_track,
+        &to_track,
+        preferred_crossfade_sec,
+        target_lufs,
+        auth_epoch,
+        queue_gen,
+    ))
+}
+
+#[tauri::command]
 pub fn get_audio_proxy_port(state: State<'_, AppState>) -> u16 {
     state.audio_proxy_port
 }

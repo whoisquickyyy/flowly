@@ -7,7 +7,10 @@ import type {
   GroupedSearchResult,
   LandingBlock,
   LandingSkeleton,
+  LegacyAnalysisSnapshot,
   ListeningRecap,
+  MusicIndexStats,
+  ShadowComparisonReport,
   RecapPeriod,
   TrackSamplesResponse,
   LibrarySection,
@@ -402,6 +405,32 @@ export async function getLyricsOffset(track: Track): Promise<number> {
 export async function setLyricsOffset(track: Track, offsetMs: number): Promise<void> {
   if (!isTauri()) return;
   return invoke<void>('set_lyrics_offset', { track, offsetMs });
+}
+
+export async function analyzeTrackV2(
+  track: Track,
+  priority: 'current' | 'next' | 'background' = 'current',
+): Promise<LegacyAnalysisSnapshot | null> {
+  if (!isTauri()) return null;
+  return invoke<LegacyAnalysisSnapshot | null>('analyze_track_v2', { track, priority });
+}
+
+export async function getMusicIndexStats(): Promise<MusicIndexStats | null> {
+  if (!isTauri()) return null;
+  return invoke<MusicIndexStats>('get_music_index_stats');
+}
+
+export async function shadowCompareTransition(
+  fromTrack: Track,
+  toTrack: Track,
+  preferredCrossfadeSec: number,
+): Promise<ShadowComparisonReport | null> {
+  if (!isTauri()) return null;
+  return invoke<ShadowComparisonReport>('shadow_compare_transition', {
+    fromTrack,
+    toTrack,
+    preferredCrossfadeSec,
+  });
 }
 
 export async function getAudioProxyPort(): Promise<number> {
