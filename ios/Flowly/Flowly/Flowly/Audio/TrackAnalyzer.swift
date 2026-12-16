@@ -149,6 +149,21 @@ actor TrackAnalyzer {
         indexedTrackIds
     }
 
+    func warmIndexFromCache(core: FlowlyCore, candidateIds: [String]) -> Set<String> {
+        guard indexedTrackIds.count < 24 else { return indexedTrackIds }
+        var added = 0
+        for id in candidateIds.prefix(150) where !indexedTrackIds.contains(id) {
+            if core.getCachedAudioAnalysis(trackId: id) != nil {
+                indexedTrackIds.insert(id)
+                added += 1
+            }
+        }
+        if added > 0 {
+            UserDefaults.standard.set(Array(indexedTrackIds), forKey: "flowly_analyzed_track_ids")
+        }
+        return indexedTrackIds
+    }
+
     private func recordAnalyzedId(_ trackId: String) {
         if indexedTrackIds.insert(trackId).inserted {
             if indexedTrackIds.count > 4000 {
@@ -163,43 +178,52 @@ actor TrackAnalyzer {
         self.core = core
     }
 
-    func cached(_ trackId: String) -> TrackAudioAnalysis? {
-        if let hit = ramCache[trackId] {
-            touchRam(trackId)
+    func cached(_ trackId: String, effectiveKey: String? = nil) -> TrackAudioAnalysis? {
+        let storageKey = effectiveKey ?? trackId
+        if let hit = ramCache[storageKey] {
+            touchRam(storageKey)
             recordAnalyzedId(trackId)
+            Task { @MainActor in
+                PerformanceCoordinator.shared.analysisV2Diagnostics.cacheHits += 1
+            }
             return hit
         }
-        if let ffi = core?.getCachedAudioAnalysis(trackId: trackId) {
+        if let ffi = core?.getCachedAudioAnalysis(trackId: storageKey) {
             let mapped = TrackAudioAnalysis(ffi: ffi)
-            insertRam(mapped)
+            insertRam(mapped, storageKey: storageKey)
             recordAnalyzedId(trackId)
+            Task { @MainActor in
+                PerformanceCoordinator.shared.analysisV2Diagnostics.cacheHits += 1
+            }
             return mapped
         }
         return nil
     }
 
-    func isAnalyzing(_ trackId: String) -> Bool {
-        inFlight[trackId] != nil
+    func isAnalyzing(_ trackId: String, effectiveKey: String? = nil) -> Bool {
+        inFlight[effectiveKey ?? trackId] != nil
     }
 
-    func cancelBackgroundAnalysis(except priorityTrackId: String? = nil) {
-        for (tid, entry) in inFlight where !entry.isPriority && tid != priorityTrackId {
+    func cancelBackgroundAnalysis(except priorityKey: String? = nil) {
+        for (tid, entry) in inFlight where !entry.isPriority && tid != priorityKey {
             entry.task.cancel()
             core?.cancelAudioAnalysis(trackId: tid)
         }
     }
 
-    func analyze(trackId: String, fileURL: URL, priorityTrack: Bool = false) async -> TrackAudioAnalysis? {
+    func analyze(trackId: String, effectiveKey: String? = nil, fileURL: URL, priorityTrack: Bool = false) async -> TrackAudioAnalysis? {
+        let storageKey = effectiveKey ?? trackId
         let (shouldDefer, isCritical) = await MainActor.run {
             let p = PerformanceCoordinator.shared
+            p.analysisV2Diagnostics.requestedCount += 1
             return (p.shouldDeferHeavyAnalysis, p.isAutoMixCriticalWindow)
         }
-        if let hit = cached(trackId) {
+        if let hit = cached(trackId, effectiveKey: storageKey) {
             if hit.schemaVersion >= 3 || shouldDefer || isCritical {
                 return hit
             }
         }
-        if let existing = inFlight[trackId] {
+        if let existing = inFlight[storageKey] {
             return await existing.task.value
         }
 
@@ -208,7 +232,7 @@ actor TrackAnalyzer {
         }
 
         if priorityTrack {
-            cancelBackgroundAnalysis(except: trackId)
+            cancelBackgroundAnalysis(except: storageKey)
         }
 
         let coreRef = self.core
@@ -224,7 +248,7 @@ actor TrackAnalyzer {
                     reason: priorityTrack ? "current_or_automix" : "preload_next"
                 )
             }
-            let result = Self.runStreamingAnalysis(core: coreRef, trackId: trackId, url: fileURL, isPriority: priorityTrack)
+            let result = Self.runStreamingAnalysis(core: coreRef, trackId: storageKey, url: fileURL, isPriority: priorityTrack)
             await MainActor.run {
                 PerformanceCoordinator.shared.endTrackedTask(
                     trackedId,
@@ -235,13 +259,31 @@ actor TrackAnalyzer {
             return result
         }
 
-        inFlight[trackId] = (priorityTrack, task)
+        inFlight[storageKey] = (priorityTrack, task)
+        let pendingNow = inFlight.count
+        await MainActor.run {
+            PerformanceCoordinator.shared.analysisV2Diagnostics.pendingCount = pendingNow
+        }
         let result = await task.value
-        inFlight[trackId] = nil
+        inFlight[storageKey] = nil
+        let pendingAfter = inFlight.count
+        let wasCancelled = task.isCancelled
 
         if let result {
-            insertRam(result)
+            insertRam(result, storageKey: storageKey)
             recordAnalyzedId(trackId)
+            await MainActor.run {
+                PerformanceCoordinator.shared.analysisV2Diagnostics.completedCount += 1
+                PerformanceCoordinator.shared.analysisV2Diagnostics.pendingCount = pendingAfter
+            }
+        } else {
+            await MainActor.run {
+                PerformanceCoordinator.shared.analysisV2Diagnostics.pendingCount = pendingAfter
+                if !wasCancelled {
+                    PerformanceCoordinator.shared.analysisV2Diagnostics.failedCount += 1
+                    PerformanceCoordinator.shared.analysisV2Diagnostics.lastFailureReason = "analysis_unavailable(\(storageKey))"
+                }
+            }
         }
         return result
     }
@@ -287,15 +329,16 @@ actor TrackAnalyzer {
         ramOrder.append(trackId)
     }
 
-    private func insertRam(_ analysis: TrackAudioAnalysis) {
-        if ramCache[analysis.trackId] == nil {
+    private func insertRam(_ analysis: TrackAudioAnalysis, storageKey: String? = nil) {
+        let key = storageKey ?? analysis.trackId
+        if ramCache[key] == nil {
             while ramOrder.count >= maxRamEntries {
                 let oldest = ramOrder.removeFirst()
                 ramCache.removeValue(forKey: oldest)
             }
         }
-        ramCache[analysis.trackId] = analysis
-        touchRam(analysis.trackId)
+        ramCache[key] = analysis
+        touchRam(key)
     }
 
     /// Streams decoded Float32 PCM in bounded 16,384-frame buffers through AVAudioFile into Rust Core.
@@ -355,8 +398,10 @@ actor TrackAnalyzer {
                 session.pushPlanarF32(left: left, right: right)
             }
             chunkIndex += 1
-            if !isPriority && chunkIndex % 8 == 0 {
-                Thread.sleep(forTimeInterval: 0.002)
+            if !isPriority && chunkIndex % 4 == 0 {
+                Thread.sleep(forTimeInterval: 0.004)
+            } else if isPriority && chunkIndex % 8 == 0 {
+                Thread.sleep(forTimeInterval: 0.001)
             }
         }
 

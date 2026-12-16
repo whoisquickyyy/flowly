@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,7 +11,7 @@ const DEFAULT_CACHE_LIMIT_MB: u64 = 1024; // 1 GB по умолчанию
 const MAX_AUDIO_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MB safety cap per track
 const PROTECTED_RING_CAP: usize = 3; // active + preloaded + outgoing deck
 
-/// Detects audio container format from at least 12 header bytes.
+/// Detects audio container format from header bytes (scanning up to 4 KB for MP3 sync).
 pub fn detect_audio_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() < 12 {
         return None;
@@ -22,16 +22,34 @@ pub fn detect_audio_ext(bytes: &[u8]) -> Option<&'static str> {
     if &bytes[4..8] == b"ftyp" {
         return Some("m4a");
     }
+    if bytes.starts_with(b"OggS") {
+        return Some("ogg");
+    }
+    if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE" {
+        return Some("wav");
+    }
     if bytes.starts_with(b"ID3") || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
         return Some("mp3");
+    }
+    // Scan up to 4 KB for ID3 tag or MP3 frame sync (handles leading zero-padding in UGC MP3s)
+    let limit = bytes.len().min(4096);
+    if limit >= 3 {
+        if bytes[..limit].windows(3).any(|w| w == b"ID3") {
+            return Some("mp3");
+        }
+        for w in bytes[..limit].windows(2) {
+            if w[0] == 0xFF && (w[1] & 0xE0) == 0xE0 && (w[1] & 0x06) != 0x00 {
+                return Some("mp3");
+            }
+        }
     }
     None
 }
 
-/// Reads only the first 16 bytes of a file to validate its audio header without loading the whole file into RAM.
+/// Reads up to 4 KB of a file to validate its audio header without loading the whole file into RAM.
 pub fn read_audio_header_ext(path: &Path) -> Option<&'static str> {
     let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; 4096];
     let n = file.read(&mut buf).ok()?;
     detect_audio_ext(&buf[..n])
 }
@@ -45,7 +63,7 @@ pub struct AudioCacheV2 {
     inflight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     evict_lock: std::sync::Mutex<()>,
     protected_recent: std::sync::Mutex<Vec<PathBuf>>,
-    protected_explicit: std::sync::Mutex<HashSet<PathBuf>>,
+    protected_explicit: std::sync::Mutex<HashMap<PathBuf, usize>>,
 }
 
 impl AudioCacheV2 {
@@ -58,7 +76,7 @@ impl AudioCacheV2 {
             inflight: tokio::sync::Mutex::new(HashMap::new()),
             evict_lock: std::sync::Mutex::new(()),
             protected_recent: std::sync::Mutex::new(Vec::new()),
-            protected_explicit: std::sync::Mutex::new(HashSet::new()),
+            protected_explicit: std::sync::Mutex::new(HashMap::new()),
         };
         cache.cleanup_abandoned_tmp(Duration::from_secs(0));
         cache
@@ -91,17 +109,25 @@ impl AudioCacheV2 {
     }
 
     pub fn protect_path(&self, path: PathBuf) {
-        self.protected_explicit
+        let mut guard = self
+            .protected_explicit
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path);
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(path).or_insert(0) += 1;
     }
 
     pub fn unprotect_path(&self, path: &Path) {
-        self.protected_explicit
+        let mut guard = self
+            .protected_explicit
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(path);
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.get_mut(path) {
+            if *cnt <= 1 {
+                guard.remove(path);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 
     fn is_protected(&self, path: &Path) -> bool {
@@ -117,7 +143,10 @@ impl AudioCacheV2 {
         self.protected_explicit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(path)
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     /// Acquires a per-key mutex so concurrent requests for the same `cache_key` deduplicate.
@@ -133,7 +162,7 @@ impl AudioCacheV2 {
 
     /// Looks up a valid cached audio file by `cache_key`, touching `mtime` for LRU.
     pub fn lookup(&self, cache_key: &str) -> Option<PathBuf> {
-        for ext in ["mp3", "m4a", "flac"] {
+        for ext in ["mp3", "m4a", "flac", "ogg", "wav"] {
             let candidate = self.dir.join(format!("{cache_key}.{ext}"));
             if !candidate.exists() {
                 continue;
@@ -168,7 +197,7 @@ impl AudioCacheV2 {
             .await
             .map_err(|e| format!("Failed to create temp audio file: {e}"))?;
 
-        let mut header_buf = Vec::with_capacity(16);
+        let mut header_buf = Vec::with_capacity(4096);
         let mut total_bytes: u64 = 0;
         let mut detected_ext: Option<&'static str> = None;
 
@@ -190,18 +219,11 @@ impl AudioCacheV2 {
                 let _ = tokio::fs::remove_file(&tmp_path).await;
                 return Err("Audio payload exceeds maximum cache size".to_string());
             }
-            if header_buf.len() < 16 {
-                let need = (16 - header_buf.len()).min(chunk.len());
+            if header_buf.len() < 4096 {
+                let need = (4096 - header_buf.len()).min(chunk.len());
                 header_buf.extend_from_slice(&chunk[..need]);
                 if header_buf.len() >= 12 && detected_ext.is_none() {
                     detected_ext = detect_audio_ext(&header_buf);
-                    if detected_ext.is_none() {
-                        drop(file);
-                        let _ = tokio::fs::remove_file(&tmp_path).await;
-                        return Err(
-                            "Downloaded payload is not a supported audio format".to_string()
-                        );
-                    }
                 }
             }
             if let Err(e) = file.write_all(&chunk).await {
@@ -716,5 +738,36 @@ impl AudioCacheV2 {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
         self.clear_all();
+    }
+}
+
+#[cfg(test)]
+mod track_cache_v0122_tests {
+    use super::*;
+
+    #[test]
+    fn detect_audio_ext_padded_mp3_ogg_wav_and_refcounted_protect() {
+        let mut padded_mp3 = vec![0u8; 512];
+        padded_mp3.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00");
+        assert_eq!(detect_audio_ext(&padded_mp3), Some("mp3"));
+
+        let mut ogg = b"OggS\x00\x02\x00\x00\x00\x00\x00\x00".to_vec();
+        assert_eq!(detect_audio_ext(&ogg), Some("ogg"));
+        ogg.clear();
+        ogg.extend_from_slice(b"RIFF\x24\x00\x00\x00WAVE");
+        assert_eq!(detect_audio_ext(&ogg), Some("wav"));
+
+        let dir = std::env::temp_dir().join(format!("flowly_ref_protect_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = AudioCacheV2::new(dir.clone(), 50);
+        let p = dir.join("ym_u1_q0_1.mp3");
+        cache.protect_path(p.clone());
+        cache.protect_path(p.clone());
+        assert!(cache.is_protected(&p));
+        cache.unprotect_path(&p);
+        assert!(cache.is_protected(&p), "second protect_path ref must keep file protected");
+        cache.unprotect_path(&p);
+        assert!(!cache.is_protected(&p));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

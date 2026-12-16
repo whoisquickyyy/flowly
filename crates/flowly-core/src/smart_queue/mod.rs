@@ -1,14 +1,21 @@
 pub mod compatibility;
 pub mod models;
+pub mod playlist_mix;
 pub mod queue_engine;
 pub mod shuffle;
 pub mod timeline;
 
 pub use models::{
-    CompatibilityWeights, MixCandidateInput, MixCompatibilityScore, SmartQueueDecision,
-    SmartQueueRequest,
+    AccountRecentHistory, CompatibilityWeights, MixCandidateInput, MixCompatibilityScore,
+    RecentPlayEntry, SmartQueueDecision, SmartQueueRequest,
 };
-pub use queue_engine::plan_smart_queue;
+pub use playlist_mix::{
+    plan_playlist_mix, PlaylistMixCandidateInput, PlaylistMixResult, PlaylistMixTransitionSummary,
+};
+pub use queue_engine::{
+    compute_adaptive_window_quota, pick_unexplored_candidate_index, plan_smart_queue,
+    plan_smart_queue_chain, AdaptiveWindowQuota,
+};
 
 #[cfg(test)]
 mod tests {
@@ -273,5 +280,146 @@ mod tests {
         assert_eq!(d1.queue_generation, 42);
         assert_eq!(d1.selected_track_id, d2.selected_track_id);
         assert_eq!(d1.reordered_track_ids, d2.reordered_track_ids);
+    }
+
+    #[test]
+    fn tempo_first_avoids_162_to_111_energy_match_when_beatmatch_available() {
+        // Real bug scenario: 162 BPM 2B should NOT pick 111.1 BPM 1B (EnergyMatch)
+        // when a compatible 158 BPM (or 81 BPM half-time) candidate is available.
+        let cur = make_analysis("weezer", Some(162.0), Some("2B"), 0.65, 0.90);
+        let c_energy_match = cand("daisy", "2hollis", 0, Some(make_analysis("daisy", Some(111.1), Some("1B"), 0.65, 0.90)));
+        let c_compatible = cand("compat", "ArtistC", 1, Some(make_analysis("compat", Some(158.0), Some("5A"), 0.65, 0.90)));
+        let mut req = base_req(Some(cur), vec![c_energy_match, c_compatible]);
+        req.lookahead_depth = 3;
+        let d = plan_smart_queue(&req);
+
+        assert_eq!(d.selected_track_id.as_deref(), Some("compat"));
+        assert_eq!(d.compatible_candidate_count, 1);
+        assert!(matches!(
+            d.selected_score.unwrap().predicted_strategy,
+            TransitionStrategy::PhraseMix | TransitionStrategy::BeatBlend | TransitionStrategy::BassSwap
+        ));
+    }
+
+    #[test]
+    fn playlist_mix_reorders_preserves_duplicates_and_pinned_pairs() {
+        let items = vec![
+            PlaylistMixCandidateInput {
+                entry_id: "e1".into(),
+                track_id: "t_dup".into(),
+                artist: "A".into(),
+                duration_sec: 180.0,
+                original_index: 0,
+                analysis: Some(make_analysis("t_dup", Some(120.0), Some("8A"), 0.65, 0.9)),
+                has_manual_transition: false,
+                is_pinned_with_prev: false,
+            },
+            PlaylistMixCandidateInput {
+                entry_id: "e2".into(),
+                track_id: "t_far".into(),
+                artist: "B".into(),
+                duration_sec: 180.0,
+                original_index: 1,
+                analysis: Some(make_analysis("t_far", Some(90.0), Some("2A"), 0.65, 0.9)),
+                has_manual_transition: false,
+                is_pinned_with_prev: false,
+            },
+            PlaylistMixCandidateInput {
+                entry_id: "e3".into(),
+                track_id: "t_match".into(),
+                artist: "C".into(),
+                duration_sec: 180.0,
+                original_index: 2,
+                analysis: Some(make_analysis("t_match", Some(122.0), Some("8A"), 0.65, 0.9)),
+                has_manual_transition: true,
+                is_pinned_with_prev: false,
+            },
+            PlaylistMixCandidateInput {
+                entry_id: "e4".into(),
+                track_id: "t_dup".into(), // intentional duplicate track_id
+                artist: "A".into(),
+                duration_sec: 180.0,
+                original_index: 3,
+                analysis: Some(make_analysis("t_dup", Some(120.0), Some("8A"), 0.65, 0.9)),
+                has_manual_transition: false,
+                is_pinned_with_prev: true, // pinned right after e3
+            },
+        ];
+
+        let res = plan_playlist_mix(&items, &default_settings());
+        assert_eq!(res.total_count, 4);
+        assert_eq!(res.reordered_entry_ids.len(), 4);
+        // e3 should be chosen right after e1 (120 -> 122 BPM), and e4 stays pinned right after e3
+        assert_eq!(res.reordered_entry_ids, vec!["e1", "e3", "e4", "e2"]);
+        assert_eq!(res.transitions.len(), 3);
+        assert!(res.compatible_pairs_count >= 2);
+    }
+
+    #[test]
+    fn adaptive_window_quota_scales_from_11_5_to_16_0() {
+        let q_low = compute_adaptive_window_quota(16, 10, 90);
+        assert_eq!((q_low.analyzed_quota, q_low.unexplored_quota, q_low.unexplored_cadence), (10, 6, 3));
+        let q_11_5 = compute_adaptive_window_quota(16, 20, 200);
+        assert_eq!((q_11_5.analyzed_quota, q_11_5.unexplored_quota, q_11_5.unexplored_cadence), (11, 5, 3));
+        let q_mid = compute_adaptive_window_quota(16, 40, 60);
+        assert_eq!((q_mid.analyzed_quota, q_mid.unexplored_quota, q_mid.unexplored_cadence), (12, 4, 4));
+        let q_high = compute_adaptive_window_quota(16, 70, 30);
+        assert_eq!((q_high.analyzed_quota, q_high.unexplored_quota, q_high.unexplored_cadence), (13, 3, 5));
+        let q_full = compute_adaptive_window_quota(16, 100, 0);
+        assert_eq!((q_full.analyzed_quota, q_full.unexplored_quota, q_full.unexplored_cadence), (16, 0, 0));
+    }
+
+    #[test]
+    fn smart_queue_chain_guarantees_unexplored_inclusion_and_near_tie_diversity() {
+        let cur = make_analysis("cur", Some(124.0), Some("8A"), 0.65, 0.85);
+        let mut cands = Vec::new();
+        for i in 0..11 {
+            cands.push(cand(
+                &format!("a{i}"),
+                &format!("ArtistA{i}"),
+                i as u32,
+                Some(make_analysis(&format!("a{i}"), Some(124.0), Some("8A"), 0.65, 0.85)),
+            ));
+        }
+        for i in 0..5 {
+            cands.push(cand(
+                &format!("u{i}"),
+                &format!("ArtistU{i}"),
+                (11 + i) as u32,
+                None,
+            ));
+        }
+        let mut req1 = base_req(Some(cur.clone()), cands.clone());
+        req1.queue_generation = 1;
+        let (_, chain1, _) = plan_smart_queue_chain(&req1, 10, 3, 1001);
+        let unexplored_in_top10 = chain1.iter().take(10).filter(|id| id.starts_with('u')).count();
+        assert!(unexplored_in_top10 >= 2, "expected unexplored tracks in top 10, got {unexplored_in_top10}");
+
+        let mut req2 = base_req(Some(cur), cands);
+        req2.queue_generation = 2;
+        let (_, chain2, _) = plan_smart_queue_chain(&req2, 10, 3, 2002);
+        assert_ne!(chain1[..6], chain2[..6], "near-tie selection should vary across sessions");
+    }
+
+    #[test]
+    fn reconcile_queue_order_preserves_unshuffled_and_protect_next_entry_locks_prepared_track() {
+        let ids: Vec<String> = (0..6).map(|i| format!("t{i}")).collect();
+        let mut tl = timeline::PlaybackTimeline::new("acc1", &ids, timeline::TimelineOrderMode::Shuffle, 99);
+        let original_unshuffled: Vec<String> = tl.unshuffled_entries.iter().map(|e| e.track_id.clone()).collect();
+        assert_eq!(original_unshuffled, ids);
+
+        let cur_id = tl.current().unwrap().track_id.clone();
+        let modified: Vec<String> = tl.entries.iter().filter(|e| e.track_id != "t3").map(|e| e.track_id.clone()).collect();
+        tl.reconcile_queue_order(&modified, Some(&cur_id));
+        let restored_ids: Vec<String> = tl.unshuffled_entries.iter().map(|e| e.track_id.clone()).collect();
+        assert_eq!(restored_ids, vec!["t0", "t1", "t2", "t4", "t5"]);
+
+        tl.set_order_mode(timeline::TimelineOrderMode::SmartMix, 123);
+        let prepared_next = tl.entries[1].clone();
+        tl.protect_next_entry();
+        let reversed_tail: Vec<u64> = tl.entries[1..].iter().map(|e| e.entry_id).rev().collect();
+        let applied = tl.apply_smart_queue_reorder(tl.queue_generation, &reversed_tail);
+        assert!(!applied, "protect_next_entry must lock prepared next entry against reorder");
+        assert_eq!(tl.entries[1].entry_id, prepared_next.entry_id, "prepared next track must not be replaced");
     }
 }

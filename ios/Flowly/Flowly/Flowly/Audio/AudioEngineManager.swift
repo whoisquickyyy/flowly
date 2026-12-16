@@ -832,9 +832,9 @@ final class AudioEngineManager {
         let dspLatencySec = usePitchLock ? min(max(incomingPitch.latency, 0.0), 0.15) : 0.0
         let compensatedDeltaSec = max(0.02, rawDeltaSec - dspLatencySec)
         let hostNow = mach_absolute_time()
-        let renderAgeSec = AVAudioTime.seconds(forHostTime: hostNow) - AVAudioTime.seconds(forHostTime: outgoingRenderTime.hostTime)
-        let anchorHostTime = (renderAgeSec > 0.05 || renderAgeSec < -0.25) ? hostNow : outgoingRenderTime.hostTime
-        let targetHostTime = anchorHostTime + AVAudioTime.hostTime(forSeconds: compensatedDeltaSec)
+        let rawTargetHostTime = outgoingRenderTime.hostTime + AVAudioTime.hostTime(forSeconds: compensatedDeltaSec)
+        let minSafeHostTime = hostNow + AVAudioTime.hostTime(forSeconds: 0.02)
+        let targetHostTime = max(rawTargetHostTime, minSafeHostTime)
         let scheduledAudioTime = AVAudioTime(hostTime: targetHostTime)
 
         let eqMode: TransitionEqMode = switch plan.eqMode {
@@ -904,6 +904,14 @@ final class AudioEngineManager {
         let prepMs = (CACurrentMediaTime() - prepStart) * 1000.0
         PerformanceCoordinator.shared.autoMixReadiness.mixReady = true
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = executedStrategyName
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedDspPreset = {
+            if plan.strategy == .bassSwap || eqMode != .none { return "BassSwap" }
+            switch fxMode {
+            case .lowPass: return "LowPass"
+            case .highPass: return "HighPass"
+            case .none: return "Flat"
+            }
+        }()
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.scheduled.rawValue
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedLeadTimeSec = (rawDeltaSec * 1000.0).rounded() / 1000.0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.tempoRatio = Double(effectiveRatio)
@@ -952,6 +960,12 @@ final class AudioEngineManager {
                     }
                 }
 
+                if !self.engine.isRunning {
+                    try? self.engine.start()
+                }
+                if !incomingNode.isPlaying {
+                    incomingNode.play()
+                }
                 self.activeDeck = incomingDeck
                 self.scheduledDeck = nil
                 self.durationSec = Double(inTotalFrames) / inSR
@@ -959,6 +973,14 @@ final class AudioEngineManager {
                 self.currentTimeSec = plan.inStartSourceSec
                 self.approachingEndFired = false
                 self.prepTransitionFired = false
+                self.startPositionTimer()
+                PerformanceCoordinator.shared.playbackStallDiagnostics.activeDeckLabel = (incomingDeck == .a) ? "A" : "B"
+                PerformanceCoordinator.shared.playbackStallDiagnostics.activeDeckPlaying = incomingNode.isPlaying
+                PerformanceCoordinator.shared.playbackStallDiagnostics.engineRunning = self.engine.isRunning
+                if !self.engine.isRunning || !incomingNode.isPlaying {
+                    PerformanceCoordinator.shared.playbackStallDiagnostics.stallCount += 1
+                    PerformanceCoordinator.shared.playbackStallDiagnostics.lastStallReason = "handoff_deck_not_playing(engine=\(self.engine.isRunning),deck=\(incomingNode.isPlaying))"
+                }
                 onTransitionStart()
 
                 let inGain: Float = applyLoudnessNormalization
@@ -966,8 +988,10 @@ final class AudioEngineManager {
                     : 1.0
                 self.activeTrackNormalizationGain = inGain
                 if plan.durationSec <= 0.15 {
-                    outgoingNode.stop()
-                    outgoingMixer.outputVolume = 0.0
+                    if incomingNode.isPlaying && self.engine.isRunning {
+                        outgoingNode.stop()
+                        outgoingMixer.outputVolume = 0.0
+                    }
                     incomingMixer.outputVolume = inGain
                     incomingEq.bands[0].gain = 0.0
                     incomingEq.bands[1].bypass = true
@@ -1071,8 +1095,21 @@ final class AudioEngineManager {
 
                         if t >= 1.0 {
                             tmr.invalidate()
-                            outgoingNode.stop()
-                            outgoingMixer.outputVolume = 0.0
+                            if !self.engine.isRunning {
+                                try? self.engine.start()
+                            }
+                            if !incomingNode.isPlaying {
+                                incomingNode.play()
+                            }
+                            if incomingNode.isPlaying && self.engine.isRunning {
+                                outgoingNode.stop()
+                                outgoingMixer.outputVolume = 0.0
+                            } else {
+                                PerformanceCoordinator.shared.playbackStallDiagnostics.stallCount += 1
+                                PerformanceCoordinator.shared.playbackStallDiagnostics.lastStallReason = "completion_incoming_not_playing(engine=\(self.engine.isRunning),deck=\(incomingNode.isPlaying))"
+                            }
+                            PerformanceCoordinator.shared.playbackStallDiagnostics.activeDeckPlaying = incomingNode.isPlaying
+                            PerformanceCoordinator.shared.playbackStallDiagnostics.engineRunning = self.engine.isRunning
                             outgoingEq.bands[0].gain = 0.0
                             incomingEq.bands[0].gain = 0.0
                             outgoingEq.bands[1].bypass = true

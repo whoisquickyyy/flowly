@@ -174,13 +174,28 @@ struct PerformanceLabView: View {
                 }
 
                 Section("Аудио-движок") {
+                    let st = perf.playbackStallDiagnostics
                     row("State", audioEngine.isPlaying ? "Playing" : "Paused/Idle")
                     row("Format", audioEngine.activeAudioFormatSummary)
-                    row("Active Deck", audioEngine.activeDeckLabel)
+                    row("Active Deck", "\(audioEngine.activeDeckLabel) (playing=\(st.activeDeckPlaying ? "1" : "0") eng=\(st.engineRunning ? "1" : "0"))")
                     row("Preloaded Deck", audioEngine.hasInactiveDeckFile ? "Ready" : "Empty")
                     row("Crossfading", audioEngine.isCrossfading ? "Yes" : "No")
-                    row("Interruptions", "\(audioEngine.interruptionCount)")
+                    row("Stalls / Interrupts", "\(st.stallCount) / \(audioEngine.interruptionCount)")
+                    if let stallReason = st.lastStallReason, !stallReason.isEmpty {
+                        row("Last Stall", stallReason)
+                    }
                     row("Audio Underruns", "Unavailable (no public API)")
+                }
+
+                Section("AnalysisV2 & MusicIndex") {
+                    let av2 = perf.analysisV2Diagnostics
+                    let sq = perf.smartQueueDiagnostics
+                    row("Req / Pend / Done", "\(av2.requestedCount) / \(av2.pendingCount) / \(av2.completedCount)")
+                    row("Fail / Cache Hits", "\(av2.failedCount) / \(av2.cacheHits)")
+                    row("MusicIndex Cov", "\(sq.analyzedCandidateCount)/\(sq.candidateCount)")
+                    if let fail = av2.lastFailureReason, !fail.isEmpty {
+                        row("Last Analysis Err", fail)
+                    }
                 }
 
                 Section("Wave Diagnostics (Rotor 2.0)") {
@@ -280,7 +295,7 @@ struct PerformanceLabView: View {
                         set: { playerStore.useAutoMixV2Execution = $0 }
                     ))
                     row("Readiness (A/D/An/P/M)", "\(rd.audioReady ? "1" : "0")/\(rd.deckReady ? "1" : "0")/\(rd.analysisReady ? "1" : "0")/\(rd.transitionPlanReady ? "1" : "0")/\(rd.mixReady ? "1" : "0")")
-                    row("Planned / Executed", "\(am.plannedStrategy) / \(am.executedStrategy)")
+                    row("Planned / Executed", "\(am.plannedStrategy) / \(am.executedStrategy) [DSP: \(am.executedDspPreset)]")
                     row("State", am.transitionState)
                     let startText = "\(am.plannedStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—") / \(am.actualStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—")"
                     row("Start (Plan / Actual)", startText)

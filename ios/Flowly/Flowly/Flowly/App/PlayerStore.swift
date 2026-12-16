@@ -293,7 +293,17 @@ final class PlayerStore {
 
     // Censor & AI
     var censorBypassEnabled = true {
-        didSet { saveState() }
+        didSet {
+            if oldValue != censorBypassEnabled {
+                resolvedPathCache.removeAll()
+                saveState()
+            }
+        }
+    }
+
+    func effectiveAnalysisKey(for trackId: String, isClean: Bool? = nil) -> String {
+        let clean = isClean ?? (resolvedPathCache[trackId]?.isClean ?? (currentTrack?.id == trackId && uncutStatus == .confirmedUncut))
+        return clean ? "\(trackId)#uncut_q\(audioQuality)" : trackId
     }
     private(set) var uncutStatus: UncutPlaybackStatus = .unknownOriginal
     var isCurrentCleanReplaced: Bool { uncutStatus == .confirmedUncut }
@@ -571,7 +581,10 @@ final class PlayerStore {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 // Legacy rollback OR fallback if AutoMix 2.0 did not schedule
-                if !self.useAutoMixV2Execution || self.audioEngine.transitionState == .fallback {
+                if !self.useAutoMixV2Execution
+                    || self.audioEngine.transitionState == .fallback
+                    || self.audioEngine.transitionState == .idle
+                    || self.audioEngine.transitionState == .cancelled {
                     self.audioEngine.markApproachingTransitionStarted()
                     await self.playNext(finished: true, useCrossfade: true)
                 }
@@ -1853,10 +1866,13 @@ final class PlayerStore {
             var eqMode: TransitionEqMode = .centerBassSwap
             var effectMode: TransitionEffectMode = .none
 
+            let curIsClean = (uncutStatus == .confirmedUncut)
+            let curEffKey = effectiveAnalysisKey(for: track.id, isClean: curIsClean)
+            let prevEffKey = prevTrackId.map { effectiveAnalysisKey(for: $0) }
             if useCrossfade,
                let prevTrackId,
                let customRule = TransitionStore.shared.rule(contextId: currentContextName, from: prevTrackId, to: track.id) {
-                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url, priorityTrack: true)
+                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, effectiveKey: curEffKey, fileURL: url, priorityTrack: true)
                 guard trackLoadGeneration == myGen else { return }
                 let bpm = nextAnalysis?.bpm ?? currentBpm ?? 120
                 if currentTrack?.id == track.id {
@@ -1869,7 +1885,7 @@ final class PlayerStore {
                 effectMode = customRule.effectMode
                 if customRule.effectiveBpmMode != .off,
                    let nextAnalysis,
-                   let prevAnalysis = await TrackAnalyzer.shared.cached(prevTrackId) {
+                   let prevAnalysis = await TrackAnalyzer.shared.cached(prevTrackId, effectiveKey: prevEffKey) {
                     let ratio = TransitionRule.computeBeatmatchRatio(fromBpm: prevAnalysis.bpm, toBpm: nextAnalysis.bpm)
                     tempoRate = ratio
                     if customRule.effectiveBpmMode == .ramp {
@@ -1877,7 +1893,7 @@ final class PlayerStore {
                     }
                 }
             } else if useCrossfade && smartAutoMixEnabled {
-                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url, priorityTrack: true)
+                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, effectiveKey: curEffKey, fileURL: url, priorityTrack: true)
                 guard trackLoadGeneration == myGen else { return }
                 if currentTrack?.id == track.id {
                     currentBpm = nextAnalysis?.detectedBpm
@@ -1885,7 +1901,7 @@ final class PlayerStore {
                 if let nextAnalysis {
                     startAtSec = nextAnalysis.headCueSec
                     if let prevTrackId,
-                       let prevAnalysis = await TrackAnalyzer.shared.cached(prevTrackId) {
+                       let prevAnalysis = await TrackAnalyzer.shared.cached(prevTrackId, effectiveKey: prevEffKey) {
                         let vocalClash = prevAnalysis.tailVocal + nextAnalysis.headVocal
                         if vocalClash > 0.95 {
                             fadeSec = min(fadeSec, 2.5)
@@ -1897,7 +1913,7 @@ final class PlayerStore {
                 }
             }
 
-            let normGain = await resolveCachedNormalizationGain(for: track.id)
+            let normGain = await resolveCachedNormalizationGain(for: track.id, effectiveKey: curEffKey)
 
             try audioEngine.playLocalFile(
                 url: url,
@@ -3771,9 +3787,9 @@ final class PlayerStore {
         await task.value
     }
 
-    private func resolveCachedNormalizationGain(for trackId: String) async -> Float {
+    private func resolveCachedNormalizationGain(for trackId: String, effectiveKey: String? = nil) async -> Float {
         let targetLufs = loudnessNormalizationMode.targetLufs
-        let cached = await TrackAnalyzer.shared.cached(trackId)
+        let cached = await TrackAnalyzer.shared.cached(trackId, effectiveKey: effectiveKey)
         guard loudnessNormalizationEnabled else {
             PerformanceCoordinator.shared.loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot(
                 integratedLufs: cached?.integratedLufs,
@@ -4091,6 +4107,9 @@ final class PlayerStore {
     }
 
     private func scheduleShadowTransitionPlanIfPossible() {
+        if audioEngine.transitionState == .mixing || audioEngine.transitionState == .scheduled {
+            return
+        }
         shadowPlanTask?.cancel()
         guard let core,
               let current = currentTrack,
@@ -4099,8 +4118,15 @@ final class PlayerStore {
             return
         }
         let nextTrack = queue[idx + 1]
+        if let existingCue = activeTransitionCue,
+           existingCue.incomingTrackId == nextTrack.id,
+           PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady {
+            return
+        }
         let fromId = current.id
         let toId = nextTrack.id
+        let fromEffKey = effectiveAnalysisKey(for: fromId)
+        let toEffKey = effectiveAnalysisKey(for: toId)
         let fromDur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(current.durationSec)
         let fromPos = audioEngine.currentTimeSec
         let toDur = Double(nextTrack.durationSec)
@@ -4120,8 +4146,8 @@ final class PlayerStore {
 
         shadowPlanTask = Task.detached(priority: .utility) { [weak self] in
             guard !Task.isCancelled else { return }
-            let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromId)
-            let toAnalysis = core.getCachedAudioAnalysis(trackId: toId)
+            let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromEffKey)
+            let toAnalysis = core.getCachedAudioAnalysis(trackId: toEffKey)
             guard !Task.isCancelled else { return }
 
             let req = TransitionPlanRequest(

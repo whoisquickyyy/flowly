@@ -167,34 +167,34 @@ pub fn score_candidate_pair(
         + structure_vocal_score * weights.structure_vocal)
         / w_sum;
 
-    // Strategy bonus/penalty: avoid choosing non-mixable pair over genuinely mixable one
+    // Strategy tiering (Tempo-First): genuinely mixable beatmatched transitions
+    // outrank EnergyMatch / SmoothFade when compatible analyzed candidates exist.
     match plan.strategy {
-        TransitionStrategy::PhraseMix => total_score += 5.0,
-        TransitionStrategy::BeatBlend => total_score += 3.5,
-        TransitionStrategy::BassSwap => total_score += 2.0,
-        TransitionStrategy::EnergyMatch => total_score -= 4.0,
-        TransitionStrategy::SmoothFade => total_score -= 6.0,
+        TransitionStrategy::PhraseMix => total_score += 8.0,
+        TransitionStrategy::BeatBlend => total_score += 6.0,
+        TransitionStrategy::BassSwap => total_score += 4.0,
+        TransitionStrategy::EnergyMatch => total_score -= 12.0,
+        TransitionStrategy::SmoothFade => total_score -= 16.0,
         _ => {}
     }
 
-    // Artist diversity (avoid 3+ consecutive same artist if alternatives exist)
+    // Dynamic decaying artist diversity penalty (index 0 = most recent)
     let cand_artist_norm = cand.artist.trim().to_lowercase();
     if !cand_artist_norm.is_empty() {
         let same_as_current = cand_artist_norm == from_artist.trim().to_lowercase();
-        let recent_hits = recent_artists
-            .iter()
-            .filter(|a| a.trim().to_lowercase() == cand_artist_norm)
-            .count();
-        if same_as_current && recent_hits >= 1 {
-            total_score -= 10.0;
-        } else if same_as_current {
-            total_score -= 4.0;
+        let mut artist_penalty = if same_as_current { 8.0 } else { 0.0 };
+        for (pos, recent_art) in recent_artists.iter().take(12).enumerate() {
+            if recent_art.trim().to_lowercase() == cand_artist_norm {
+                artist_penalty += 9.0 * (-0.22 * (pos as f64)).exp();
+            }
         }
+        total_score -= artist_penalty.min(26.0);
     }
 
+    let mut display_score = total_score.clamp(0.0, 100.0);
     // Starvation protection: prevent postponing any track indefinitely
     if cand.deferred_count >= 4 {
-        total_score += ((cand.deferred_count - 3) as f64 * 20.0).min(80.0);
+        display_score = (display_score + ((cand.deferred_count - 3) as f64 * 25.0)).min(150.0);
     }
 
     let confidence = ((tempo_conf * 0.45 + key_conf * 0.30 + energy_conf * 0.25)
@@ -214,7 +214,7 @@ pub fn score_candidate_pair(
 
     MixCompatibilityScore {
         track_id: cand.track_id.clone(),
-        total_score: (total_score.clamp(0.0, 100.0) * 10.0).round() / 10.0,
+        total_score: (display_score.min(100.0) * 10.0).round() / 10.0,
         confidence: (confidence * 100.0).round() / 100.0,
         tempo_score: (tempo_score * 10.0).round() / 10.0,
         harmonic_score: (harmonic_score * 10.0).round() / 10.0,
@@ -225,5 +225,15 @@ pub fn score_candidate_pair(
         half_double_matched: plan.half_double_matched,
         has_analysis: cand.analysis.is_some(),
         selection_reason: reason,
+    }
+}
+
+/// Dynamic decaying penalty for recently played tracks (`recent_track_ids[0]` = most recent).
+#[inline]
+pub fn decaying_track_repeat_penalty(track_id: &str, recent_track_ids: &[String]) -> f64 {
+    if let Some(pos) = recent_track_ids.iter().position(|r| r == track_id) {
+        (42.0 * (-0.08 * (pos as f64)).exp()).max(10.0)
+    } else {
+        0.0
     }
 }

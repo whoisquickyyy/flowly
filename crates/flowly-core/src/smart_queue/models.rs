@@ -76,6 +76,7 @@ pub struct SmartQueueDecision {
     pub reordered_track_ids: Vec<String>,
     pub candidate_count: u32,
     pub analyzed_candidate_count: u32,
+    pub compatible_candidate_count: u32,
     pub selected_score: Option<MixCompatibilityScore>,
     pub original_next_score: Option<MixCompatibilityScore>,
     pub selection_reason: String,
@@ -83,4 +84,70 @@ pub struct SmartQueueDecision {
     pub planning_time_us: u64,
     pub account_epoch: u64,
     pub queue_generation: u64,
+    pub near_tie_count: u32,
+    pub near_tie_selected: bool,
+    pub selected_history_penalty: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct RecentPlayEntry {
+    pub track_id: String,
+    pub artist: String,
+    pub played_at_epoch_sec: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]
+pub struct AccountRecentHistory {
+    pub account_key: String,
+    pub entries: Vec<RecentPlayEntry>,
+}
+
+impl AccountRecentHistory {
+    pub fn new(account_key: impl Into<String>) -> Self {
+        Self {
+            account_key: account_key.into(),
+            entries: Vec::new(),
+        }
+    }
+
+    pub fn record_play(
+        &mut self,
+        track_id: &str,
+        artist: &str,
+        played_at_epoch_sec: u64,
+        max_entries: usize,
+    ) {
+        if track_id.trim().is_empty() {
+            return;
+        }
+        self.entries.retain(|e| e.track_id != track_id);
+        self.entries.insert(
+            0,
+            RecentPlayEntry {
+                track_id: track_id.to_string(),
+                artist: artist.to_string(),
+                played_at_epoch_sec,
+            },
+        );
+        if max_entries > 0 && self.entries.len() > max_entries {
+            self.entries.truncate(max_entries);
+        }
+    }
+
+    pub fn recent_track_ids(&self, limit: usize) -> Vec<String> {
+        self.entries
+            .iter()
+            .take(limit)
+            .map(|e| e.track_id.clone())
+            .collect()
+    }
+
+    pub fn recent_artists(&self, limit: usize) -> Vec<String> {
+        self.entries
+            .iter()
+            .take(limit)
+            .filter(|e| !e.artist.trim().is_empty())
+            .map(|e| e.artist.clone())
+            .collect()
+    }
 }

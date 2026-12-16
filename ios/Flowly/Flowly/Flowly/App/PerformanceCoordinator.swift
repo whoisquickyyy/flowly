@@ -151,10 +151,31 @@ struct TransitionHistoryEntry: Codable, Identifiable {
     let performanceProfile: String
 }
 
+struct AnalysisV2DiagnosticsSnapshot: Codable {
+    var requestedCount: Int = 0
+    var pendingCount: Int = 0
+    var completedCount: Int = 0
+    var failedCount: Int = 0
+    var cacheHits: Int = 0
+    var lastFailureReason: String?
+}
+
+struct PlaybackStallDiagnosticsSnapshot: Codable {
+    var stallCount: Int = 0
+    var lastStallReason: String?
+    var lastStallAt: String?
+    var activeDeckLabel: String = "A"
+    var activeDeckPlaying: Bool = false
+    var inactiveDeckReady: Bool = false
+    var preloadInFlight: Bool = false
+    var engineRunning: Bool = false
+}
+
 struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var transitionId: UUID?
     var plannedStrategy: String = "—"
     var executedStrategy: String = "—"
+    var executedDspPreset: String = "—"
     var transitionState: String = "Idle"
     var fromAnalysisReady: Bool = false
     var toAnalysisReady: Bool = false
@@ -365,6 +386,8 @@ final class PerformanceCoordinator {
     var smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
     var loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot()
     var smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot()
+    var analysisV2Diagnostics = AnalysisV2DiagnosticsSnapshot()
+    var playbackStallDiagnostics = PlaybackStallDiagnosticsSnapshot()
     var shuffleDiagnostics = ShuffleDiagnosticsSnapshot()
     private(set) var transitionHistory: [TransitionHistoryEntry] = []
 
