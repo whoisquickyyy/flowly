@@ -10,7 +10,7 @@
 | Domain | Core (`crates/flowly-core/src/`) | Desktop Backend (`src-tauri/src/`) | Desktop Frontend (`src/`) |
 |---|---|---|---|
 | **App Shell & State** | `models.rs`, `lib.rs` | `lib.rs`, `main.rs`, `player.rs`, `commands.rs` | `App.svelte`, `lib/api.ts`, `lib/types.ts` |
-| **Playback & Audio** | — | `proxy_server.rs` (HTTP Range, HLS, cache tee) | `lib/audioEngine.ts` (Dual-Deck WebAudio, DSP) |
+| **Playback & Audio** | `crates/flowly-audio/src/` (`NativeAudioEngine`, `AudioClock`, `TransitionFxStage`) | `proxy_server.rs` (HTTP Range, HLS, cache tee) | `lib/audioEngine.ts` (Dual-Deck WebAudio, DSP) |
 | **Providers** | `providers/yandex.rs`, `providers/mod.rs` | `providers/mod.rs`, `providers/soundcloud.rs` | `lib/censor.svelte.ts`, `lib/censorOverrides.ts` |
 | **Cache (`AudioCacheV2`)** | `track_cache.rs` (`AudioCacheV2`, `detect_audio_ext`) | `track_cache.rs`, `proxy_server.rs` | `App.svelte` (`setTrackCacheEnabled`) |
 | **AnalysisV2 & Loudness** | `audio_analyzer/` (`AudioAnalyzerEngine`, `MusicIndex`) | `analysis_v2.rs` (`AnalysisCoordinator`), `loudness.rs` | `lib/trackAnalyzer.ts`, `App.svelte` (`withEffectiveAudio`) |

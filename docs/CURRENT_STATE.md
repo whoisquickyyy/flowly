@@ -11,23 +11,27 @@ Updated: 2026-12-16
 - **`facc7d0`**: Workspace workflow rules, `PROJECT_MAP.md`, `CURRENT_STATE.md`, `dev-desktop.ps1` (`status` + dev-process isolation), and `diag-summary.ps1`.
 - **`v0.1.22`**: Desktop release (PC 6 – PC 7.3: `PlaybackTimeline`, Smart Mix Diversity 2.0, Hybrid AutoMix, AutoMix/Queue Recorders, UGC MP3 & censored replacement unification).
 - **Branch `desktop-native-audio` (PC 7.5)**: Typed `TransitionFxPlan` in `flowly-core`, WebAudio `executeFxPlan` contract adapter keeping Legacy FX parity, `HybridTransitionPlanDto.fx_plan` IPC integration, and contract tests.
+- **Branch `desktop-native-audio` (PC 7.5.1)**: Prototype `crates/flowly-audio` (CPAL 0.17 + Symphonia 0.5 + bounded SPSC `ringbuf`, lock-free `AudioClock`, `TransitionFxStage` hook, play/pause/seek/stop, MP3/FLAC verified).
 
 ## Completed Phases
 - **PC 0 – PC 5.4.3**: Shared `flowly-core`, Yandex reliability, `AudioCacheV2`, Rotor Session 2.0, `PlaybackContext`, Lyrics V2, `AudioAnalysisV2` + `MusicIndex`.
 - **PC 6 / 6.1 – 6.6.5**: `PlaybackTimeline`, Smart Mix Diversity 2.0, AutoMix/Queue Recorders, UGC MP3 & censored replacement unification.
 - **PC 7 / 7.1 – 7.3**: Hybrid Transition Planner integration, AudioContext clock sync, analysis priority & readiness.
 - **PC 7.5 (`desktop-native-audio`)**: Shared `TransitionFxPlan` (`fx_plan.rs`) + WebAudio `executeFxPlan` contract executor without changing sound.
+- **PC 7.5.1 (`desktop-native-audio`)**: `flowly-audio` native prototype (CPAL + Symphonia + SPSC `ringbuf`, `AudioClock`, `TransitionFxStage`).
 
 ## Verified Checks
 - `cargo test --manifest-path src-tauri/Cargo.toml -p flowly-core -- --quiet`: **108 passed, 0 failed**.
 - `node --test --experimental-strip-types src/lib/hybridTransitionAdapter.test.mjs src/lib/transitionFxPlan.test.mjs`: **5 passed, 0 failed**.
 - `npm run check` (`svelte-check`): **0 errors**.
 - `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `npm run build` + `cargo build`: **0 errors**.
+- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **3 passed, 0 failed**.
+- `play_bench` (release, MP3 & FLAC @ 48 kHz): `underruns=0` steady-state (`1` during seek), `WorkingSet ~13.1–13.7 MB`, `PrivateMem ~4.3–4.4 MB`, `CPU ~0–0.047s` over `4.1s` wall.
 
 ## Known Notes
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib` exits with `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND` for `WebView2Loader.dll` in test output dir); use `cargo check --tests` + `cargo test -p flowly-core` + `cargo build` + live runtime.
 - `scripts/dev-desktop.ps1` manages Vite (`localhost:1420`) and `src-tauri/target/debug/aura-music.exe` without touching release binaries.
 
 ## Roadmap Next
-- **PC 7.5.1 – 7.5.5**: Native Audio Engine (`docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md`) — ready to start on `desktop-native-audio`.
+- **PC 7.5.2 – 7.5.5**: Streaming Dual Deck + `AudioClock`, Legacy DSP Migration, Native vs WebAudio A/B, Tray Mode 2.0 (`docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md`).
 - **PC 7.6 – 7.9, PC 8 – 9**: Intelligent AutoMix FX & Mix Studio (`docs/roadmap/FLOWLY_INTELLIGENT_AUTOMIX_PLAN.md`).
