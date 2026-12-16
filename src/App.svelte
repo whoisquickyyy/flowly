@@ -336,6 +336,10 @@
     hybridPlanInFlightKey = pairKey;
     lastPlannedSignature = sig;
     const rate = recordPlannerCallRate();
+    if (!isSamePairReplan || activeScheduledTransitionId === 0) {
+      activeScheduledTransitionId = ++hybridTransitionSeq;
+    }
+    const pairTransitionId = activeScheduledTransitionId;
     const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
     const posNow = getActiveAudio()?.currentTime ?? player.position_sec;
     hybridDiag = {
@@ -392,7 +396,7 @@
         void api.recordAutomixDiagnosticEvent({
           timestampMs: Date.now(),
           eventKind: forceReplan && isSamePairReplan ? 'replan' : 'plan',
-          transitionId: activeScheduledTransitionId || hybridTransitionSeq || null,
+          transitionId: pairTransitionId,
           fromTrackId: curTr.id,
           fromTitle: curTr.title,
           fromArtist: curTr.artist,
@@ -409,7 +413,8 @@
           requestedPlanner: 'hybrid',
           plannedStrategy: hp.strategy,
           executedStrategy: null,
-          actualDspPreset: execMapped.preset,
+          plannedDspPreset: execMapped.preset,
+          actualDspPreset: null,
           inStartSec: hp.inStartSourceSec,
           outStartSec: hp.outStartSourceSec,
           durationSec: hp.durationSec,
@@ -2220,7 +2225,8 @@
                       requestedPlanner: automixPlannerMode,
                       plannedStrategy: hybridDiag.strategy,
                       executedStrategy: null,
-                      actualDspPreset: hybridDiag.activeEffect,
+                      plannedDspPreset: hybridDiag.activeEffect,
+                      actualDspPreset: null,
                       inStartSec: hybridDiag.inStartSec,
                       outStartSec: hybridDiag.outStartSec,
                       durationSec: hybridDiag.plannedDurationSec,
@@ -2452,6 +2458,7 @@
                   requestedPlanner: 'hybrid',
                   plannedStrategy: hp.strategy,
                   executedStrategy: isMusicalHybridStrategy(hp.strategy) ? hp.strategy : 'SmoothFade',
+                  plannedDspPreset: exec.preset,
                   actualDspPreset: chosenPreset,
                   inStartSec: exec.incomingCueSec,
                   outStartSec: hp.outStartSourceSec,
@@ -3364,6 +3371,9 @@
           hybridPreloadedNextTrack = nextTr;
           hybridDiag = { ...hybridDiag, preloadReady: true };
           syncHybridDiagWindow();
+          if (player.current_track && (mixConfig.enabled || player.order_mode === 'smartMix')) {
+            void api.analyzeTrackV2(player.current_track, 'current').catch(() => {});
+          }
           inactive.addEventListener(
             'canplaythrough',
             () => {

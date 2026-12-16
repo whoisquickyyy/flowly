@@ -83,6 +83,9 @@ pub struct SmartQueueDecision {
     pub planning_time_us: u64,
     pub account_epoch: u64,
     pub queue_generation: u64,
+    pub near_tie_count: u32,
+    pub near_tie_selected: bool,
+    pub selected_history_penalty: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, uniffi::Record)]

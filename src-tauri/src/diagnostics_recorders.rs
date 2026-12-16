@@ -44,6 +44,8 @@ pub struct AutoMixEvent {
     pub requested_planner: Option<String>,
     pub planned_strategy: Option<String>,
     pub executed_strategy: Option<String>,
+    #[serde(default)]
+    pub planned_dsp_preset: Option<String>,
     pub actual_dsp_preset: Option<String>,
     pub in_start_sec: Option<f64>,
     pub out_start_sec: Option<f64>,
@@ -370,6 +372,9 @@ impl DiagnosticsRecorders {
             if let Some(d) = ev.dedup_hits {
                 dedup_hits = dedup_hits.max(d);
             }
+            if let Some(ar) = ev.analysis_requests {
+                analysis_reqs = analysis_reqs.max(ar);
+            }
             if let Some(ch) = ev.cache_hits {
                 cache_hits = cache_hits.max(ch);
             }
@@ -381,15 +386,13 @@ impl DiagnosticsRecorders {
                 err_count += 1;
                 max_err = Some(max_err.map_or(err.abs(), |m| m.max(err.abs())));
             }
-            if let Some(ref s) = ev.executed_strategy {
-                *strategy_counts.entry(s.clone()).or_insert(0) += 1;
-            } else if let Some(ref s) = ev.planned_strategy {
-                if ev.event_kind == "plan" || ev.event_kind == "replan" {
+            if ev.event_kind == "transition_executed" {
+                if let Some(ref s) = ev.executed_strategy {
                     *strategy_counts.entry(s.clone()).or_insert(0) += 1;
                 }
-            }
-            if let Some(ref p) = ev.actual_dsp_preset {
-                *dsp_preset_counts.entry(p.clone()).or_insert(0) += 1;
+                if let Some(ref p) = ev.actual_dsp_preset {
+                    *dsp_preset_counts.entry(p.clone()).or_insert(0) += 1;
+                }
             }
             if let Some(ref fb) = ev.fallback_reason {
                 if !fb.trim().is_empty() {

@@ -402,7 +402,7 @@ pub fn apply_smart_mix_on_timeline_with_history(
         current_duration_sec: cur.duration as f64,
         candidates: pool_candidates,
         recent_artists,
-        recent_track_ids,
+        recent_track_ids: recent_track_ids.clone(),
         settings,
         weights: None,
         window_size: window as u32,
@@ -412,15 +412,55 @@ pub fn apply_smart_mix_on_timeline_with_history(
         is_protected_context: player.playback_context.is_wave(),
     };
 
-    let (first_decision, chained_ids, total_plan_us) =
+    let (first_decision, mut chained_ids, total_plan_us) =
         plan_smart_queue_chain(&req, 10, quota.unexplored_cadence, mix_seed);
+
+    let mut effective_reason = first_decision.selection_reason.clone();
+    if first_decision.fallback_reason.is_some() {
+        // Never leave Original order when Smart Mix lacks analysis: use seeded history-aware shuffle
+        let mut pinned_ids: Vec<String> = Vec::new();
+        let mut fresh_ids: Vec<String> = Vec::new();
+        let mut recent_ids: Vec<String> = Vec::new();
+        for e in tail_entries {
+            if e.is_manual_pinned {
+                pinned_ids.push(e.track_id.clone());
+            } else if recent_track_ids.iter().any(|r| r == &e.track_id) {
+                recent_ids.push(e.track_id.clone());
+            } else {
+                fresh_ids.push(e.track_id.clone());
+            }
+        }
+        flowly_core::smart_queue::shuffle::fisher_yates_shuffle(&mut fresh_ids, mix_seed);
+        flowly_core::smart_queue::shuffle::fisher_yates_shuffle(
+            &mut recent_ids,
+            mix_seed ^ 0x9E37_79B9_7F4A_7C15,
+        );
+        chained_ids = pinned_ids;
+        chained_ids.extend(fresh_ids);
+        chained_ids.extend(recent_ids);
+        effective_reason = "Seeded history-aware shuffle (analysis unavailable)".to_string();
+    }
 
     // Map chained_ids back to entry_ids for apply_smart_queue_reorder
     let mut reordered_entry_ids = Vec::with_capacity(chained_ids.len());
-    for tid in &chained_ids {
-        if let Some(ids) = entry_by_track.get_mut(tid) {
-            if !ids.is_empty() {
-                reordered_entry_ids.push(ids.remove(0));
+    if first_decision.fallback_reason.is_some() {
+        let mut all_tail_by_track: HashMap<&str, Vec<u64>> = HashMap::with_capacity(tail_entries.len());
+        for e in tail_entries {
+            all_tail_by_track.entry(e.track_id.as_str()).or_default().push(e.entry_id);
+        }
+        for tid in &chained_ids {
+            if let Some(ids) = all_tail_by_track.get_mut(tid.as_str()) {
+                if !ids.is_empty() {
+                    reordered_entry_ids.push(ids.remove(0));
+                }
+            }
+        }
+    } else {
+        for tid in &chained_ids {
+            if let Some(ids) = entry_by_track.get_mut(tid) {
+                if !ids.is_empty() {
+                    reordered_entry_ids.push(ids.remove(0));
+                }
             }
         }
     }
@@ -454,7 +494,7 @@ pub fn apply_smart_mix_on_timeline_with_history(
         candidate_count: first_decision.candidate_count,
         analyzed_candidate_count: first_decision.analyzed_candidate_count,
         selected_track_id: first_decision.selected_track_id,
-        selection_reason: first_decision.selection_reason,
+        selection_reason: effective_reason,
         bpm_compat_score: first_decision.selected_score.as_ref().map(|s| s.tempo_score),
         harmonic_compat_score: first_decision.selected_score.as_ref().map(|s| s.harmonic_score),
         predicted_strategy: first_decision
@@ -468,7 +508,69 @@ pub fn apply_smart_mix_on_timeline_with_history(
         after_top_10,
         changed_positions_count,
         no_reorder_reason,
+        seed: Some(mix_seed),
+        history_penalty: Some(first_decision.selected_history_penalty),
+        near_tie_count: Some(first_decision.near_tie_count),
+        near_tie_selected: Some(first_decision.near_tie_selected),
+        compatibility_score: first_decision.selected_score.as_ref().map(|s| s.total_score),
     })
+}
+
+pub fn record_smart_mix_decision(
+    recorders: &std::sync::Mutex<crate::diagnostics_recorders::DiagnosticsRecorders>,
+    player: &PlayerState,
+    collection_size: usize,
+    diag: &SmartQueueDiagnostics,
+) {
+    let Ok(mut drec) = recorders.lock() else {
+        return;
+    };
+    let now_ms_q = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let sel_id = diag.selected_track_id.clone();
+    let sel_tr = sel_id
+        .as_deref()
+        .and_then(|id| player.queue.iter().find(|t| t.id == id));
+    let bucket = match diag.compatibility_score {
+        Some(sc) if diag.analyzed_candidate_count > 0 => {
+            if sc >= 70.0 {
+                "analyzed_compatible"
+            } else {
+                "analyzed_incompatible"
+            }
+        }
+        _ => "unknown",
+    };
+    drec.record_queue_event(crate::diagnostics_recorders::QueueEvent {
+        timestamp_ms: now_ms_q,
+        event_kind: "smart_mix_decision".to_string(),
+        collection_id: player.playback_context.context_key(),
+        collection_size,
+        loaded_count: player.queue.len(),
+        order_mode: order_mode_label(player.order_mode).to_string(),
+        seed: diag.seed,
+        queue_revision: player.queue_revision,
+        queue_generation: player.queue_generation,
+        selected_track_id: sel_id,
+        selected_title: sel_tr.map(|t| t.title.clone()),
+        selected_artist: sel_tr.map(|t| t.artist.clone()),
+        selection_reason: Some(diag.selection_reason.clone()),
+        analyzed_pool_size: Some(diag.analyzed_candidate_count as usize),
+        unexplored_pool_size: Some(
+            (diag.candidate_count as usize).saturating_sub(diag.analyzed_candidate_count as usize),
+        ),
+        compatibility_score: diag.compatibility_score,
+        history_penalty: diag.history_penalty,
+        near_tie_count: diag.near_tie_count.map(|n| n as usize),
+        near_tie_selected: diag.near_tie_selected,
+        music_index_coverage_pct: Some(diag.music_index_coverage_pct),
+        unexplored_ratio_pct: Some(100.0 - diag.music_index_coverage_pct),
+        is_repeat: false,
+        is_unexplored: diag.analyzed_candidate_count == 0,
+        compatibility_bucket: bucket.to_string(),
+    });
 }
 
 pub async fn build_timeline_for_queue(
@@ -624,6 +726,12 @@ pub async fn apply_order_mode(
             }
             if let Some(mut d) = diag {
                 d.queue_revision = player.queue_revision;
+                record_smart_mix_decision(
+                    &state.diagnostics_recorders,
+                    &player,
+                    tl.unshuffled_entries.len(),
+                    &d,
+                );
                 if let Ok(mut slot) = state.smart_queue_diag.lock() {
                     *slot = Some(d);
                 }
@@ -739,6 +847,12 @@ pub async fn append_partial_collection_tracks(
                 }
                 if let Some(mut d) = diag {
                     d.queue_revision = player.queue_revision;
+                    record_smart_mix_decision(
+                        &state.diagnostics_recorders,
+                        &player,
+                        tl.unshuffled_entries.len(),
+                        &d,
+                    );
                     if let Ok(mut slot) = state.smart_queue_diag.lock() {
                         *slot = Some(d);
                     }
@@ -1159,6 +1273,104 @@ mod tests {
             1,
         );
         assert_eq!(tl.entries[1].track_id, next_before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_3176_tracks_10_analyzed_incompatible_and_repeated_smart_mix() {
+        let dir = std::env::temp_dir().join(format!(
+            "flowly_pc65_3176_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let coord = crate::analysis_v2::AnalysisCoordinator::new(&dir);
+        let tracks: Vec<Track> = (0..3176).map(make_track).collect();
+        // Only 10 analyzed tracks (0.3% coverage): current t0 = 124 BPM / 8A,
+        // and 9 incompatible analyzed tracks at t1..t9 = 80 BPM / 2B.
+        coord.insert_test_analysis(&make_analysis("ym:t0", 124.0, "8A", 0.70));
+        for i in 1..10 {
+            coord.insert_test_analysis(&make_analysis(&format!("ym:t{i}"), 80.0, "2B", 0.30));
+        }
+
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let mut tl = PlaybackTimeline::new("ym_1", &ids, TimelineOrderMode::Original, 42);
+        let mut player = PlayerState {
+            current_track: Some(tracks[0].clone()),
+            queue: tracks.clone(),
+            order_mode: PlaybackOrderMode::SmartMix,
+            shuffle: true,
+            ..Default::default()
+        };
+        tl.set_order_mode(TimelineOrderMode::SmartMix, 42);
+        let diag = apply_smart_mix_on_timeline_with_history(
+            &mut tl,
+            &player,
+            &[],
+            None,
+            &coord,
+            &flowly_core::models::AudioEffectsConfig::default(),
+            1,
+        )
+        .expect("diag");
+
+        // Incompatible analyzed tracks must NOT monopolize the first 10 positions
+        let unexplored_in_top10 = diag
+            .after_top_10
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("ym:t")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n >= 10)
+            })
+            .count();
+        assert!(
+            unexplored_in_top10 >= 5,
+            "expected >= 5 unexplored tracks distributed in top 10, got {:?}",
+            diag.after_top_10
+        );
+        assert!(diag.seed.is_some());
+        assert!(diag.history_penalty.is_some());
+        assert!(diag.near_tie_selected.is_some());
+
+        // Repeated Smart Mix activations when current track has NO analysis must NOT stay Original
+        player.current_track = Some(tracks[500].clone());
+        let mut tl2 = PlaybackTimeline::new("ym_1", &ids, TimelineOrderMode::Original, 77);
+        let _ = tl2.jump_to_track_id("ym:t500");
+        tl2.set_order_mode(TimelineOrderMode::SmartMix, 77);
+        let diag2 = apply_smart_mix_on_timeline_with_history(
+            &mut tl2,
+            &player,
+            &[],
+            None,
+            &coord,
+            &flowly_core::models::AudioEffectsConfig::default(),
+            1,
+        )
+        .expect("diag2");
+        assert!(
+            diag2.selection_reason.contains("Seeded history-aware shuffle"),
+            "expected seeded shuffle fallback, got {}",
+            diag2.selection_reason
+        );
+        assert!(diag2.changed_positions_count > 0, "must not preserve Original order");
+
+        // Re-activating Original -> SmartMix produces a fresh valid reorder
+        tl2.set_order_mode(TimelineOrderMode::Original, 78);
+        tl2.set_order_mode(TimelineOrderMode::SmartMix, 79);
+        let diag3 = apply_smart_mix_on_timeline_with_history(
+            &mut tl2,
+            &player,
+            &[],
+            None,
+            &coord,
+            &flowly_core::models::AudioEffectsConfig::default(),
+            2,
+        )
+        .expect("diag3");
+        assert!(diag3.changed_positions_count > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

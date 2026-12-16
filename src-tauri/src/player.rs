@@ -84,6 +84,16 @@ pub struct SmartQueueDiagnostics {
     pub after_top_10: Vec<String>,
     pub changed_positions_count: usize,
     pub no_reorder_reason: Option<String>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub history_penalty: Option<f64>,
+    #[serde(default)]
+    pub near_tie_count: Option<u32>,
+    #[serde(default)]
+    pub near_tie_selected: Option<bool>,
+    #[serde(default)]
+    pub compatibility_score: Option<f64>,
 }
 
 #[derive(Debug, Default)]

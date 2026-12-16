@@ -556,6 +556,12 @@ async fn play_track_inner_with_order(
                 crate::smart_timeline::sync_player_from_timeline(&mut player, &tl, &state.queue_entry_seq);
                 if let Some(mut d) = diag {
                     d.queue_revision = player.queue_revision;
+                    crate::smart_timeline::record_smart_mix_decision(
+                        &state.diagnostics_recorders,
+                        &player,
+                        tl.unshuffled_entries.len(),
+                        &d,
+                    );
                     if let Ok(mut slot) = state.smart_queue_diag.lock() {
                         *slot = Some(d);
                     }
@@ -1562,18 +1568,22 @@ pub async fn next_track(
     // переключаемся мгновенно без ожидания сетевого refill_wave_if_needed.
     let wave_on = *state.wave_active.read().await;
     if !wave_on {
-        let account_epoch = {
+        let (account_key, account_epoch, yandex_quality) = {
             let reg = state.registry.read().await;
-            reg.yandex.auth_epoch()
+            (
+                reg.yandex.account_scope(),
+                reg.yandex.auth_epoch(),
+                reg.yandex.quality(),
+            )
         };
         let hist = state.play_history.read().await.clone();
-        let account_key = state.registry.read().await.yandex.account_scope();
         let persistent_hist = {
             let vault = state.vault.read().await;
             vault.data.recent_history_by_account.get(&account_key).cloned()
         };
         let effects_cfg = state.effects.read().await.clone();
         let mut maybe_next_track: Option<Track> = None;
+        let mut outgoing_for_bg_analysis: Option<Track> = None;
         let mut ended_queue = false;
         {
             let mut player = state.player.write().await;
@@ -1586,6 +1596,7 @@ pub async fn next_track(
                 let finished = !manual.unwrap_or(false);
                 if let Some(next_entry) = tl.next(finished).cloned() {
                     if let Some(cur) = player.current_track.clone() {
+                        outgoing_for_bg_analysis = Some(cur.clone());
                         let mut h = state.play_history.write().await;
                         if h.last().map(|t| &t.id) != Some(&cur.id) {
                             h.push(cur);
@@ -1610,6 +1621,12 @@ pub async fn next_track(
                     );
                     if let Some(mut d) = diag {
                         d.queue_revision = player.queue_revision;
+                        crate::smart_timeline::record_smart_mix_decision(
+                            &state.diagnostics_recorders,
+                            &player,
+                            tl.unshuffled_entries.len(),
+                            &d,
+                        );
                         if let Ok(mut slot) = state.smart_queue_diag.lock() {
                             *slot = Some(d);
                         }
@@ -1624,6 +1641,21 @@ pub async fn next_track(
                     ended_queue = true;
                 }
             }
+        }
+        if let Some(out_tr) = outgoing_for_bg_analysis {
+            let (bg_scope, bg_q, bg_epoch) = match out_tr.source {
+                SourceKind::Yandex => (account_key.as_str(), yandex_quality, account_epoch),
+                SourceKind::SoundCloud => ("sc", 0, 0),
+                SourceKind::Local => ("local", 0, 0),
+            };
+            let _ = state.analysis_v2.schedule_or_get(
+                out_tr,
+                crate::analysis_v2::AnalysisPriority::Background,
+                &state.track_cache,
+                bg_scope,
+                bg_q,
+                bg_epoch,
+            );
         }
         if ended_queue {
             return Ok(state.player.read().await.clone());
@@ -3584,9 +3616,22 @@ pub async fn set_lyrics_offset(
 #[tauri::command]
 pub async fn analyze_track_v2(
     state: State<'_, AppState>,
-    track: Track,
+    mut track: Track,
     priority: Option<crate::analysis_v2::AnalysisPriority>,
 ) -> Result<Option<crate::analysis_v2::LegacyAnalysisSnapshot>, String> {
+    if track.playback_url.is_none() {
+        let player = state.player.read().await;
+        if let Some(ref cur) = player.current_track {
+            if cur.id == track.id && cur.playback_url.is_some() {
+                track.playback_url = cur.playback_url.clone();
+            }
+        }
+        if track.playback_url.is_none() {
+            if let Some(qtr) = player.queue.iter().find(|t| t.id == track.id && t.playback_url.is_some()) {
+                track.playback_url = qtr.playback_url.clone();
+            }
+        }
+    }
     let (account_scope, quality, auth_epoch) = if track.source == SourceKind::Yandex {
         let reg = state.registry.read().await;
         (

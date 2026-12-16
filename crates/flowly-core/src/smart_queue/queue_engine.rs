@@ -48,16 +48,18 @@ pub fn compute_adaptive_window_quota(
         };
     }
     let cov = analyzed_total as f64 / total as f64;
-    let (base_unexplored, cadence) = if unexplored_total == 0 {
-        (0usize, 0usize)
+    let (base_unexplored, base_analyzed_cap, cadence) = if unexplored_total == 0 {
+        (0usize, window_size, 0usize)
+    } else if cov < 0.05 {
+        (8, 8, 2) // < 5% coverage: distribute unexplored every 2nd track, never dump all 10 analyzed at front
     } else if cov <= 0.15 {
-        (5, 3) // 11 analyzed / 5 unexplored -> 1 unexplored every 3rd step
+        (5, 11, 3) // 11 analyzed / 5 unexplored -> 1 unexplored every 3rd step
     } else if cov <= 0.50 {
-        (4, 4) // 12 / 4 -> every 4th step
+        (4, 12, 4) // 12 / 4 -> every 4th step
     } else if cov <= 0.85 {
-        (3, 5) // 13 / 3 -> every 5th step
+        (3, 13, 5) // 13 / 3 -> every 5th step
     } else {
-        (2, 6) // 14 / 2 -> every 6th step
+        (2, 14, 6) // 14 / 2 -> every 6th step
     };
 
     let scaled_unexplored = if window_size == 16 {
@@ -65,8 +67,16 @@ pub fn compute_adaptive_window_quota(
     } else {
         ((base_unexplored * window_size) + 8) / 16
     };
+    let scaled_analyzed_cap = if window_size == 16 {
+        base_analyzed_cap
+    } else {
+        ((base_analyzed_cap * window_size) + 8) / 16
+    };
     let mut unexplored_quota = scaled_unexplored.min(unexplored_total).min(window_size);
-    let mut analyzed_quota = window_size.saturating_sub(unexplored_quota).min(analyzed_total);
+    let mut analyzed_quota = window_size
+        .saturating_sub(unexplored_quota)
+        .min(analyzed_total)
+        .min(scaled_analyzed_cap);
 
     // Backfill remaining slots if either pool is smaller than its target
     let used = analyzed_quota + unexplored_quota;
@@ -103,6 +113,9 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
             planning_time_us: start_ts.elapsed().as_micros() as u64,
             account_epoch: req.account_epoch,
             queue_generation: req.queue_generation,
+            near_tie_count: 0,
+            near_tie_selected: false,
+            selected_history_penalty: 0.0,
         };
     }
 
@@ -123,6 +136,9 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
             planning_time_us: start_ts.elapsed().as_micros() as u64,
             account_epoch: req.account_epoch,
             queue_generation: req.queue_generation,
+            near_tie_count: 0,
+            near_tie_selected: false,
+            selected_history_penalty: 0.0,
         };
     }
 
@@ -157,6 +173,9 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
             planning_time_us: start_ts.elapsed().as_micros() as u64,
             account_epoch: req.account_epoch,
             queue_generation: req.queue_generation,
+            near_tie_count: 0,
+            near_tie_selected: false,
+            selected_history_penalty: 0.0,
         };
     }
 
@@ -174,6 +193,9 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
             planning_time_us: start_ts.elapsed().as_micros() as u64,
             account_epoch: req.account_epoch,
             queue_generation: req.queue_generation,
+            near_tie_count: 0,
+            near_tie_selected: false,
+            selected_history_penalty: 0.0,
         };
     }
 
@@ -264,6 +286,7 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
             .then_with(|| a.0.cmp(&b.0))
     });
 
+    let near_tie_count = near_ties.len() as u32;
     let pick_slot = if near_ties.len() > 1 && !slice[near_ties[0].0].is_manual_pinned {
         let seed = req.queue_generation
             ^ req.account_epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -273,7 +296,10 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
     } else {
         0
     };
+    let near_tie_selected = near_tie_count > 1;
     let (best_idx, best_score, _) = near_ties.swap_remove(pick_slot);
+    let selected_history_penalty =
+        decaying_track_repeat_penalty(&req.candidates[best_idx].track_id, &req.recent_track_ids);
 
     // Build reordered window preserving EVERY track ID without duplicates or losses
     let mut reordered: Vec<String> = Vec::with_capacity(req.candidates.len());
@@ -308,6 +334,9 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
         planning_time_us: start_ts.elapsed().as_micros() as u64,
         account_epoch: req.account_epoch,
         queue_generation: req.queue_generation,
+        near_tie_count,
+        near_tie_selected,
+        selected_history_penalty,
     }
 }
 
@@ -449,8 +478,29 @@ pub fn plan_smart_queue_chain(
             if dec.fallback_reason.is_some() {
                 None
             } else {
-                dec.selected_track_id
-                    .and_then(|pid| remaining.iter().position(|c| c.track_id == pid))
+                let is_incompatible_analyzed = dec.selected_score.as_ref().is_some_and(|sc| {
+                    sc.has_analysis
+                        && (sc.total_score < 60.0
+                            || sc.predicted_strategy == crate::transition_planner::TransitionStrategy::SmoothFade)
+                });
+                let picked_idx = dec
+                    .selected_track_id
+                    .and_then(|pid| remaining.iter().position(|c| c.track_id == pid));
+                let is_pinned = picked_idx
+                    .and_then(|i| remaining.get(i))
+                    .is_some_and(|c| c.is_manual_pinned);
+                if is_incompatible_analyzed && !is_pinned {
+                    pick_unexplored_candidate_index(
+                        &remaining,
+                        &recent_track_ids,
+                        &recent_artists,
+                        &step_cur_artist,
+                        seed ^ (step as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9),
+                    )
+                    .or(picked_idx)
+                } else {
+                    picked_idx
+                }
             }
         };
 
