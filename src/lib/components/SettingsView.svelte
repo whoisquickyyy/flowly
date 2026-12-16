@@ -1707,9 +1707,21 @@
           <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.analyzedCandidateCount}/{smartQueueDiag.candidateCount} · {smartQueueDiag.planningTimeUs} µs · {smartQueueDiag.predictedStrategy ?? smartQueueDiag.fallbackReason ?? '—'}</span></div>
         </div>
         <div class="cache-row">
-          <div class="cache-row-left"><span>Выбор · BPM/Camelot</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
+          <div class="cache-row-left"><span>Выбор · Изменено поз. · BPM/Camelot</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · Δ{smartQueueDiag.changedPositionsCount ?? 0} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
         </div>
+        {#if smartQueueDiag.noReorderReason}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>Причина сохранения порядка</span></div>
+            <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.noReorderReason}</span></div>
+          </div>
+        {/if}
+        {#if smartQueueDiag.beforeTop10?.length}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>До → После (топ-10)</span></div>
+            <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.beforeTop10.slice(0, 4).join(', ')} → {(smartQueueDiag.afterTop10 ?? []).slice(0, 4).join(', ')}</span></div>
+          </div>
+        {/if}
       </div>
     {/if}
   </div>
@@ -2191,9 +2203,21 @@
           <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.analyzedCandidateCount}/{smartQueueDiag.candidateCount} · {smartQueueDiag.planningTimeUs} µs · {smartQueueDiag.predictedStrategy ?? smartQueueDiag.fallbackReason ?? '—'}</span></div>
         </div>
         <div class="cache-row">
-          <div class="cache-row-left"><span>Выбор · BPM/Camelot</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
+          <div class="cache-row-left"><span>Выбор · Изменено поз. · BPM/Camelot</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · Δ{smartQueueDiag.changedPositionsCount ?? 0} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
         </div>
+        {#if smartQueueDiag.noReorderReason}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>Причина сохранения порядка</span></div>
+            <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.noReorderReason}</span></div>
+          </div>
+        {/if}
+        {#if smartQueueDiag.beforeTop10?.length}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>До → После (топ-10)</span></div>
+            <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.beforeTop10.slice(0, 4).join(', ')} → {(smartQueueDiag.afterTop10 ?? []).slice(0, 4).join(', ')}</span></div>
+          </div>
+        {/if}
       </div>
     {/if}
   </div>

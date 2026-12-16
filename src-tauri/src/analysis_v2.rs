@@ -407,6 +407,11 @@ impl AnalysisCoordinator {
         None
     }
 
+    #[cfg(test)]
+    pub fn insert_test_analysis(&self, analysis: &AudioAnalysisV2) {
+        self.engine.cache_analysis(analysis);
+    }
+
     #[allow(dead_code)]
     pub fn cancel_track(&self, track_id: &str) {
         self.engine.cancel(track_id);

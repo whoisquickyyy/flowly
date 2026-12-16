@@ -80,6 +80,10 @@ pub struct SmartQueueDiagnostics {
     pub fallback_reason: Option<String>,
     pub planning_time_us: u64,
     pub queue_revision: u64,
+    pub before_top_10: Vec<String>,
+    pub after_top_10: Vec<String>,
+    pub changed_positions_count: usize,
+    pub no_reorder_reason: Option<String>,
 }
 
 #[derive(Debug, Default)]

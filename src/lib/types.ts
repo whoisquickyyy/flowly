@@ -406,6 +406,10 @@ export interface SmartQueueDiagnostics {
   fallbackReason: string | null;
   planningTimeUs: number;
   queueRevision: number;
+  beforeTop10?: string[];
+  afterTop10?: string[];
+  changedPositionsCount?: number;
+  noReorderReason?: string | null;
 }
 
 export interface PlayerState {

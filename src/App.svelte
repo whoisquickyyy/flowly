@@ -1790,7 +1790,11 @@
         trackRemembered = false;
       }      stallAttempts = {};
 
-      if (url && player.current_track?.id && mixConfig.enabled && mixConfig.preset === 'auto') {
+      if (
+        url &&
+        player.current_track?.id &&
+        ((mixConfig.enabled && mixConfig.preset === 'auto') || player.order_mode === 'smartMix')
+      ) {
         const curTr = player.current_track;
         const analyzeGen = switchToken;
         setTimeout(() => {

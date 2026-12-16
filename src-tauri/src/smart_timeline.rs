@@ -121,13 +121,19 @@ pub fn apply_smart_mix_on_timeline(
     let cur = player.current_track.as_ref()?;
     let mutable_start = tl.committed_frontier + 1;
     if tl.current_index < tl.committed_frontier || mutable_start >= tl.entries.len() {
+        let reason = if tl.current_index < tl.committed_frontier {
+            "Committed future preserved (navigated back)"
+        } else {
+            "No uncommitted tail"
+        };
         return Some(SmartQueueDiagnostics {
             order_mode: order_mode_label(player.order_mode).to_string(),
             context_key: player.playback_context.context_key(),
             collection_size: tl.unshuffled_entries.len(),
             queue_size: player.queue.len(),
-            selection_reason: "Committed history preserved".to_string(),
-            fallback_reason: Some("No uncommitted tail".to_string()),
+            selection_reason: reason.to_string(),
+            fallback_reason: Some(reason.to_string()),
+            no_reorder_reason: Some(reason.to_string()),
             queue_revision: player.queue_revision,
             ..Default::default()
         });
@@ -140,17 +146,132 @@ pub fn apply_smart_mix_on_timeline(
         .collect();
 
     let tail_entries = &tl.entries[mutable_start..];
-    let window = tail_entries.len().min(16);
-    let mut candidates = Vec::with_capacity(window);
-    let mut entry_by_track: HashMap<String, Vec<u64>> = HashMap::with_capacity(window);
+    let before_top_10: Vec<String> = tail_entries
+        .iter()
+        .take(10)
+        .map(|e| e.track_id.clone())
+        .collect();
 
-    for (idx, e) in tail_entries[..window].iter().enumerate() {
+    // Scan Music Index across the entire collection tail (O(N) fast HashMap lookup):
+    // gather analyzed tracks from anywhere in the collection + leading unanalyzed tracks up to window.
+    let mut analyzed_in_queue = 0usize;
+    let cur_analysis = analysis_v2.get_cached(&cur.id);
+    if cur_analysis.is_some() {
+        analyzed_in_queue += 1;
+    }
+    let mut analyzed_tail_indices = Vec::new();
+    for (idx, e) in tail_entries.iter().enumerate() {
+        if analysis_v2.get_cached(&e.track_id).is_some() {
+            analyzed_in_queue += 1;
+            analyzed_tail_indices.push(idx);
+        }
+    }
+    for e in &tl.entries[..mutable_start] {
+        if e.track_id != cur.id && analysis_v2.get_cached(&e.track_id).is_some() {
+            analyzed_in_queue += 1;
+        }
+    }
+    let coverage_pct = if player.queue.is_empty() {
+        0.0
+    } else {
+        ((analyzed_in_queue as f32 / player.queue.len() as f32) * 100.0 * 10.0).round() / 10.0
+    };
+
+    // Sample up to 64 representative analyzed tracks across the entire collection tail,
+    // then pre-rank against current track so compatible tracks anywhere in the collection enter the 16-slot window.
+    let sampled_analyzed: Vec<usize> = if analyzed_tail_indices.len() <= 64 {
+        analyzed_tail_indices
+    } else {
+        flowly_core::smart_queue::shuffle::sample_representative_candidate_indices(
+            analyzed_tail_indices.len(),
+            64,
+            tl.queue_generation,
+        )
+        .into_iter()
+        .map(|i| analyzed_tail_indices[i])
+        .collect()
+    };
+
+    let mut ranked_analyzed: Vec<(usize, f64)> = sampled_analyzed
+        .into_iter()
+        .map(|tail_idx| {
+            let e = &tail_entries[tail_idx];
+            let tr = by_id.get(e.track_id.as_str()).copied();
+            let a = analysis_v2.get_cached(&e.track_id);
+            let cand = MixCandidateInput {
+                track_id: e.track_id.clone(),
+                artist: tr.map(|t| t.artist.clone()).unwrap_or_default(),
+                original_index: tail_idx as u32,
+                analysis: a,
+                duration_sec: tr.map(|t| t.duration as f64).unwrap_or(180.0),
+                is_manual_pinned: e.is_manual_pinned,
+                deferred_count: 0,
+            };
+            let s = if cur_analysis.is_some() {
+                flowly_core::smart_queue::compatibility::score_candidate_pair(
+                    &cur.id,
+                    &cur.artist,
+                    cur_analysis.as_ref(),
+                    cur.duration as f64,
+                    &cand,
+                    &[],
+                    &AutoMixSettingsInput {
+                        enabled: effects.crossfade_sec > 0,
+                        smart_automix_enabled: true,
+                        preferred_crossfade_sec: effects.crossfade_sec as f64,
+                        target_lufs: effects.loudness_target_lufs,
+                        preserve_pitch_tempo_sync: true,
+                        max_tempo_shift_ratio: 0.06,
+                    },
+                    &Default::default(),
+                    account_epoch,
+                    tl.queue_generation,
+                )
+                .total_score
+            } else {
+                0.0
+            };
+            (tail_idx, s)
+        })
+        .collect();
+    ranked_analyzed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Build candidate pool: manual pins first, then top compatible analyzed tracks from entire collection, then head tail
+    let mut selected_indices: Vec<usize> = Vec::with_capacity(16);
+    let mut used_idx: HashSet<usize> = HashSet::with_capacity(16);
+    for (idx, e) in tail_entries.iter().enumerate() {
+        if e.is_manual_pinned && selected_indices.len() < 16 && used_idx.insert(idx) {
+            selected_indices.push(idx);
+        }
+    }
+    for (idx, _) in ranked_analyzed {
+        if selected_indices.len() >= 16 {
+            break;
+        }
+        if used_idx.insert(idx) {
+            selected_indices.push(idx);
+        }
+    }
+    for idx in 0..tail_entries.len() {
+        if selected_indices.len() >= 16 {
+            break;
+        }
+        if used_idx.insert(idx) {
+            selected_indices.push(idx);
+        }
+    }
+
+    let window = selected_indices.len();
+    let mut entry_by_track: HashMap<String, Vec<u64>> = HashMap::with_capacity(window);
+    let mut pool_candidates: Vec<MixCandidateInput> = Vec::with_capacity(window);
+    for (pos, &tail_idx) in selected_indices.iter().enumerate() {
+        let e = &tail_entries[tail_idx];
         let tr = by_id.get(e.track_id.as_str()).copied();
         let analysis = analysis_v2.get_cached(&e.track_id);
-        candidates.push(MixCandidateInput {
+        pool_candidates.push(MixCandidateInput {
             track_id: e.track_id.clone(),
             artist: tr.map(|t| t.artist.clone()).unwrap_or_default(),
-            original_index: idx as u32,
+            original_index: pos as u32,
             analysis,
             duration_sec: tr.map(|t| t.duration as f64).unwrap_or(180.0),
             is_manual_pinned: e.is_manual_pinned,
@@ -162,69 +283,136 @@ pub fn apply_smart_mix_on_timeline(
             .push(e.entry_id);
     }
 
-    let cur_analysis = analysis_v2.get_cached(&cur.id);
-    let mut analyzed_in_queue = usize::from(cur_analysis.is_some());
-    for t in &player.queue {
-        if t.id != cur.id && analysis_v2.get_cached(&t.id).is_some() {
-            analyzed_in_queue += 1;
-        }
-    }
-    let coverage_pct = if player.queue.is_empty() {
-        0.0
-    } else {
-        ((analyzed_in_queue as f32 / player.queue.len() as f32) * 100.0 * 10.0).round() / 10.0
-    };
-
-    let recent_artists: Vec<String> = play_history
+    let mut recent_artists: Vec<String> = play_history
         .iter()
         .rev()
         .take(5)
         .map(|t| t.artist.clone())
         .chain(std::iter::once(cur.artist.clone()))
         .collect();
-    let recent_track_ids: Vec<String> = play_history
+    let mut recent_track_ids: Vec<String> = play_history
         .iter()
         .rev()
         .take(25)
         .map(|t| t.id.clone())
         .collect();
 
-    let req = SmartQueueRequest {
+    let settings = AutoMixSettingsInput {
+        enabled: effects.crossfade_sec > 0,
+        smart_automix_enabled: true,
+        preferred_crossfade_sec: effects.crossfade_sec as f64,
+        target_lufs: effects.loudness_target_lufs,
+        preserve_pitch_tempo_sync: true,
+        max_tempo_shift_ratio: 0.06,
+    };
+
+    let first_decision = plan_smart_queue(&SmartQueueRequest {
         current_track_id: cur.id.clone(),
         current_artist: cur.artist.clone(),
-        current_analysis: cur_analysis,
+        current_analysis: cur_analysis.clone(),
         current_duration_sec: cur.duration as f64,
-        candidates,
-        recent_artists,
-        recent_track_ids,
-        settings: AutoMixSettingsInput {
-            enabled: effects.crossfade_sec > 0,
-            smart_automix_enabled: true,
-            preferred_crossfade_sec: effects.crossfade_sec as f64,
-            target_lufs: effects.loudness_target_lufs,
-            preserve_pitch_tempo_sync: true,
-            max_tempo_shift_ratio: 0.06,
-        },
+        candidates: pool_candidates.clone(),
+        recent_artists: recent_artists.clone(),
+        recent_track_ids: recent_track_ids.clone(),
+        settings: settings.clone(),
         weights: None,
         window_size: window as u32,
         lookahead_depth: 3,
         account_epoch,
         queue_generation: tl.queue_generation,
         is_protected_context: player.playback_context.is_wave(),
-    };
+    });
 
-    let decision = plan_smart_queue(&req);
+    // Chain up to 10 compatible tracks into the upcoming queue when analysis is available
+    let mut chained_ids: Vec<String> = Vec::with_capacity(window);
+    let mut total_plan_us = first_decision.planning_time_us;
+    if first_decision.fallback_reason.is_none() {
+        let mut remaining = pool_candidates;
+        let mut step_cur_id = cur.id.clone();
+        let mut step_cur_artist = cur.artist.clone();
+        let mut step_cur_analysis = cur_analysis;
+        let mut step_cur_dur = cur.duration as f64;
+        let max_steps = 10.min(remaining.len());
+        for step in 0..max_steps {
+            let dec = if step == 0 {
+                first_decision.clone()
+            } else {
+                let d = plan_smart_queue(&SmartQueueRequest {
+                    current_track_id: step_cur_id.clone(),
+                    current_artist: step_cur_artist.clone(),
+                    current_analysis: step_cur_analysis.clone(),
+                    current_duration_sec: step_cur_dur,
+                    candidates: remaining.clone(),
+                    recent_artists: recent_artists.clone(),
+                    recent_track_ids: recent_track_ids.clone(),
+                    settings: settings.clone(),
+                    weights: None,
+                    window_size: remaining.len().min(16) as u32,
+                    lookahead_depth: 2,
+                    account_epoch,
+                    queue_generation: tl.queue_generation,
+                    is_protected_context: false,
+                });
+                total_plan_us = total_plan_us.saturating_add(d.planning_time_us);
+                d
+            };
+            let Some(picked_id) = dec.selected_track_id else {
+                break;
+            };
+            if dec.fallback_reason.is_some() {
+                break;
+            }
+            if let Some(pos) = remaining.iter().position(|c| c.track_id == picked_id) {
+                let picked = remaining.remove(pos);
+                chained_ids.push(picked.track_id.clone());
+                recent_artists.push(picked.artist.clone());
+                recent_track_ids.push(picked.track_id.clone());
+                step_cur_id = picked.track_id;
+                step_cur_artist = picked.artist;
+                step_cur_analysis = picked.analysis;
+                step_cur_dur = picked.duration_sec;
+                if step_cur_analysis.is_none() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        for rem in remaining {
+            chained_ids.push(rem.track_id);
+        }
+    } else {
+        chained_ids = first_decision.reordered_track_ids.clone();
+    }
 
-    // Map reordered_track_ids back to entry_ids for apply_smart_queue_reorder
-    let mut reordered_entry_ids = Vec::with_capacity(decision.reordered_track_ids.len());
-    for tid in &decision.reordered_track_ids {
+    // Map chained_ids back to entry_ids for apply_smart_queue_reorder
+    let mut reordered_entry_ids = Vec::with_capacity(chained_ids.len());
+    for tid in &chained_ids {
         if let Some(ids) = entry_by_track.get_mut(tid) {
             if !ids.is_empty() {
                 reordered_entry_ids.push(ids.remove(0));
             }
         }
     }
-    let _ = tl.apply_smart_queue_reorder(tl.queue_generation, &reordered_entry_ids);
+    let applied = tl.apply_smart_queue_reorder(tl.queue_generation, &reordered_entry_ids);
+    let after_top_10: Vec<String> = tl.entries[mutable_start..]
+        .iter()
+        .take(10)
+        .map(|e| e.track_id.clone())
+        .collect();
+    let changed_positions_count = before_top_10
+        .iter()
+        .zip(after_top_10.iter())
+        .filter(|(a, b)| a != b)
+        .count();
+    let no_reorder_reason = if changed_positions_count == 0 {
+        first_decision
+            .fallback_reason
+            .clone()
+            .or_else(|| if !applied { Some("Reorder rejected by timeline guard".to_string()) } else { Some("Upcoming order already optimal".to_string()) })
+    } else {
+        None
+    };
 
     Some(SmartQueueDiagnostics {
         order_mode: order_mode_label(player.order_mode).to_string(),
@@ -233,19 +421,23 @@ pub fn apply_smart_mix_on_timeline(
         queue_size: player.queue.len(),
         music_index_coverage_pct: coverage_pct,
         analyzed_tracks_in_queue: analyzed_in_queue,
-        candidate_count: decision.candidate_count,
-        analyzed_candidate_count: decision.analyzed_candidate_count,
-        selected_track_id: decision.selected_track_id,
-        selection_reason: decision.selection_reason,
-        bpm_compat_score: decision.selected_score.as_ref().map(|s| s.tempo_score),
-        harmonic_compat_score: decision.selected_score.as_ref().map(|s| s.harmonic_score),
-        predicted_strategy: decision
+        candidate_count: first_decision.candidate_count,
+        analyzed_candidate_count: first_decision.analyzed_candidate_count,
+        selected_track_id: first_decision.selected_track_id,
+        selection_reason: first_decision.selection_reason,
+        bpm_compat_score: first_decision.selected_score.as_ref().map(|s| s.tempo_score),
+        harmonic_compat_score: first_decision.selected_score.as_ref().map(|s| s.harmonic_score),
+        predicted_strategy: first_decision
             .selected_score
             .as_ref()
             .map(|s| format!("{:?}", s.predicted_strategy)),
-        fallback_reason: decision.fallback_reason,
-        planning_time_us: decision.planning_time_us,
+        fallback_reason: first_decision.fallback_reason,
+        planning_time_us: total_plan_us,
         queue_revision: player.queue_revision,
+        before_top_10,
+        after_top_10,
+        changed_positions_count,
+        no_reorder_reason,
     })
 }
 
@@ -660,6 +852,66 @@ mod tests {
             assert_eq!(player.position_sec, 47);
             assert_eq!(player.volume, 85);
         }
+    }
+
+    #[test]
+    fn smart_mix_reorders_queue_with_compatible_analyzed_tracks_from_music_index() {
+        let dir = std::env::temp_dir().join(format!(
+            "flowly_pc6_smart_mix_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        let coord = crate::analysis_v2::AnalysisCoordinator::new(&dir);
+
+        // 25 tracks: current is 122 BPM / 8A; incompatible tracks sit at positions 1..18,
+        // while compatible 122 BPM / 8A tracks sit deep at positions 19, 20, 21!
+        let tracks: Vec<Track> = (0..25).map(make_track).collect();
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        coord.insert_test_analysis(&make_analysis("ym:t0", 122.0, "8A", 0.65));
+        for i in 1..19 {
+            coord.insert_test_analysis(&make_analysis(
+                &tracks[i].id,
+                85.0 + (i % 5) as f64,
+                "2B",
+                0.25,
+            ));
+        }
+        for i in 19..22 {
+            coord.insert_test_analysis(&make_analysis(&tracks[i].id, 122.0, "8A", 0.66));
+        }
+
+        let mut tl = PlaybackTimeline::new("ym_1", &ids, TimelineOrderMode::Original, 1);
+        let mut player = PlayerState {
+            current_track: Some(tracks[0].clone()),
+            is_playing: true,
+            order_mode: PlaybackOrderMode::SmartMix,
+            queue: tracks.clone(),
+            ..Default::default()
+        };
+        tl.set_order_mode(TimelineOrderMode::SmartMix, 2);
+
+        let diag = apply_smart_mix_on_timeline(
+            &mut tl,
+            &player,
+            &[],
+            &coord,
+            &flowly_core::models::AudioEffectsConfig::default(),
+            1,
+        )
+        .expect("diagnostics");
+        sync_player_from_timeline(&mut player, &tl, &AtomicU64::new(1));
+
+        assert!(diag.changed_positions_count > 0, "Smart Mix must reorder future queue");
+        assert!(diag.analyzed_candidate_count > 0);
+        // Compatible deep tracks (19..22) must be promoted to the front of upNext!
+        assert!(
+            ["ym:t19", "ym:t20", "ym:t21"].contains(&player.queue[1].id.as_str()),
+            "expected compatible track at pos 1, got {}",
+            player.queue[1].id
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
