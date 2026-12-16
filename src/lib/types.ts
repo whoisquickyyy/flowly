@@ -446,6 +446,19 @@ export interface ShadowComparisonReport {
   fallbackReason: string | null;
 }
 
+export interface WindowDiversityStats {
+  windowSize: number;
+  trackCount: number;
+  uniqueTracks: number;
+  uniqueArtists: number;
+  topArtistName: string;
+  topArtistCount: number;
+  topArtistConcentration: number;
+  crossSessionRepeats: number;
+  consecutiveArtistRepeats: number;
+  previouslySkippedCount: number;
+}
+
 export interface RotorDiagnostics {
   waveGeneration: number;
   feedbackSent: number;
@@ -458,4 +471,6 @@ export interface RotorDiagnostics {
   uniqueArtistsCount: number;
   maxArtistConcentration: number;
   batchRefreshCount: number;
+  rawBatchWindows: WindowDiversityStats[];
+  queueWindows: WindowDiversityStats[];
 }

@@ -519,6 +519,98 @@ fn primary_artist_key(artist: &str) -> String {
         .to_lowercase()
 }
 
+fn compute_window_stats(
+    samples: &std::collections::VecDeque<crate::player::WaveDiagSample>,
+    skipped_ids: &std::collections::HashSet<String>,
+    window_size: usize,
+) -> crate::player::WindowDiversityStats {
+    let total = samples.len();
+    let take_n = total.min(window_size);
+    let skip_n = total.saturating_sub(take_n);
+    let slice: Vec<&crate::player::WaveDiagSample> = samples.iter().skip(skip_n).collect();
+    let mut unique_tracks = std::collections::HashSet::new();
+    let mut artist_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut cross_repeats = 0usize;
+    let mut consecutive_artist_repeats = 0usize;
+    let mut previously_skipped_count = 0usize;
+    let mut prev_artist: Option<&str> = None;
+
+    for s in &slice {
+        unique_tracks.insert(s.track_id.as_str());
+        if !s.artist_key.is_empty() {
+            *artist_counts.entry(s.artist_key.clone()).or_insert(0) += 1;
+            if prev_artist == Some(s.artist_key.as_str()) {
+                consecutive_artist_repeats += 1;
+            }
+            prev_artist = Some(s.artist_key.as_str());
+        } else {
+            prev_artist = None;
+        }
+        if s.cross_session_repeat {
+            cross_repeats += 1;
+        }
+        if skipped_ids.contains(&s.track_id) {
+            previously_skipped_count += 1;
+        }
+    }
+
+    let (top_artist_name, top_artist_count) = artist_counts
+        .iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(k, c)| (k.clone(), *c))
+        .unwrap_or_default();
+    let top_artist_concentration = if slice.is_empty() {
+        0.0
+    } else {
+        (top_artist_count as f32) / (slice.len() as f32)
+    };
+
+    crate::player::WindowDiversityStats {
+        window_size,
+        track_count: slice.len(),
+        unique_tracks: unique_tracks.len(),
+        unique_artists: artist_counts.len(),
+        top_artist_name,
+        top_artist_count,
+        top_artist_concentration,
+        cross_session_repeats: cross_repeats,
+        consecutive_artist_repeats,
+        previously_skipped_count,
+    }
+}
+
+fn push_diversity_samples(
+    state: &AppState,
+    raw_tracks: &[Track],
+    queued_tracks: &[Track],
+    prev_hist: &std::collections::HashSet<String>,
+) {
+    if let Ok(mut tracker) = state.wave_diversity.lock() {
+        for t in raw_tracks {
+            let tid = t.id.trim_start_matches("ym:").to_string();
+            tracker.raw_samples.push_back(crate::player::WaveDiagSample {
+                cross_session_repeat: prev_hist.contains(&tid),
+                track_id: tid,
+                artist_key: primary_artist_key(&t.artist),
+            });
+            while tracker.raw_samples.len() > 100 {
+                tracker.raw_samples.pop_front();
+            }
+        }
+        for t in queued_tracks {
+            let tid = t.id.trim_start_matches("ym:").to_string();
+            tracker.queue_samples.push_back(crate::player::WaveDiagSample {
+                cross_session_repeat: prev_hist.contains(&tid),
+                track_id: tid,
+                artist_key: primary_artist_key(&t.artist),
+            });
+            while tracker.queue_samples.len() > 100 {
+                tracker.queue_samples.pop_front();
+            }
+        }
+    }
+}
+
 fn update_rotor_batch_diag(
     state: &AppState,
     tracks: &[Track],
@@ -626,6 +718,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         return Ok(false);
     }
     let mut dups = 0u64;
+    let mut accepted_for_queue = Vec::new();
     let existing: std::collections::HashSet<String> =
         player.queue.iter().map(|t| t.id.clone()).collect();
     for t in &more {
@@ -633,6 +726,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
             dups += 1;
         } else {
             player.queue.push(t.clone());
+            accepted_for_queue.push(t.clone());
         }
     }
     // В режиме «Моя волна» шафл отключён — треки идут строго в порядке потока
@@ -652,6 +746,8 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         let (wg, def_len, hist_len) = reg.yandex.wave_diagnostics_snapshot();
         (wg, def_len, hist_len, reg.yandex.export_wave_history())
     };
+    let empty_prev = std::collections::HashSet::new();
+    push_diversity_samples(state, &more, &accepted_for_queue, &empty_prev);
     update_rotor_batch_diag(state, &more, dups, 0, wg, def_len, hist_len);
     {
         let mut vault = state.vault.write().await;
@@ -1870,6 +1966,7 @@ pub async fn start_my_wave(
             let (wg, def_len, hist_len) = reg.yandex.wave_diagnostics_snapshot();
             (sid, last, wg, def_len, hist_len, reg.yandex.export_wave_history())
         };
+        push_diversity_samples(&state, &res.queue, &res.queue, &prev_hist_set);
         update_rotor_batch_diag(&state, &res.queue, 0, cross_repeats, wg, def_len, hist_len);
         let mut vault = state.vault.write().await;
         vault.data.wave_active = true;
@@ -2900,6 +2997,13 @@ pub async fn report_wave_feedback(
         (w, player.playback_context.yandex_play_context())
     };
     if track.source == SourceKind::Yandex {
+        if !positive && is_wave {
+            if let Ok(mut tracker) = state.wave_diversity.lock() {
+                tracker
+                    .skipped_ids
+                    .insert(track.id.trim_start_matches("ym:").to_string());
+            }
+        }
         let played = played_sec.unwrap_or(track.duration as f64).max(0.0);
         let (prepared, exported_hist, wg, def_len, hist_len) = {
             let mut registry = state.registry.write().await;
@@ -2981,6 +3085,16 @@ pub async fn get_rotor_diagnostics(
     diag.wave_generation = wg;
     diag.deferred_feedback_count = def_len;
     diag.recent_history_size = hist_len;
+    if let Ok(tracker) = state.wave_diversity.lock() {
+        diag.raw_batch_windows = [20, 50, 100]
+            .into_iter()
+            .map(|w| compute_window_stats(&tracker.raw_samples, &tracker.skipped_ids, w))
+            .collect();
+        diag.queue_windows = [20, 50, 100]
+            .into_iter()
+            .map(|w| compute_window_stats(&tracker.queue_samples, &tracker.skipped_ids, w))
+            .collect();
+    }
     Ok(diag)
 }
 

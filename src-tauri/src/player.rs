@@ -10,6 +10,21 @@ use crate::recap::RecapStore;
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WindowDiversityStats {
+    pub window_size: usize,
+    pub track_count: usize,
+    pub unique_tracks: usize,
+    pub unique_artists: usize,
+    pub top_artist_name: String,
+    pub top_artist_count: usize,
+    pub top_artist_concentration: f32,
+    pub cross_session_repeats: usize,
+    pub consecutive_artist_repeats: usize,
+    pub previously_skipped_count: usize,
+}
+
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RotorDiagnostics {
     pub wave_generation: u64,
     pub feedback_sent: u64,
@@ -22,6 +37,22 @@ pub struct RotorDiagnostics {
     pub unique_artists_count: usize,
     pub max_artist_concentration: f32,
     pub batch_refresh_count: u64,
+    pub raw_batch_windows: Vec<WindowDiversityStats>,
+    pub queue_windows: Vec<WindowDiversityStats>,
+}
+
+#[derive(Debug, Clone)]
+pub struct WaveDiagSample {
+    pub track_id: String,
+    pub artist_key: String,
+    pub cross_session_repeat: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct WaveDiversityTracker {
+    pub raw_samples: std::collections::VecDeque<WaveDiagSample>,
+    pub queue_samples: std::collections::VecDeque<WaveDiagSample>,
+    pub skipped_ids: std::collections::HashSet<String>,
 }
 
 pub struct AppState {
@@ -51,6 +82,7 @@ pub struct AppState {
     pub active_lyrics_fetch: Arc<tokio::sync::Mutex<(u64, Option<flowly_core::lyrics_v2::LyricsFetchToken>)>>,
     pub analysis_v2: Arc<crate::analysis_v2::AnalysisCoordinator>,
     pub rotor_diag: Arc<std::sync::Mutex<RotorDiagnostics>>,
+    pub wave_diversity: Arc<std::sync::Mutex<WaveDiversityTracker>>,
 }
 
 impl AppState {
@@ -220,6 +252,7 @@ impl AppState {
             active_lyrics_fetch: Arc::new(tokio::sync::Mutex::new((0, None))),
             analysis_v2,
             rotor_diag,
+            wave_diversity: Arc::new(std::sync::Mutex::new(WaveDiversityTracker::default())),
         }
     }
 }

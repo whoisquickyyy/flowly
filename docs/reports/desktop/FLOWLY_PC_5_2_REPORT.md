@@ -32,10 +32,21 @@
 
 Добавлена команда `get_rotor_diagnostics` и `window.__flowlyRotorDiagnostics`:
 - `waveGeneration`, `feedbackSent`, `feedbackAccepted`, `feedbackFailed`, `deferredFeedbackCount`, `recentHistorySize`, `duplicateTracksCount`, `crossSessionRepeats`, `uniqueArtistsCount`, `maxArtistConcentration`, `batchRefreshCount`.
+- Скользящие окна на последних **20, 50 и 100** треках (`rawBatchWindows` и `queueWindows`):
+  - `trackCount`, `uniqueTracks`, `uniqueArtists`, `topArtistName`, `topArtistCount`, `topArtistConcentration`, `crossSessionRepeats`, `consecutiveArtistRepeats`, `previouslySkippedCount`.
+
+### Оценка будущего опционального режима разнообразных рекомендаций
+Если по данным `rawBatchWindows` (20/50/100) подтвердится, что сам сервер Яндекс Rotor возвращает высокую концентрацию одного исполнителя (например, >25–30% на окне 20 треков) при корректно доставленных `skip` / `trackFinished` / `trackStarted`:
+- В будущем (вне PC 5.2) можно добавить **опциональный** режим «Разнообразная волна» (выключенный по умолчанию):
+  1. На уровне запроса к Rotor: передавать seed `settingDiversity:diverse` (если пользователь явно выбрал этот режим, перекрывая `rotor_settings` по аналогии с `settingEnergy`/`settingMood`).
+  2. На уровне пост-обработки очереди (мягкий rerank без запрета артиста и без подмены медиатекой): ограничивать подряд идущих треков одного исполнителя (spacing >= 3–4 трека) и переупорядочивать хвост батча так, чтобы сначала шли уникальные исполнители, сохраняя все треки от Яндекса.
 
 ## 5. Независимый запуск dev-окружения
 
-Обновлён [scripts/dev-desktop.ps1](file:///c:/Projects/music-zcode/scripts/dev-desktop.ps1): Vite dev server (`localhost:1420`) и `aura-music.exe` запускаются как независимые фоновые процессы с перенаправлением логов Vite в `logs/vite-dev.out.log` и `logs/vite-dev.err.log`.
+Обновлён [scripts/dev-desktop.ps1](file:///c:/Projects/music-zcode/scripts/dev-desktop.ps1):
+- Поддерживает `-Action start` (по умолчанию), `-Action start-vite`, `-Action stop`.
+- Перед запуском `aura-music.exe` проверяет HTTP-готовность `http://127.0.0.1:1420/` (до 12с), предотвращает дублирование процессов и перенаправляет логи Vite в `logs/vite-dev.out.log` и `logs/vite-dev.err.log`.
+- Сохраняет `EBWebView-dev` и авторизацию в `%APPDATA%\com.flowly.music`.
 
 ## 6. Верификация
 
