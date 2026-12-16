@@ -2239,13 +2239,17 @@
         : manual
           ? 'skip'
           : 'trackFinished';
+      const actualListenedSec =
+        recapSession.trackId === player.current_track.id
+          ? Math.round(recapSession.listenedSec * 10) / 10
+          : 0;
       // Дожидаемся постановки skip/trackFinished в rotor_deferred (с коротким таймаутом),
       // чтобы nextTrack/refill_wave_if_needed гарантированно унёс фидбек в /tracks.
       await Promise.race([
         api.reportWaveFeedback(
           player.current_track,
           positive,
-          Math.round(cur?.currentTime ?? 0),
+          actualListenedSec,
           reason,
         ),
         new Promise<void>((resolve) => setTimeout(resolve, 120)),

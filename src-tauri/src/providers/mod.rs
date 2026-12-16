@@ -335,6 +335,24 @@ impl ProviderRegistry {
         ym_seed: Option<&str>,
         sc_weights: &std::collections::HashMap<String, f32>,
     ) -> Result<Vec<Track>, ProviderError> {
+        Self::fetch_wave_batch_lockfree_with_raw(
+            registry,
+            source_filter,
+            exclude_ids,
+            ym_seed,
+            sc_weights,
+        )
+        .await
+        .map(|(tracks, _raw)| tracks)
+    }
+
+    pub async fn fetch_wave_batch_lockfree_with_raw(
+        registry: &std::sync::Arc<tokio::sync::RwLock<Self>>,
+        source_filter: Option<SourceKind>,
+        exclude_ids: &std::collections::HashSet<String>,
+        ym_seed: Option<&str>,
+        sc_weights: &std::collections::HashMap<String, f32>,
+    ) -> Result<(Vec<Track>, Vec<Track>), ProviderError> {
         let (want_ym, want_sc, snapshot, start_epoch, start_wave_gen) = {
             let r = registry.read().await;
             let want_ym = (source_filter.is_none() || source_filter == Some(SourceKind::Yandex))
@@ -374,15 +392,16 @@ impl ProviderRegistry {
                     }
                     let batch = r.yandex.commit_rotor_fetch(outcome)?;
                     let mut seen = exclude_ids.clone();
-                    Ok(yandex::YandexMusicProvider::finalize_rotor_batch(
+                    let filtered = yandex::YandexMusicProvider::finalize_rotor_batch(
                         &batch.tracks,
                         &mut seen,
-                    )?)
+                    )?;
+                    Ok((filtered, batch.raw_tracks))
                 }
                 Err(e) => Err(e),
             }
         } else {
-            Ok(Vec::new())
+            Ok((Vec::new(), Vec::new()))
         };
 
         let sc = if want_sc {
@@ -398,10 +417,10 @@ impl ProviderRegistry {
             Vec::new()
         };
 
-        let ym = match ym_res {
-            Ok(list) => list,
+        let (ym, ym_raw) = match ym_res {
+            Ok(pair) => pair,
             Err(e) if sc.is_empty() => return Err(e),
-            Err(_) => Vec::new(),
+            Err(_) => (Vec::new(), Vec::new()),
         };
 
         let mut mixed = Vec::new();
@@ -418,7 +437,7 @@ impl ProviderRegistry {
 
         mixed.truncate(60);
         let filtered = apply_skip_penalties(mixed, sc_weights);
-        Ok(spread_same_artist(filtered))
+        Ok((spread_same_artist(filtered), ym_raw))
     }
 
     pub async fn generate_wave_queue_excluding(

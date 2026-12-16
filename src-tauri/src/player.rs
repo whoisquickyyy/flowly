@@ -39,6 +39,7 @@ pub struct RotorDiagnostics {
     pub batch_refresh_count: u64,
     pub raw_batch_windows: Vec<WindowDiversityStats>,
     pub queue_windows: Vec<WindowDiversityStats>,
+    pub last_feedback_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]

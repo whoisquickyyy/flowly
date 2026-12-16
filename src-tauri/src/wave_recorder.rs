@@ -97,6 +97,8 @@ struct RecorderData {
     events: Vec<WaveRecordedTrack>,
     #[serde(default)]
     track_origin: HashMap<String, (u64, usize, bool, bool)>,
+    #[serde(default)]
+    session_start_history: HashSet<String>,
 }
 
 pub struct WaveRecorder {
@@ -196,6 +198,7 @@ impl WaveRecorder {
         }
         if is_new_session || self.data.session_counter == 0 {
             self.data.session_counter += 1;
+            self.data.session_start_history = recent_history.clone();
         }
         self.data.batch_counter += 1;
         let session_number = self.data.session_counter;
@@ -211,9 +214,11 @@ impl WaveRecorder {
             }
             let in_hist = recent_history.contains(&raw_id);
             let prev_skip = skipped_ids.contains(&raw_id);
+            // Не перезаписываем исходную принадлежность трека к первому батчу
             self.data
                 .track_origin
-                .insert(raw_id.clone(), (batch_number, idx + 1, in_hist, prev_skip));
+                .entry(raw_id.clone())
+                .or_insert((batch_number, idx + 1, in_hist, prev_skip));
             items.push(WaveRawBatchTrack {
                 track_id: raw_id,
                 title: t.title.clone(),
@@ -258,6 +263,7 @@ impl WaveRecorder {
         let raw_pos = origin.map(|o| o.1);
         let orig_hist = origin.map(|o| o.2).unwrap_or(false);
         let orig_skip = origin.map(|o| o.3).unwrap_or(false);
+        let cross_repeat = is_cross_session_repeat || self.data.session_start_history.contains(&raw_id);
 
         self.data.events.push(WaveRecordedTrack {
             timestamp_ms: now_ms(),
@@ -273,7 +279,7 @@ impl WaveRecorder {
             feedback_result: feedback_result.to_string(),
             in_recent_history: in_recent_history || orig_hist,
             was_previously_skipped: was_previously_skipped || orig_skip,
-            is_cross_session_repeat,
+            is_cross_session_repeat: cross_repeat,
         });
         self.save();
     }

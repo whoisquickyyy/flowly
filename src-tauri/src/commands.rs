@@ -651,8 +651,64 @@ fn record_rotor_feedback_http(state: &AppState, res: Result<u16, String>) {
         d.feedback_sent += 1;
         match res {
             Ok(_) => d.feedback_accepted += 1,
-            Err(_) => d.feedback_failed += 1,
+            Err(err) => {
+                d.feedback_failed += 1;
+                d.last_feedback_error = Some(err);
+            }
         }
+    }
+}
+
+pub(crate) fn classify_feedback_result(
+    rotor_queued: bool,
+    http_res: Option<&Result<u16, String>>,
+) -> String {
+    match http_res {
+        Some(Ok(_)) => "accepted".to_string(),
+        Some(Err(e)) if e == "timeout" => {
+            if rotor_queued {
+                "queued (plays timeout)".to_string()
+            } else {
+                "timeout".to_string()
+            }
+        }
+        Some(Err(e)) => {
+            if rotor_queued {
+                format!("queued (plays {e})")
+            } else {
+                format!("failed ({e})")
+            }
+        }
+        None => {
+            if rotor_queued {
+                "queued".to_string()
+            } else {
+                "not_sent".to_string()
+            }
+        }
+    }
+}
+
+pub(crate) fn pick_next_index_no_shuffle(
+    curr_idx: Option<usize>,
+    queue_len: usize,
+    repeat: RepeatMode,
+    wave_on: bool,
+) -> Option<usize> {
+    if queue_len == 0 {
+        return None;
+    }
+    if wave_on {
+        return match curr_idx {
+            Some(i) if i + 1 < queue_len => Some(i + 1),
+            _ => None,
+        };
+    }
+    match curr_idx {
+        Some(i) if i + 1 < queue_len => Some(i + 1),
+        Some(_) if repeat == RepeatMode::All => Some(0),
+        Some(_) => None,
+        None => Some(0),
     }
 }
 
@@ -695,8 +751,12 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     }
     let wave_src = *state.wave_source.read().await;
     let weights_snap = state.wave_weights.read().await.clone();
+    let prev_hist_set: std::collections::HashSet<String> = {
+        let reg = state.registry.read().await;
+        reg.yandex.export_wave_history().into_iter().collect()
+    };
     let fetch_started = std::time::Instant::now();
-    let more = match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree(
+    let (more, raw_more) = match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
         &state.registry,
         wave_src,
         &exclude_ids,
@@ -705,7 +765,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     )
     .await
     {
-        Ok(tracks) => tracks,
+        Ok(pair) => pair,
         Err(e) => {
             eprintln!("[wave] top-up failed (no library fallback): {e}");
             return Ok(false);
@@ -749,28 +809,27 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         let (wg, def_len, hist_len) = reg.yandex.wave_diagnostics_snapshot();
         (wg, def_len, hist_len, reg.yandex.export_wave_history())
     };
-    let empty_prev = std::collections::HashSet::new();
     let accepted_ids: std::collections::HashSet<String> =
         accepted_for_queue.iter().map(|t| t.id.clone()).collect();
-    let hist_set: std::collections::HashSet<String> = exported_hist.iter().cloned().collect();
     let skipped_set = state
         .wave_diversity
         .lock()
         .map(|d| d.skipped_ids.clone())
         .unwrap_or_default();
+    let batch_for_raw = if raw_more.is_empty() { &more } else { &raw_more };
     if let Ok(mut rec) = state.wave_recorder.lock() {
         rec.record_raw_batch(
             false,
-            &more,
+            batch_for_raw,
             &accepted_ids,
-            &hist_set,
+            &prev_hist_set,
             &skipped_set,
             fetch_ms,
             if at_boundary { Some(fetch_ms) } else { None },
         );
     }
-    push_diversity_samples(state, &more, &accepted_for_queue, &empty_prev);
-    update_rotor_batch_diag(state, &more, dups, 0, wg, def_len, hist_len);
+    push_diversity_samples(state, batch_for_raw, &accepted_for_queue, &prev_hist_set);
+    update_rotor_batch_diag(state, batch_for_raw, dups, 0, wg, def_len, hist_len);
     {
         let mut vault = state.vault.write().await;
         vault.data.wave_recent_history = exported_hist;
@@ -1004,27 +1063,18 @@ pub async fn next_track(
                 .and_then(|pid| player.queue.iter().find(|t| t.id == pid).cloned())
                 .unwrap_or_else(|| player.queue[0].clone())
         } else {
-            let at_end = match curr_idx {
-                Some(i) => {
-                    player.repeat == RepeatMode::Off
-                        && !player.shuffle
-                        && i + 1 >= player.queue.len()
-                }
-                None => false,
-            };
-
-            if at_end {
+            let Some(next_idx) = pick_next_index_no_shuffle(
+                curr_idx,
+                player.queue.len(),
+                player.repeat,
+                wave_on,
+            ) else {
                 // Обычная очередь не превращается автоматически в Мою волну после окончания;
-                // при исчерпании батча/ошибке сети в волне также останавливаемся без fallback на медиатеку.
+                // при исчерпании батча/ошибке сети в волне также останавливаемся без зацикливания.
                 player.is_playing = false;
                 return Ok(player.clone());
-            } else {
-                let next_idx = match curr_idx {
-                    Some(i) => (i + 1) % player.queue.len(),
-                    None => 0,
-                };
-                player.queue[next_idx].clone()
-            }
+            };
+            player.queue[next_idx].clone()
         }
     };
     play_track_inner(&state, next_item, None, false, None).await
@@ -1861,8 +1911,9 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
     state.forward_history.write().await.retain(|t| t.id != tid);
     state.play_history.write().await.retain(|t| t.id != tid);
 
-    let was_current = {
+    let (was_current, next_after_dislike, queue_pos) = {
         let mut player = state.player.write().await;
+        let removed_idx = player.queue.iter().position(|t| t.id == tid);
         let is_cur = player.current_track.as_ref().is_some_and(|c| c.id == tid);
         player.queue.retain(|t| t.id != tid);
         {
@@ -1870,12 +1921,51 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
             bag.retain(|id| id != &tid);
             player.shuffle_order = bag.iter().rev().cloned().collect();
         }
-        is_cur
+        let next_item = if is_cur {
+            let next_idx = match removed_idx {
+                Some(i) if i < player.queue.len() => Some(i),
+                _ if !is_wave
+                    && player.repeat == RepeatMode::All
+                    && !player.queue.is_empty() =>
+                {
+                    Some(0)
+                }
+                _ => None,
+            };
+            next_idx.map(|i| player.queue[i].clone())
+        } else {
+            None
+        };
+        (is_cur, next_item, removed_idx.map(|i| i + 1))
     };
 
+    if is_wave && track.source == SourceKind::Yandex {
+        let raw_id = track.id.trim_start_matches("ym:").to_string();
+        if let Ok(mut tracker) = state.wave_diversity.lock() {
+            tracker.skipped_ids.insert(raw_id);
+        }
+        if let Ok(mut rec) = state.wave_recorder.lock() {
+            rec.record_track_event(
+                &track,
+                queue_pos,
+                0.0,
+                "dislike",
+                "queued",
+                false,
+                false,
+                false,
+            );
+        }
+    }
+
     if was_current {
-        // Автопереход после удаления текущего трека — forward_history не трогаем
-        next_track(state, None).await
+        if let Some(next_item) = next_after_dislike {
+            play_track_inner(&state, next_item, None, false, None).await
+        } else {
+            let mut p = state.player.write().await;
+            p.is_playing = false;
+            Ok(p.clone())
+        }
     } else {
         let p = state.player.read().await.clone();
         Ok(p)
@@ -1933,7 +2023,7 @@ pub async fn start_my_wave(
         reg.yandex.export_wave_history().into_iter().collect()
     };
     let fetch_started = std::time::Instant::now();
-    let wave_tracks = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree(
+    let (wave_tracks, raw_wave_tracks) = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
         &state.registry,
         source_filter,
         &exclude_ids,
@@ -1992,6 +2082,11 @@ pub async fn start_my_wave(
         };
         let accepted_ids: std::collections::HashSet<String> =
             res.queue.iter().map(|t| t.id.clone()).collect();
+        let batch_for_raw = if raw_wave_tracks.is_empty() {
+            &res.queue
+        } else {
+            &raw_wave_tracks
+        };
         let skipped_set = state
             .wave_diversity
             .lock()
@@ -2000,7 +2095,7 @@ pub async fn start_my_wave(
         if let Ok(mut rec) = state.wave_recorder.lock() {
             rec.record_raw_batch(
                 true,
-                &res.queue,
+                batch_for_raw,
                 &accepted_ids,
                 &prev_hist_set,
                 &skipped_set,
@@ -2008,8 +2103,8 @@ pub async fn start_my_wave(
                 None,
             );
         }
-        push_diversity_samples(&state, &res.queue, &res.queue, &prev_hist_set);
-        update_rotor_batch_diag(&state, &res.queue, 0, cross_repeats, wg, def_len, hist_len);
+        push_diversity_samples(&state, batch_for_raw, &res.queue, &prev_hist_set);
+        update_rotor_batch_diag(&state, batch_for_raw, 0, cross_repeats, wg, def_len, hist_len);
         let mut vault = state.vault.write().await;
         vault.data.wave_active = true;
         vault.data.wave_source = source_filter;
@@ -3053,16 +3148,16 @@ pub async fn report_wave_feedback(
             }
         }
         let played = played_sec.unwrap_or(track.duration as f64).max(0.0);
-        let (prepared, exported_hist, wg, def_len, hist_len, in_hist_before) = {
+        let (prepared, exported_hist, wg, def_len, hist_len, rotor_queued) = {
             let mut registry = state.registry.write().await;
-            let prev_hist = registry.yandex.export_wave_history();
-            let in_hist = prev_hist.iter().any(|id| id == &raw_id);
-            if is_wave {
+            let queued = if is_wave {
                 let kind = if positive { "trackFinished" } else { "skip" };
                 registry
                     .yandex
-                    .queue_rotor_feedback(kind, Some(&raw_id), Some(played));
-            }
+                    .queue_rotor_feedback(kind, Some(&raw_id), Some(played))
+            } else {
+                false
+            };
             let prep = registry.yandex.prepare_play_report_request(
                 &track.id,
                 played,
@@ -3072,7 +3167,7 @@ pub async fn report_wave_feedback(
                 is_wave,
             );
             let (wg, def_len, hist_len) = registry.yandex.wave_diagnostics_snapshot();
-            (prep, registry.yandex.export_wave_history(), wg, def_len, hist_len, in_hist)
+            (prep, registry.yandex.export_wave_history(), wg, def_len, hist_len, queued)
         };
         if let Ok(mut d) = state.rotor_diag.lock() {
             d.wave_generation = wg;
@@ -3084,17 +3179,17 @@ pub async fn report_wave_feedback(
             vault.data.wave_recent_history = exported_hist;
             let _ = vault.save();
         }
-        let fb_result = if let Some((client, url, token, dev_hdr, body)) = prepared {
+        let http_res = if let Some((client, url, token, dev_hdr, body)) = prepared {
             let res = crate::providers::yandex::YandexMusicProvider::send_prepared_post(
                 client, url, token, dev_hdr, body,
             )
             .await;
-            let ok = res.is_ok();
-            record_rotor_feedback_http(&state, res);
-            if ok { "accepted" } else { "failed" }
+            record_rotor_feedback_http(&state, res.clone());
+            Some(res)
         } else {
-            "not_sent"
+            None
         };
+        let fb_result = classify_feedback_result(rotor_queued, http_res.as_ref());
         if is_wave {
             let reason = switch_reason.unwrap_or_else(|| {
                 if positive {
@@ -3109,10 +3204,10 @@ pub async fn report_wave_feedback(
                     queue_pos,
                     played,
                     &reason,
-                    fb_result,
-                    in_hist_before,
+                    &fb_result,
+                    false,
                     was_prev_skipped,
-                    in_hist_before,
+                    false,
                 );
             }
         }
@@ -3760,5 +3855,113 @@ pub async fn install_ota_update(app: tauri::AppHandle, beta: bool) -> Result<boo
         .await
         .map_err(|e| e.to_string())?;
     Ok(true)
+}
+
+#[cfg(test)]
+mod wave_regression_tests {
+    use super::*;
+    use crate::wave_recorder::WaveRecorder;
+    use std::collections::HashSet;
+
+    fn dummy_track(id: &str, artist: &str) -> Track {
+        Track {
+            id: id.to_string(),
+            title: format!("Title {id}"),
+            artist: artist.to_string(),
+            album: String::new(),
+            artwork: String::new(),
+            duration: 180,
+            source: SourceKind::Yandex,
+            genre: None,
+            release_year: None,
+            playback_url: None,
+            external_url: String::new(),
+            audio_quality: None,
+            rating: None,
+            accent_color: String::new(),
+            background_video_url: None,
+        }
+    }
+
+    #[test]
+    fn wave_skip_never_rewinds_queue_to_start() {
+        // Even if RepeatMode::All was left in player state, Wave never wraps to index 0
+        assert_eq!(pick_next_index_no_shuffle(Some(2), 5, RepeatMode::All, true), Some(3));
+        assert_eq!(pick_next_index_no_shuffle(Some(4), 5, RepeatMode::All, true), None);
+        assert_eq!(pick_next_index_no_shuffle(None, 5, RepeatMode::All, true), None);
+    }
+
+    #[test]
+    fn wave_dislike_never_rewinds_queue_to_start() {
+        let mut queue = vec![
+            dummy_track("ym:1", "A"),
+            dummy_track("ym:2", "B"),
+            dummy_track("ym:3", "C"),
+        ];
+        let removed_idx = queue.iter().position(|t| t.id == "ym:2").unwrap();
+        queue.retain(|t| t.id != "ym:2");
+        // Next track after disliking index 1 ("ym:2") is index 1 ("ym:3"), never index 0 ("ym:1")
+        assert_eq!(queue[removed_idx].id, "ym:3");
+        // Disliking the last track in Wave stops instead of wrapping to index 0
+        let last_idx = queue.iter().position(|t| t.id == "ym:3").unwrap();
+        queue.retain(|t| t.id != "ym:3");
+        let next_after_last = if last_idx < queue.len() { Some(last_idx) } else { None };
+        assert_eq!(next_after_last, None);
+    }
+
+    #[test]
+    fn wave_exhaustion_stops_instead_of_looping_old_tracks() {
+        assert_eq!(pick_next_index_no_shuffle(Some(9), 10, RepeatMode::All, true), None);
+        assert_eq!(pick_next_index_no_shuffle(Some(9), 10, RepeatMode::Off, true), None);
+        // Non-wave library with RepeatMode::All still wraps normally
+        assert_eq!(pick_next_index_no_shuffle(Some(9), 10, RepeatMode::All, false), Some(0));
+    }
+
+    #[test]
+    fn wave_feedback_distinguishes_queued_accepted_timeout_and_failed() {
+        assert_eq!(classify_feedback_result(true, None), "queued");
+        assert_eq!(classify_feedback_result(true, Some(&Ok(200))), "accepted");
+        assert_eq!(
+            classify_feedback_result(true, Some(&Err("timeout".into()))),
+            "queued (plays timeout)"
+        );
+        assert_eq!(
+            classify_feedback_result(false, Some(&Err("timeout".into()))),
+            "timeout"
+        );
+        assert_eq!(
+            classify_feedback_result(false, Some(&Err("HTTP 400: bad".into()))),
+            "failed (HTTP 400: bad)"
+        );
+    }
+
+    #[test]
+    fn wave_recorder_does_not_mark_first_play_as_repeat_and_preserves_origin() {
+        let dir = std::env::temp_dir().join(format!("flowly_wrec_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut rec = WaveRecorder::load(&dir);
+        rec.set_recording(true);
+        let t1 = dummy_track("ym:101", "Artist 1");
+        let accepted: HashSet<String> = ["ym:101".to_string()].into_iter().collect();
+        let prev_hist: HashSet<String> = HashSet::new();
+        let skipped: HashSet<String> = HashSet::new();
+
+        rec.record_raw_batch(true, &[t1.clone()], &accepted, &prev_hist, &skipped, 120, None);
+        // Re-appearance in batch 2 must NOT overwrite batch 1 origin
+        rec.record_raw_batch(false, &[t1.clone()], &accepted, &prev_hist, &skipped, 90, None);
+        rec.record_track_event(&t1, Some(1), 15.0, "skip", "queued", false, false, false);
+
+        let diag = crate::player::RotorDiagnostics::default();
+        let summary = rec.summary(&diag);
+        assert_eq!(summary.total_played, 1);
+        assert_eq!(summary.cross_session_repeats_count, 0);
+        assert_eq!(summary.repeated_tracks_count, 0);
+        let json = rec.export_json(&diag).unwrap();
+        assert!(json.contains("\"batchNumber\": 1"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
