@@ -8,6 +8,8 @@ Updated: 2026-12-16
 - **`0079efc`**: Hybrid AutoMix lifecycle (`pendingPlan` vs immutable `executingPlan`, post-handoff `B->C` scheduling, bounded background proxy cache).
 - **`f4a4ae9`**: `queue_revision` guard preserving `pendingPlan` when next track is unchanged (`Hybrid + Shuffle` and `Hybrid + Smart Mix` verified).
 - **`095ad55`**: Unified effective audio version (`withEffectiveAudio`), `AnalysisV2` version isolation (`analyzed_audio_keys`), UGC MP3 header scan + `direct: true`, and `FckCensorData` proxy fallback order (**PC 6.6.5 accepted**).
+- **`facc7d0`**: Workspace workflow rules, `PROJECT_MAP.md`, `CURRENT_STATE.md`, `dev-desktop.ps1` (`status` + dev-process isolation), and `diag-summary.ps1`.
+- **`v0.1.22`**: Desktop release (PC 6 – PC 7.3: `PlaybackTimeline`, Smart Mix Diversity 2.0, Hybrid AutoMix, AutoMix/Queue Recorders, UGC MP3 & censored replacement unification).
 
 ## Completed Phases
 - **PC 0 – PC 5.4.3**: Shared `flowly-core`, Yandex reliability, `AudioCacheV2`, Rotor Session 2.0, `PlaybackContext`, Lyrics V2, `AudioAnalysisV2` + `MusicIndex`.
