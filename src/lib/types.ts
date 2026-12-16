@@ -501,6 +501,17 @@ export type HybridExecutedPlanner = 'legacy' | 'hybrid' | 'smooth_fade_fallback'
 export type AnalysisReadiness = 'ready' | 'missing' | 'analyzing';
 export type HybridPlanStatus = 'idle' | 'planning' | 'ready' | 'fallback' | 'error';
 
+export interface TransitionHistoryEntry {
+  strategy: string;
+  executedPlanner: HybridExecutedPlanner;
+  readinessA: AnalysisReadiness;
+  readinessB: AnalysisReadiness;
+  planningTimeUs: number | null;
+  timingErrorMs: number | null;
+  fallbackReason: string | null;
+  timestampMs: number;
+}
+
 export interface AutoMixHybridDiagnostics {
   plannerMode: AutoMixPlannerMode;
   requestedPlanner: AutoMixPlannerMode;
@@ -532,6 +543,13 @@ export interface AutoMixHybridDiagnostics {
   mixingActive: boolean;
   mixingStartedCtxSec: number | null;
   mixingDurationSec: number | null;
+  plannerCallsCount: number;
+  plannerCallsPerSec: number;
+  replanCount: number;
+  analysisRequestsCount: number;
+  dedupHitsCount: number;
+  lastCancelReason: string | null;
+  transitionHistory: TransitionHistoryEntry[];
 }
 
 export interface ShadowComparisonReport {

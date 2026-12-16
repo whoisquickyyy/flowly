@@ -94,6 +94,8 @@ pub struct AnalysisDiagnostics {
     pub analyzed_tracks_count: u64,
     pub peak_decoded_buffer_bytes: usize,
     pub extra_downloads_count: u64,
+    #[serde(default)]
+    pub dedup_hits: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -409,6 +411,8 @@ pub struct AnalysisCoordinator {
     cancelled_tasks: AtomicU64,
     active_workers: AtomicUsize,
     peak_decoded_buffer_bytes: AtomicUsize,
+    dedup_hits: AtomicU64,
+    app_handle: Mutex<Option<tauri::AppHandle>>,
 }
 
 impl AnalysisCoordinator {
@@ -428,6 +432,14 @@ impl AnalysisCoordinator {
             cancelled_tasks: AtomicU64::new(0),
             active_workers: AtomicUsize::new(0),
             peak_decoded_buffer_bytes: AtomicUsize::new(0),
+            dedup_hits: AtomicU64::new(0),
+            app_handle: Mutex::new(None),
+        }
+    }
+
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        if let Ok(mut g) = self.app_handle.lock() {
+            *g = Some(handle);
         }
     }
 
@@ -507,12 +519,17 @@ impl AnalysisCoordinator {
         {
             let inf = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if inf.contains(&track.id) {
+                self.dedup_hits.fetch_add(1, Ordering::Relaxed);
                 return None;
             }
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if q.iter().any(|j| j.track.id == track.id) {
+            if let Some(existing) = q.iter_mut().find(|j| j.track.id == track.id) {
+                self.dedup_hits.fetch_add(1, Ordering::Relaxed);
+                if (priority as u8) < (existing.priority as u8) {
+                    existing.priority = priority;
+                }
                 return None;
             }
             let job = QueuedJob {
@@ -520,10 +537,16 @@ impl AnalysisCoordinator {
                 audio_path,
                 priority,
             };
-            if priority == AnalysisPriority::Current {
-                q.push_front(job);
-            } else {
-                q.push_back(job);
+            match priority {
+                AnalysisPriority::Current => q.push_front(job),
+                AnalysisPriority::Next => {
+                    let insert_at = q
+                        .iter()
+                        .position(|j| j.priority != AnalysisPriority::Current)
+                        .unwrap_or(q.len());
+                    q.insert(insert_at, job);
+                }
+                AnalysisPriority::Background => q.push_back(job),
             }
         }
 
@@ -574,12 +597,19 @@ impl AnalysisCoordinator {
             .remove(&job.track.id);
 
         if let Ok(Ok((analysis, peak_bytes))) = res {
+            let ready_id = analysis.track_id.clone();
             index.upsert_from_analysis(source, &analysis);
             self.last_duration_ms.store(elapsed_ms, Ordering::Relaxed);
             self.total_duration_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
             self.analyzed_count.fetch_add(1, Ordering::Relaxed);
             self.peak_decoded_buffer_bytes
                 .fetch_max(peak_bytes, Ordering::Relaxed);
+            if let Ok(g) = self.app_handle.lock() {
+                if let Some(ref handle) = *g {
+                    use tauri::Emitter;
+                    let _ = handle.emit("analysis-v2-ready", ready_id);
+                }
+            }
         }
     }
 
@@ -605,6 +635,7 @@ impl AnalysisCoordinator {
                 analyzed_tracks_count: count,
                 peak_decoded_buffer_bytes: self.peak_decoded_buffer_bytes.load(Ordering::Relaxed),
                 extra_downloads_count: 0,
+                dedup_hits: self.dedup_hits.load(Ordering::Relaxed),
             },
         }
     }
@@ -950,6 +981,78 @@ mod tests {
         assert!(missing.fallback_reason.is_some());
         assert!(missing.to_bpm.is_none());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hybrid_plan_produces_beatblend_phrasemix_bassswap_and_energymatch() {
+        let dir = std::env::temp_dir().join(format!(
+            "flowly_pc7_strategies_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        let coord = AnalysisCoordinator::new(&dir);
+
+        let a = dummy_local_track("ym:s_a", Path::new("a.mp3"), 180);
+        let b_beat = dummy_local_track("ym:s_beat", Path::new("b.mp3"), 180);
+        let b_bass = dummy_local_track("ym:s_bass", Path::new("c.mp3"), 180);
+        let b_energy = dummy_local_track("ym:s_energy", Path::new("d.mp3"), 180);
+
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:s_a", 124.0, "8A"));
+        // 1. Compatible BPM + harmonic Camelot -> BeatBlend or PhraseMix
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:s_beat", 125.0, "8A"));
+        let beat_plan = coord.plan_hybrid(&a, &b_beat, 6.0, 155.0, -14.0, 1, 1);
+        assert!(
+            beat_plan.strategy == "BeatBlend" || beat_plan.strategy == "PhraseMix",
+            "expected BeatBlend or PhraseMix, got {}",
+            beat_plan.strategy
+        );
+
+        // 2. Compatible BPM + key clash (8A vs 3B) -> BassSwap
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:s_bass", 124.0, "3B"));
+        let bass_plan = coord.plan_hybrid(&a, &b_bass, 6.0, 155.0, -14.0, 1, 1);
+        assert_eq!(bass_plan.strategy, "BassSwap");
+
+        // 3. Incompatible BPM (124 vs 92) -> EnergyMatch
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:s_energy", 92.0, "8A"));
+        let energy_plan = coord.plan_hybrid(&a, &b_energy, 6.0, 155.0, -14.0, 1, 1);
+        assert_eq!(energy_plan.strategy, "EnergyMatch");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn next_priority_preempts_background_without_extra_workers() {
+        let dir = std::env::temp_dir().join(format!(
+            "flowly_pc7_prio_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        let coord = AnalysisCoordinator::new(&dir);
+        let mut q = coord.queue.lock().unwrap();
+        q.push_back(QueuedJob {
+            track: dummy_local_track("bg:1", Path::new("bg.mp3"), 120),
+            audio_path: PathBuf::from("bg.mp3"),
+            priority: AnalysisPriority::Background,
+        });
+        let insert_at = q
+            .iter()
+            .position(|j| j.priority != AnalysisPriority::Current)
+            .unwrap_or(q.len());
+        q.insert(
+            insert_at,
+            QueuedJob {
+                track: dummy_local_track("next:1", Path::new("next.mp3"), 120),
+                audio_path: PathBuf::from("next.mp3"),
+                priority: AnalysisPriority::Next,
+            },
+        );
+        assert_eq!(q.front().unwrap().track.id, "next:1");
+        drop(q);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

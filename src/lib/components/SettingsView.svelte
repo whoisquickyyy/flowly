@@ -1875,6 +1875,16 @@
           <div class="cache-row-left"><span>Preload · Done/Cancel · Fallback</span></div>
           <div class="cache-row-right"><span class="cache-size">{hybridDiag.preloadReady ? 'ready' : 'idle'} · {hybridDiag.completedTransitions}/{hybridDiag.cancelledTransitions} · {hybridDiag.fallbackReason ?? '—'}</span></div>
         </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Calls/s · Replan · Analysis · Dedup</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerCallsPerSec}/s ({hybridDiag.plannerCallsCount}) · {hybridDiag.replanCount} · {hybridDiag.analysisRequestsCount} · {hybridDiag.dedupHitsCount}{hybridDiag.lastCancelReason ? ` (${hybridDiag.lastCancelReason})` : ''}</span></div>
+        </div>
+        {#if hybridDiag.transitionHistory?.length}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>Последние {hybridDiag.transitionHistory.length} переходов</span></div>
+            <div class="cache-row-right"><span class="cache-size">{hybridDiag.transitionHistory.slice(0, 4).map((h) => `${h.strategy}(${h.executedPlanner})`).join(', ')}</span></div>
+          </div>
+        {/if}
       {/if}
       {#if abError}
         <div class="feedback err" style="margin-top:6px;">{abError}</div>
@@ -2450,6 +2460,16 @@
           <div class="cache-row-left"><span>Preload · Done/Cancel · Fallback</span></div>
           <div class="cache-row-right"><span class="cache-size">{hybridDiag.preloadReady ? 'ready' : 'idle'} · {hybridDiag.completedTransitions}/{hybridDiag.cancelledTransitions} · {hybridDiag.fallbackReason ?? '—'}</span></div>
         </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Calls/s · Replan · Analysis · Dedup</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerCallsPerSec}/s ({hybridDiag.plannerCallsCount}) · {hybridDiag.replanCount} · {hybridDiag.analysisRequestsCount} · {hybridDiag.dedupHitsCount}{hybridDiag.lastCancelReason ? ` (${hybridDiag.lastCancelReason})` : ''}</span></div>
+        </div>
+        {#if hybridDiag.transitionHistory?.length}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>Последние {hybridDiag.transitionHistory.length} переходов</span></div>
+            <div class="cache-row-right"><span class="cache-size">{hybridDiag.transitionHistory.slice(0, 4).map((h) => `${h.strategy}(${h.executedPlanner})`).join(', ')}</span></div>
+          </div>
+        {/if}
       {/if}
       {#if abError}
         <div class="feedback err" style="margin-top:6px;">{abError}</div>

@@ -249,10 +249,36 @@
     mixingActive: false,
     mixingStartedCtxSec: null,
     mixingDurationSec: null,
+    plannerCallsCount: 0,
+    plannerCallsPerSec: 0,
+    replanCount: 0,
+    analysisRequestsCount: 0,
+    dedupHitsCount: 0,
+    lastCancelReason: null,
+    transitionHistory: [],
   });
   let mixingEndTimer: ReturnType<typeof setTimeout> | null = null;
+  let plannerCallTimestamps: number[] = [];
+  let requestedAnalysisKeys = new Set<string>();
+  let lastPlannedSignature = '';
 
-  function clearHybridTriggerTimer() {
+  function recordPlannerCallRate(): { total: number; perSec: number } {
+    const now = Date.now();
+    plannerCallTimestamps = plannerCallTimestamps.filter((t) => now - t < 1000);
+    plannerCallTimestamps.push(now);
+    return {
+      total: hybridDiag.plannerCallsCount + 1,
+      perSec: plannerCallTimestamps.length,
+    };
+  }
+
+  function pushTransitionHistory(entry: import('./lib/types').TransitionHistoryEntry) {
+    const next = [entry, ...hybridDiag.transitionHistory].slice(0, 20);
+    hybridDiag = { ...hybridDiag, transitionHistory: next };
+  }
+
+  function clearHybridTriggerTimer(reason?: string) {
+    const hadActive = activeScheduledTransitionId > 0 || Boolean(hybridTriggerTimer);
     if (hybridTriggerTimer) {
       clearTimeout(hybridTriggerTimer);
       hybridTriggerTimer = null;
@@ -260,6 +286,9 @@
     activeScheduledTransitionId = 0;
     activePlannedSourceSec = 0;
     activePlannedCtxSec = 0;
+    if (hadActive && reason) {
+      hybridDiag = { ...hybridDiag, lastCancelReason: reason };
+    }
   }
 
   function syncHybridDiagWindow() {
@@ -283,7 +312,12 @@
   function scheduleHybridPlanForPair(curTr: Track, nextTr: Track, forceReplan = false) {
     if (automixPlannerMode !== 'hybrid' || !mixConfig.enabled || curTr.id === nextTr.id) return;
     const pairKey = `${curTr.id}::${nextTr.id}`;
-    if (!forceReplan && hybridPlanInFlightKey === pairKey) return;
+    const sig = `${pairKey}::${player.queue_revision ?? 0}`;
+    if (!forceReplan && (hybridPlanInFlightKey === pairKey || lastPlannedSignature === sig)) {
+      hybridDiag = { ...hybridDiag, dedupHitsCount: hybridDiag.dedupHitsCount + 1 };
+      syncHybridDiagWindow();
+      return;
+    }
     if (
       !forceReplan &&
       pendingHybridPlan &&
@@ -292,15 +326,22 @@
       hybridDiag.analysisReadinessA === 'ready' &&
       hybridDiag.analysisReadinessB === 'ready'
     ) {
+      hybridDiag = { ...hybridDiag, dedupHitsCount: hybridDiag.dedupHitsCount + 1 };
+      syncHybridDiagWindow();
       return;
     }
     hybridPlanInFlightKey = pairKey;
+    lastPlannedSignature = sig;
+    const rate = recordPlannerCallRate();
     const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
     const posNow = getActiveAudio()?.currentTime ?? player.position_sec;
     hybridDiag = {
       ...hybridDiag,
       requestedPlanner: 'hybrid',
       planStatus: 'planning',
+      plannerCallsCount: rate.total,
+      plannerCallsPerSec: rate.perSec,
+      replanCount: forceReplan ? hybridDiag.replanCount + 1 : hybridDiag.replanCount,
     };
     syncHybridDiagWindow();
 
@@ -343,30 +384,34 @@
         };
         syncHybridDiagWindow();
 
-        // If either track is missing AudioAnalysisV2, schedule non-blocking analysis & replan
-        if (!hp.fromAnalysisReady) {
-          hybridDiag = { ...hybridDiag, analysisReadinessA: 'analyzing' };
+        // Schedule non-blocking analysis once per track when missing; 'analysis-v2-ready' event triggers replan
+        if (!hp.fromAnalysisReady && !requestedAnalysisKeys.has(`A:${curTr.id}`)) {
+          requestedAnalysisKeys.add(`A:${curTr.id}`);
+          hybridDiag = {
+            ...hybridDiag,
+            analysisReadinessA: 'analyzing',
+            analysisRequestsCount: hybridDiag.analysisRequestsCount + 1,
+          };
           syncHybridDiagWindow();
           void api
             .analyzeTrackV2(curTr, 'current')
             .then((snap) => {
               if (snap) injectV2AnalysisSnapshot(snap);
-              if (player.current_track?.id === curTr.id && automixPlannerMode === 'hybrid') {
-                scheduleHybridPlanForPair(curTr, nextTr, true);
-              }
             })
             .catch(() => {});
         }
-        if (!hp.toAnalysisReady) {
-          hybridDiag = { ...hybridDiag, analysisReadinessB: 'analyzing' };
+        if (!hp.toAnalysisReady && !requestedAnalysisKeys.has(`B:${nextTr.id}`)) {
+          requestedAnalysisKeys.add(`B:${nextTr.id}`);
+          hybridDiag = {
+            ...hybridDiag,
+            analysisReadinessB: 'analyzing',
+            analysisRequestsCount: hybridDiag.analysisRequestsCount + 1,
+          };
           syncHybridDiagWindow();
           void api
             .analyzeTrackV2(nextTr, 'next')
             .then((snap) => {
               if (snap) injectV2AnalysisSnapshot(snap);
-              if (player.current_track?.id === curTr.id && automixPlannerMode === 'hybrid') {
-                scheduleHybridPlanForPair(curTr, nextTr, true);
-              }
             })
             .catch(() => {});
         }
@@ -389,7 +434,8 @@
       automixPlannerMode = nextMode;
       pendingHybridPlan = null;
       hybridPlanInFlightKey = '';
-      clearHybridTriggerTimer();
+      lastPlannedSignature = '';
+      clearHybridTriggerTimer('mode_change');
       hybridDiag = {
         ...hybridDiag,
         plannerMode: nextMode,
@@ -407,8 +453,32 @@
       }
     };
     window.addEventListener('flowly:automix-mode-changed', onModeChange);
-    syncHybridDiagWindow();
-    return () => window.removeEventListener('flowly:automix-mode-changed', onModeChange);
+
+    let unlistenAnalysis: (() => void) | null = null;
+    if (api.isTauri()) {
+      void listen<string>('analysis-v2-ready', (ev) => {
+        const readyId = ev.payload;
+        const curTr = player.current_track;
+        const nextTr = resolveUpcomingTrackForPlan();
+        if (
+          automixPlannerMode === 'hybrid' &&
+          curTr &&
+          nextTr &&
+          (readyId === curTr.id || readyId === nextTr.id)
+        ) {
+          requestedAnalysisKeys.delete(`A:${curTr.id}`);
+          requestedAnalysisKeys.delete(`B:${nextTr.id}`);
+          scheduleHybridPlanForPair(curTr, nextTr, true);
+        }
+      }).then((fn) => {
+        unlistenAnalysis = fn;
+      });
+    }
+
+    return () => {
+      window.removeEventListener('flowly:automix-mode-changed', onModeChange);
+      unlistenAnalysis?.();
+    };
   });
   let isNaturalEndTransition = false;
   let switchToken = 0;
@@ -2258,6 +2328,16 @@
                     syncHybridDiagWindow();
                   }, Math.round((xfTargetSec + beatDelaySec) * 1000));
                 }
+                pushTransitionHistory({
+                  strategy: hp.strategy,
+                  executedPlanner: isMusicalHybridStrategy(hp.strategy) ? 'hybrid' : 'smooth_fade_fallback',
+                  readinessA: hp.fromAnalysisReady ? 'ready' : 'missing',
+                  readinessB: hp.toAnalysisReady ? 'ready' : 'missing',
+                  planningTimeUs: hp.planningTimeUs,
+                  timingErrorMs: hybridDiag.timingErrorMs,
+                  fallbackReason: exec.fallbackReason,
+                  timestampMs: Date.now(),
+                });
                 syncHybridDiagWindow();
               } else {
                 // Hybrid requested, but plan was not ready -> honest SmoothFade without fake BPM/Camelot
@@ -2345,6 +2425,16 @@
                   syncHybridDiagWindow();
                 }, Math.round((xfTargetSec + beatDelaySec) * 1000));
               }
+              pushTransitionHistory({
+                strategy: `Legacy(${plan.preset})`,
+                executedPlanner: 'legacy',
+                readinessA: hybridDiag.analysisReadinessA,
+                readinessB: hybridDiag.analysisReadinessB,
+                planningTimeUs: null,
+                timingErrorMs: hybridDiag.timingErrorMs,
+                fallbackReason: null,
+                timestampMs: Date.now(),
+              });
               syncHybridDiagWindow();
             }
           } else {
@@ -3098,6 +3188,17 @@
           hybridPreloadedNextTrack = nextTr;
           hybridDiag = { ...hybridDiag, preloadReady: true };
           syncHybridDiagWindow();
+          inactive.addEventListener(
+            'canplaythrough',
+            () => {
+              if (automixPlannerMode === 'hybrid' && player.current_track?.id === trackId && hybridDiag.analysisReadinessB !== 'ready') {
+                void api.analyzeTrackV2(nextTr, 'next').then((snap) => {
+                  if (snap) injectV2AnalysisSnapshot(snap);
+                }).catch(() => {});
+              }
+            },
+            { once: true },
+          );
           if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track?.id === trackId) {
             scheduleHybridPlanForPair(player.current_track, nextTr);
           }
@@ -3156,14 +3257,15 @@
             ? Math.max(0, el.duration - xf)
             : 0;
 
+    const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
     if (
       Number.isFinite(el.duration) &&
       el.duration > 4 &&
-      hybridDiag.plannedTriggerSec !== Math.round(plannedStartAt * 100) / 100
+      (hybridDiag.plannedTriggerSec === null || Math.abs(hybridDiag.plannedTriggerSec - roundedPlanned) >= 0.05)
     ) {
       hybridDiag = {
         ...hybridDiag,
-        plannedTriggerSec: Math.round(plannedStartAt * 100) / 100,
+        plannedTriggerSec: roundedPlanned,
         plannedDurationSec: hybridDiag.plannedDurationSec ?? xf,
         transitionId: activeScheduledTransitionId || hybridTransitionSeq,
       };
