@@ -1,2 +1,1 @@
-pub mod doh;
-pub mod proxy;
+pub use flowly_core::network::{doh, proxy};

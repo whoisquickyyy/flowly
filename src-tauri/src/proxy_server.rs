@@ -288,21 +288,34 @@ pub async fn run_proxy_server(
                 url.clone()
             };
 
-            if let Some((cached_path, _mime)) = cache.get_cached(&url) {
-                serve_local_file(&cached_path.to_string_lossy(), range_header.as_deref(), &cors_line, &mut writer).await;
-                return;
-            }
-
-            let client = {
+            let (client, account_scope, quality) = {
                 let r = reg.read().await;
                 match source_str.as_deref() {
-                    Some("yandex") => r.yandex.client().clone(),
-                    Some("soundcloud") => r.soundcloud.client().clone(),
+                    Some("yandex") => (
+                        r.yandex.client().clone(),
+                        r.yandex.account_scope(),
+                        r.yandex.quality(),
+                    ),
+                    Some("soundcloud") => (
+                        r.soundcloud.client().clone(),
+                        "sc".to_string(),
+                        0u8,
+                    ),
                     // Обложки SoundCloud приходят с source=image на URL sndcdn.com
-                    _ if is_sc_host => r.soundcloud.client().clone(),
-                    _ => fb.clone(),
+                    _ if is_sc_host => (r.soundcloud.client().clone(), "sc".to_string(), 0u8),
+                    _ => (fb.clone(), "public".to_string(), 0u8),
                 }
             };
+            let source_tag = source_str.as_deref().unwrap_or("public");
+            let scoped_key =
+                crate::track_cache::TrackCache::scoped_key(source_tag, &account_scope, quality, &url);
+
+            if let Some((cached_path, _mime)) = cache.get_cached_scoped(&scoped_key, &url) {
+                cache.protect_path(cached_path.clone());
+                serve_local_file(&cached_path.to_string_lossy(), range_header.as_deref(), &cors_line, &mut writer).await;
+                cache.unprotect_path(&cached_path);
+                return;
+            }
 
             // SoundCloud HLS: все треки теперь отдаются m3u8-плейлистами (fMP4-сегменты),
             // которые <audio> проиграть не может. Собираем init + сегменты в цельный MP4.
@@ -381,9 +394,7 @@ pub async fn run_proxy_server(
             headers.push_str("Accept-Ranges: bytes\r\n");
             headers.push_str("Connection: close\r\n");
 
-            let mut content_type = String::from("audio/mpeg");
             if let Some(ct) = upstream.headers().get("content-type").and_then(|v| v.to_str().ok()) {
-                content_type = ct.to_string();
                 headers.push_str(&format!("Content-Type: {}\r\n", ct));
             }
             let content_len: Option<u64> = upstream
@@ -423,8 +434,12 @@ pub async fn run_proxy_server(
             let should_cache = (status.as_u16() == 200 && range_header.is_none() || is_full_206)
                 && cache.is_enabled()
                 && source_str.as_deref() != Some("video");
-            let mut cache_buf: Vec<u8> = Vec::new();
-            let mut cache_ok = should_cache;
+            let mut stream_writer = if should_cache {
+                cache.try_begin_stream_write(&scoped_key).await
+            } else {
+                None
+            };
+            let mut cache_ok = stream_writer.is_some();
             let mut bytes_sent: u64 = 0;
             let mut resume_retries: u32 = 0;
 
@@ -433,11 +448,10 @@ pub async fn run_proxy_server(
                     Ok(Some(chunk)) => {
                         bytes_sent += chunk.len() as u64;
                         if cache_ok {
-                            if cache_buf.len() + chunk.len() <= 40 * 1024 * 1024 {
-                                cache_buf.extend_from_slice(&chunk);
-                            } else {
-                                cache_ok = false;
-                                cache_buf.clear();
+                            if let Some(ref mut sw) = stream_writer {
+                                if sw.write_chunk(&chunk).await.is_err() {
+                                    cache_ok = false;
+                                }
                             }
                         }
                         if writer.write_all(&chunk).await.is_err() {
@@ -479,8 +493,12 @@ pub async fn run_proxy_server(
                 }
             }
             let complete = expected_total.is_none_or(|t| bytes_sent == t);
-            if cache_ok && complete && !cache_buf.is_empty() {
-                cache.store_bytes(&url, &content_type, &cache_buf).await;
+            if let Some(sw) = stream_writer {
+                if cache_ok && complete {
+                    let _ = sw.commit().await;
+                } else {
+                    sw.abort().await;
+                }
             }
         });
     }

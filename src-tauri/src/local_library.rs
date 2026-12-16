@@ -140,6 +140,7 @@ pub fn scan_local_folders(folders: &[String]) -> Vec<Track> {
             audio_quality: Some("Local".to_string()),
             rating: None,
             accent_color: "#a855f7".to_string(),
+            background_video_url: None,
         });
     }
 

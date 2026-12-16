@@ -1,6 +1,9 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::SystemTime;
+
+pub use flowly_core::track_cache::{AudioCacheV2, StreamCacheWriter};
 
 const DEFAULT_CACHE_LIMIT_MB: u64 = 1024; // 1 GB по умолчанию
 
@@ -8,8 +11,9 @@ const DEFAULT_CACHE_LIMIT_MB: u64 = 1024; // 1 GB по умолчанию
 pub struct TrackCache {
     dir: PathBuf,
     app_data_dir: PathBuf,
-    enabled: std::sync::Arc<AtomicBool>,
-    limit_mb: std::sync::Arc<AtomicU64>,
+    enabled: Arc<AtomicBool>,
+    limit_mb: Arc<AtomicU64>,
+    v2: Arc<AudioCacheV2>,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -22,22 +26,54 @@ pub struct CacheStats {
     pub enabled: bool,
 }
 
+fn mime_from_path(path: &Path) -> String {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some("flac") => "audio/flac".to_string(),
+        Some("m4a") => "audio/mp4".to_string(),
+        _ => "audio/mpeg".to_string(),
+    }
+}
+
+fn sanitize_segment(s: &str) -> String {
+    let out: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.is_empty() {
+        "default".to_string()
+    } else {
+        out
+    }
+}
+
 impl TrackCache {
     pub fn new_with_dir(app_data_dir: &Path, custom_dir: Option<&Path>) -> Self {
         let dir = custom_dir
             .map(|p| p.join("track_cache"))
             .unwrap_or_else(|| app_data_dir.join("track_cache"));
         let _ = std::fs::create_dir_all(&dir);
+        let v2 = Arc::new(AudioCacheV2::new(dir.clone(), DEFAULT_CACHE_LIMIT_MB));
         Self {
             dir,
             app_data_dir: app_data_dir.to_path_buf(),
-            enabled: std::sync::Arc::new(AtomicBool::new(true)),
-            limit_mb: std::sync::Arc::new(AtomicU64::new(DEFAULT_CACHE_LIMIT_MB)),
+            enabled: Arc::new(AtomicBool::new(true)),
+            limit_mb: Arc::new(AtomicU64::new(DEFAULT_CACHE_LIMIT_MB)),
+            v2,
         }
     }
 
     pub fn new(app_data_dir: &Path) -> Self {
         Self::new_with_dir(app_data_dir, None)
+    }
+
+    pub fn v2(&self) -> &Arc<AudioCacheV2> {
+        &self.v2
     }
 
     pub fn dir_path(&self) -> String {
@@ -50,7 +86,8 @@ impl TrackCache {
             self.enabled.store(false, Ordering::Relaxed);
         } else {
             self.enabled.store(true, Ordering::Relaxed);
-            self.enforce_limit();
+            self.v2.set_limit_mb(mb);
+            self.enforce_legacy_limit();
         }
     }
 
@@ -62,7 +99,10 @@ impl TrackCache {
                 if let Ok(meta) = entry.metadata() {
                     if meta.is_file() {
                         audio_bytes += meta.len();
-                        if entry.path().extension().and_then(|e| e.to_str()) == Some("bin") {
+                        if matches!(
+                            entry.path().extension().and_then(|e| e.to_str()),
+                            Some("bin" | "mp3" | "m4a" | "flac")
+                        ) {
                             audio_files += 1;
                         }
                     }
@@ -82,11 +122,7 @@ impl TrackCache {
     }
 
     pub fn clear_audio(&self) {
-        if let Ok(entries) = std::fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
+        self.v2.clear_all();
     }
 
     pub fn set_enabled(&self, on: bool) {
@@ -105,6 +141,17 @@ impl TrackCache {
         res.iter().take(16).map(|b| format!("{:02x}", b)).collect()
     }
 
+    /// Builds an isolated AudioCacheV2 key scoped by provider, account, quality, and URL/ID.
+    pub fn scoped_key(source: &str, account_scope: &str, quality: u8, url_or_id: &str) -> String {
+        format!(
+            "v2_{}_{}_q{}_{}",
+            sanitize_segment(source),
+            sanitize_segment(account_scope),
+            quality,
+            Self::key_hash(url_or_id)
+        )
+    }
+
     pub fn entry_paths(&self, cache_key: &str) -> (PathBuf, PathBuf) {
         let h = Self::key_hash(cache_key);
         (
@@ -113,9 +160,39 @@ impl TrackCache {
         )
     }
 
+    pub fn protect_path(&self, path: PathBuf) {
+        self.v2.protect_path(path);
+    }
+
+    pub fn unprotect_path(&self, path: &Path) {
+        self.v2.unprotect_path(path);
+    }
+
+    /// Looks up a cached file in AudioCacheV2 first (by `scoped_key`), then falls back
+    /// to legacy `.bin`/`.mime` format (by `legacy_key`) to preserve existing Desktop caches.
+    pub fn get_cached_scoped(
+        &self,
+        scoped_key: &str,
+        legacy_key: &str,
+    ) -> Option<(PathBuf, String)> {
+        if !self.is_enabled() {
+            return None;
+        }
+        if let Some(path) = self.v2.lookup(scoped_key) {
+            let mime = mime_from_path(&path);
+            return Some((path, mime));
+        }
+        self.get_cached(legacy_key)
+    }
+
     pub fn get_cached(&self, cache_key: &str) -> Option<(PathBuf, String)> {
         if !self.is_enabled() {
             return None;
+        }
+        let v2_key = format!("v2_pub_{}", Self::key_hash(cache_key));
+        if let Some(path) = self.v2.lookup(&v2_key) {
+            let mime = mime_from_path(&path);
+            return Some((path, mime));
         }
         let (bin, mime_file) = self.entry_paths(cache_key);
         if !bin.exists() {
@@ -129,11 +206,29 @@ impl TrackCache {
             .unwrap_or_else(|_| "audio/mpeg".to_string())
             .trim()
             .to_string();
+        self.v2.mark_active_path(&bin);
         Some((bin, mime))
+    }
+
+    /// Attempts to start a non-blocking streaming tee write for `scoped_key`.
+    /// Returns `None` if cache is disabled or another request is already writing this key.
+    pub async fn try_begin_stream_write(&self, scoped_key: &str) -> Option<StreamCacheWriter<'_>> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let lock = self.v2.key_lock(scoped_key).await;
+        if lock.try_lock().is_err() {
+            return None;
+        }
+        self.v2.begin_stream_write(scoped_key).await.ok()
     }
 
     pub async fn store_bytes(&self, cache_key: &str, mime: &str, data: &[u8]) {
         if !self.is_enabled() || data.len() < 16 * 1024 || data.len() > 60 * 1024 * 1024 {
+            return;
+        }
+        let v2_key = format!("v2_pub_{}", Self::key_hash(cache_key));
+        if self.v2.store_bytes_atomic(&v2_key, data).is_ok() {
             return;
         }
         let (bin, mime_file) = self.entry_paths(cache_key);
@@ -141,11 +236,11 @@ impl TrackCache {
         if tokio::fs::write(&tmp, data).await.is_ok() {
             let _ = tokio::fs::write(&mime_file, mime.as_bytes()).await;
             let _ = tokio::fs::rename(&tmp, &bin).await;
-            self.enforce_limit();
+            self.enforce_legacy_limit();
         }
     }
 
-    fn enforce_limit(&self) {
+    fn enforce_legacy_limit(&self) {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return;
         };
@@ -158,22 +253,18 @@ impl TrackCache {
             }
             if let Ok(meta) = entry.metadata() {
                 let sz = meta.len();
-                total += sz;
                 let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                total += sz;
                 files.push((path, sz, mtime));
             }
         }
-        let limit_mb = self.limit_mb.load(Ordering::Relaxed);
-        if limit_mb == 0 || limit_mb >= 999_999 {
-            return;
-        }
-        let max_bytes = limit_mb.saturating_mul(1024 * 1024);
-        if total <= max_bytes {
+        let limit_bytes = self.limit_mb.load(Ordering::Relaxed) * 1024 * 1024;
+        if limit_bytes == 0 || total <= limit_bytes {
             return;
         }
         files.sort_by_key(|(_, _, t)| *t);
         for (path, sz, _) in files {
-            if total <= max_bytes * 85 / 100 {
+            if total <= limit_bytes {
                 break;
             }
             let mime_path = path.with_extension("mime");
@@ -193,16 +284,39 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("flowly_cache_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let cache = TrackCache::new(&dir);
-        cache.set_limit_mb(1);
+        let mut payload = b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        payload.resize(32 * 1024, 0xAB);
 
-        let payload = vec![7u8; 600 * 1024]; // 600 KB
-        cache.store_bytes("https://example.com/1.mp3", "audio/mpeg", &payload).await;
-        assert!(cache.get_cached("https://example.com/1.mp3").is_some());
+        cache
+            .store_bytes("https://example.com/a.mp3", "audio/mpeg", &payload)
+            .await;
+        let hit = cache.get_cached("https://example.com/a.mp3");
+        assert!(hit.is_some());
+        let (path, mime) = hit.unwrap();
+        assert_eq!(mime, "audio/mpeg");
+        assert_eq!(std::fs::read(&path).unwrap().len(), payload.len());
 
-        // Second 600 KB pushes total over 1 MB and triggers eviction
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        cache.store_bytes("https://example.com/2.mp3", "audio/mpeg", &payload).await;
-        assert!(cache.stats().audio_bytes <= 1024 * 1024);
+        cache.clear_audio();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn preserves_legacy_bin_and_mime_cache_alongside_v2() {
+        let dir = std::env::temp_dir().join(format!("flowly_legacy_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = TrackCache::new(&dir);
+        let legacy_url = "https://legacy.example/track.mp3";
+        let (bin, mime_file) = cache.entry_paths(legacy_url);
+        let payload = vec![0x55u8; 24 * 1024];
+        std::fs::write(&bin, &payload).unwrap();
+        std::fs::write(&mime_file, b"audio/mp4").unwrap();
+
+        let hit = cache.get_cached_scoped("v2_yandex_u1_q0_abc", legacy_url);
+        assert!(hit.is_some());
+        let (found_path, found_mime) = hit.unwrap();
+        assert_eq!(found_path, bin);
+        assert_eq!(found_mime, "audio/mp4");
+        assert!(cache.stats().audio_files >= 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

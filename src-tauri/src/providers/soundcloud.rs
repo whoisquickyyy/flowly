@@ -363,6 +363,7 @@ impl SoundCloudProvider {
             audio_quality: Some("MP3 128-256 kbps".to_string()),
             rating: None,
             accent_color: "#f97316".to_string(),
+            background_video_url: None,
         })
     }
 

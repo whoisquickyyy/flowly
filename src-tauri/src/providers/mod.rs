@@ -1,19 +1,13 @@
 pub mod soundcloud;
-pub mod yandex;
+pub use flowly_core::providers::{yandex, MusicProvider, ProviderError};
 
 use std::collections::HashMap;
-use std::time::Instant;
-
-use async_trait::async_trait;
-use reqwest::Client;
-use thiserror::Error;
 
 use crate::auth::StoredSecrets;
 use crate::models::{
-    AuthStatus, GroupedSearchResult, LibrarySection, Playlist, ProviderCapabilities, ProxyConfig,
-    ProxyMode, SourceKind, SourceStatus, Track,
+    GroupedSearchResult, LibrarySection, Playlist, ProxyConfig, ProxyMode, SourceKind,
+    SourceStatus, Track,
 };
-use crate::network::proxy::NetworkError;
 
 use soundcloud::SoundCloudProvider;
 use yandex::YandexMusicProvider;
@@ -42,40 +36,6 @@ pub fn wrap_sc_url(mode: &ProxyMode, target: &str) -> String {
     }
 }
 
-#[derive(Debug, Error)]
-pub enum ProviderError {
-    #[error("Ошибка сети: {0}")]
-    Network(#[from] NetworkError),
-    #[error("Ошибка HTTP-запроса: {0}")]
-    Http(#[from] reqwest::Error),
-    #[error("Требуется авторизация в сервисе")]
-    Unauthorized,
-    #[error("Ошибка API: {0}")]
-    Api(String),
-}
-
-#[async_trait]
-pub trait MusicProvider: Send + Sync {
-    #[allow(dead_code)]
-    fn kind(&self) -> SourceKind;
-    fn health_check_url(&self) -> &'static str;
-    fn proxy_config(&self) -> &ProxyConfig;
-    fn set_proxy_config(&mut self, config: ProxyConfig) -> Result<(), ProviderError>;
-    fn client(&self) -> &Client;
-    fn capabilities(&self) -> ProviderCapabilities;
-    fn auth_status(&self) -> AuthStatus;
-
-    async fn search(&self, query: &str) -> Result<Vec<Track>, ProviderError>;
-    async fn resolve_playback_url(&self, track_id: &str) -> Result<Option<String>, ProviderError>;
-
-    async fn check_connection(&self) -> Result<u64, ProviderError> {
-        let start = Instant::now();
-        let resp = self.client().head(self.health_check_url()).send().await?;
-        let _ = resp.status();
-        Ok(start.elapsed().as_millis() as u64)
-    }
-}
-
 pub struct ProviderRegistry {
     pub yandex: YandexMusicProvider,
     pub soundcloud: SoundCloudProvider,
@@ -100,6 +60,7 @@ impl ProviderRegistry {
             secrets.yandex_token.clone(),
             secrets.yandex_account.clone(),
         );
+        yandex.set_device_os(std::env::consts::OS);
         if let Some(ref did) = secrets.yandex_device_id {
             yandex.set_device_id(did.clone());
         }
