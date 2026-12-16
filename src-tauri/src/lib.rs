@@ -81,6 +81,8 @@ fn restore_window_state(win: &tauri::WebviewWindow, data_dir: &Path) {
     let w = saved.width.max(1060);
     let h = saved.height.max(740);
     if !intersects_any_monitor(win, saved.x, saved.y, w, h) {
+        let _ = win.set_size(PhysicalSize::new(1280, 840));
+        let _ = win.center();
         return;
     }
     let _ = win.set_size(PhysicalSize::new(w, h));
@@ -144,8 +146,76 @@ fn save_window_state(win: &tauri::WebviewWindow, data_dir: &Path) {
     }
 }
 
+fn show_and_focus_main(app: &tauri::AppHandle) {
+    set_tray_webview_suspended(app, false);
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn instance_port_path(data_dir: &Path) -> PathBuf {
+    if cfg!(debug_assertions) {
+        data_dir.join("instance_dev.port")
+    } else {
+        data_dir.join("instance.port")
+    }
+}
+
+fn try_activate_existing_instance(data_dir: &Path) -> bool {
+    let port_file = instance_port_path(data_dir);
+    let Ok(raw) = std::fs::read_to_string(&port_file) else {
+        return false;
+    };
+    let Ok(port) = raw.trim().parse::<u16>() else {
+        return false;
+    };
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    if let Ok(mut stream) =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(250))
+    {
+        use std::io::Write;
+        let _ = stream.write_all(b"SHOW\n");
+        return true;
+    }
+    false
+}
+
+fn spawn_instance_listener(app: tauri::AppHandle, data_dir: &Path) {
+    let Ok(listener) = std::net::TcpListener::bind("127.0.0.1:0") else {
+        return;
+    };
+    let Ok(addr) = listener.local_addr() else {
+        return;
+    };
+    let port_file = instance_port_path(data_dir);
+    let _ = std::fs::create_dir_all(data_dir);
+    let _ = std::fs::write(&port_file, addr.port().to_string().as_bytes());
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            drop(stream);
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                show_and_focus_main(&handle);
+            });
+        }
+    });
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(all(target_os = "windows", debug_assertions))]
+    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let dev_wv = PathBuf::from(local_app_data)
+                .join("com.flowly.music")
+                .join("EBWebView-dev");
+            let _ = std::fs::create_dir_all(&dev_wv);
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", dev_wv);
+        }
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -155,6 +225,12 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("aura-music"));
+            if try_activate_existing_instance(&data_dir) {
+                app.handle().exit(0);
+                return Ok(());
+            }
+            spawn_instance_listener(app.handle().clone(), &data_dir);
+
             let (listener, proxy_port) = proxy_server::bind_proxy_listener()
                 .expect("failed to bind local audio proxy");
             let state = AppState::new(data_dir, proxy_port);
@@ -173,6 +249,9 @@ pub fn run() {
             if let Some(win) = app.get_webview_window("main") {
                 let dir = app.state::<AppState>().app_data_dir.clone();
                 restore_window_state(&win, &dir);
+                if cfg!(debug_assertions) {
+                    show_and_focus_main(app.handle());
+                }
             }
 
             // Прогреваем playback_url последнего трека в фоне после холодного старта
@@ -280,7 +359,7 @@ pub fn run() {
             }
         })
         .on_page_load(|window, _| {
-            let _ = window.show();
+            show_and_focus_main(window.app_handle());
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_library_section,
