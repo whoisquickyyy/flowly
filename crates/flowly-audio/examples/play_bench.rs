@@ -72,8 +72,15 @@ fn main() {
         assert!(engine.is_deck_ready(DeckId::B));
 
         let planned = engine
-            .schedule_crossfade(DeckId::A, DeckId::B, 0.15, 1.2)
-            .expect("schedule_crossfade failed");
+            .schedule_fx_transition(
+                DeckId::A,
+                DeckId::B,
+                0.15,
+                1.2,
+                flowly_audio::LegacyFxPreset::BassSwap,
+                flowly_audio::FxVolumeCurve::EqualPower,
+            )
+            .expect("schedule_fx_transition failed");
         std::thread::sleep(Duration::from_millis(1800));
         let post_xf = engine.snapshot();
         println!(

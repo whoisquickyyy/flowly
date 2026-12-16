@@ -13,6 +13,7 @@ Updated: 2026-12-16
 - **Branch `desktop-native-audio` (PC 7.5)**: Typed `TransitionFxPlan` in `flowly-core`, WebAudio `executeFxPlan` contract adapter keeping Legacy FX parity, `HybridTransitionPlanDto.fx_plan` IPC integration, and contract tests.
 - **Branch `desktop-native-audio` (PC 7.5.1)**: Prototype `crates/flowly-audio` (CPAL 0.17 + Symphonia 0.5 + bounded SPSC `ringbuf`, lock-free `AudioClock`, `TransitionFxStage` hook, play/pause/seek/stop, MP3/FLAC verified).
 - **Branch `desktop-native-audio` (PC 7.5.2)**: Streaming Dual Deck (`DeckId::A/B`), sample-based `AudioClock`, sample-accurate equal-power crossfade & gapless handoff, seek prebuffer gate (`0` underruns), `rubato` 0.16 sinc resampler, `AudioSourceKind` streaming abstraction, and `DeviceSupervisor`.
+- **Branch `desktop-native-audio` (PC 7.5.3)**: Legacy DSP migration in `crates/flowly-audio/src/dsp/` (RBJ `StereoBiquad`, 10-band `MasterEqChain` + 75 Hz bass boost with Unity Bypass, `MasterLimiter`, `LegacyFxPreset` `Fade`/`Rise`/`Muffle`/`BassSwap`/`BassCut`, `ManualSkipStyle` `VinylBrake`/`TapeWhoosh`/`CleanWhip`/`EchoTail`/`FilterCut`, per-deck normalization, pre-allocated zero-alloc callback).
 
 ## Completed Phases
 - **PC 0 – PC 5.4.3**: Shared `flowly-core`, Yandex reliability, `AudioCacheV2`, Rotor Session 2.0, `PlaybackContext`, Lyrics V2, `AudioAnalysisV2` + `MusicIndex`.
@@ -21,19 +22,20 @@ Updated: 2026-12-16
 - **PC 7.5 (`desktop-native-audio`)**: Shared `TransitionFxPlan` (`fx_plan.rs`) + WebAudio `executeFxPlan` contract executor without changing sound.
 - **PC 7.5.1 (`desktop-native-audio`)**: `flowly-audio` native prototype (CPAL + Symphonia + SPSC `ringbuf`, `AudioClock`, `TransitionFxStage`).
 - **PC 7.5.2 (`desktop-native-audio`)**: Dual Deck streaming, sample-accurate scheduling, seek buffering fix, `rubato` resampling, `DeviceSupervisor`, `StreamingMediaSource` abstraction.
+- **PC 7.5.3 (`desktop-native-audio`)**: Portable Legacy DSP migration (`dsp/`), `TransitionFxPlan` FX curves, manual skip FX, 10-band EQ, limiter, Unity Bypass.
 
 ## Verified Checks
 - `cargo test --manifest-path src-tauri/Cargo.toml -p flowly-core -- --quiet`: **108 passed, 0 failed**.
 - `node --test --experimental-strip-types src/lib/hybridTransitionAdapter.test.mjs src/lib/transitionFxPlan.test.mjs`: **5 passed, 0 failed**.
 - `npm run check` (`svelte-check`): **0 errors**.
 - `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `npm run build` + `cargo build`: **0 errors**.
-- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **4 passed, 0 failed**.
-- `play_bench` Dual Deck (release, `MP3->FLAC`, `FLAC->MP3`, `96kHz->44.1kHz` @ `48 kHz`): `underruns=0` (including after `seek`), `timing_err=0.000ms`, `WorkingSet ~16.0 MB`, `PrivateMem ~7.2 MB`, `CPU ~0.09–0.22s` over `3.44s` wall.
+- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **5 passed, 0 failed**.
+- `play_bench` Dual Deck (`MP3->FLAC` & `FLAC->MP3` `BassSwap` @ `48 kHz`): `timing_err=0.000ms`, `WorkingSet=16.3 MB`, `PrivateMem ~7.4–7.5 MB`, `CPU ~0.16–0.19s` over `3.44s` wall.
 
 ## Known Notes
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib` exits with `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND` for `WebView2Loader.dll` in test output dir); use `cargo check --tests` + `cargo test -p flowly-core` + `cargo build` + live runtime.
 - `scripts/dev-desktop.ps1` manages Vite (`localhost:1420`) and `src-tauri/target/debug/aura-music.exe` without touching release binaries.
 
 ## Roadmap Next
-- **PC 7.5.3 – 7.5.5**: Legacy DSP Migration, Native vs WebAudio A/B, Tray Mode 2.0 (`docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md`).
+- **PC 7.5.4 – 7.5.5**: Native vs WebAudio A/B, Tray Mode 2.0 (`docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md`).
 - **PC 7.6 – 7.9, PC 8 – 9**: Intelligent AutoMix FX & Mix Studio (`docs/roadmap/FLOWLY_INTELLIGENT_AUTOMIX_PLAN.md`).

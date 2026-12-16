@@ -1,5 +1,6 @@
 pub mod clock;
 pub mod decoder;
+pub mod dsp;
 pub mod engine;
 pub mod fx_hook;
 pub mod output;
@@ -10,6 +11,10 @@ pub mod supervisor;
 
 pub use clock::{AudioClock, DeckClock, DeckId, EngineState};
 pub use decoder::TrackMediaInfo;
+pub use dsp::{
+    BiquadType, DualDeckDsp, FxVolumeCurve, LegacyFxPreset, ManualSkipStyle, MasterEqChain,
+    MasterEqSettings, MasterLimiter, StereoBiquad,
+};
 pub use engine::{
     DeckSnapshot, NativeAudioEngine, PlaybackSnapshot, DEFAULT_RING_CAPACITY_FRAMES,
 };
@@ -148,5 +153,64 @@ mod tests {
 
         dec.stop();
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn dsp_biquad_eq_limiter_and_fx_curves_are_finite_and_unity_bypass() {
+        // 1. Unity bypass on MasterEqChain
+        let mut eq = MasterEqChain::new(48_000);
+        assert!(eq.is_unity_bypass());
+        let mut buf = [0.25f32, -0.25, 0.5, -0.5];
+        let orig = buf;
+        eq.process_interleaved(&mut buf);
+        assert_eq!(buf, orig);
+
+        // Enabled flat -> still unity bypass
+        eq.apply_settings(&MasterEqSettings {
+            enabled: true,
+            preamp_db: 0.0,
+            bands_db: [0.0; 10],
+            bass_boost_db: 0.0,
+        });
+        assert!(eq.is_unity_bypass());
+
+        // 2. MasterLimiter protects against clipping and NaN
+        let mut lim = MasterLimiter::new(48_000);
+        let mut hot = [2.5f32, -3.0, f32::NAN, f32::INFINITY, 0.4, -0.4];
+        lim.process_interleaved(&mut hot);
+        for &s in &hot {
+            assert!(s.is_finite());
+            assert!(s.abs() <= 1.0);
+        }
+
+        // 3. All Legacy FX presets and ManualSkip styles produce finite, bounded audio
+        let mut dsp = DualDeckDsp::new(48_000);
+        for preset in [
+            LegacyFxPreset::Fade,
+            LegacyFxPreset::Rise,
+            LegacyFxPreset::Muffle,
+            LegacyFxPreset::BassSwap,
+            LegacyFxPreset::BassCut,
+        ] {
+            let (in_lane, out_lane) = dsp::build_filter_lanes(preset);
+            for step in 0..=10 {
+                let t = step as f64 / 10.0;
+                let fin = in_lane.evaluate_freq(t);
+                let fout = out_lane.evaluate_freq(t);
+                assert!(fin.is_finite() && fin >= 10.0);
+                assert!(fout.is_finite() && fout >= 10.0);
+                let (gi, go) = dsp::sample_volume_curve(FxVolumeCurve::EqualPower, t);
+                assert!(gi.is_finite() && go.is_finite());
+            }
+        }
+
+        dsp.trigger_manual_skip_fx(ManualSkipStyle::TapeWhoosh);
+        dsp.trigger_manual_skip_fx(ManualSkipStyle::EchoTail);
+        let mut mix = [0.2f32; 256];
+        dsp.process_master_bus(&mut mix);
+        for &s in &mix {
+            assert!(s.is_finite() && s.abs() <= 1.0);
+        }
+        dsp.reset_all();
     }
 }

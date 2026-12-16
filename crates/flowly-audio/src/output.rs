@@ -1,4 +1,3 @@
-use std::f64::consts::FRAC_PI_2;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -8,6 +7,10 @@ use ringbuf::traits::{Consumer, Split};
 use ringbuf::HeapRb;
 
 use crate::clock::{AudioClock, DeckId, EngineState};
+use crate::dsp::{
+    build_filter_lanes, sample_volume_curve, DualDeckDsp, FxFilterLaneSpec, FxVolumeCurve,
+    LegacyFxPreset, ManualSkipStyle, MasterEqSettings, CONTROL_FRAMES,
+};
 use crate::fx_hook::TransitionFxStage;
 use crate::ring::{drain_consumer, pop_interleaved_or_silence, PcmConsumer};
 use crate::EngineError;
@@ -25,6 +28,8 @@ pub enum MixerCommand {
         duration_frames: u64,
         from_gen: u64,
         to_gen: u64,
+        preset: LegacyFxPreset,
+        curve: FxVolumeCurve,
     },
     ScheduleGapless {
         from: DeckId,
@@ -32,6 +37,18 @@ pub enum MixerCommand {
         at_output_frame: u64,
         to_gen: u64,
     },
+    TriggerManualSkip {
+        from: DeckId,
+        to: DeckId,
+        style: ManualSkipStyle,
+        start_output_frame: u64,
+        to_gen: u64,
+    },
+    SetDeckNormalization {
+        deck: DeckId,
+        gain_linear: f32,
+    },
+    SetMasterEq(MasterEqSettings),
     CancelTransition,
 }
 
@@ -39,7 +56,7 @@ pub type MixerCmdProducer = ringbuf::HeapProd<MixerCommand>;
 pub type MixerCmdConsumer = ringbuf::HeapCons<MixerCommand>;
 
 pub fn create_mixer_command_ring() -> (MixerCmdProducer, MixerCmdConsumer) {
-    HeapRb::<MixerCommand>::new(32).split()
+    HeapRb::<MixerCommand>::new(64).split()
 }
 
 pub struct OutputStreamHandle {
@@ -64,6 +81,18 @@ enum PendingTransition {
         duration_frames: u64,
         from_gen: u64,
         to_gen: u64,
+        curve: FxVolumeCurve,
+        in_lane: FxFilterLaneSpec,
+        out_lane: FxFilterLaneSpec,
+        started: bool,
+    },
+    ManualSkip {
+        from: DeckId,
+        to: DeckId,
+        style: ManualSkipStyle,
+        start_output_frame: u64,
+        duration_frames: u64,
+        to_gen: u64,
         started: bool,
     },
 }
@@ -74,6 +103,7 @@ struct DualDeckCallbackState {
     cmd_consumer: MixerCmdConsumer,
     clock: AudioClock,
     fx_stage: Box<dyn TransitionFxStage>,
+    dsp: DualDeckDsp,
     last_clear_a: u64,
     last_clear_b: u64,
     transition: PendingTransition,
@@ -106,8 +136,7 @@ fn read_deck_into(
 }
 
 impl DualDeckCallbackState {
-
-    fn poll_commands(&mut self) {
+    fn poll_commands(&mut self, sample_rate: u32) {
         while let Some(cmd) = self.cmd_consumer.try_pop() {
             match cmd {
                 MixerCommand::SetActiveDeck { deck, generation } => {
@@ -115,6 +144,8 @@ impl DualDeckCallbackState {
                         self.transition = PendingTransition::None;
                         self.clock.set_crossfade_active(false);
                         self.clock.set_active_deck(deck);
+                        self.dsp.reset_deck_dsp(false);
+                        self.dsp.reset_deck_dsp(true);
                     }
                 }
                 MixerCommand::ScheduleCrossfade {
@@ -124,7 +155,10 @@ impl DualDeckCallbackState {
                     duration_frames,
                     from_gen,
                     to_gen,
+                    preset,
+                    curve,
                 } => {
+                    let (in_lane, out_lane) = build_filter_lanes(preset);
                     self.transition = PendingTransition::Crossfade {
                         from,
                         to,
@@ -132,6 +166,9 @@ impl DualDeckCallbackState {
                         duration_frames: duration_frames.max(1),
                         from_gen,
                         to_gen,
+                        curve,
+                        in_lane,
+                        out_lane,
                         started: false,
                     };
                 }
@@ -148,9 +185,50 @@ impl DualDeckCallbackState {
                         to_gen,
                     };
                 }
+                MixerCommand::TriggerManualSkip {
+                    from,
+                    to,
+                    style,
+                    start_output_frame,
+                    to_gen,
+                } => {
+                    let dur_sec = match style {
+                        ManualSkipStyle::VinylBrake => 0.26,
+                        ManualSkipStyle::TapeWhoosh => 0.30,
+                        ManualSkipStyle::CleanWhip => 0.16,
+                        ManualSkipStyle::EchoTail => 0.42,
+                        ManualSkipStyle::FilterCut => 0.38,
+                    };
+                    let duration_frames = ((dur_sec * sample_rate as f64).round() as u64).max(1);
+                    self.transition = PendingTransition::ManualSkip {
+                        from,
+                        to,
+                        style,
+                        start_output_frame,
+                        duration_frames,
+                        to_gen,
+                        started: false,
+                    };
+                }
+                MixerCommand::SetDeckNormalization { deck, gain_linear } => {
+                    let g = if gain_linear.is_finite() {
+                        gain_linear.clamp(0.1, 4.0)
+                    } else {
+                        1.0
+                    };
+                    match deck {
+                        DeckId::A => self.dsp.norm_gain_a = g,
+                        DeckId::B => self.dsp.norm_gain_b = g,
+                    }
+                }
+                MixerCommand::SetMasterEq(settings) => {
+                    self.dsp.apply_master_eq(&settings);
+                }
                 MixerCommand::CancelTransition => {
                     self.transition = PendingTransition::None;
                     self.clock.set_crossfade_active(false);
+                    self.dsp.reset_deck_dsp(false);
+                    self.dsp.reset_deck_dsp(true);
                 }
             }
         }
@@ -160,11 +238,13 @@ impl DualDeckCallbackState {
         let clear_a = self.clock.deck(DeckId::A).clear_ring_seq();
         if clear_a != self.last_clear_a {
             drain_consumer(&mut self.consumer_a);
+            self.dsp.reset_deck_dsp(false);
             self.last_clear_a = clear_a;
         }
         let clear_b = self.clock.deck(DeckId::B).clear_ring_seq();
         if clear_b != self.last_clear_b {
             drain_consumer(&mut self.consumer_b);
+            self.dsp.reset_deck_dsp(true);
             self.last_clear_b = clear_b;
         }
     }
@@ -180,6 +260,15 @@ impl DualDeckCallbackState {
             DeckId::B => &mut self.consumer_b,
         };
         read_deck_into(consumer, &self.clock, deck, out);
+        let norm = match deck {
+            DeckId::A => self.dsp.norm_gain_a,
+            DeckId::B => self.dsp.norm_gain_b,
+        };
+        if (norm - 1.0).abs() > 1e-5 {
+            for s in out.iter_mut() {
+                *s *= norm;
+            }
+        }
     }
 
     #[inline]
@@ -188,7 +277,7 @@ impl DualDeckCallbackState {
         let block_start_frame = self.clock.output_frames();
         let block_end_frame = block_start_frame + batch_frames as u64;
 
-        // Handle Gapless handoff at exact sample boundary.
+        // 1. Gapless handoff
         if let PendingTransition::Gapless {
             from,
             to,
@@ -214,10 +303,9 @@ impl DualDeckCallbackState {
                         self.mix_scratch[split * 2..samples].copy_from_slice(&self.scratch_b[..rem]);
                     }
                     self.transition = PendingTransition::None;
-                    let pos = self.clock.position_sec();
-                    self.fx_stage
-                        .process_interleaved(&mut self.mix_scratch[..samples], sample_rate, 2, pos);
-                    self.clock.advance_output_frames(batch_frames as u64);
+                    self.dsp.reset_deck_dsp(false);
+                    self.dsp.reset_deck_dsp(true);
+                    self.finish_master_chain(samples, sample_rate, batch_frames);
                     return;
                 } else {
                     self.transition = PendingTransition::None;
@@ -225,7 +313,94 @@ impl DualDeckCallbackState {
             }
         }
 
-        // Handle sample-accurate Equal-Power Crossfade.
+        // 2. Manual skip FX handoff
+        if let PendingTransition::ManualSkip {
+            from,
+            to,
+            style,
+            start_output_frame,
+            duration_frames,
+            to_gen,
+            started,
+        } = self.transition
+        {
+            if block_end_frame > start_output_frame {
+                if self.clock.deck(to).generation() != to_gen {
+                    self.transition = PendingTransition::None;
+                    self.clock.set_crossfade_active(false);
+                } else {
+                    if !started {
+                        self.clock.deck(to).set_state(EngineState::Playing);
+                        self.clock.set_crossfade_active(true);
+                        self.dsp.trigger_manual_skip_fx(style);
+                        self.clock
+                            .record_transition_timing(start_output_frame, block_start_frame.max(start_output_frame));
+                        self.transition = PendingTransition::ManualSkip {
+                            from,
+                            to,
+                            style,
+                            start_output_frame,
+                            duration_frames,
+                            to_gen,
+                            started: true,
+                        };
+                    }
+
+                    self.read_deck_stereo(from, false, samples);
+                    self.read_deck_stereo(to, true, samples);
+
+                    let mut completed = false;
+                    let sr_f = sample_rate.max(1) as f64;
+                    for f in 0..batch_frames {
+                        let gf = block_start_frame + f as u64;
+                        let elapsed = gf.saturating_sub(start_output_frame);
+                        if elapsed >= duration_frames {
+                            completed = true;
+                        }
+                        let elapsed_sec = elapsed as f64 / sr_f;
+                        let (in_g, out_g, _rate, in_ty, in_f, in_q, out_ty, out_f, out_q) =
+                            DualDeckDsp::evaluate_manual_skip(style, elapsed_sec);
+
+                        if f % CONTROL_FRAMES == 0 {
+                            let (in_filt, out_filt) = if to == DeckId::B {
+                                (&mut self.dsp.filter_b, &mut self.dsp.filter_a)
+                            } else {
+                                (&mut self.dsp.filter_a, &mut self.dsp.filter_b)
+                            };
+                            in_filt.set_params(in_ty, in_f, in_q, 0.0);
+                            out_filt.set_params(out_ty, out_f, out_q, 0.0);
+                        }
+
+                        let idx = f * 2;
+                        let (fl, fr) = if from == DeckId::A {
+                            self.dsp.filter_a.process_sample(self.scratch_a[idx], self.scratch_a[idx + 1])
+                        } else {
+                            self.dsp.filter_b.process_sample(self.scratch_a[idx], self.scratch_a[idx + 1])
+                        };
+                        let (tl, tr) = if to == DeckId::B {
+                            self.dsp.filter_b.process_sample(self.scratch_b[idx], self.scratch_b[idx + 1])
+                        } else {
+                            self.dsp.filter_a.process_sample(self.scratch_b[idx], self.scratch_b[idx + 1])
+                        };
+                        self.mix_scratch[idx] = fl * out_g + tl * in_g;
+                        self.mix_scratch[idx + 1] = fr * out_g + tr * in_g;
+                    }
+
+                    if completed {
+                        self.clock.deck(from).set_state(EngineState::Stopped);
+                        self.clock.set_active_deck(to);
+                        self.clock.set_crossfade_active(false);
+                        self.dsp.reset_deck_dsp(false);
+                        self.dsp.reset_deck_dsp(true);
+                        self.transition = PendingTransition::None;
+                    }
+                    self.finish_master_chain(samples, sample_rate, batch_frames);
+                    return;
+                }
+            }
+        }
+
+        // 3. AutoMix TransitionFxPlan crossfade
         if let PendingTransition::Crossfade {
             from,
             to,
@@ -233,6 +408,9 @@ impl DualDeckCallbackState {
             duration_frames,
             from_gen,
             to_gen,
+            curve,
+            in_lane,
+            out_lane,
             started,
         } = self.transition
         {
@@ -242,11 +420,15 @@ impl DualDeckCallbackState {
                 if !valid_gens {
                     self.transition = PendingTransition::None;
                     self.clock.set_crossfade_active(false);
+                    self.dsp.reset_deck_dsp(false);
+                    self.dsp.reset_deck_dsp(true);
                 } else {
                     if !started {
                         let actual_start = block_start_frame.max(start_output_frame);
                         self.clock.deck(to).set_state(EngineState::Playing);
                         self.clock.set_crossfade_active(true);
+                        self.dsp.reset_deck_dsp(false);
+                        self.dsp.reset_deck_dsp(true);
                         self.clock
                             .record_transition_timing(start_output_frame, actual_start);
                         self.transition = PendingTransition::Crossfade {
@@ -256,6 +438,9 @@ impl DualDeckCallbackState {
                             duration_frames,
                             from_gen,
                             to_gen,
+                            curve,
+                            in_lane,
+                            out_lane,
                             started: true,
                         };
                     }
@@ -266,47 +451,77 @@ impl DualDeckCallbackState {
                     let mut completed = false;
                     for f in 0..batch_frames {
                         let gf = block_start_frame + f as u64;
-                        let (out_g, in_g) = if gf < start_output_frame {
-                            (1.0f32, 0.0f32)
+                        let (out_g, in_g, t_norm) = if gf < start_output_frame {
+                            (1.0f32, 0.0f32, 0.0f64)
                         } else {
                             let elapsed = gf - start_output_frame;
                             if elapsed >= duration_frames {
                                 completed = true;
-                                (0.0f32, 1.0f32)
+                                (0.0f32, 1.0f32, 1.0f64)
                             } else {
                                 let t = elapsed as f64 / duration_frames as f64;
-                                let in_v = (t * FRAC_PI_2).sin().powf(1.15) as f32;
-                                let out_v = (t * FRAC_PI_2).cos().powf(1.15) as f32;
-                                (out_v, in_v)
+                                let (in_v, out_v) = sample_volume_curve(curve, t);
+                                (out_v, in_v, t)
                             }
                         };
+
+                        if f % CONTROL_FRAMES == 0 {
+                            let in_f = in_lane.evaluate_freq(t_norm);
+                            let out_f = out_lane.evaluate_freq(t_norm);
+                            let (in_filt, out_filt) = if to == DeckId::B {
+                                (&mut self.dsp.filter_b, &mut self.dsp.filter_a)
+                            } else {
+                                (&mut self.dsp.filter_a, &mut self.dsp.filter_b)
+                            };
+                            in_filt.set_params(in_lane.filter_type, in_f, in_lane.q, 0.0);
+                            out_filt.set_params(out_lane.filter_type, out_f, out_lane.q, 0.0);
+                        }
+
                         let idx = f * 2;
-                        self.mix_scratch[idx] =
-                            self.scratch_a[idx] * out_g + self.scratch_b[idx] * in_g;
-                        self.mix_scratch[idx + 1] =
-                            self.scratch_a[idx + 1] * out_g + self.scratch_b[idx + 1] * in_g;
+                        let (fl, fr) = if from == DeckId::A {
+                            self.dsp.filter_a.process_sample(self.scratch_a[idx], self.scratch_a[idx + 1])
+                        } else {
+                            self.dsp.filter_b.process_sample(self.scratch_a[idx], self.scratch_a[idx + 1])
+                        };
+                        let (tl, tr) = if to == DeckId::B {
+                            self.dsp.filter_b.process_sample(self.scratch_b[idx], self.scratch_b[idx + 1])
+                        } else {
+                            self.dsp.filter_a.process_sample(self.scratch_b[idx], self.scratch_b[idx + 1])
+                        };
+
+                        self.mix_scratch[idx] = fl * out_g + tl * in_g;
+                        self.mix_scratch[idx + 1] = fr * out_g + tr * in_g;
                     }
 
                     if completed {
                         self.clock.deck(from).set_state(EngineState::Stopped);
                         self.clock.set_active_deck(to);
                         self.clock.set_crossfade_active(false);
+                        self.dsp.reset_deck_dsp(false);
+                        self.dsp.reset_deck_dsp(true);
                         self.transition = PendingTransition::None;
                     }
-
-                    let pos = self.clock.position_sec();
-                    self.fx_stage
-                        .process_interleaved(&mut self.mix_scratch[..samples], sample_rate, 2, pos);
-                    self.clock.advance_output_frames(batch_frames as u64);
+                    self.finish_master_chain(samples, sample_rate, batch_frames);
                     return;
                 }
             }
         }
 
-        // Steady-state single active deck playback.
+        // 4. Steady-state single active deck playback (Unity Bypass when filters/EQ inactive).
         let active = self.clock.active_deck();
         self.read_deck_stereo(active, false, samples);
+        let active_filt = match active {
+            DeckId::A => &mut self.dsp.filter_a,
+            DeckId::B => &mut self.dsp.filter_b,
+        };
+        active_filt.process_interleaved(&mut self.scratch_a[..samples]);
         self.mix_scratch[..samples].copy_from_slice(&self.scratch_a[..samples]);
+        self.finish_master_chain(samples, sample_rate, batch_frames);
+    }
+
+    #[inline]
+    fn finish_master_chain(&mut self, samples: usize, sample_rate: u32, batch_frames: usize) {
+        self.dsp.process_master_bus(&mut self.mix_scratch[..samples]);
         let pos = self.clock.position_sec();
         self.fx_stage
             .process_interleaved(&mut self.mix_scratch[..samples], sample_rate, 2, pos);
@@ -315,7 +530,7 @@ impl DualDeckCallbackState {
 
     fn process_output_f32(&mut self, output: &mut [f32], device_channels: u16, sample_rate: u32) {
         self.clock.record_callback();
-        self.poll_commands();
+        self.poll_commands(sample_rate);
         self.drain_if_requested();
 
         let ch = device_channels.max(1) as usize;
@@ -352,8 +567,8 @@ impl DualDeckCallbackState {
     }
 }
 
-/// Open a CPAL output stream for the Dual-Deck mixer. The realtime callback
-/// is strictly allocation-free, lock-free, I/O-free, and IPC-free.
+/// Open a CPAL output stream for the Dual-Deck mixer + Legacy DSP.
+/// The realtime callback is strictly allocation-free, lock-free, I/O-free, and IPC-free.
 pub fn open_dual_deck_stream(
     device: &cpal::Device,
     consumer_a: PcmConsumer,
@@ -387,6 +602,7 @@ pub fn open_dual_deck_stream(
         cmd_consumer,
         clock,
         fx_stage,
+        dsp: DualDeckDsp::new(sample_rate),
         last_clear_a,
         last_clear_b,
         transition: PendingTransition::None,

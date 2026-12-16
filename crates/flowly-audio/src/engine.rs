@@ -4,6 +4,7 @@ use ringbuf::traits::Producer;
 
 use crate::clock::{AudioClock, DeckId, EngineState};
 use crate::decoder::{spawn_source_decoder, DecoderHandle, TrackMediaInfo};
+use crate::dsp::{FxVolumeCurve, LegacyFxPreset, ManualSkipStyle, MasterEqSettings};
 use crate::fx_hook::{NoopTransitionFxStage, TransitionFxStage};
 use crate::output::{
     create_mixer_command_ring, open_dual_deck_stream, MixerCmdProducer, MixerCommand,
@@ -337,6 +338,26 @@ impl NativeAudioEngine {
         delay_sec: f64,
         duration_sec: f64,
     ) -> Result<u64, EngineError> {
+        self.schedule_fx_transition(
+            from,
+            to,
+            delay_sec,
+            duration_sec,
+            LegacyFxPreset::Fade,
+            FxVolumeCurve::EqualPower,
+        )
+    }
+
+    /// Schedule a sample-accurate Legacy FX transition (`Muffle`, `Rise`, `BassSwap`, `BassCut`, `Fade`).
+    pub fn schedule_fx_transition(
+        &mut self,
+        from: DeckId,
+        to: DeckId,
+        delay_sec: f64,
+        duration_sec: f64,
+        preset: LegacyFxPreset,
+        curve: FxVolumeCurve,
+    ) -> Result<u64, EngineError> {
         if !self.is_deck_ready(to) {
             return Err(EngineError::NotPlaying);
         }
@@ -354,8 +375,39 @@ impl NativeAudioEngine {
             duration_frames,
             from_gen,
             to_gen,
+            preset,
+            curve,
         });
         Ok(start_output_frame)
+    }
+
+    pub fn trigger_manual_skip_fx(
+        &mut self,
+        from: DeckId,
+        to: DeckId,
+        style: ManualSkipStyle,
+    ) -> Result<u64, EngineError> {
+        if !self.is_deck_ready(to) {
+            return Err(EngineError::NotPlaying);
+        }
+        let start_output_frame = self.clock.output_frames();
+        let to_gen = self.clock.deck(to).generation();
+        self.send_cmd(MixerCommand::TriggerManualSkip {
+            from,
+            to,
+            style,
+            start_output_frame,
+            to_gen,
+        });
+        Ok(start_output_frame)
+    }
+
+    pub fn set_deck_normalization(&mut self, deck: DeckId, gain_linear: f32) {
+        self.send_cmd(MixerCommand::SetDeckNormalization { deck, gain_linear });
+    }
+
+    pub fn set_master_eq(&mut self, settings: MasterEqSettings) {
+        self.send_cmd(MixerCommand::SetMasterEq(settings));
     }
 
     /// Schedule a sample-accurate gapless handoff from `from` deck to `to` deck.
