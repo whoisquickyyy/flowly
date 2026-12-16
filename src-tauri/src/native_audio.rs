@@ -54,6 +54,7 @@ pub struct NativeAudioDiagnostics {
     pub device_lost: bool,
     pub device_name: Option<String>,
     pub eof: bool,
+    pub seek_seq: u64,
     pub process_rss_mb: f64,
     pub source_kind: String,
     pub last_error: Option<String>,
@@ -358,6 +359,7 @@ impl NativeAudioController {
     }
 
     pub fn set_backend(&mut self, backend: AudioEngineBackend) {
+        eprintln!("[native-audio] set_backend -> {:?}", backend);
         self.backend = backend;
         if backend == AudioEngineBackend::Webaudio {
             if let Some(mut eng) = self.engine.take() {
@@ -387,6 +389,10 @@ impl NativeAudioController {
         self.last_error = None;
         let vol_lin = Self::volume_to_linear(volume);
 
+        eprintln!(
+            "[native-audio] load_prepared start_playing={} vol={:.2}",
+            start_playing, vol_lin
+        );
         let res = match prepared {
             PreparedNativeSource::Local(path) => {
                 self.source_kind = "local".to_string();
@@ -424,6 +430,7 @@ impl NativeAudioController {
     }
 
     pub fn set_playing(&mut self, playing: bool) {
+        eprintln!("[native-audio] set_playing({})", playing);
         if let Some(eng) = self.engine.as_mut() {
             if playing {
                 eng.resume();
@@ -434,6 +441,7 @@ impl NativeAudioController {
     }
 
     pub fn seek(&mut self, position_sec: f64) -> Result<(), String> {
+        eprintln!("[native-audio] seek({:.2}s)", position_sec);
         if let Some(eng) = self.engine.as_mut() {
             eng.seek(position_sec).map_err(|e| e.to_string())
         } else {
@@ -448,6 +456,7 @@ impl NativeAudioController {
     }
 
     pub fn stop(&mut self) {
+        eprintln!("[native-audio] stop()");
         if let Some(eng) = self.engine.as_mut() {
             eng.stop();
         }
@@ -480,6 +489,7 @@ impl NativeAudioController {
                 device_lost: snap.device_lost,
                 device_name: snap.device_name,
                 eof: snap.eof,
+                seek_seq: snap.seek_seq,
                 process_rss_mb: rss_mb,
                 source_kind: self.source_kind.clone(),
                 last_error: self.last_error.clone(),
@@ -499,6 +509,7 @@ impl NativeAudioController {
                 device_lost: false,
                 device_name: None,
                 eof: false,
+                seek_seq: 0,
                 process_rss_mb: rss_mb,
                 source_kind: self.source_kind.clone(),
                 last_error: self.last_error.clone(),

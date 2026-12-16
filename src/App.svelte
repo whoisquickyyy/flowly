@@ -223,7 +223,8 @@
   let nativeClockAnchorPosSec = 0;
   let nativeClockAnchorPerfMs = 0;
   let nativeClockPlaying = false;
-  let nativeSeekGuardUntilMs = 0;
+  let nativeSeekInFlightCount = 0;
+  let nativeConfirmedSeekSeq = 0;
 
   function stopAndClearWebAudioDecks() {
     clearDeckTimers('A');
@@ -554,7 +555,8 @@
       const diagPlaying = diag.state === 'Playing' && player.is_playing;
       nativeClockPlaying = diagPlaying;
 
-      if (nowMs >= nativeSeekGuardUntilMs) {
+      if (nativeSeekInFlightCount === 0 && diag.seekSeq >= nativeConfirmedSeekSeq) {
+        nativeConfirmedSeekSeq = diag.seekSeq;
         nativeClockTrackId = trackId;
         nativeClockAnchorPosSec = Number.isFinite(diag.positionSec) ? Math.max(0, diag.positionSec) : 0;
         nativeClockAnchorPerfMs = nowMs;
@@ -656,11 +658,22 @@
           nativeClockTrackId = tr.id;
           nativeClockAnchorPosSec = resumeSec;
           nativeClockAnchorPerfMs = performance.now();
-          nativeSeekGuardUntilMs = performance.now() + 700;
-          await api.nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing).catch(() => {});
+          nativeSeekInFlightCount += 1;
+          await api
+            .nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing)
+            .then((d) => {
+              if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+            })
+            .catch(() => {});
           if (seq === nativeLoadSeq && audioEngineBackend === 'native' && resumeSec > 1) {
-            await api.nativeAudioSeek(resumeSec);
+            await api
+              .nativeAudioSeek(resumeSec)
+              .then((d) => {
+                if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+              })
+              .catch(() => {});
           }
+          nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
         }
       } else {
         await api.setAudioEngineBackend('webaudio');
@@ -673,7 +686,7 @@
       }
     };
     window.addEventListener('flowly:audio-engine-backend-changed', onBackendChange);
-    if (audioEngineBackend === 'native') {
+    if (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_audio_engine_backend') === 'native') {
       stopAndClearWebAudioDecks();
       void api.setAudioEngineBackend('native');
     }
@@ -701,6 +714,7 @@
 
     return () => {
       window.removeEventListener('flowly:automix-mode-changed', onModeChange);
+      window.removeEventListener('flowly:audio-engine-backend-changed', onBackendChange);
       unlistenAnalysis?.();
     };
   });
@@ -2455,6 +2469,7 @@
         if (audioEngineBackend === 'native') {
           stopAndClearWebAudioDecks();
           lastLoadedUrl = url;
+          lastLoadedTrackId = player.current_track?.id ?? null;
           const seq = ++nativeLoadSeq;
           const trackId = player.current_track?.id ?? '';
           const resumeAt = resumeSeekArmed ? Number(player.position_sec ?? 0) : 0;
@@ -2464,16 +2479,22 @@
           nativeClockAnchorPosSec = resumeAt > 3 ? resumeAt : 0;
           nativeClockAnchorPerfMs = performance.now();
           nativeClockPlaying = player.is_playing;
-          nativeSeekGuardUntilMs = performance.now() + 700;
+          nativeSeekInFlightCount += 1;
           void api
             .nativeAudioLoadAndPlay(url, player.volume, player.is_playing)
-            .then(() => {
+            .then((d) => {
+              if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
               if (seq !== nativeLoadSeq || audioEngineBackend !== 'native') return;
               if (resumeAt > 3) {
-                return api.nativeAudioSeek(resumeAt);
+                return api.nativeAudioSeek(resumeAt).then((sd) => {
+                  if (sd) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, sd.seekSeq);
+                });
               }
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => {
+              nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+            });
           return;
         }
         const targetDeck: 'A' | 'B' =
@@ -3939,11 +3960,18 @@
       }
     }
     if (audioEngineBackend === 'native') {
-      nativeSeekGuardUntilMs = performance.now() + 700;
+      nativeSeekInFlightCount += 1;
       nativeClockAnchorPosSec = val;
       nativeClockAnchorPerfMs = performance.now();
       player.position_sec = Math.max(0, val);
-      void api.nativeAudioSeek(val);
+      void api
+        .nativeAudioSeek(val)
+        .then((d) => {
+          if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+        })
+        .finally(() => {
+          nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+        });
     } else {
       const cur = getActiveAudio();
       if (cur && player.current_track?.playbackUrl) {

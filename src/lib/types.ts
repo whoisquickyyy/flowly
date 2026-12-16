@@ -480,6 +480,7 @@ export interface NativeAudioDiagnostics {
   deviceLost: boolean;
   deviceName: string | null;
   eof: boolean;
+  seekSeq: number;
   processRssMb: number;
   sourceKind: string;
   lastError: string | null;

@@ -40,6 +40,7 @@ pub struct PlaybackSnapshot {
     pub underrun_count: u64,
     pub callback_count: u64,
     pub generation: u64,
+    pub seek_seq: u64,
     pub crossfade_active: bool,
     pub transition_timing_error_ms: f64,
     pub reconnect_count: u64,
@@ -341,6 +342,7 @@ impl NativeAudioEngine {
             position_sec.max(0.0)
         };
         self.clock.deck(deck).set_state(EngineState::Buffering);
+        self.clock.deck(deck).bump_seek_seq();
         decoder.request_seek(clamped, was_playing);
         self.wait_until_deck_not_buffering(deck, 250);
         Ok(())
@@ -549,6 +551,7 @@ impl NativeAudioEngine {
             underrun_count: self.clock.underruns(),
             callback_count: self.clock.callbacks(),
             generation: active_snap.generation,
+            seek_seq: self.clock.deck(active).seek_seq(),
             crossfade_active: self.clock.is_crossfade_active(),
             transition_timing_error_ms: self.clock.transition_timing_error_ms(),
             reconnect_count: self.supervisor.reconnect_count(),

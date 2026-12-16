@@ -251,7 +251,19 @@ pub fn spawn_source_decoder(
                         resampler.reset();
                         continue;
                     }
-                    Err(_) => {
+                    Err(SymphoniaError::IoError(ref err))
+                        if err.kind() == std::io::ErrorKind::UnexpectedEof =>
+                    {
+                        let dc = clock.deck(deck);
+                        dc.set_eof(true);
+                        if dc.state() == EngineState::Buffering {
+                            dc.set_state(buffering_target_state);
+                        }
+                        thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(err) => {
+                        eprintln!("[flowly-audio] decoder packet error on {deck:?}: {err}");
                         let dc = clock.deck(deck);
                         dc.set_eof(true);
                         if dc.state() == EngineState::Buffering {

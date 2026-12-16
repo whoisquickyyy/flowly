@@ -45,6 +45,7 @@ pub struct DeckClock {
     played_frames: AtomicU64,
     seek_base_frames: AtomicU64,
     generation: AtomicU64,
+    seek_seq: AtomicU64,
     clear_ring_seq: AtomicU64,
     clear_ack_seq: AtomicU64,
     eof_flag: AtomicBool,
@@ -59,6 +60,7 @@ impl DeckClock {
             played_frames: AtomicU64::new(0),
             seek_base_frames: AtomicU64::new(0),
             generation: AtomicU64::new(1),
+            seek_seq: AtomicU64::new(0),
             clear_ring_seq: AtomicU64::new(0),
             clear_ack_seq: AtomicU64::new(0),
             eof_flag: AtomicBool::new(false),
@@ -81,6 +83,14 @@ impl DeckClock {
 
     pub fn bump_generation(&self) -> u64 {
         self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn bump_seek_seq(&self) -> u64 {
+        self.seek_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn seek_seq(&self) -> u64 {
+        self.seek_seq.load(Ordering::Acquire)
     }
 
     pub fn request_ring_clear(&self) -> u64 {
