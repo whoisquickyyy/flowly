@@ -76,6 +76,8 @@ pub struct AppState {
     pub sc_oauth: Arc<RwLock<SoundCloudOAuthState>>,
     /// Сериализует авто-refresh SoundCloud-токена (чтобы не гонять параллельно)
     pub sc_refresh_lock: tokio::sync::Mutex<()>,
+    /// Сериализует подкачку батчей Моей волны (single-flight без дублирующих запросов)
+    pub wave_refill_lock: tokio::sync::Mutex<()>,
     /// Троттл сохранения сессии (позиция/playing в vault) — не чаще раза в 5 секунд
     pub session_save_at: std::sync::Mutex<Option<std::time::Instant>>,
     pub lyrics_token: Arc<RwLock<Option<String>>>,
@@ -253,6 +255,7 @@ impl AppState {
             loudness_cache,
             sc_oauth: Arc::new(RwLock::new(sc_oauth)),
             sc_refresh_lock: tokio::sync::Mutex::new(()),
+            wave_refill_lock: tokio::sync::Mutex::new(()),
             lyrics_token,
             lyrics_engine,
             active_lyrics_fetch: Arc::new(tokio::sync::Mutex::new((0, None))),

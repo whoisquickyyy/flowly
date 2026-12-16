@@ -713,6 +713,10 @@ pub(crate) fn pick_next_index_no_shuffle(
 }
 
 async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
+    // Сериализуем подкачку батчей (single-flight): параллельные вызовы top_up_wave и next_track
+    // не шлют дублирующие /rotor/session/{sid}/tracks запросы, а ждут завершения текущего.
+    let _refill_guard = state.wave_refill_lock.lock().await;
+
     let (should_refill_wave, start_gen, ym_seed, mut exclude_ids, at_boundary) = {
         let wave_on = *state.wave_active.read().await;
         let player = state.player.read().await;
@@ -756,7 +760,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         reg.yandex.export_wave_history().into_iter().collect()
     };
     let fetch_started = std::time::Instant::now();
-    let (more, raw_more) = match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
+    let (mut more, mut raw_more) = match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
         &state.registry,
         wave_src,
         &exclude_ids,
@@ -767,10 +771,63 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     {
         Ok(pair) => pair,
         Err(e) => {
-            eprintln!("[wave] top-up failed (no library fallback): {e}");
-            return Ok(false);
+            if at_boundary {
+                // На границе исчерпанной очереди пробуем 1 повтор (ослабив play_history, сохраняя disliked_ids и текущую очередь)
+                let relaxed_exclude = {
+                    let player = state.player.read().await;
+                    let mut ex: std::collections::HashSet<String> =
+                        player.queue.iter().map(|t| t.id.clone()).collect();
+                    let vault = state.vault.read().await;
+                    ex.extend(vault.data.disliked_ids.iter().cloned());
+                    ex
+                };
+                match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
+                    &state.registry,
+                    wave_src,
+                    &relaxed_exclude,
+                    ym_seed.as_deref(),
+                    &weights_snap,
+                )
+                .await
+                {
+                    Ok(pair) => {
+                        exclude_ids = relaxed_exclude;
+                        pair
+                    }
+                    Err(e2) => {
+                        eprintln!("[wave] boundary top-up retry failed (no library fallback): {e2}");
+                        return Ok(false);
+                    }
+                }
+            } else {
+                eprintln!("[wave] top-up failed (no library fallback): {e}");
+                return Ok(false);
+            }
         }
     };
+    if at_boundary && more.is_empty() {
+        let relaxed_exclude = {
+            let player = state.player.read().await;
+            let mut ex: std::collections::HashSet<String> =
+                player.queue.iter().map(|t| t.id.clone()).collect();
+            let vault = state.vault.read().await;
+            ex.extend(vault.data.disliked_ids.iter().cloned());
+            ex
+        };
+        if let Ok((m2, r2)) = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
+            &state.registry,
+            wave_src,
+            &relaxed_exclude,
+            ym_seed.as_deref(),
+            &weights_snap,
+        )
+        .await
+        {
+            exclude_ids = relaxed_exclude;
+            more = m2;
+            raw_more = r2;
+        }
+    }
     let fetch_ms = fetch_started.elapsed().as_millis() as u64;
 
     let mut player = state.player.write().await;
@@ -1959,7 +2016,22 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
     }
 
     if was_current {
-        if let Some(next_item) = next_after_dislike {
+        let next_resolved = if next_after_dislike.is_some() {
+            next_after_dislike
+        } else if is_wave {
+            // Дизлайкнут последний трек Волны — пробуем подкачать продолжение вместо паузы
+            let _ = refill_wave_if_needed(&state).await;
+            let player = state.player.read().await;
+            let idx = queue_pos.map(|p| p.saturating_sub(1)).unwrap_or(0);
+            if idx < player.queue.len() {
+                Some(player.queue[idx].clone())
+            } else {
+                player.queue.last().cloned()
+            }
+        } else {
+            None
+        };
+        if let Some(next_item) = next_resolved {
             play_track_inner(&state, next_item, None, false, None).await
         } else {
             let mut p = state.player.write().await;

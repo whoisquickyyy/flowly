@@ -959,6 +959,9 @@
     if (!track) return allowed.slice(0, 15);
     const idx = allowed.findIndex((t) => t.id === track.id);
     if (idx === -1) return allowed.slice(0, 15);
+    if (waveActive || repeat !== 'all') {
+      return allowed.slice(idx + 1, idx + 16);
+    }
     return [...allowed.slice(idx + 1), ...allowed.slice(0, idx)].slice(0, 15);
   });
 

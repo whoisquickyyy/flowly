@@ -2140,6 +2140,18 @@
       if (nextState.current_track?.source === 'yandex') {
         void api.rotorTrackStarted(nextState.current_track);
       }
+      // Если стартовый батч короткий (≤5 треков), заранее подкачиваем следующий батч
+      if (nextState.queue.length <= 5) {
+        void api
+          .topUpWave()
+          .then((st) => {
+            if (st.current_track?.id === nextState.current_track?.id && st.queue.length > player.queue.length) {
+              player = st;
+              waveTracks = st.queue.filter((t) => enabledSources.includes(t.source));
+            }
+          })
+          .catch(() => {});
+      }
       void api.getRotorDiagnostics().then((d) => {
         if (d) (window as unknown as Record<string, unknown>).__flowlyRotorDiagnostics = d;
       });
@@ -2277,27 +2289,42 @@
         console.info(`[advance] результат ${token} отброшен — пришёл более новый запрос`);
         return;
       }
+      // Если очередь Волны исчерпалась прямо на переключении и плеер встал на паузу —
+      // пробуем принудительно дозапросить следующий батч и возобновить воспроизведение.
+      let resolvedNext = next;
+      if (waveActive && !resolvedNext.is_playing) {
+        try {
+          const topped = await api.topUpWave();
+          if (token !== switchToken) return;
+          const curIdx = topped.queue.findIndex((t) => t.id === topped.current_track?.id);
+          if (curIdx >= 0 && curIdx + 1 < topped.queue.length) {
+            resolvedNext = await api.nextTrack(manual);
+            if (token !== switchToken) return;
+          }
+        } catch {
+          // ignore
+        }
+      }
       console.info(
-        `[advance] применён: "${next.current_track?.title}" (manual=${manual}, pos=${next.position_sec}s)`
+        `[advance] применён: "${resolvedNext.current_track?.title}" (manual=${manual}, pos=${resolvedNext.position_sec}s)`
       );
-      player = next;
+      player = resolvedNext;
       // Сброс строго после player=next (в той же синхронной секции): эффект
       // переключения дек отработает раньше, чем сможет прийти внешнее событие
       advanceInFlight = false;
-      if (!waveActive && player.repeat === 'off' && next.queue.length > prevLen) {
+      if (!waveActive && player.repeat === 'off' && resolvedNext.queue.length > prevLen) {
         waveActive = true;
       }
       if (waveActive) {
-        waveTracks = next.queue;
+        waveTracks = resolvedNext.queue;
         // trackStarted в rotor-сессию — сервер знает, что играет
-        if (next.current_track?.source === 'yandex') {
-          void api.rotorTrackStarted(next.current_track);
+        if (resolvedNext.current_track?.source === 'yandex') {
+          void api.rotorTrackStarted(resolvedNext.current_track);
         }
-        // min_tail: если впереди осталось ≤3 треков — подкачиваем волну в фоне,
-        // не дожидаясь исчерпания очереди (переход не блокируется генерацией)
-        const currIdx = next.queue.findIndex((t) => t.id === next.current_track?.id);
-        const remaining = currIdx >= 0 ? next.queue.length - currIdx - 1 : 0;
-        if (remaining <= 3) {
+        // Заранее подкачиваем волну в фоне, когда остаётся ≤4 треков
+        const currIdx = resolvedNext.queue.findIndex((t) => t.id === resolvedNext.current_track?.id);
+        const remaining = currIdx >= 0 ? resolvedNext.queue.length - currIdx - 1 : 0;
+        if (remaining <= 4) {
           void api
             .topUpWave()
             .then((st) => {
