@@ -404,10 +404,34 @@ struct QueuedJob {
     priority: AnalysisPriority,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AnalysisJobState {
+    WaitingForURL,
+    WaitingForCache,
+    Queued,
+    Analyzing,
+    Ready,
+    Failed,
+    Cancelled,
+}
+
+const PENDING_CACHE_TTL_MS: u64 = 180_000;
+const MAX_PENDING_CACHE_RETRIES: u8 = 2;
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 #[derive(Debug, Clone)]
 struct PendingCacheJob {
     track: Track,
     priority: AnalysisPriority,
+    created_at_ms: u64,
+    retries: u8,
 }
 
 /// Manages single-worker background audio analysis (`max_concurrency = 1`),
@@ -420,6 +444,7 @@ pub struct AnalysisCoordinator {
     queue: Arc<Mutex<VecDeque<QueuedJob>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
     pending_cache: Arc<Mutex<HashMap<String, PendingCacheJob>>>,
+    job_states: Arc<Mutex<HashMap<String, AnalysisJobState>>>,
     last_duration_ms: AtomicU64,
     total_duration_ms: AtomicU64,
     analyzed_count: AtomicU64,
@@ -446,6 +471,7 @@ impl AnalysisCoordinator {
             queue: Arc::new(Mutex::new(VecDeque::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             pending_cache: Arc::new(Mutex::new(HashMap::new())),
+            job_states: Arc::new(Mutex::new(HashMap::new())),
             last_duration_ms: AtomicU64::new(0),
             total_duration_ms: AtomicU64::new(0),
             analyzed_count: AtomicU64::new(0),
@@ -479,16 +505,63 @@ impl AnalysisCoordinator {
         self.engine.cache_analysis(analysis);
     }
 
+    fn set_job_state(&self, track_id: &str, state: AnalysisJobState) {
+        if let Ok(mut states) = self.job_states.lock() {
+            if states.len() >= 512 && !states.contains_key(track_id) {
+                if let Some(drop_key) = states.keys().next().cloned() {
+                    states.remove(&drop_key);
+                }
+            }
+            states.insert(track_id.to_string(), state);
+        }
+    }
+
+    pub fn cancel_stale_pending(&self) {
+        let now = now_epoch_ms();
+        let mut expired_ids = Vec::new();
+        if let Ok(mut pending) = self.pending_cache.lock() {
+            pending.retain(|_, job| {
+                let expired = now.saturating_sub(job.created_at_ms) > PENDING_CACHE_TTL_MS;
+                if expired {
+                    expired_ids.push(job.track.id.clone());
+                }
+                !expired
+            });
+        }
+        if !expired_ids.is_empty() {
+            self.cancelled_tasks
+                .fetch_add(expired_ids.len() as u64, Ordering::Relaxed);
+            for id in &expired_ids {
+                self.set_job_state(id, AnalysisJobState::Cancelled);
+            }
+            if let Ok(mut r) = self.last_failure_reason.lock() {
+                *r = Some(format!(
+                    "Pending cache TTL expired for {} track(s)",
+                    expired_ids.len()
+                ));
+            }
+        }
+    }
+
     #[allow(dead_code)]
     pub fn cancel_track(&self, track_id: &str) {
         self.engine.cancel(track_id);
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-        let before = q.len();
-        q.retain(|j| j.track.id != track_id);
-        let removed = before.saturating_sub(q.len());
+        let mut removed = 0usize;
+        {
+            let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let before = q.len();
+            q.retain(|j| j.track.id != track_id);
+            removed += before.saturating_sub(q.len());
+        }
+        if let Ok(mut pending) = self.pending_cache.lock() {
+            let before = pending.len();
+            pending.retain(|_, j| j.track.id != track_id);
+            removed += before.saturating_sub(pending.len());
+        }
         if removed > 0 {
             self.cancelled_tasks.fetch_add(removed as u64, Ordering::Relaxed);
         }
+        self.set_job_state(track_id, AnalysisJobState::Cancelled);
     }
 
     /// Resolves a local file or completed cached audio path without triggering any network download.
@@ -528,9 +601,11 @@ impl AnalysisCoordinator {
         quality: u8,
         auth_epoch: u64,
     ) -> Option<LegacyAnalysisSnapshot> {
+        self.cancel_stale_pending();
         self.requested_count.fetch_add(1, Ordering::Relaxed);
         if let Some(cached) = self.engine.get_cached(&track.id) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
+            self.set_job_state(&track.id, AnalysisJobState::Ready);
             return Some(to_legacy_snapshot(&cached));
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -552,33 +627,96 @@ impl AnalysisCoordinator {
                     SourceKind::Local => "local",
                 };
                 let scoped_key = TrackCache::scoped_key(source_tag, account_scope, quality, url);
+                let track_id = track.id.clone();
+                let mut exceeded_retries = false;
                 if let Ok(mut pending) = self.pending_cache.lock() {
-                    if pending.len() >= 64 {
-                        if let Some(drop_key) = pending.keys().next().cloned() {
-                            pending.remove(&drop_key);
+                    if let Some(existing) = pending.get_mut(&scoped_key) {
+                        if existing.retries >= MAX_PENDING_CACHE_RETRIES {
+                            pending.remove(&scoped_key);
+                            exceeded_retries = true;
+                        } else {
+                            if (priority as u8) < (existing.priority as u8) {
+                                existing.priority = priority;
+                            }
+                            existing.track = track;
                         }
+                    } else {
+                        if pending.len() >= 64 {
+                            if let Some((drop_key, drop_id)) = pending
+                                .iter()
+                                .min_by_key(|(_, j)| j.created_at_ms)
+                                .map(|(k, j)| (k.clone(), j.track.id.clone()))
+                            {
+                                pending.remove(&drop_key);
+                                self.cancelled_tasks.fetch_add(1, Ordering::Relaxed);
+                                self.set_job_state(&drop_id, AnalysisJobState::Cancelled);
+                            }
+                        }
+                        pending.insert(
+                            scoped_key,
+                            PendingCacheJob {
+                                track,
+                                priority,
+                                created_at_ms: now_epoch_ms(),
+                                retries: 0,
+                            },
+                        );
                     }
-                    pending.insert(scoped_key, PendingCacheJob { track, priority });
                 }
-            } else if let Ok(mut r) = self.last_failure_reason.lock() {
-                *r = Some(format!("No playback_url for {} while cache pending", track.id));
+                if exceeded_retries {
+                    self.failed_count.fetch_add(1, Ordering::Relaxed);
+                    self.set_job_state(&track_id, AnalysisJobState::Failed);
+                    if let Ok(mut r) = self.last_failure_reason.lock() {
+                        *r = Some(format!("Max cache retries exceeded for {track_id}"));
+                    }
+                } else {
+                    self.set_job_state(&track_id, AnalysisJobState::WaitingForCache);
+                }
+            } else {
+                self.set_job_state(&track.id, AnalysisJobState::WaitingForURL);
+                if let Ok(mut r) = self.last_failure_reason.lock() {
+                    *r = Some(format!("No playback_url for {} while cache pending", track.id));
+                }
             }
-        } else if let Ok(mut r) = self.last_failure_reason.lock() {
-            *r = Some(format!("Local audio file missing for {}", track.id));
+        } else {
+            self.set_job_state(&track.id, AnalysisJobState::Failed);
+            if let Ok(mut r) = self.last_failure_reason.lock() {
+                *r = Some(format!("Local audio file missing for {}", track.id));
+            }
         }
         None
     }
 
     pub fn on_cache_committed(self: &Arc<Self>, scoped_key: &str, path: &Path) {
+        self.cancel_stale_pending();
         let job = self
             .pending_cache
             .lock()
             .ok()
             .and_then(|mut p| p.remove(scoped_key));
-        if let Some(job) = job {
-            if self.engine.get_cached(&job.track.id).is_none() {
-                self.enqueue_with_path(job.track, job.priority, path.to_path_buf());
+        if let Some(mut job) = job {
+            if self.engine.get_cached(&job.track.id).is_some() {
+                self.set_job_state(&job.track.id, AnalysisJobState::Ready);
+                return;
             }
+            if !path.is_file() {
+                if job.retries < MAX_PENDING_CACHE_RETRIES {
+                    job.retries += 1;
+                    let track_id = job.track.id.clone();
+                    if let Ok(mut p) = self.pending_cache.lock() {
+                        p.insert(scoped_key.to_string(), job);
+                    }
+                    self.set_job_state(&track_id, AnalysisJobState::WaitingForCache);
+                } else {
+                    self.failed_count.fetch_add(1, Ordering::Relaxed);
+                    self.set_job_state(&job.track.id, AnalysisJobState::Failed);
+                    if let Ok(mut r) = self.last_failure_reason.lock() {
+                        *r = Some(format!("Committed cache file missing for {}", job.track.id));
+                    }
+                }
+                return;
+            }
+            self.enqueue_with_path(job.track, job.priority, path.to_path_buf());
         }
     }
 
@@ -604,6 +742,7 @@ impl AnalysisCoordinator {
                 }
                 return;
             }
+            self.set_job_state(&track.id, AnalysisJobState::Queued);
             let job = QueuedJob {
                 track,
                 audio_path,
@@ -647,6 +786,7 @@ impl AnalysisCoordinator {
         }
 
         self.active_workers.fetch_add(1, Ordering::Relaxed);
+        self.set_job_state(&job.track.id, AnalysisJobState::Analyzing);
         let engine = Arc::clone(&self.engine);
         let index = Arc::clone(&self.index);
         let track_id = job.track.id.clone();
@@ -670,6 +810,7 @@ impl AnalysisCoordinator {
         match res {
             Ok(Ok((analysis, peak_bytes))) => {
                 let ready_id = analysis.track_id.clone();
+                self.set_job_state(&ready_id, AnalysisJobState::Ready);
                 index.upsert_from_analysis(source, &analysis);
                 self.last_duration_ms.store(elapsed_ms, Ordering::Relaxed);
                 self.total_duration_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
@@ -685,12 +826,14 @@ impl AnalysisCoordinator {
             }
             Ok(Err(err)) => {
                 self.failed_count.fetch_add(1, Ordering::Relaxed);
+                self.set_job_state(&job.track.id, AnalysisJobState::Failed);
                 if let Ok(mut r) = self.last_failure_reason.lock() {
                     *r = Some(format!("{}: {err}", job.track.id));
                 }
             }
             Err(join_err) => {
                 self.failed_count.fetch_add(1, Ordering::Relaxed);
+                self.set_job_state(&job.track.id, AnalysisJobState::Failed);
                 if let Ok(mut r) = self.last_failure_reason.lock() {
                     *r = Some(format!("{}: worker panic {join_err}", job.track.id));
                 }
@@ -699,6 +842,7 @@ impl AnalysisCoordinator {
     }
 
     pub fn stats(&self) -> MusicIndexStats {
+        self.cancel_stale_pending();
         let (indexed_tracks, confirmed_tracks, estimated_tracks) = self.index.counts();
         let count = self.analyzed_count.load(Ordering::Relaxed);
         let total_ms = self.total_duration_ms.load(Ordering::Relaxed);

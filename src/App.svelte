@@ -341,6 +341,7 @@
       activePairPlanId = ++hybridTransitionSeq;
     }
     const pairTransitionId = activePairPlanId;
+    void api.protectNextQueueEntry();
     const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
     const posNow = getActiveAudio()?.currentTime ?? player.position_sec;
     hybridDiag = {
@@ -1262,14 +1263,6 @@
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('flowly_ram_saver', next ? 'true' : 'false');
     }
-    api.setTrackCacheEnabled(!next);
-    if (next) {
-      const inactive = activeDeck === 'A' ? audioB : audioA;
-      if (inactive && inactive.paused) {
-        inactive.removeAttribute('src');
-        inactive.load();
-      }
-    }
   }
   let currentActivityLabel = $state('');
   let activityConfig = $state<ActivityConfig>(
@@ -1693,7 +1686,7 @@
       hideSplash();
     }
 
-    api.setTrackCacheEnabled(!ramSaverEnabled);
+    api.setTrackCacheEnabled(true);
     // База цензуры нужна всегда: плашка «с цензурой» должна показываться и при выключенном обходе
     void ensureCensorList();
 
@@ -2196,7 +2189,7 @@
         }
       }
 
-      if (url && player.is_playing && !ramSaverEnabled && !(jamRoom.connected && !jamRoom.isHost) && player.repeat !== 'one') {
+      if (url && player.is_playing && !(jamRoom.connected && !jamRoom.isHost) && player.repeat !== 'one') {
         const preloadTrackId = player.current_track?.id ?? '';
         const preloadGen = switchToken;
         if (preloadTrackId && preloadedForTrackId !== preloadTrackId) {
@@ -2498,6 +2491,7 @@
                   dedupHits: hybridDiag.dedupHitsCount,
                 });
                 syncHybridDiagWindow();
+                activePairPlanId = 0;
               } else {
                 // Hybrid requested, but plan was not ready -> honest SmoothFade without fake BPM/Camelot
                 chosenPreset = 'fade';
@@ -2559,6 +2553,7 @@
                   dedupHits: hybridDiag.dedupHitsCount,
                 });
                 syncHybridDiagWindow();
+                activePairPlanId = 0;
               }
             } else {
               // Legacy AutoMix (по умолчанию): учёт spoken/live, BPM, вокала и Camelot
@@ -2723,6 +2718,7 @@
                 cacheMisses: null,
                 dedupHits: null,
               });
+              activePairPlanId = 0;
             }
           }
           activeDjPreset = mixConfig.preset;
@@ -3432,10 +3428,9 @@
       }
     }
 
-    // Предзагрузка следующего трека в свободную деку за 14 секунд до конца (отключается в режиме экономии ОЗУ)
+    // Предзагрузка следующего трека в свободную деку за 14 секунд до конца
     const trackId = player.current_track?.id ?? null;
     if (
-      !ramSaverEnabled &&
       !(jamRoom.connected && !jamRoom.isHost) &&
       player.is_playing &&
       player.repeat !== 'one' &&
@@ -3513,19 +3508,6 @@
       // Мульти-прогрев: собираем HLS следующих 2-3 треков цепочки в кэш,
       // чтобы переходы не ждали загрузки сегментов
       void api.warmUpNextTracks(3);
-    }
-
-    if (
-      automixPlannerMode === 'hybrid' &&
-      mixConfig.enabled &&
-      player.is_playing &&
-      player.current_track &&
-      (!pendingHybridPlan || pendingHybridPlan.fromTrackId !== player.current_track.id)
-    ) {
-      const upcomingTr = resolveUpcomingTrackForPlan();
-      if (upcomingTr && upcomingTr.id !== player.current_track.id) {
-        scheduleHybridPlanForPair(player.current_track, upcomingTr, false);
-      }
     }
 
     // Cancel stale scheduled trigger on pause or queue_revision change

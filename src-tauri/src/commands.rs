@@ -3726,6 +3726,12 @@ pub async fn analyze_track_v2(
             }
         }
     }
+    if track.playback_url.is_none() && track.source != SourceKind::Local {
+        let registry = state.registry.read().await;
+        if let Ok(Some(url)) = registry.resolve_playback_url(track.source, &track.id).await {
+            track.playback_url = Some(url);
+        }
+    }
     let (account_scope, quality, auth_epoch) = if track.source == SourceKind::Yandex {
         let reg = state.registry.read().await;
         (
