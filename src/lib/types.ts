@@ -525,6 +525,13 @@ export interface AutoMixHybridDiagnostics {
   preloadReady: boolean;
   completedTransitions: number;
   cancelledTransitions: number;
+  transitionId: number;
+  plannedTriggerSec: number | null;
+  plannedDurationSec: number | null;
+  activeEffect: string | null;
+  mixingActive: boolean;
+  mixingStartedCtxSec: number | null;
+  mixingDurationSec: number | null;
 }
 
 export interface ShadowComparisonReport {

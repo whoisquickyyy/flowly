@@ -242,7 +242,15 @@
     preloadReady: false,
     completedTransitions: 0,
     cancelledTransitions: 0,
+    transitionId: 0,
+    plannedTriggerSec: null,
+    plannedDurationSec: null,
+    activeEffect: null,
+    mixingActive: false,
+    mixingStartedCtxSec: null,
+    mixingDurationSec: null,
   });
+  let mixingEndTimer: ReturnType<typeof setTimeout> | null = null;
 
   function clearHybridTriggerTimer() {
     if (hybridTriggerTimer) {
@@ -322,6 +330,14 @@
           confidence: hp.confidence,
           inStartSec: hp.inStartSourceSec,
           outStartSec: hp.outStartSourceSec,
+          plannedTriggerSec: resolveSafeHybridStartSec(
+            hp.outStartSourceSec,
+            getActiveAudio()?.currentTime ?? player.position_sec,
+            curTr.duration || 180,
+            baseXf,
+          ).plannedStartSec,
+          plannedDurationSec: hp.durationSec,
+          activeEffect: mapHybridPlanToExecution(hp, baseXf, nextTr.duration || 180).preset,
           tempoStretchRatio: hp.targetTempoRatio,
           fallbackReason: hp.fallbackReason,
         };
@@ -2226,10 +2242,22 @@
                   confidence: hp.confidence,
                   inStartSec: exec.incomingCueSec,
                   outStartSec: hp.outStartSourceSec,
+                  plannedDurationSec: xfTargetSec,
+                  activeEffect: chosenPreset,
+                  mixingActive: xfTargetSec > 0.1,
+                  mixingStartedCtxSec: xfTargetSec > 0.1 ? audioEngine.getClockTime() + beatDelaySec : null,
+                  mixingDurationSec: xfTargetSec > 0.1 ? xfTargetSec : null,
                   tempoStretchRatio: exec.targetTempoRatio,
                   fallbackReason: exec.fallbackReason,
                   completedTransitions: hybridDiag.completedTransitions + 1,
                 };
+                if (mixingEndTimer) clearTimeout(mixingEndTimer);
+                if (xfTargetSec > 0.1) {
+                  mixingEndTimer = setTimeout(() => {
+                    hybridDiag = { ...hybridDiag, mixingActive: false };
+                    syncHybridDiagWindow();
+                  }, Math.round((xfTargetSec + beatDelaySec) * 1000));
+                }
                 syncHybridDiagWindow();
               } else {
                 // Hybrid requested, but plan was not ready -> honest SmoothFade without fake BPM/Camelot
@@ -2302,9 +2330,21 @@
                 fromBpm: plan.bpmOut || null,
                 toBpm: plan.bpmIn || null,
                 inStartSec: plan.incomingCueSec,
+                plannedDurationSec: xfTargetSec,
+                activeEffect: chosenPreset,
+                mixingActive: xfTargetSec > 0.1,
+                mixingStartedCtxSec: xfTargetSec > 0.1 ? audioEngine.getClockTime() + beatDelaySec : null,
+                mixingDurationSec: xfTargetSec > 0.1 ? xfTargetSec : null,
                 fallbackReason: null,
                 completedTransitions: hybridDiag.completedTransitions + 1,
               };
+              if (mixingEndTimer) clearTimeout(mixingEndTimer);
+              if (xfTargetSec > 0.1) {
+                mixingEndTimer = setTimeout(() => {
+                  hybridDiag = { ...hybridDiag, mixingActive: false };
+                  syncHybridDiagWindow();
+                }, Math.round((xfTargetSec + beatDelaySec) * 1000));
+              }
               syncHybridDiagWindow();
             }
           } else {
@@ -3115,6 +3155,20 @@
           : Number.isFinite(el.duration)
             ? Math.max(0, el.duration - xf)
             : 0;
+
+    if (
+      Number.isFinite(el.duration) &&
+      el.duration > 4 &&
+      hybridDiag.plannedTriggerSec !== Math.round(plannedStartAt * 100) / 100
+    ) {
+      hybridDiag = {
+        ...hybridDiag,
+        plannedTriggerSec: Math.round(plannedStartAt * 100) / 100,
+        plannedDurationSec: hybridDiag.plannedDurationSec ?? xf,
+        transitionId: activeScheduledTransitionId || hybridTransitionSeq,
+      };
+      syncHybridDiagWindow();
+    }
 
     const shouldTriggerAutoMix =
       safePlanStart !== null && !safePlanStart.isLatePlan

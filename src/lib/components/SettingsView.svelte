@@ -185,6 +185,23 @@
 
   let waveSummary = $state<WaveSessionSummary | null>(null);
   let smartQueueDiag = $state<SmartQueueDiagnostics | null>(null);
+  const isDevBuild = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+  let automixIndicatorEnabled = $state<boolean>(
+    typeof localStorage !== 'undefined'
+      ? localStorage.getItem('flowly_automix_indicator') !== null
+        ? localStorage.getItem('flowly_automix_indicator') === '1'
+        : isDevBuild
+      : isDevBuild
+  );
+  function toggleAutomixIndicator(next: boolean) {
+    automixIndicatorEnabled = next;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_automix_indicator', next ? '1' : '0');
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('flowly:automix-indicator-changed', { detail: next }));
+    }
+  }
   let automixPlannerMode = $state<AutoMixPlannerMode>(
     typeof localStorage !== 'undefined' && localStorage.getItem('flowly_automix_planner_mode') === 'hybrid'
       ? 'hybrid'
@@ -1801,6 +1818,19 @@
 
     <div class="cache-breakdown" style="margin-top: 10px;">
       <div class="cache-row">
+        <div class="cache-row-left"><span>Индикатор AutoMix (плеер)</span></div>
+        <div class="cache-row-right">
+          <button
+            type="button"
+            class="btn-sm"
+            style={automixIndicatorEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => toggleAutomixIndicator(!automixIndicatorEnabled)}
+          >
+            {automixIndicatorEnabled ? 'Вкл' : 'Выкл'}
+          </button>
+        </div>
+      </div>
+      <div class="cache-row">
         <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
         <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
           <button
@@ -2362,6 +2392,19 @@
     {/if}
 
     <div class="cache-breakdown" style="margin-top: 10px;">
+      <div class="cache-row">
+        <div class="cache-row-left"><span>Индикатор AutoMix (плеер)</span></div>
+        <div class="cache-row-right">
+          <button
+            type="button"
+            class="btn-sm"
+            style={automixIndicatorEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => toggleAutomixIndicator(!automixIndicatorEnabled)}
+          >
+            {automixIndicatorEnabled ? 'Вкл' : 'Выкл'}
+          </button>
+        </div>
+      </div>
       <div class="cache-row">
         <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
         <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">

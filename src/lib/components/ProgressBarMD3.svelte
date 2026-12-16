@@ -6,9 +6,17 @@
     durationSec: number;
     isPlaying: boolean;
     onSeek: (sec: number) => void;
+    mixMarkerSec?: number | null;
+    mixActive?: boolean;
   }
 
-  let { positionSec, durationSec, isPlaying, onSeek }: Props = $props();
+  let { positionSec, durationSec, isPlaying, onSeek, mixMarkerSec = null, mixActive = false }: Props = $props();
+
+  const mixMarkerPct = $derived.by(() => {
+    if (mixMarkerSec === null || !Number.isFinite(mixMarkerSec) || durationSec <= 0) return null;
+    if (mixMarkerSec <= 0 || mixMarkerSec >= durationSec) return null;
+    return Math.max(0, Math.min(100, (mixMarkerSec / durationSec) * 100));
+  });
 
   let trackEl: HTMLDivElement | undefined = $state();
   let trackWidth = $state(280);
@@ -191,6 +199,15 @@
 
     <div class="md3-thumb" style="left: {displayPct}%"></div>
 
+    {#if mixMarkerPct !== null}
+      <div
+        class="md3-mix-marker"
+        class:active={mixActive}
+        style="left: {mixMarkerPct}%"
+        title="AutoMix: {formatTime(mixMarkerSec ?? 0)}"
+      ></div>
+    {/if}
+
     {#if hoverPct !== null && durationSec > 0}
       <div class="hover-tip" style="left: {hoverPct}%">
         {formatTime(Math.round((hoverPct / 100) * durationSec))}
@@ -209,6 +226,26 @@
     align-items: center;
     gap: 10px;
     padding: 0 6px;
+  }
+
+  .md3-mix-marker {
+    position: absolute;
+    top: 4px;
+    bottom: 4px;
+    width: 2px;
+    border-radius: 2px;
+    background: color-mix(in srgb, var(--accent, #818cf8) 85%, #ffffff);
+    box-shadow: 0 0 6px color-mix(in srgb, var(--accent, #818cf8) 55%, transparent);
+    transform: translateX(-50%);
+    pointer-events: none;
+    z-index: 2;
+    opacity: 0.85;
+  }
+
+  .md3-mix-marker.active {
+    background: #34d399;
+    box-shadow: 0 0 8px rgba(52, 211, 153, 0.7);
+    opacity: 1;
   }
 
   .time-lbl {

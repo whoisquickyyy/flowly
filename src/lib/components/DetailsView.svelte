@@ -930,6 +930,59 @@
     return { icon: 'repeat-linear', label: 'По порядку (Sequential)', active: false };
   });
 
+  const isDevBuild = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+  let showAutomixIndicator = $state<boolean>(
+    typeof localStorage !== 'undefined'
+      ? localStorage.getItem('flowly_automix_indicator') !== null
+        ? localStorage.getItem('flowly_automix_indicator') === '1'
+        : isDevBuild
+      : isDevBuild
+  );
+  let hybridDiag = $state<import('../types').AutoMixHybridDiagnostics | null>(
+    typeof window !== 'undefined'
+      ? ((window as unknown as Record<string, unknown>).__flowlyHybridDiag as import('../types').AutoMixHybridDiagnostics | null) ?? null
+      : null
+  );
+  let mixingProgressPct = $state<number>(0);
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onDiag = (ev: Event) => {
+      hybridDiag = (ev as CustomEvent<import('../types').AutoMixHybridDiagnostics>).detail;
+    };
+    const onInd = (ev: Event) => {
+      showAutomixIndicator = Boolean((ev as CustomEvent<boolean>).detail);
+    };
+    window.addEventListener('flowly:hybrid-diag-updated', onDiag);
+    window.addEventListener('flowly:automix-indicator-changed', onInd);
+    return () => {
+      window.removeEventListener('flowly:hybrid-diag-updated', onDiag);
+      window.removeEventListener('flowly:automix-indicator-changed', onInd);
+    };
+  });
+
+  $effect(() => {
+    if (!showAutomixIndicator || !hybridDiag?.mixingActive || !isPlaying || typeof window === 'undefined') {
+      mixingProgressPct = 0;
+      return;
+    }
+    let raf = 0;
+    const tick = () => {
+      const startCtx = hybridDiag?.mixingStartedCtxSec;
+      const dur = hybridDiag?.mixingDurationSec;
+      if (startCtx !== null && startCtx !== undefined && dur && dur > 0) {
+        const nowCtx = audioEngine.getClockTime();
+        const pct = Math.max(0, Math.min(100, Math.round(((nowCtx - startCtx) / dur) * 100)));
+        mixingProgressPct = pct;
+        if (pct < 100 && hybridDiag?.mixingActive) {
+          raf = requestAnimationFrame(tick);
+        }
+      }
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  });
+
   const isLiked = $derived(track ? likedIds.has(track.id) : false);
 
   function copyTrackLink() {
@@ -1828,6 +1881,8 @@
             durationSec={track.duration}
             {isPlaying}
             {onSeek}
+            mixMarkerSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
+            mixActive={Boolean(showAutomixIndicator && hybridDiag?.mixingActive)}
           />
 
           <button
@@ -2031,6 +2086,29 @@
             {/if}
           </div>
         </div>
+
+        {#if showAutomixIndicator && mix?.enabled && hybridDiag}
+          {@const remToMix =
+            hybridDiag.plannedTriggerSec !== null && !hybridDiag.mixingActive
+              ? Math.max(0, Math.round(hybridDiag.plannedTriggerSec - positionSec))
+              : null}
+          <div class="automix-diag-strip">
+            {#if hybridDiag.mixingActive}
+              <span class="am-badge mixing">MIXING {mixingProgressPct}%</span>
+            {:else if remToMix !== null}
+              <span class="am-badge">MIX −{remToMix}s</span>
+            {/if}
+            <span class="am-meta">{hybridDiag.strategy}{hybridDiag.activeEffect ? ` · ${hybridDiag.activeEffect}` : ''}</span>
+            <span class="am-meta">{hybridDiag.requestedPlanner}→{hybridDiag.executedPlanner}</span>
+            <span class="am-meta">A:{hybridDiag.analysisReadinessA} B:{hybridDiag.analysisReadinessB}</span>
+            {#if hybridDiag.timingErrorMs !== null}
+              <span class="am-meta">err {hybridDiag.timingErrorMs}ms</span>
+            {/if}
+            {#if hybridDiag.fallbackReason}
+              <span class="am-fallback" title={hybridDiag.fallbackReason}>{hybridDiag.fallbackReason}</span>
+            {/if}
+          </div>
+        {/if}
 
         <!-- Центральное управление: идеально отцентрировано по обложке -->
         <div class="transport">
@@ -2413,6 +2491,48 @@
 {/if}
 
 <style>
+  .automix-diag-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px 10px;
+    padding: 4px 10px;
+    margin: -4px auto 4px;
+    max-width: 100%;
+    border-radius: 999px;
+    background: rgba(16, 18, 26, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    font-size: 10.5px;
+    line-height: 1.2;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .am-badge {
+    font-weight: 700;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent, #818cf8) 20%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+
+  .am-badge.mixing {
+    background: rgba(52, 211, 153, 0.2);
+    color: #34d399;
+  }
+
+  .am-meta {
+    color: var(--text-secondary);
+  }
+
+  .am-fallback {
+    max-width: 240px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: #fbbf24;
+  }
   .details-root {
     height: 100%;
     display: flex;
