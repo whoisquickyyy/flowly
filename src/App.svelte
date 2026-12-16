@@ -4,6 +4,12 @@
   import { LogicalSize } from '@tauri-apps/api/dpi';
   import { listen } from '@tauri-apps/api/event';
   import MarqueeText from './lib/components/MarqueeText.svelte';
+  import ChangelogContent from './lib/components/ChangelogContent.svelte';
+  import {
+    detectDefaultUiLang,
+    parseChangelogForLang,
+    type ChangelogLang,
+  } from './lib/changelogParser';
   import { extractCoverAccent } from './lib/shareCard';
   import CommandPalette from './lib/components/CommandPalette.svelte';
   import VibeBackground from './lib/components/VibeBackground.svelte';
@@ -438,6 +444,16 @@
   let availableUpdateVersion = $state<string | null>(null);
   let availableUpdateNotes = $state<string>('');
   let availableUpdateDate = $state<string | null>(null);
+  let updateChangelogLang = $state<ChangelogLang>(detectDefaultUiLang());
+  const parsedUpdateNotes = $derived(
+    parseChangelogForLang(
+      availableUpdateNotes,
+      updateChangelogLang,
+      updateChangelogLang === 'en'
+        ? ['Stability, performance improvements, and bug fixes.']
+        : ['Улучшения стабильности, производительности и исправления ошибок.']
+    )
+  );
   let showUpdateModal = $state(false);
   let showWhatsNewModal = $state(false);
   let whatsNewVersion = $state('0.1.10');
@@ -2073,7 +2089,43 @@
 
   function applyStatePreservingPosition(next: PlayerState) {
     const hasActiveAudio = Boolean(player.current_track?.playbackUrl && getActiveAudio());
-    player = hasActiveAudio ? { ...next, position_sec: player.position_sec } : next;
+    const prevCur = player.current_track;
+    const prevNextId = (() => {
+      if (!prevCur) return null;
+      const idx = player.queue.findIndex((t) => t.id === prevCur.id);
+      return idx >= 0 && idx + 1 < player.queue.length ? player.queue[idx + 1]?.id ?? null : null;
+    })();
+
+    const patchedCurrent =
+      next.current_track &&
+      prevCur &&
+      next.current_track.id === prevCur.id &&
+      !next.current_track.playbackUrl &&
+      prevCur.playbackUrl
+        ? { ...next.current_track, playbackUrl: prevCur.playbackUrl }
+        : next.current_track;
+
+    const merged = hasActiveAudio
+      ? { ...next, current_track: patchedCurrent, position_sec: player.position_sec }
+      : { ...next, current_track: patchedCurrent };
+
+    const nextNextId = (() => {
+      if (!patchedCurrent) return null;
+      const idx = merged.queue.findIndex((t) => t.id === patchedCurrent.id);
+      return idx >= 0 && idx + 1 < merged.queue.length ? merged.queue[idx + 1]?.id ?? null : null;
+    })();
+
+    // Cancel stale preload on the inactive deck ONLY if the upcoming track actually changed
+    if (prevNextId && nextNextId !== prevNextId) {
+      preloadedForTrackId = null;
+      const inactive = activeDeck === 'A' ? audioB : audioA;
+      if (inactive && inactive.paused && inactive.src) {
+        inactive.removeAttribute('src');
+        inactive.load();
+      }
+    }
+
+    player = merged;
   }
 
   async function handlePlayTrack(track: Track, queue?: Track[], source?: string) {
@@ -3911,7 +3963,7 @@
     onOpenChange={(v) => {
       if (!v && !installingOta) showUpdateModal = false;
     }}
-    maxWidth="470px"
+    maxWidth="500px"
   >
     <div class="update-modal">
     <div class="update-head">
@@ -3920,48 +3972,75 @@
           <Sparkles size={18} />
 </div>
         <div>
-          <div class="update-kicker">Доступно обновление Flowly</div>
-          <h3>Версия v{availableUpdateVersion}</h3>
+          <div class="update-kicker">
+            {updateChangelogLang === 'en' ? 'Flowly update available' : 'Доступно обновление Flowly'}
+          </div>
+          <h3>{updateChangelogLang === 'en' ? `Version v${availableUpdateVersion}` : `Версия v${availableUpdateVersion}`}</h3>
           {#if availableUpdateDate}
             <span class="update-date">
-              {new Date(availableUpdateDate).toLocaleDateString('ru-RU', {
-                day: 'numeric',
-                month: 'long',
-                year: 'numeric',
-              })}
+              {new Date(availableUpdateDate).toLocaleDateString(
+                updateChangelogLang === 'en' ? 'en-US' : 'ru-RU',
+                {
+                  day: 'numeric',
+                  month: 'long',
+                  year: 'numeric',
+                }
+              )}
             </span>
           {/if}
 </div>
 </div>
       <button
         type="button"
-        class="about-close"
+        class="about-close update-close-btn"
         disabled={installingOta}
         onclick={() => (showUpdateModal = false)}
-        aria-label="Закрыть"
+        aria-label={updateChangelogLang === 'en' ? 'Close' : 'Закрыть'}
       >
         <X size={16} />
       </button>
 </div>
 
     <div class="update-changelog-box">
-      <div class="update-changelog-title">Список изменений</div>
+      <div class="update-changelog-head">
+        <div class="update-changelog-title">
+          {updateChangelogLang === 'en' ? 'Release Notes' : 'Список изменений'}
+        </div>
+        <div class="update-lang-switch" role="group" aria-label="Changelog language">
+          <button
+            type="button"
+            class:active={updateChangelogLang === 'ru'}
+            onclick={() => (updateChangelogLang = 'ru')}
+          >
+            RU
+          </button>
+          <button
+            type="button"
+            class:active={updateChangelogLang === 'en'}
+            onclick={() => (updateChangelogLang = 'en')}
+          >
+            EN
+          </button>
+        </div>
+      </div>
       <div class="update-changelog-list">
-        {#if availableUpdateNotes}
-          {#each availableUpdateNotes.split(/\r?\n/).filter((l) => l.trim().length > 0) as line}
-            {@const clean = line.trim().replace(/^[-*•]\s+/, '')}
-            <div class="update-changelog-item">
-              <span class="update-dot"></span>
-              <span>{clean}</span>
-</div>
-          {/each}
-        {:else}
-          <div class="update-changelog-item">
-            <span class="update-dot"></span>
-            <span>Улучшения стабильности, производительности и исправления ошибок.</span>
-</div>
-        {/if}
-</div>
+        <ChangelogContent parsed={parsedUpdateNotes} lang={updateChangelogLang} bulletStyle="dot" />
+      </div>
+      {#if availableUpdateVersion}
+        <div class="update-gh-row">
+          <button
+            type="button"
+            class="update-gh-link"
+            onclick={() =>
+              api.openExternalUrl(
+                `https://github.com/whoisquickyyy/flowly/releases/tag/v${String(availableUpdateVersion).replace(/^v/i, '')}`
+              )}
+          >
+            <span>{updateChangelogLang === 'en' ? 'View full release on GitHub' : 'Подробнее на GitHub'}</span>
+            <ExternalLink size={12} />
+          </button>
+        </div>
+      {/if}
 </div>
 
     {#if installingOta}
@@ -5547,15 +5626,23 @@
   }
 
   .update-changelog-box {
-    padding: 12px 14px;
+    padding: 14px 16px;
     border-radius: 12px;
     background: rgba(255, 255, 255, 0.035);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    max-height: 220px;
+    gap: 10px;
+    max-height: 270px;
     overflow-y: auto;
+    scrollbar-gutter: stable;
+  }
+
+  .update-changelog-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
   }
 
   .update-changelog-title {
@@ -5564,28 +5651,82 @@
     color: var(--text-primary);
   }
 
+  .update-lang-switch {
+    display: inline-flex;
+    padding: 2px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.05);
+    border: 1px solid var(--border-subtle);
+    gap: 2px;
+  }
+
+  .update-lang-switch button {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 6px;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .update-lang-switch button.active {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+
   .update-changelog-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-  }
-
-  .update-changelog-item {
-    display: flex;
-    align-items: flex-start;
     gap: 8px;
-    font-size: 12.5px;
-    line-height: 1.45;
-    color: var(--text-secondary);
   }
 
-  .update-dot {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--accent, #818cf8);
-    margin-top: 7px;
-    flex-shrink: 0;
+  .update-gh-row {
+    display: flex;
+    justify-content: flex-end;
+    padding-top: 6px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+  }
+
+  .update-gh-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 6px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--accent-text, var(--accent));
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .update-gh-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .update-close-btn {
+    border-radius: 8px;
+    padding: 6px;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .update-close-btn:hover:not(:disabled) {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+  }
+
+  .update-close-btn:focus-visible,
+  .update-lang-switch button:focus-visible,
+  .update-gh-link:focus-visible,
+  .update-later-btn:focus-visible,
+  .update-now-btn:focus-visible {
+    outline: 2px solid var(--accent, #818cf8);
+    outline-offset: 2px;
   }
 
   .update-progress-wrap {

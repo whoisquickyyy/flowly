@@ -51,11 +51,18 @@ pub fn sync_player_from_timeline(
     _seq: &AtomicU64,
 ) {
     let mut by_id: HashMap<String, Track> = HashMap::with_capacity(player.queue.len() + 1);
-    for t in player.queue.iter() {
-        by_id.entry(t.id.clone()).or_insert_with(|| t.clone());
-    }
     if let Some(ref cur) = player.current_track {
-        by_id.entry(cur.id.clone()).or_insert_with(|| cur.clone());
+        by_id.insert(cur.id.clone(), cur.clone());
+    }
+    for t in player.queue.iter() {
+        by_id
+            .entry(t.id.clone())
+            .and_modify(|existing| {
+                if existing.playback_url.is_none() && t.playback_url.is_some() {
+                    *existing = t.clone();
+                }
+            })
+            .or_insert_with(|| t.clone());
     }
 
     let mut next_queue = Vec::with_capacity(tl.entries.len());
@@ -74,7 +81,13 @@ pub fn sync_player_from_timeline(
 
     if let Some(cur_entry) = tl.current() {
         player.current_queue_entry_id = Some(format!("tl:{}", cur_entry.entry_id));
-        if let Some(tr) = by_id.get(&cur_entry.track_id) {
+        if player
+            .current_track
+            .as_ref()
+            .is_some_and(|c| c.id == cur_entry.track_id && c.playback_url.is_some())
+        {
+            // Keep active resolved playback_url intact so the active audio deck is never reset
+        } else if let Some(tr) = by_id.get(&cur_entry.track_id) {
             player.current_track = Some(tr.clone());
         }
     } else {
@@ -598,6 +611,55 @@ mod tests {
         tl.set_order_mode(TimelineOrderMode::Original, 100);
         assert_eq!(tl.current().unwrap().track_id, t2);
         assert_eq!(tl.entries[3].track_id, "ym:t3");
+    }
+
+    #[test]
+    fn mode_switch_preserves_playback_url_playing_state_and_position() {
+        let mut tracks: Vec<Track> = (0..10).map(make_track).collect();
+        // Queue tracks do not carry resolved playback_url (only current_track does)
+        for t in &mut tracks {
+            t.playback_url = None;
+        }
+        let mut active_track = tracks[2].clone();
+        active_track.playback_url = Some("https://cdn.example.invalid/active.mp3".to_string());
+
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let mut tl = PlaybackTimeline::new("ym_1", &ids, TimelineOrderMode::Original, 10);
+        let _ = tl.jump_to_track_id(&active_track.id);
+
+        let mut player = PlayerState {
+            current_track: Some(active_track.clone()),
+            is_playing: true,
+            position_sec: 47,
+            volume: 85,
+            shuffle: false,
+            order_mode: PlaybackOrderMode::Original,
+            repeat: RepeatMode::All,
+            queue: tracks,
+            ..Default::default()
+        };
+        let seq = AtomicU64::new(1);
+
+        for mode in [
+            PlaybackOrderMode::Shuffle,
+            PlaybackOrderMode::SmartMix,
+            PlaybackOrderMode::Original,
+        ] {
+            player.order_mode = mode;
+            tl.set_order_mode(to_timeline_order(mode), 99);
+            sync_player_from_timeline(&mut player, &tl, &seq);
+
+            let cur = player.current_track.as_ref().expect("current_track");
+            assert_eq!(cur.id, active_track.id);
+            assert_eq!(
+                cur.playback_url.as_deref(),
+                Some("https://cdn.example.invalid/active.mp3"),
+                "active playback_url must never be wiped on mode switch ({mode:?})"
+            );
+            assert!(player.is_playing);
+            assert_eq!(player.position_sec, 47);
+            assert_eq!(player.volume, 85);
+        }
     }
 
     #[test]
