@@ -50,6 +50,9 @@ pub struct StoredSecrets {
     #[serde(default)]
     pub timeline_state: Option<flowly_core::smart_queue::timeline::PlaybackTimeline>,
     #[serde(default)]
+    pub recent_history_by_account:
+        HashMap<String, flowly_core::smart_queue::AccountRecentHistory>,
+    #[serde(default)]
     pub repeat: Option<RepeatMode>,
     #[serde(default)]
     pub doh_enabled: Option<bool>,

@@ -5,10 +5,13 @@ pub mod shuffle;
 pub mod timeline;
 
 pub use models::{
-    CompatibilityWeights, MixCandidateInput, MixCompatibilityScore, SmartQueueDecision,
-    SmartQueueRequest,
+    AccountRecentHistory, CompatibilityWeights, MixCandidateInput, MixCompatibilityScore,
+    RecentPlayEntry, SmartQueueDecision, SmartQueueRequest,
 };
-pub use queue_engine::plan_smart_queue;
+pub use queue_engine::{
+    compute_adaptive_window_quota, pick_unexplored_candidate_index, plan_smart_queue,
+    plan_smart_queue_chain, AdaptiveWindowQuota,
+};
 
 #[cfg(test)]
 mod tests {
@@ -273,5 +276,76 @@ mod tests {
         assert_eq!(d1.queue_generation, 42);
         assert_eq!(d1.selected_track_id, d2.selected_track_id);
         assert_eq!(d1.reordered_track_ids, d2.reordered_track_ids);
+    }
+
+    #[test]
+    fn adaptive_window_quota_scales_from_11_5_to_16_0() {
+        let q_low = compute_adaptive_window_quota(16, 10, 90);
+        assert_eq!((q_low.analyzed_quota, q_low.unexplored_quota, q_low.unexplored_cadence), (10, 6, 3));
+        let q_11_5 = compute_adaptive_window_quota(16, 20, 200);
+        assert_eq!((q_11_5.analyzed_quota, q_11_5.unexplored_quota, q_11_5.unexplored_cadence), (11, 5, 3));
+        let q_mid = compute_adaptive_window_quota(16, 40, 60);
+        assert_eq!((q_mid.analyzed_quota, q_mid.unexplored_quota, q_mid.unexplored_cadence), (12, 4, 4));
+        let q_high = compute_adaptive_window_quota(16, 70, 30);
+        assert_eq!((q_high.analyzed_quota, q_high.unexplored_quota, q_high.unexplored_cadence), (13, 3, 5));
+        let q_full = compute_adaptive_window_quota(16, 100, 0);
+        assert_eq!((q_full.analyzed_quota, q_full.unexplored_quota, q_full.unexplored_cadence), (16, 0, 0));
+    }
+
+    #[test]
+    fn smart_queue_chain_guarantees_unexplored_inclusion_and_near_tie_diversity() {
+        let cur = make_analysis("cur", Some(124.0), Some("8A"), 0.65, 0.85);
+        let mut cands = Vec::new();
+        for i in 0..11 {
+            cands.push(cand(
+                &format!("a{i}"),
+                &format!("ArtistA{i}"),
+                i as u32,
+                Some(make_analysis(&format!("a{i}"), Some(124.0), Some("8A"), 0.65, 0.85)),
+            ));
+        }
+        for i in 0..5 {
+            cands.push(cand(
+                &format!("u{i}"),
+                &format!("ArtistU{i}"),
+                (11 + i) as u32,
+                None,
+            ));
+        }
+        let mut req1 = base_req(Some(cur.clone()), cands.clone());
+        req1.queue_generation = 1;
+        let (_, chain1, _) = plan_smart_queue_chain(&req1, 10, 3, 1001);
+        let unexplored_in_top10 = chain1.iter().take(10).filter(|id| id.starts_with('u')).count();
+        assert!(unexplored_in_top10 >= 2, "expected unexplored tracks in top 10, got {unexplored_in_top10}");
+
+        let mut req2 = base_req(Some(cur), cands);
+        req2.queue_generation = 2;
+        let (_, chain2, _) = plan_smart_queue_chain(&req2, 10, 3, 2002);
+        assert_ne!(chain1[..6], chain2[..6], "near-tie selection should vary across sessions");
+    }
+
+    #[test]
+    fn reconcile_queue_order_preserves_unshuffled_and_protect_next_entry_locks_prepared_track() {
+        let ids: Vec<String> = (0..6).map(|i| format!("t{i}")).collect();
+        let mut tl = timeline::PlaybackTimeline::new("acc1", &ids, timeline::TimelineOrderMode::Shuffle, 99);
+        let original_unshuffled: Vec<String> = tl.unshuffled_entries.iter().map(|e| e.track_id.clone()).collect();
+        assert_eq!(original_unshuffled, ids);
+
+        let cur_id = tl.current().unwrap().track_id.clone();
+        // Simulate user removing t3 and reordering remaining
+        let modified: Vec<String> = tl.entries.iter().filter(|e| e.track_id != "t3").map(|e| e.track_id.clone()).collect();
+        tl.reconcile_queue_order(&modified, Some(&cur_id));
+        // Unshuffled entries still has original order minus t3
+        let restored_ids: Vec<String> = tl.unshuffled_entries.iter().map(|e| e.track_id.clone()).collect();
+        assert_eq!(restored_ids, vec!["t0", "t1", "t2", "t4", "t5"]);
+
+        // Switch to SmartMix and protect prepared next entry
+        tl.set_order_mode(timeline::TimelineOrderMode::SmartMix, 123);
+        let prepared_next = tl.entries[1].clone();
+        tl.protect_next_entry();
+        let reversed_tail: Vec<u64> = tl.entries[1..].iter().map(|e| e.entry_id).rev().collect();
+        let applied = tl.apply_smart_queue_reorder(tl.queue_generation, &reversed_tail);
+        assert!(!applied, "protect_next_entry must lock prepared next entry against reorder");
+        assert_eq!(tl.entries[1].entry_id, prepared_next.entry_id, "prepared next track must not be replaced");
     }
 }

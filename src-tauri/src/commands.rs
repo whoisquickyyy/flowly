@@ -240,8 +240,9 @@ pub async fn play_track(
     track: Track,
     queue: Option<Vec<Track>>,
     context: Option<crate::models::PlaybackContext>,
+    order_mode: Option<crate::models::PlaybackOrderMode>,
 ) -> Result<PlayerState, String> {
-    play_track_inner(&state, track, queue, true, context).await
+    play_track_inner_with_order(&state, track, queue, true, context, order_mode).await
 }
 
 fn estimate_track_bpm(t: &Track) -> f32 {
@@ -434,10 +435,21 @@ fn sync_queue_entries_and_bump_revision(
 
 async fn play_track_inner(
     state: &AppState,
+    track: Track,
+    queue: Option<Vec<Track>>,
+    clear_forward: bool,
+    context: Option<crate::models::PlaybackContext>,
+) -> Result<PlayerState, String> {
+    play_track_inner_with_order(state, track, queue, clear_forward, context, None).await
+}
+
+async fn play_track_inner_with_order(
+    state: &AppState,
     mut track: Track,
     queue: Option<Vec<Track>>,
     clear_forward: bool,
     context: Option<crate::models::PlaybackContext>,
+    initial_order_mode: Option<crate::models::PlaybackOrderMode>,
 ) -> Result<PlayerState, String> {
     ensure_sc_token_fresh(state).await;
     if clear_forward {
@@ -477,12 +489,24 @@ async fn play_track_inner(
         } else {
             (String::new(), 0)
         };
+        let persistent_hist = if !is_wave_ctx {
+            let vault = state.vault.read().await;
+            vault.data.recent_history_by_account.get(&account_key).cloned()
+        } else {
+            None
+        };
         let effects_cfg = if !is_wave_ctx {
             Some(state.effects.read().await.clone())
         } else {
             None
         };
         let mut player = state.player.write().await;
+        if let Some(m) = initial_order_mode {
+            if !is_wave_ctx {
+                player.order_mode = m;
+                player.shuffle = m != crate::models::PlaybackOrderMode::Original;
+            }
+        }
         len_before = player.queue.len();
         rev_before = player.queue_revision;
         player.queue_generation = player.queue_generation.wrapping_add(1);
@@ -499,21 +523,32 @@ async fn play_track_inner(
                 account_key,
                 &ids,
                 crate::smart_timeline::to_timeline_order(player.order_mode),
-                crate::smart_timeline::make_seed(player.queue_revision),
+                crate::smart_timeline::make_seed(player.queue_generation ^ player.queue_revision),
             );
             tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
-            let _ = tl.jump_to_track_id(&track.id);
-            if player.order_mode != crate::models::PlaybackOrderMode::Original && tl.current_index > 0 {
-                let cur_entry = tl.entries.remove(tl.current_index);
-                tl.entries.insert(0, cur_entry);
-                tl.current_index = 0;
-                tl.committed_frontier = 0;
+            // If initial_order_mode was explicitly Shuffle without a specific track pinned,
+            // let PlaybackTimeline's Fisher-Yates pick the shuffled starting track; otherwise keep `track` first.
+            if initial_order_mode == Some(crate::models::PlaybackOrderMode::Shuffle) {
+                if let Some(first_entry) = tl.current() {
+                    if let Some(found) = player.queue.iter().find(|t| t.id == first_entry.track_id).cloned() {
+                        track = found;
+                    }
+                }
+            } else {
+                let _ = tl.jump_to_track_id(&track.id);
+                if player.order_mode != crate::models::PlaybackOrderMode::Original && tl.current_index > 0 {
+                    let cur_entry = tl.entries.remove(tl.current_index);
+                    tl.entries.insert(0, cur_entry);
+                    tl.current_index = 0;
+                    tl.committed_frontier = 0;
+                }
             }
             if let Some(ref eff) = effects_cfg {
-                let diag = crate::smart_timeline::apply_smart_mix_on_timeline(
+                let diag = crate::smart_timeline::apply_smart_mix_on_timeline_with_history(
                     &mut tl,
                     &player,
                     &hist,
+                    persistent_hist.as_ref(),
                     &state.analysis_v2,
                     eff,
                     account_epoch,
@@ -548,17 +583,27 @@ async fn play_track_inner(
         }
         if !wave_on {
             if let Some(ref mut tl) = *state.timeline.write().await {
-                let _ = tl.jump_to_track_id(&track.id);
-                crate::smart_timeline::sync_player_from_timeline(&mut player, tl, &state.queue_entry_seq);
+                if tl.current().map(|c| c.track_id.as_str()) != Some(track.id.as_str()) {
+                    let _ = tl.jump_to_track_id(&track.id);
+                    crate::smart_timeline::sync_player_from_timeline(&mut player, tl, &state.queue_entry_seq);
+                }
             }
         }
     }
+    let has_timeline = !*state.wave_active.read().await && state.timeline.read().await.is_some();
+    let account_key_for_hist = if !*state.wave_active.read().await {
+        state.registry.read().await.yandex.account_scope()
+    } else {
+        String::new()
+    };
     let snapshot = {
         let mut player = state.player.write().await;
         player.current_track = Some(track.clone());
         player.is_playing = true;
         player.position_sec = 0;
-        sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
+        if !has_timeline {
+            sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
+        }
         let cur_idx = player
             .queue
             .iter()
@@ -589,7 +634,25 @@ async fn play_track_inner(
         }
 
         {
+            let now_sec = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let track_id_rec = track.id.clone();
+            let track_artist_rec = track.artist.clone();
             let mut vault = state.vault.write().await;
+            if !player.playback_context.is_wave() && !account_key_for_hist.is_empty() {
+                let entry = vault
+                    .data
+                    .recent_history_by_account
+                    .entry(account_key_for_hist.clone())
+                    .or_insert_with(|| {
+                        flowly_core::smart_queue::AccountRecentHistory::new(
+                            account_key_for_hist.clone(),
+                        )
+                    });
+                entry.record_play(&track_id_rec, &track_artist_rec, now_sec, 200);
+            }
             vault.data.last_track = Some(track);
             vault.data.last_queue = player.queue.iter().take(2500).cloned().collect();
             vault.data.last_position_sec = Some(0);
@@ -1372,6 +1435,11 @@ pub async fn next_track(
             reg.yandex.auth_epoch()
         };
         let hist = state.play_history.read().await.clone();
+        let account_key = state.registry.read().await.yandex.account_scope();
+        let persistent_hist = {
+            let vault = state.vault.read().await;
+            vault.data.recent_history_by_account.get(&account_key).cloned()
+        };
         let effects_cfg = state.effects.read().await.clone();
         let mut maybe_next_track: Option<Track> = None;
         let mut ended_queue = false;
@@ -1394,10 +1462,11 @@ pub async fn next_track(
                             }
                         }
                     }
-                    let diag = crate::smart_timeline::apply_smart_mix_on_timeline(
+                    let diag = crate::smart_timeline::apply_smart_mix_on_timeline_with_history(
                         tl,
                         &player,
                         &hist,
+                        persistent_hist.as_ref(),
                         &state.analysis_v2,
                         &effects_cfg,
                         account_epoch,
@@ -1648,8 +1717,17 @@ pub async fn set_playback_order_mode(
 pub async fn append_queue_tracks(
     state: State<'_, AppState>,
     tracks: Vec<Track>,
+    expected_generation: Option<u64>,
 ) -> Result<PlayerState, String> {
-    crate::smart_timeline::append_partial_collection_tracks(&state, tracks).await
+    crate::smart_timeline::append_partial_collection_tracks(&state, tracks, expected_generation).await
+}
+
+#[tauri::command]
+pub async fn protect_next_queue_entry(state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(ref mut tl) = *state.timeline.write().await {
+        tl.protect_next_entry();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1669,44 +1747,44 @@ pub async fn update_queue(
     queue: Vec<Track>,
 ) -> Result<PlayerState, String> {
     let wave_on = *state.wave_active.read().await;
-    let (account_key, account_epoch) = {
+    let (account_key, _account_epoch) = {
         let reg = state.registry.read().await;
         (reg.yandex.account_scope(), reg.yandex.auth_epoch())
     };
-    let hist = state.play_history.read().await.clone();
-    let effects_cfg = state.effects.read().await.clone();
 
     let (snapshot, tl_to_save) = {
         let mut player = state.player.write().await;
         player.queue = queue;
         if !wave_on {
             let ids: Vec<String> = player.queue.iter().map(|t| t.id.clone()).collect();
-            let mut tl = flowly_core::smart_queue::timeline::PlaybackTimeline::new(
-                account_key,
-                &ids,
-                crate::smart_timeline::to_timeline_order(player.order_mode),
-                crate::smart_timeline::make_seed(player.queue_revision),
-            );
-            tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
-            if let Some(ref cur) = player.current_track {
-                let _ = tl.jump_to_track_id(&cur.id);
-            }
-            let diag = crate::smart_timeline::apply_smart_mix_on_timeline(
-                &mut tl,
-                &player,
-                &hist,
-                &state.analysis_v2,
-                &effects_cfg,
-                account_epoch,
-            );
-            crate::smart_timeline::sync_player_from_timeline(&mut player, &tl, &state.queue_entry_seq);
-            if let Some(mut d) = diag {
-                d.queue_revision = player.queue_revision;
-                if let Ok(mut slot) = state.smart_queue_diag.lock() {
-                    *slot = Some(d);
+            let cur_id = player.current_track.as_ref().map(|t| t.id.clone());
+            let mut tl_guard = state.timeline.write().await;
+            if let Some(ref mut tl) = *tl_guard {
+                tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
+                tl.reconcile_queue_order(&ids, cur_id.as_deref());
+                crate::smart_timeline::sync_player_from_timeline(
+                    &mut player,
+                    tl,
+                    &state.queue_entry_seq,
+                );
+            } else {
+                let mut tl = flowly_core::smart_queue::timeline::PlaybackTimeline::new(
+                    account_key,
+                    &ids,
+                    crate::smart_timeline::to_timeline_order(player.order_mode),
+                    crate::smart_timeline::make_seed(player.queue_revision),
+                );
+                tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
+                if let Some(ref cur) = cur_id {
+                    let _ = tl.jump_to_track_id(cur);
                 }
+                crate::smart_timeline::sync_player_from_timeline(
+                    &mut player,
+                    &tl,
+                    &state.queue_entry_seq,
+                );
+                *tl_guard = Some(tl);
             }
-            *state.timeline.write().await = Some(tl);
         } else {
             sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
         }

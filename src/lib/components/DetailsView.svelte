@@ -113,7 +113,12 @@
     onToggleShuffle?: () => void;
     onCycleRepeat?: () => void;
     onCyclePlaybackMode?: () => void;
-    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
+    onPlayTrack: (
+      track: Track,
+      queue?: Track[],
+      source?: string,
+      orderMode?: 'original' | 'shuffle' | 'smartMix',
+    ) => void;
     onStartWave: (sourceFilter: SourceKind | null, seeds?: string[]) => Promise<void>;
     onResetWave?: () => Promise<void>;
     onWaveConfigChange?: (next: WaveConfig) => void;
@@ -614,13 +619,7 @@
 
   function playRandomFromCollection() {
     if (collectionTracks.length === 0) return;
-    const pool =
-      collectionTracks.length > 1 && track
-        ? collectionTracks.filter((t) => t.id !== track.id)
-        : collectionTracks;
-    const picked = pool[Math.floor(Math.random() * pool.length)] ?? collectionTracks[0];
-    const shuffled = [...collectionTracks].sort(() => Math.random() - 0.5);
-    onPlayTrack(picked, shuffled, 'Из коллекции');
+    onPlayTrack(collectionTracks[0], collectionTracks, 'Из коллекции', 'shuffle');
   }
   let tvFullscreen = $state(false);
   let tvNow = $state(new Date());

@@ -415,6 +415,7 @@ pub fn run() {
             commands::toggle_shuffle,
             commands::set_playback_order_mode,
             commands::append_queue_tracks,
+            commands::protect_next_queue_entry,
             commands::get_smart_queue_diagnostics,
             commands::update_queue,
             commands::cycle_repeat,

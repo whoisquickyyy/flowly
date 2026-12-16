@@ -283,6 +283,85 @@ impl PlaybackTimeline {
         }
     }
 
+    /// Marks the immediate next entry (`current_index + 1`) as committed so that
+    /// reactive `analysis-v2-ready` / Smart Mix re-evaluation never replaces a
+    /// preloaded or transition-prepared next track.
+    pub fn protect_next_entry(&mut self) {
+        if self.current_index + 1 < self.entries.len() && self.committed_frontier <= self.current_index {
+            self.committed_frontier = self.current_index + 1;
+        }
+    }
+
+    /// Reconciles an explicit queue update (Play Next, manual drag reorder, remove track)
+    /// while preserving `unshuffled_entries` (for returning to `Original`), existing
+    /// `entry_id`s, `is_manual_pinned` flags, `current_index`, and `committed_frontier`.
+    pub fn reconcile_queue_order(
+        &mut self,
+        new_track_ids: &[String],
+        current_track_id: Option<&str>,
+    ) {
+        use std::collections::{HashMap, HashSet};
+
+        self.queue_generation = self.queue_generation.wrapping_add(1);
+        let new_set: HashSet<&str> = new_track_ids.iter().map(|s| s.as_str()).collect();
+
+        // Keep unshuffled_entries intact: only remove deleted tracks and append newly introduced ones
+        self.unshuffled_entries
+            .retain(|e| new_set.contains(e.track_id.as_str()));
+        let mut unshuffled_ids: HashSet<String> = self
+            .unshuffled_entries
+            .iter()
+            .map(|e| e.track_id.clone())
+            .collect();
+
+        let mut existing_by_id: HashMap<String, Vec<TimelineEntry>> =
+            HashMap::with_capacity(self.entries.len());
+        for e in self.entries.drain(..) {
+            existing_by_id.entry(e.track_id.clone()).or_default().push(e);
+        }
+
+        let mut next_entries = Vec::with_capacity(new_track_ids.len());
+        for tid in new_track_ids {
+            if let Some(list) = existing_by_id.get_mut(tid) {
+                if !list.is_empty() {
+                    next_entries.push(list.remove(0));
+                    continue;
+                }
+            }
+            let eid = self.next_entry_id;
+            self.next_entry_id += 1;
+            let entry = TimelineEntry {
+                entry_id: eid,
+                track_id: tid.clone(),
+                is_manual_pinned: false,
+            };
+            if unshuffled_ids.insert(tid.clone()) {
+                self.unshuffled_entries.push(entry.clone());
+            }
+            next_entries.push(entry);
+        }
+
+        self.entries = next_entries;
+        if self.entries.is_empty() {
+            self.current_index = 0;
+            self.committed_frontier = 0;
+            return;
+        }
+        if let Some(cur_id) = current_track_id {
+            if let Some(idx) = self.entries.iter().position(|e| e.track_id == cur_id) {
+                self.current_index = idx;
+            } else {
+                self.current_index = self.current_index.min(self.entries.len() - 1);
+            }
+        } else {
+            self.current_index = self.current_index.min(self.entries.len() - 1);
+        }
+        self.committed_frontier = self
+            .committed_frontier
+            .max(self.current_index)
+            .min(self.entries.len() - 1);
+    }
+
     /// Moves `current_index` to an existing track in the timeline (preferring `>= current_index`).
     pub fn jump_to_track_id(&mut self, track_id: &str) -> Option<u64> {
         let pos = self

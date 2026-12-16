@@ -10,7 +10,12 @@
     isPlaying?: boolean;
     likedIds?: Set<string>;
     onCreatePlaylist: (title: string) => Promise<void>;
-    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
+    onPlayTrack: (
+      track: Track,
+      queue?: Track[],
+      source?: string,
+      orderMode?: 'original' | 'shuffle' | 'smartMix',
+    ) => void;
     onRemoveTrack: (playlistId: string, trackId: string) => Promise<void>;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
@@ -233,12 +238,7 @@
 
   function handleShufflePlay() {
     if (!activePlaylist || activePlaylist.tracks.length === 0) return;
-    const copy = [...activePlaylist.tracks];
-    for (let i = copy.length - 1; i > 0; i--) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [copy[i], copy[j]] = [copy[j], copy[i]];
-    }
-    onPlayTrack(copy[0], copy, 'Из плейлиста');
+    onPlayTrack(activePlaylist.tracks[0], activePlaylist.tracks, 'Из плейлиста', 'shuffle');
   }
 </script>
 

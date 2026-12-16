@@ -2,8 +2,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
 
 use flowly_core::models::{PlaybackOrderMode, PlayerState, RepeatMode, Track};
-use flowly_core::smart_queue::models::{MixCandidateInput, SmartQueueRequest};
-use flowly_core::smart_queue::plan_smart_queue;
+use flowly_core::smart_queue::compatibility::decaying_track_repeat_penalty;
+use flowly_core::smart_queue::models::{AccountRecentHistory, MixCandidateInput, SmartQueueRequest};
+use flowly_core::smart_queue::{
+    compute_adaptive_window_quota, plan_smart_queue, plan_smart_queue_chain,
+};
 use flowly_core::smart_queue::timeline::{
     PlaybackTimeline, TimelineOrderMode, TimelineRepeatMode,
 };
@@ -115,6 +118,26 @@ pub fn apply_smart_mix_on_timeline(
     effects: &flowly_core::models::AudioEffectsConfig,
     account_epoch: u64,
 ) -> Option<SmartQueueDiagnostics> {
+    apply_smart_mix_on_timeline_with_history(
+        tl,
+        player,
+        play_history,
+        None,
+        analysis_v2,
+        effects,
+        account_epoch,
+    )
+}
+
+pub fn apply_smart_mix_on_timeline_with_history(
+    tl: &mut PlaybackTimeline,
+    player: &PlayerState,
+    play_history: &[Track],
+    persistent_history: Option<&AccountRecentHistory>,
+    analysis_v2: &crate::analysis_v2::AnalysisCoordinator,
+    effects: &flowly_core::models::AudioEffectsConfig,
+    account_epoch: u64,
+) -> Option<SmartQueueDiagnostics> {
     if tl.order_mode != TimelineOrderMode::SmartMix || player.playback_context.is_wave() {
         return None;
     }
@@ -152,18 +175,53 @@ pub fn apply_smart_mix_on_timeline(
         .map(|e| e.track_id.clone())
         .collect();
 
+    // Build merged recent history (index 0 = most recent) from in-memory play_history + persistent account history
+    let mut recent_track_ids: Vec<String> = Vec::with_capacity(64);
+    let mut seen_recent_ids: HashSet<String> = HashSet::new();
+    let mut recent_artists: Vec<String> = Vec::with_capacity(24);
+    for t in play_history.iter().rev().take(40) {
+        if seen_recent_ids.insert(t.id.clone()) {
+            recent_track_ids.push(t.id.clone());
+        }
+        if !t.artist.trim().is_empty() && recent_artists.len() < 16 {
+            recent_artists.push(t.artist.clone());
+        }
+    }
+    if let Some(ph) = persistent_history {
+        for e in ph.entries.iter().take(64) {
+            if seen_recent_ids.insert(e.track_id.clone()) {
+                recent_track_ids.push(e.track_id.clone());
+            }
+            if !e.artist.trim().is_empty() && recent_artists.len() < 16 {
+                recent_artists.push(e.artist.clone());
+            }
+            if recent_track_ids.len() >= 64 {
+                break;
+            }
+        }
+    }
+    if !cur.artist.trim().is_empty() {
+        recent_artists.insert(0, cur.artist.clone());
+        if recent_artists.len() > 16 {
+            recent_artists.truncate(16);
+        }
+    }
+
     // Scan Music Index across the entire collection tail (O(N) fast HashMap lookup):
-    // gather analyzed tracks from anywhere in the collection + leading unanalyzed tracks up to window.
+    // separate analyzed vs unexplored tracks so both enter the adaptive 16-slot window.
     let mut analyzed_in_queue = 0usize;
     let cur_analysis = analysis_v2.get_cached(&cur.id);
     if cur_analysis.is_some() {
         analyzed_in_queue += 1;
     }
     let mut analyzed_tail_indices = Vec::new();
+    let mut unexplored_tail_indices = Vec::new();
     for (idx, e) in tail_entries.iter().enumerate() {
         if analysis_v2.get_cached(&e.track_id).is_some() {
             analyzed_in_queue += 1;
             analyzed_tail_indices.push(idx);
+        } else {
+            unexplored_tail_indices.push(idx);
         }
     }
     for e in &tl.entries[..mutable_start] {
@@ -177,19 +235,35 @@ pub fn apply_smart_mix_on_timeline(
         ((analyzed_in_queue as f32 / player.queue.len() as f32) * 100.0 * 10.0).round() / 10.0
     };
 
+    let quota = compute_adaptive_window_quota(
+        16,
+        analyzed_tail_indices.len(),
+        unexplored_tail_indices.len(),
+    );
+    let mix_seed = make_seed(tl.queue_generation ^ account_epoch);
+
     // Sample up to 64 representative analyzed tracks across the entire collection tail,
-    // then pre-rank against current track so compatible tracks anywhere in the collection enter the 16-slot window.
+    // then pre-rank with real recent history so compatible, non-repeated tracks enter the window.
     let sampled_analyzed: Vec<usize> = if analyzed_tail_indices.len() <= 64 {
         analyzed_tail_indices
     } else {
         flowly_core::smart_queue::shuffle::sample_representative_candidate_indices(
             analyzed_tail_indices.len(),
             64,
-            tl.queue_generation,
+            mix_seed,
         )
         .into_iter()
         .map(|i| analyzed_tail_indices[i])
         .collect()
+    };
+
+    let settings = AutoMixSettingsInput {
+        enabled: effects.crossfade_sec > 0,
+        smart_automix_enabled: true,
+        preferred_crossfade_sec: effects.crossfade_sec as f64,
+        target_lufs: effects.loudness_target_lufs,
+        preserve_pitch_tempo_sync: true,
+        max_tempo_shift_ratio: 0.06,
     };
 
     let mut ranked_analyzed: Vec<(usize, f64)> = sampled_analyzed
@@ -207,36 +281,54 @@ pub fn apply_smart_mix_on_timeline(
                 is_manual_pinned: e.is_manual_pinned,
                 deferred_count: 0,
             };
-            let s = if cur_analysis.is_some() {
+            let mut s = if cur_analysis.is_some() {
                 flowly_core::smart_queue::compatibility::score_candidate_pair(
                     &cur.id,
                     &cur.artist,
                     cur_analysis.as_ref(),
                     cur.duration as f64,
                     &cand,
-                    &[],
-                    &AutoMixSettingsInput {
-                        enabled: effects.crossfade_sec > 0,
-                        smart_automix_enabled: true,
-                        preferred_crossfade_sec: effects.crossfade_sec as f64,
-                        target_lufs: effects.loudness_target_lufs,
-                        preserve_pitch_tempo_sync: true,
-                        max_tempo_shift_ratio: 0.06,
-                    },
+                    &recent_artists,
+                    &settings,
                     &Default::default(),
                     account_epoch,
                     tl.queue_generation,
                 )
                 .total_score
             } else {
-                0.0
+                50.0
             };
+            s -= decaying_track_repeat_penalty(&e.track_id, &recent_track_ids);
             (tail_idx, s)
         })
         .collect();
     ranked_analyzed.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    // Build candidate pool: manual pins first, then top compatible analyzed tracks from entire collection, then head tail
+    // Sample unexplored tracks across the collection tail, preferring tracks not recently played
+    let sampled_unexplored: Vec<usize> = if unexplored_tail_indices.is_empty() {
+        Vec::new()
+    } else {
+        let take_n = (quota.unexplored_quota * 2).min(unexplored_tail_indices.len());
+        let mut pool: Vec<usize> = flowly_core::smart_queue::shuffle::sample_representative_candidate_indices(
+            unexplored_tail_indices.len(),
+            take_n,
+            mix_seed ^ 0xA5A5_5A5A_1234_5678,
+        )
+        .into_iter()
+        .map(|i| unexplored_tail_indices[i])
+        .collect();
+        pool.sort_by_key(|&idx| {
+            let tid = &tail_entries[idx].track_id;
+            if recent_track_ids.iter().any(|r| r == tid) {
+                1u8
+            } else {
+                0u8
+            }
+        });
+        pool
+    };
+
+    // Build mixed candidate pool: manual pins -> analyzed quota -> unexplored quota -> backfill
     let mut selected_indices: Vec<usize> = Vec::with_capacity(16);
     let mut used_idx: HashSet<usize> = HashSet::with_capacity(16);
     for (idx, e) in tail_entries.iter().enumerate() {
@@ -244,7 +336,27 @@ pub fn apply_smart_mix_on_timeline(
             selected_indices.push(idx);
         }
     }
-    for (idx, _) in ranked_analyzed {
+    let mut analyzed_added = 0usize;
+    for &(idx, _) in &ranked_analyzed {
+        if selected_indices.len() >= 16 || analyzed_added >= quota.analyzed_quota {
+            break;
+        }
+        if used_idx.insert(idx) {
+            selected_indices.push(idx);
+            analyzed_added += 1;
+        }
+    }
+    let mut unexplored_added = 0usize;
+    for &idx in &sampled_unexplored {
+        if selected_indices.len() >= 16 || unexplored_added >= quota.unexplored_quota {
+            break;
+        }
+        if used_idx.insert(idx) {
+            selected_indices.push(idx);
+            unexplored_added += 1;
+        }
+    }
+    for &(idx, _) in &ranked_analyzed {
         if selected_indices.len() >= 16 {
             break;
         }
@@ -283,107 +395,25 @@ pub fn apply_smart_mix_on_timeline(
             .push(e.entry_id);
     }
 
-    let mut recent_artists: Vec<String> = play_history
-        .iter()
-        .rev()
-        .take(5)
-        .map(|t| t.artist.clone())
-        .chain(std::iter::once(cur.artist.clone()))
-        .collect();
-    let mut recent_track_ids: Vec<String> = play_history
-        .iter()
-        .rev()
-        .take(25)
-        .map(|t| t.id.clone())
-        .collect();
-
-    let settings = AutoMixSettingsInput {
-        enabled: effects.crossfade_sec > 0,
-        smart_automix_enabled: true,
-        preferred_crossfade_sec: effects.crossfade_sec as f64,
-        target_lufs: effects.loudness_target_lufs,
-        preserve_pitch_tempo_sync: true,
-        max_tempo_shift_ratio: 0.06,
-    };
-
-    let first_decision = plan_smart_queue(&SmartQueueRequest {
+    let req = SmartQueueRequest {
         current_track_id: cur.id.clone(),
         current_artist: cur.artist.clone(),
-        current_analysis: cur_analysis.clone(),
+        current_analysis: cur_analysis,
         current_duration_sec: cur.duration as f64,
-        candidates: pool_candidates.clone(),
-        recent_artists: recent_artists.clone(),
-        recent_track_ids: recent_track_ids.clone(),
-        settings: settings.clone(),
+        candidates: pool_candidates,
+        recent_artists,
+        recent_track_ids,
+        settings,
         weights: None,
         window_size: window as u32,
         lookahead_depth: 3,
         account_epoch,
         queue_generation: tl.queue_generation,
         is_protected_context: player.playback_context.is_wave(),
-    });
+    };
 
-    // Chain up to 10 compatible tracks into the upcoming queue when analysis is available
-    let mut chained_ids: Vec<String> = Vec::with_capacity(window);
-    let mut total_plan_us = first_decision.planning_time_us;
-    if first_decision.fallback_reason.is_none() {
-        let mut remaining = pool_candidates;
-        let mut step_cur_id = cur.id.clone();
-        let mut step_cur_artist = cur.artist.clone();
-        let mut step_cur_analysis = cur_analysis;
-        let mut step_cur_dur = cur.duration as f64;
-        let max_steps = 10.min(remaining.len());
-        for step in 0..max_steps {
-            let dec = if step == 0 {
-                first_decision.clone()
-            } else {
-                let d = plan_smart_queue(&SmartQueueRequest {
-                    current_track_id: step_cur_id.clone(),
-                    current_artist: step_cur_artist.clone(),
-                    current_analysis: step_cur_analysis.clone(),
-                    current_duration_sec: step_cur_dur,
-                    candidates: remaining.clone(),
-                    recent_artists: recent_artists.clone(),
-                    recent_track_ids: recent_track_ids.clone(),
-                    settings: settings.clone(),
-                    weights: None,
-                    window_size: remaining.len().min(16) as u32,
-                    lookahead_depth: 2,
-                    account_epoch,
-                    queue_generation: tl.queue_generation,
-                    is_protected_context: false,
-                });
-                total_plan_us = total_plan_us.saturating_add(d.planning_time_us);
-                d
-            };
-            let Some(picked_id) = dec.selected_track_id else {
-                break;
-            };
-            if dec.fallback_reason.is_some() {
-                break;
-            }
-            if let Some(pos) = remaining.iter().position(|c| c.track_id == picked_id) {
-                let picked = remaining.remove(pos);
-                chained_ids.push(picked.track_id.clone());
-                recent_artists.push(picked.artist.clone());
-                recent_track_ids.push(picked.track_id.clone());
-                step_cur_id = picked.track_id;
-                step_cur_artist = picked.artist;
-                step_cur_analysis = picked.analysis;
-                step_cur_dur = picked.duration_sec;
-                if step_cur_analysis.is_none() {
-                    break;
-                }
-            } else {
-                break;
-            }
-        }
-        for rem in remaining {
-            chained_ids.push(rem.track_id);
-        }
-    } else {
-        chained_ids = first_decision.reordered_track_ids.clone();
-    }
+    let (first_decision, chained_ids, total_plan_us) =
+        plan_smart_queue_chain(&req, 10, quota.unexplored_cadence, mix_seed);
 
     // Map chained_ids back to entry_ids for apply_smart_queue_reorder
     let mut reordered_entry_ids = Vec::with_capacity(chained_ids.len());
@@ -509,6 +539,10 @@ pub async fn apply_order_mode(
         let reg = state.registry.read().await;
         (reg.yandex.account_scope(), reg.yandex.auth_epoch())
     };
+    let persistent_hist = {
+        let vault = state.vault.read().await;
+        vault.data.recent_history_by_account.get(&account_key).cloned()
+    };
     let hist = state.play_history.read().await.clone();
     let effects = state.effects.read().await.clone();
 
@@ -544,10 +578,11 @@ pub async fn apply_order_mode(
             } else {
                 tl.set_order_mode(target, seed);
             }
-            let diag = apply_smart_mix_on_timeline(
+            let diag = apply_smart_mix_on_timeline_with_history(
                 tl,
                 &player,
                 &hist,
+                persistent_hist.as_ref(),
                 &state.analysis_v2,
                 &effects,
                 account_epoch,
@@ -587,6 +622,7 @@ pub async fn apply_order_mode(
 pub async fn append_partial_collection_tracks(
     state: &AppState,
     new_tracks: Vec<Track>,
+    expected_generation: Option<u64>,
 ) -> Result<PlayerState, String> {
     if new_tracks.is_empty() {
         return Ok(state.player.read().await.clone());
@@ -595,15 +631,22 @@ pub async fn append_partial_collection_tracks(
     if wave_on {
         return Ok(state.player.read().await.clone());
     }
-    let account_epoch = {
+    let (account_key, account_epoch) = {
         let reg = state.registry.read().await;
-        reg.yandex.auth_epoch()
+        (reg.yandex.account_scope(), reg.yandex.auth_epoch())
+    };
+    let persistent_hist = {
+        let vault = state.vault.read().await;
+        vault.data.recent_history_by_account.get(&account_key).cloned()
     };
     let hist = state.play_history.read().await.clone();
     let effects = state.effects.read().await.clone();
 
     let (snapshot, tl_to_save) = {
         let mut player = state.player.write().await;
+        if expected_generation.is_some_and(|g| g != player.queue_generation) {
+            return Ok(player.clone());
+        }
         let existing_ids: HashSet<String> = player.queue.iter().map(|t| t.id.clone()).collect();
         let mut added_ids = Vec::new();
         for t in new_tracks {
@@ -616,10 +659,11 @@ pub async fn append_partial_collection_tracks(
         if let Some(ref mut tl) = *tl_guard {
             if !added_ids.is_empty() {
                 let _ = tl.append_paginated_tracks(&added_ids, make_seed(player.queue_revision));
-                let diag = apply_smart_mix_on_timeline(
+                let diag = apply_smart_mix_on_timeline_with_history(
                     tl,
                     &player,
                     &hist,
+                    persistent_hist.as_ref(),
                     &state.analysis_v2,
                     &effects,
                     account_epoch,
@@ -973,5 +1017,80 @@ mod tests {
         });
         assert!(decision.fallback_reason.is_some());
         assert_eq!(decision.reordered_track_ids.len(), 7);
+    }
+
+    #[test]
+    fn mixed_window_and_persistent_history_prevent_repeat_and_include_unexplored() {
+        let dir = std::env::temp_dir().join(format!(
+            "flowly_pc64_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let coord = crate::analysis_v2::AnalysisCoordinator::new(&dir);
+        let mut tracks: Vec<Track> = (0..40).map(make_track).collect();
+        tracks[0].playback_url = Some("http://127.0.0.1:9999/active".into());
+        // Analyze 20 tracks (50% coverage), leaving 20..40 unexplored
+        for i in 0..20 {
+            coord.insert_test_analysis(&make_analysis(&format!("ym:t{i}"), 124.0, "8A", 0.65));
+        }
+
+        let ids: Vec<String> = tracks.iter().map(|t| t.id.clone()).collect();
+        let mut tl = PlaybackTimeline::new("ym_1", &ids, TimelineOrderMode::SmartMix, 123);
+        let mut player = PlayerState {
+            current_track: Some(tracks[0].clone()),
+            queue: tracks.clone(),
+            order_mode: PlaybackOrderMode::SmartMix,
+            shuffle: true,
+            ..Default::default()
+        };
+        let mut hist = flowly_core::smart_queue::AccountRecentHistory::new("ym_1");
+        hist.record_play("ym:t1", "Artist 1", 1000, 200);
+        hist.record_play("ym:t2", "Artist 2", 1001, 200);
+
+        let diag = apply_smart_mix_on_timeline_with_history(
+            &mut tl,
+            &player,
+            &[],
+            Some(&hist),
+            &coord,
+            &flowly_core::models::AudioEffectsConfig::default(),
+            1,
+        )
+        .expect("diag");
+        sync_player_from_timeline(&mut player, &tl, &AtomicU64::new(1));
+
+        // 1. Active playback_url preserved
+        assert_eq!(
+            player.current_track.as_ref().and_then(|t| t.playback_url.as_deref()),
+            Some("http://127.0.0.1:9999/active")
+        );
+        // 2. Unexplored tracks (ym:t20..39) actually appear in the top 10 upcoming queue
+        let unexplored_in_top10 = diag
+            .after_top_10
+            .iter()
+            .filter(|id| {
+                id.strip_prefix("ym:t")
+                    .and_then(|n| n.parse::<usize>().ok())
+                    .is_some_and(|n| n >= 20)
+            })
+            .count();
+        assert!(unexplored_in_top10 >= 1, "expected unexplored track in top 10, got {:?}", diag.after_top_10);
+        // 3. Protected next entry is not overwritten by subsequent Smart Mix replan
+        let next_before = tl.entries[1].track_id.clone();
+        tl.protect_next_entry();
+        let _ = apply_smart_mix_on_timeline_with_history(
+            &mut tl,
+            &player,
+            &[],
+            Some(&hist),
+            &coord,
+            &flowly_core::models::AudioEffectsConfig::default(),
+            1,
+        );
+        assert_eq!(tl.entries[1].track_id, next_before);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

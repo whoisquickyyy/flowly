@@ -63,11 +63,13 @@ export async function playTrack(
   track: Track,
   queue?: Track[],
   context?: PlaybackContext,
+  orderMode?: PlaybackOrderMode,
 ): Promise<PlayerState> {
   return invoke<PlayerState>('play_track', {
     track,
     queue: queue ?? null,
     context: context ?? null,
+    orderMode: orderMode ?? null,
   });
 }
 
@@ -178,8 +180,18 @@ export async function setPlaybackOrderMode(mode: PlaybackOrderMode): Promise<Pla
   return invoke<PlayerState>('set_playback_order_mode', { mode });
 }
 
-export async function appendQueueTracks(tracks: Track[]): Promise<PlayerState> {
-  return invoke<PlayerState>('append_queue_tracks', { tracks });
+export async function appendQueueTracks(
+  tracks: Track[],
+  expectedGeneration?: number,
+): Promise<PlayerState> {
+  return invoke<PlayerState>('append_queue_tracks', {
+    tracks,
+    expectedGeneration: expectedGeneration ?? null,
+  });
+}
+
+export async function protectNextQueueEntry(): Promise<void> {
+  return invoke<void>('protect_next_queue_entry').catch(() => {});
 }
 
 export async function getSmartQueueDiagnostics(): Promise<SmartQueueDiagnostics | null> {

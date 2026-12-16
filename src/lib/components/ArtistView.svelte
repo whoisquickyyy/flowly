@@ -24,7 +24,12 @@
     likedIds: Set<string>;
     enabledSources?: SourceKind[];
     onBack: () => void;
-    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
+    onPlayTrack: (
+      track: Track,
+      queue?: Track[],
+      source?: string,
+      orderMode?: 'original' | 'shuffle' | 'smartMix',
+    ) => void;
     onToggleLike: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
     onStartWave?: (seed: string) => void;
@@ -324,8 +329,7 @@
             class="btn-wave"
             disabled={popularTracks.length === 0}
             onclick={() => {
-              const shuffled = [...popularTracks].sort(() => Math.random() - 0.5);
-              if (shuffled[0]) onPlayTrack(shuffled[0], shuffled, 'От артиста');
+              if (popularTracks[0]) onPlayTrack(popularTracks[0], popularTracks, 'От артиста', 'shuffle');
             }}
           >
             <Sparkles size={14} />

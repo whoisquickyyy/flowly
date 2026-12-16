@@ -1841,6 +1841,21 @@
         const merged = new Set<string>(likedIds);
         for (const t of liked) merged.add(t.id);
         likedIds = merged;
+        if (
+          !waveActive &&
+          player.playback_context?.kind === 'likedTracks' &&
+          liked.length > player.queue.length
+        ) {
+          const gen = player.queue_generation;
+          void api
+            .appendQueueTracks(liked, gen)
+            .then((updated) => {
+              if (gen === undefined || updated.queue_generation === gen) {
+                applyStatePreservingPosition(updated);
+              }
+            })
+            .catch(() => {});
+        }
       }
       api
         .getLoudnessCacheMap()
@@ -2119,6 +2134,7 @@
             if (switchToken !== preloadGen || preloadedForTrackId === preloadTrackId) return;
             if (!player.is_playing || player.current_track?.id !== preloadTrackId) return;
             preloadedForTrackId = preloadTrackId;
+            void api.protectNextQueueEntry();
             const preloadStartMs = performance.now();
             void api.preloadNextTrack().then((nextTr) => {
               if (!nextTr || preloadedForTrackId !== preloadTrackId) return;
@@ -2596,7 +2612,12 @@
     player = merged;
   }
 
-  async function handlePlayTrack(track: Track, queue?: Track[], source?: string) {
+  async function handlePlayTrack(
+    track: Track,
+    queue?: Track[],
+    source?: string,
+    orderMode?: import('./lib/types').PlaybackOrderMode,
+  ) {
     if (jamRoom.connected) {
       if (!jamRoom.isHost) {
         jam.room.statusText = 'В Jam-комнате треками управляет хост';
@@ -2614,7 +2635,7 @@
       waveActive = false;
     }
     try {
-      const next = await api.playTrack(track, queue);
+      const next = await api.playTrack(track, queue, undefined, orderMode);
       if (token !== switchToken) return;
       player = next;
     } catch (e) {
@@ -3168,6 +3189,7 @@
       el.duration - el.currentTime <= 14
     ) {
       preloadedForTrackId = trackId;
+      void api.protectNextQueueEntry();
       api
         .preloadNextTrack()
         .then((nextTr) => {

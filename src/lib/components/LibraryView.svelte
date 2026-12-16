@@ -15,7 +15,12 @@
     likedIds?: Set<string>;
     enabledSources?: SourceKind[];
     authStatuses?: AuthStatus[];
-    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
+    onPlayTrack: (
+      track: Track,
+      queue?: Track[],
+      source?: string,
+      orderMode?: 'original' | 'shuffle' | 'smartMix',
+    ) => void;
     onAddToPlaylist: (playlistId: string, track: Track) => void;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
@@ -331,8 +336,7 @@
         class="filter-chip"
         disabled={displayedTracks.length === 0}
         onclick={() => {
-          const shuffled = [...displayedTracks].sort(() => Math.random() - 0.5);
-          if (shuffled[0]) onPlayTrack(shuffled[0], shuffled, 'Из коллекции');
+          if (displayedTracks[0]) onPlayTrack(displayedTracks[0], displayedTracks, 'Из коллекции', 'shuffle');
         }}
         title="Перемешать и слушать"
       >
