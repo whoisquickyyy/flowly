@@ -516,7 +516,8 @@ pub async fn run_proxy_server(
                         if writer_ok && writer.write_all(&chunk).await.is_err() {
                             writer_ok = false;
                         }
-                        if !writer_ok && !cache_ok {
+                        if !writer_ok && (!cache_ok || !cache.is_enabled() || bytes_sent > 80 * 1024 * 1024) {
+                            cache_ok = false;
                             break;
                         }
                     }

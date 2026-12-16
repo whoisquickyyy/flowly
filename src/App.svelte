@@ -85,11 +85,16 @@
   import { refreshActiveAutoEqForDevice } from './lib/autoeq';
   import { planAutoTransition } from './lib/transitionPlanner';
   import {
+    cancelPendingTransition,
     computeAudioClockDelaySec,
     computeTimingErrorMs,
+    consumeExecutingTransition,
+    createInitialHybridPlanSlotState,
     isMusicalHybridStrategy,
+    lockExecutingTransition,
     mapHybridPlanToExecution,
     resolveSafeHybridStartSec,
+    setPendingHybridPlan,
   } from './lib/hybridTransitionAdapter';
   import type { AutoMixHybridDiagnostics, AutoMixPlannerMode, HybridTransitionPlan } from './lib/types';
   import { analyzeTrackAudio, injectV2AnalysisSnapshot } from './lib/trackAnalyzer';
@@ -200,6 +205,7 @@
       ? 'hybrid'
       : 'legacy'
   );
+  let hybridPlanSlots = createInitialHybridPlanSlotState();
   let pendingHybridPlan = $state<HybridTransitionPlan | null>(null);
   let hybridPlanInFlightKey = '';
   let hybridPreloadedNextTrack: Track | null = null;
@@ -310,14 +316,14 @@
     return null;
   }
 
-  function scheduleHybridPlanForPair(curTr: Track, nextTr: Track, forceReplan = false) {
+  function scheduleHybridPlanForPair(curTr: Track, nextTr: Track, forceReplan = false, posOverrideSec?: number) {
     if (automixPlannerMode !== 'hybrid' || !mixConfig.enabled || curTr.id === nextTr.id) return;
     const pairKey = `${curTr.id}::${nextTr.id}`;
     const sig = `${pairKey}::${player.queue_revision ?? 0}`;
     const isSamePairReplan = Boolean(
-      pendingHybridPlan &&
-        pendingHybridPlan.fromTrackId === curTr.id &&
-        pendingHybridPlan.toTrackId === nextTr.id,
+      hybridPlanSlots.pendingPlan &&
+        hybridPlanSlots.pendingPlan.fromTrackId === curTr.id &&
+        hybridPlanSlots.pendingPlan.toTrackId === nextTr.id,
     );
     if (!forceReplan && (hybridPlanInFlightKey === pairKey || lastPlannedSignature === sig)) {
       hybridDiag = { ...hybridDiag, dedupHitsCount: hybridDiag.dedupHitsCount + 1 };
@@ -343,7 +349,10 @@
     const pairTransitionId = activePairPlanId;
     void api.protectNextQueueEntry();
     const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
-    const posNow = getActiveAudio()?.currentTime ?? player.position_sec;
+    const posNow =
+      typeof posOverrideSec === 'number' && Number.isFinite(posOverrideSec)
+        ? Math.max(0, posOverrideSec)
+        : (getActiveAudio()?.currentTime ?? player.position_sec);
     hybridDiag = {
       ...hybridDiag,
       requestedPlanner: 'hybrid',
@@ -369,8 +378,10 @@
         if (hybridPlanInFlightKey === pairKey) hybridPlanInFlightKey = '';
         if (!hp || player.current_track?.id !== curTr.id || automixPlannerMode !== 'hybrid') return;
 
+        const planQueueRev = player.queue_revision ?? 0;
+        hybridPlanSlots = setPendingHybridPlan(hybridPlanSlots, hp, pairTransitionId, planQueueRev);
         pendingHybridPlan = hp;
-        activePlannedQueueRev = player.queue_revision ?? 0;
+        activePlannedQueueRev = planQueueRev;
         clearHybridTriggerTimer();
         const readA = hp.fromAnalysisReady ? 'ready' : 'missing';
         const readB = hp.toAnalysisReady ? 'ready' : 'missing';
@@ -489,6 +500,7 @@
     const onModeChange = (ev: Event) => {
       const nextMode = (ev as CustomEvent<AutoMixPlannerMode>).detail === 'hybrid' ? 'hybrid' : 'legacy';
       automixPlannerMode = nextMode;
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'mode_change');
       pendingHybridPlan = null;
       hybridPlanInFlightKey = '';
       lastPlannedSignature = '';
@@ -2175,20 +2187,6 @@
         }, 2000);
       }
 
-      if (
-        url &&
-        player.is_playing &&
-        automixPlannerMode === 'hybrid' &&
-        mixConfig.enabled &&
-        player.repeat !== 'one' &&
-        player.current_track
-      ) {
-        const upcomingTr = resolveUpcomingTrackForPlan();
-        if (upcomingTr && upcomingTr.id !== player.current_track.id) {
-          scheduleHybridPlanForPair(player.current_track, upcomingTr, false);
-        }
-      }
-
       if (url && player.is_playing && !(jamRoom.connected && !jamRoom.isHost) && player.repeat !== 'one') {
         const preloadTrackId = player.current_track?.id ?? '';
         const preloadGen = switchToken;
@@ -2366,14 +2364,20 @@
           let beatDelaySec = 0;
 
           if (isAuto && outgoingTrackForMix && player.current_track) {
-            const hp =
-              automixPlannerMode === 'hybrid' &&
-              pendingHybridPlan &&
-              pendingHybridPlan.fromTrackId === outgoingTrackForMix.id &&
-              pendingHybridPlan.toTrackId === player.current_track.id
-                ? pendingHybridPlan
-                : null;
-            pendingHybridPlan = null;
+            const consumedExec = consumeExecutingTransition(
+              hybridPlanSlots,
+              outgoingTrackForMix.id,
+              player.current_track.id,
+            );
+            hybridPlanSlots = consumedExec.nextState;
+            pendingHybridPlan = hybridPlanSlots.pendingPlan;
+            const execSlot = consumedExec.executing;
+            const hp = automixPlannerMode === 'hybrid' && execSlot ? execSlot.plan : null;
+            const resolvedTransitionId =
+              (execSlot && execSlot.transitionId > 0 ? execSlot.transitionId : 0) ||
+              activePairPlanId ||
+              activeScheduledTransitionId ||
+              ++hybridTransitionSeq;
             clearHybridTriggerTimer();
 
             if (automixPlannerMode === 'hybrid') {
@@ -2456,7 +2460,7 @@
                 void api.recordAutomixDiagnosticEvent({
                   timestampMs: Date.now(),
                   eventKind: 'transition_executed',
-                  transitionId: activeScheduledTransitionId || hybridTransitionSeq || null,
+                  transitionId: resolvedTransitionId,
                   fromTrackId: outgoingTrackForMix?.id ?? null,
                   fromTitle: outgoingTrackForMix?.title ?? null,
                   fromArtist: outgoingTrackForMix?.artist ?? null,
@@ -2479,9 +2483,9 @@
                   outStartSec: hp.outStartSourceSec,
                   durationSec: xfTargetSec,
                   stretchRatio: exec.targetTempoRatio,
-                  plannedStartSec: hybridDiag.plannedStartSec,
-                  actualStartSec: hybridDiag.actualStartSec,
-                  timingErrorMs: hybridDiag.timingErrorMs,
+                  plannedStartSec: execSlot?.plannedStartSec ?? hybridDiag.plannedStartSec,
+                  actualStartSec: execSlot?.actualStartSec ?? hybridDiag.actualStartSec,
+                  timingErrorMs: execSlot?.timingErrorMs ?? hybridDiag.timingErrorMs,
                   fallbackReason: exec.fallbackReason,
                   cancelReason: null,
                   replanReason: null,
@@ -2518,7 +2522,7 @@
                 void api.recordAutomixDiagnosticEvent({
                   timestampMs: Date.now(),
                   eventKind: 'transition_executed',
-                  transitionId: activePairPlanId || activeScheduledTransitionId || ++hybridTransitionSeq,
+                  transitionId: resolvedTransitionId,
                   fromTrackId: outgoingTrackForMix?.id ?? null,
                   fromTitle: outgoingTrackForMix?.title ?? null,
                   fromArtist: outgoingTrackForMix?.artist ?? null,
@@ -2673,7 +2677,8 @@
           audioEngine.crossfadeTo(targetDeck, xfTargetSec, chosenPreset, chosenCurve, beatDelaySec);
         } else if (isManualSkipHandoff) {
           const wasArmed = activeScheduledTransitionId > 0 || hybridTriggerTimer !== null;
-          if (pendingHybridPlan) {
+          if (hybridPlanSlots.pendingPlan || hybridPlanSlots.executingPlan) {
+            hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'skip');
             pendingHybridPlan = null;
             if (wasArmed) {
               hybridDiag = {
@@ -2791,6 +2796,20 @@
               outgoing.removeAttribute('src');
             }
           }, (cleanupSec + 0.15) * 1000);
+        }
+
+        if (
+          player.is_playing &&
+          automixPlannerMode === 'hybrid' &&
+          mixConfig.enabled &&
+          player.repeat !== 'one' &&
+          player.current_track
+        ) {
+          const upcomingTr = resolveUpcomingTrackForPlan();
+          if (upcomingTr && upcomingTr.id !== player.current_track.id) {
+            const postHandoffPos = incoming && incoming.src === url ? incoming.currentTime : (player.position_sec ?? 0);
+            scheduleHybridPlanForPair(player.current_track, upcomingTr, false, postHandoffPos);
+          }
         }
       } else {
         clearDeckTimers('A');
@@ -3386,6 +3405,23 @@
     // перехода ended-ретраит handleNext вместо залипания в тишине до конца трека.
     if (advanceInFlight) return;
     isNaturalEndTransition = true;
+    if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track) {
+      const nextTr = resolveUpcomingTrackForPlan();
+      const actSec = cur?.currentTime ?? 0;
+      const lockRes = lockExecutingTransition(hybridPlanSlots, {
+        fromTrackId: player.current_track.id,
+        toTrackId: nextTr?.id ?? null,
+        fromDeck: activeDeck,
+        toDeck: activeDeck === 'A' ? 'B' : 'A',
+        queueGeneration: player.queue_revision ?? 0,
+        fallbackTransitionId: activePairPlanId || activeScheduledTransitionId || ++hybridTransitionSeq,
+        plannedStartSec: hybridDiag.plannedStartSec,
+        actualStartSec: Math.round(actSec * 1000) / 1000,
+        timingErrorMs: hybridDiag.timingErrorMs,
+      });
+      hybridPlanSlots = lockRes.nextState;
+      pendingHybridPlan = hybridPlanSlots.pendingPlan;
+    }
     console.info(
       `[advance] трек закончился (ended) → next: "${player.current_track?.title}" pos=${player.position_sec}s / dur=${player.current_track?.duration}s`
     );
@@ -3511,8 +3547,16 @@
     }
 
     // Cancel stale scheduled trigger on pause or queue_revision change
-    if (!player.is_playing || (activeScheduledTransitionId > 0 && activePlannedQueueRev !== (player.queue_revision ?? 0))) {
-      clearHybridTriggerTimer();
+    if (!player.is_playing) {
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'pause');
+      clearHybridTriggerTimer('pause');
+    } else if (
+      (activeScheduledTransitionId > 0 && activePlannedQueueRev !== (player.queue_revision ?? 0)) ||
+      (hybridPlanSlots.pendingPlan && hybridPlanSlots.pendingQueueGeneration !== (player.queue_revision ?? 0))
+    ) {
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'queue_change', player.queue_revision ?? 0);
+      pendingHybridPlan = hybridPlanSlots.pendingPlan;
+      clearHybridTriggerTimer('queue_change');
     }
 
     // Auto-Mix / Crossfade за N секунд до конца трека (или по Hybrid outStartSourceSec + AudioContext clock)
@@ -3578,10 +3622,26 @@
       clearHybridTriggerTimer();
       crossfadeTriggeredForId = trackId;
       isNaturalEndTransition = true;
+      const roundedActual = Math.round(actSec * 1000) / 1000;
+      const roundedPlannedStart = Math.round(plannedStartAt * 1000) / 1000;
+      const nextTrForLock = resolveUpcomingTrackForPlan();
+      const lockRes = lockExecutingTransition(hybridPlanSlots, {
+        fromTrackId: trackId,
+        toTrackId: nextTrForLock?.id ?? null,
+        fromDeck: activeDeck,
+        toDeck: activeDeck === 'A' ? 'B' : 'A',
+        queueGeneration: player.queue_revision ?? 0,
+        fallbackTransitionId: activePairPlanId || expectedTransitionId || ++hybridTransitionSeq,
+        plannedStartSec: roundedPlannedStart,
+        actualStartSec: roundedActual,
+        timingErrorMs: errMs,
+      });
+      hybridPlanSlots = lockRes.nextState;
+      pendingHybridPlan = hybridPlanSlots.pendingPlan;
       hybridDiag = {
         ...hybridDiag,
-        plannedStartSec: Math.round(plannedStartAt * 1000) / 1000,
-        actualStartSec: Math.round(actSec * 1000) / 1000,
+        plannedStartSec: roundedPlannedStart,
+        actualStartSec: roundedActual,
         timingErrorMs: errMs,
       };
       syncHybridDiagWindow();
@@ -3623,7 +3683,8 @@
   async function handleSeekVal(val: number) {
     const wasArmed = activeScheduledTransitionId > 0 || hybridTriggerTimer !== null;
     clearHybridTriggerTimer();
-    if (pendingHybridPlan) {
+    if (hybridPlanSlots.pendingPlan) {
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'seek');
       pendingHybridPlan = null;
       if (wasArmed) {
         hybridDiag = {

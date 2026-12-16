@@ -129,3 +129,167 @@ export function computeTimingErrorMs(plannedStartSec: number, actualStartSec: nu
   if (!Number.isFinite(plannedStartSec) || !Number.isFinite(actualStartSec)) return 0;
   return Math.round((actualStartSec - plannedStartSec) * 1000);
 }
+
+export interface ExecutingTransitionPlan {
+  readonly transitionId: number;
+  readonly fromTrackId: string;
+  readonly toTrackId: string;
+  readonly fromDeck: 'A' | 'B';
+  readonly toDeck: 'A' | 'B';
+  readonly queueGeneration: number;
+  readonly plan: HybridTransitionPlan;
+  readonly plannedStartSec: number | null;
+  readonly actualStartSec: number | null;
+  readonly timingErrorMs: number | null;
+}
+
+export interface HybridPlanSlotState {
+  pendingPlan: HybridTransitionPlan | null;
+  pendingTransitionId: number;
+  pendingQueueGeneration: number;
+  executingPlan: ExecutingTransitionPlan | null;
+}
+
+export function createInitialHybridPlanSlotState(): HybridPlanSlotState {
+  return {
+    pendingPlan: null,
+    pendingTransitionId: 0,
+    pendingQueueGeneration: 0,
+    executingPlan: null,
+  };
+}
+
+export function setPendingHybridPlan(
+  state: HybridPlanSlotState,
+  plan: HybridTransitionPlan,
+  transitionId: number,
+  queueGeneration: number,
+): HybridPlanSlotState {
+  return {
+    ...state,
+    pendingPlan: plan,
+    pendingTransitionId: transitionId,
+    pendingQueueGeneration: queueGeneration,
+  };
+}
+
+export function lockExecutingTransition(
+  state: HybridPlanSlotState,
+  params: {
+    fromTrackId: string;
+    toTrackId?: string | null;
+    fromDeck: 'A' | 'B';
+    toDeck: 'A' | 'B';
+    queueGeneration: number;
+    fallbackTransitionId: number;
+    plannedStartSec: number | null;
+    actualStartSec: number | null;
+    timingErrorMs: number | null;
+  },
+): { nextState: HybridPlanSlotState; locked: ExecutingTransitionPlan | null } {
+  const pending = state.pendingPlan;
+  if (
+    !pending ||
+    pending.fromTrackId !== params.fromTrackId ||
+    (params.toTrackId && pending.toTrackId !== params.toTrackId)
+  ) {
+    return { nextState: state, locked: null };
+  }
+  const locked: ExecutingTransitionPlan = Object.freeze({
+    transitionId: state.pendingTransitionId || params.fallbackTransitionId,
+    fromTrackId: pending.fromTrackId,
+    toTrackId: pending.toTrackId,
+    fromDeck: params.fromDeck,
+    toDeck: params.toDeck,
+    queueGeneration: params.queueGeneration,
+    plan: Object.freeze({ ...pending }),
+    plannedStartSec: params.plannedStartSec,
+    actualStartSec: params.actualStartSec,
+    timingErrorMs: params.timingErrorMs,
+  });
+  return {
+    nextState: {
+      pendingPlan: null,
+      pendingTransitionId: 0,
+      pendingQueueGeneration: 0,
+      executingPlan: locked,
+    },
+    locked,
+  };
+}
+
+export function consumeExecutingTransition(
+  state: HybridPlanSlotState,
+  fromTrackId: string,
+  toTrackId: string,
+): { nextState: HybridPlanSlotState; executing: ExecutingTransitionPlan | null } {
+  const exec = state.executingPlan;
+  if (exec && exec.fromTrackId === fromTrackId && exec.toTrackId === toTrackId) {
+    return {
+      nextState: { ...state, executingPlan: null },
+      executing: exec,
+    };
+  }
+  const pending = state.pendingPlan;
+  if (pending && pending.fromTrackId === fromTrackId && pending.toTrackId === toTrackId) {
+    const fallbackExec: ExecutingTransitionPlan = Object.freeze({
+      transitionId: state.pendingTransitionId || 0,
+      fromTrackId: pending.fromTrackId,
+      toTrackId: pending.toTrackId,
+      fromDeck: 'A',
+      toDeck: 'B',
+      queueGeneration: state.pendingQueueGeneration,
+      plan: Object.freeze({ ...pending }),
+      plannedStartSec: null,
+      actualStartSec: null,
+      timingErrorMs: null,
+    });
+    return {
+      nextState: {
+        pendingPlan: null,
+        pendingTransitionId: 0,
+        pendingQueueGeneration: 0,
+        executingPlan: null,
+      },
+      executing: fallbackExec,
+    };
+  }
+  return {
+    nextState: exec ? { ...state, executingPlan: null } : state,
+    executing: null,
+  };
+}
+
+export function cancelPendingTransition(
+  state: HybridPlanSlotState,
+  reason: 'seek' | 'skip' | 'pause' | 'queue_change' | 'mode_change',
+  currentQueueGeneration?: number,
+): HybridPlanSlotState {
+  if (reason === 'pause') {
+    return state;
+  }
+  if (reason === 'queue_change') {
+    if (
+      state.pendingPlan &&
+      typeof currentQueueGeneration === 'number' &&
+      state.pendingQueueGeneration !== currentQueueGeneration
+    ) {
+      return {
+        ...state,
+        pendingPlan: null,
+        pendingTransitionId: 0,
+        pendingQueueGeneration: 0,
+      };
+    }
+    return state;
+  }
+  if (reason === 'seek') {
+    return {
+      ...state,
+      pendingPlan: null,
+      pendingTransitionId: 0,
+      pendingQueueGeneration: 0,
+    };
+  }
+  return createInitialHybridPlanSlotState();
+}
