@@ -657,7 +657,7 @@ fn record_rotor_feedback_http(state: &AppState, res: Result<u16, String>) {
 }
 
 async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
-    let (should_refill_wave, start_gen, ym_seed, mut exclude_ids) = {
+    let (should_refill_wave, start_gen, ym_seed, mut exclude_ids, at_boundary) = {
         let wave_on = *state.wave_active.read().await;
         let player = state.player.read().await;
         if wave_on && player.playback_context.is_wave() {
@@ -667,6 +667,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
                 .and_then(|curr| player.queue.iter().position(|t| t.id == curr.id))
                 .unwrap_or(0);
             let need = curr_idx + 8 >= player.queue.len();
+            let at_boundary = curr_idx + 1 >= player.queue.len();
             // В качестве context-трека передаём текущий проигрываемый трек, а не будущий хвост очереди
             let seed = player
                 .current_track
@@ -678,9 +679,9 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
             for h in state.play_history.read().await.iter() {
                 ex.insert(h.id.clone());
             }
-            (need, player.queue_generation, seed, ex)
+            (need, player.queue_generation, seed, ex, at_boundary)
         } else {
-            (false, 0, None, std::collections::HashSet::new())
+            (false, 0, None, std::collections::HashSet::new(), false)
         }
     };
 
@@ -694,6 +695,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     }
     let wave_src = *state.wave_source.read().await;
     let weights_snap = state.wave_weights.read().await.clone();
+    let fetch_started = std::time::Instant::now();
     let more = match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree(
         &state.registry,
         wave_src,
@@ -709,6 +711,7 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
             return Ok(false);
         }
     };
+    let fetch_ms = fetch_started.elapsed().as_millis() as u64;
 
     let mut player = state.player.write().await;
     if player.queue_generation != start_gen
@@ -747,6 +750,25 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         (wg, def_len, hist_len, reg.yandex.export_wave_history())
     };
     let empty_prev = std::collections::HashSet::new();
+    let accepted_ids: std::collections::HashSet<String> =
+        accepted_for_queue.iter().map(|t| t.id.clone()).collect();
+    let hist_set: std::collections::HashSet<String> = exported_hist.iter().cloned().collect();
+    let skipped_set = state
+        .wave_diversity
+        .lock()
+        .map(|d| d.skipped_ids.clone())
+        .unwrap_or_default();
+    if let Ok(mut rec) = state.wave_recorder.lock() {
+        rec.record_raw_batch(
+            false,
+            &more,
+            &accepted_ids,
+            &hist_set,
+            &skipped_set,
+            fetch_ms,
+            if at_boundary { Some(fetch_ms) } else { None },
+        );
+    }
     push_diversity_samples(state, &more, &accepted_for_queue, &empty_prev);
     update_rotor_batch_diag(state, &more, dups, 0, wg, def_len, hist_len);
     {
@@ -1910,6 +1932,7 @@ pub async fn start_my_wave(
         let reg = state.registry.read().await;
         reg.yandex.export_wave_history().into_iter().collect()
     };
+    let fetch_started = std::time::Instant::now();
     let wave_tracks = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree(
         &state.registry,
         source_filter,
@@ -1919,6 +1942,7 @@ pub async fn start_my_wave(
     )
     .await
     .map_err(|e| format!("Не удалось подобрать треки для волны: {e}"))?;
+    let fetch_ms = fetch_started.elapsed().as_millis() as u64;
     let cross_repeats = wave_tracks
         .iter()
         .filter(|t| prev_hist_set.contains(t.id.trim_start_matches("ym:")))
@@ -1966,6 +1990,24 @@ pub async fn start_my_wave(
             let (wg, def_len, hist_len) = reg.yandex.wave_diagnostics_snapshot();
             (sid, last, wg, def_len, hist_len, reg.yandex.export_wave_history())
         };
+        let accepted_ids: std::collections::HashSet<String> =
+            res.queue.iter().map(|t| t.id.clone()).collect();
+        let skipped_set = state
+            .wave_diversity
+            .lock()
+            .map(|d| d.skipped_ids.clone())
+            .unwrap_or_default();
+        if let Ok(mut rec) = state.wave_recorder.lock() {
+            rec.record_raw_batch(
+                true,
+                &res.queue,
+                &accepted_ids,
+                &prev_hist_set,
+                &skipped_set,
+                fetch_ms,
+                None,
+            );
+        }
         push_diversity_samples(&state, &res.queue, &res.queue, &prev_hist_set);
         update_rotor_batch_diag(&state, &res.queue, 0, cross_repeats, wg, def_len, hist_len);
         let mut vault = state.vault.write().await;
@@ -2919,6 +2961,7 @@ pub async fn report_wave_feedback(
     track: Track,
     positive: bool,
     played_sec: Option<f64>,
+    switch_reason: Option<String>,
 ) -> Result<(), String> {
     let art = track
         .artist
@@ -2991,28 +3034,34 @@ pub async fn report_wave_feedback(
     }
 
     // Ротор: plays + trackFinished/skip в сессию — только в волновом контексте, lock-free
-    let (is_wave, ctx_pair) = {
+    let (is_wave, ctx_pair, queue_pos) = {
         let player = state.player.read().await;
         let w = *state.wave_active.read().await && player.playback_context.is_wave();
-        (w, player.playback_context.yandex_play_context())
+        let qpos = player.queue.iter().position(|t| t.id == track.id).map(|i| i + 1);
+        (w, player.playback_context.yandex_play_context(), qpos)
     };
     if track.source == SourceKind::Yandex {
+        let raw_id = track.id.trim_start_matches("ym:").to_string();
+        let was_prev_skipped = state
+            .wave_diversity
+            .lock()
+            .map(|d| d.skipped_ids.contains(&raw_id))
+            .unwrap_or(false);
         if !positive && is_wave {
             if let Ok(mut tracker) = state.wave_diversity.lock() {
-                tracker
-                    .skipped_ids
-                    .insert(track.id.trim_start_matches("ym:").to_string());
+                tracker.skipped_ids.insert(raw_id.clone());
             }
         }
         let played = played_sec.unwrap_or(track.duration as f64).max(0.0);
-        let (prepared, exported_hist, wg, def_len, hist_len) = {
+        let (prepared, exported_hist, wg, def_len, hist_len, in_hist_before) = {
             let mut registry = state.registry.write().await;
+            let prev_hist = registry.yandex.export_wave_history();
+            let in_hist = prev_hist.iter().any(|id| id == &raw_id);
             if is_wave {
                 let kind = if positive { "trackFinished" } else { "skip" };
-                let raw = track.id.trim_start_matches("ym:");
                 registry
                     .yandex
-                    .queue_rotor_feedback(kind, Some(raw), Some(played));
+                    .queue_rotor_feedback(kind, Some(&raw_id), Some(played));
             }
             let prep = registry.yandex.prepare_play_report_request(
                 &track.id,
@@ -3023,7 +3072,7 @@ pub async fn report_wave_feedback(
                 is_wave,
             );
             let (wg, def_len, hist_len) = registry.yandex.wave_diagnostics_snapshot();
-            (prep, registry.yandex.export_wave_history(), wg, def_len, hist_len)
+            (prep, registry.yandex.export_wave_history(), wg, def_len, hist_len, in_hist)
         };
         if let Ok(mut d) = state.rotor_diag.lock() {
             d.wave_generation = wg;
@@ -3035,12 +3084,37 @@ pub async fn report_wave_feedback(
             vault.data.wave_recent_history = exported_hist;
             let _ = vault.save();
         }
-        if let Some((client, url, token, dev_hdr, body)) = prepared {
+        let fb_result = if let Some((client, url, token, dev_hdr, body)) = prepared {
             let res = crate::providers::yandex::YandexMusicProvider::send_prepared_post(
                 client, url, token, dev_hdr, body,
             )
             .await;
+            let ok = res.is_ok();
             record_rotor_feedback_http(&state, res);
+            if ok { "accepted" } else { "failed" }
+        } else {
+            "not_sent"
+        };
+        if is_wave {
+            let reason = switch_reason.unwrap_or_else(|| {
+                if positive {
+                    "trackFinished".to_string()
+                } else {
+                    "skip".to_string()
+                }
+            });
+            if let Ok(mut rec) = state.wave_recorder.lock() {
+                rec.record_track_event(
+                    &track,
+                    queue_pos,
+                    played,
+                    &reason,
+                    fb_result,
+                    in_hist_before,
+                    was_prev_skipped,
+                    in_hist_before,
+                );
+            }
         }
     }
     Ok(())
@@ -3095,7 +3169,64 @@ pub async fn get_rotor_diagnostics(
             .map(|w| compute_window_stats(&tracker.queue_samples, &tracker.skipped_ids, w))
             .collect();
     }
+    diag.raw_batch_windows = diag.raw_batch_windows.clone();
     Ok(diag)
+}
+
+#[tauri::command]
+pub async fn get_wave_recorder_status(
+    state: State<'_, AppState>,
+) -> Result<crate::wave_recorder::WaveSessionSummary, String> {
+    let diag = get_rotor_diagnostics(state.clone()).await?;
+    let rec = state
+        .wave_recorder
+        .lock()
+        .map_err(|_| "wave_recorder lock poisoned".to_string())?;
+    Ok(rec.summary(&diag))
+}
+
+#[tauri::command]
+pub async fn set_wave_recording(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<crate::wave_recorder::WaveSessionSummary, String> {
+    let diag = get_rotor_diagnostics(state.clone()).await?;
+    let mut rec = state
+        .wave_recorder
+        .lock()
+        .map_err(|_| "wave_recorder lock poisoned".to_string())?;
+    rec.set_recording(enabled);
+    Ok(rec.summary(&diag))
+}
+
+#[tauri::command]
+pub async fn export_wave_report(
+    state: State<'_, AppState>,
+    format: String,
+) -> Result<String, String> {
+    let diag = get_rotor_diagnostics(state.clone()).await?;
+    let rec = state
+        .wave_recorder
+        .lock()
+        .map_err(|_| "wave_recorder lock poisoned".to_string())?;
+    if format.eq_ignore_ascii_case("json") {
+        rec.export_json(&diag)
+    } else {
+        Ok(rec.export_txt(&diag))
+    }
+}
+
+#[tauri::command]
+pub async fn clear_wave_recorder(
+    state: State<'_, AppState>,
+) -> Result<crate::wave_recorder::WaveSessionSummary, String> {
+    let diag = get_rotor_diagnostics(state.clone()).await?;
+    let mut rec = state
+        .wave_recorder
+        .lock()
+        .map_err(|_| "wave_recorder lock poisoned".to_string())?;
+    rec.clear();
+    Ok(rec.summary(&diag))
 }
 
 #[tauri::command]

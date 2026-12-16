@@ -5,6 +5,7 @@ mod activity;
 mod ai;
 mod analysis_v2;
 mod auth;
+mod wave_recorder;
 mod landing;
 pub mod together;
 mod commands;
@@ -335,6 +336,20 @@ pub fn run() {
             }
             let _ = tray_builder.build(app)?;
 
+            #[cfg(target_os = "windows")]
+            if !cfg!(debug_assertions) {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.with_webview(|webview| unsafe {
+                        if let Ok(core) = webview.controller().CoreWebView2() {
+                            if let Ok(settings) = core.Settings() {
+                                let _ = settings.SetAreDefaultContextMenusEnabled(false);
+                                let _ = settings.SetAreDevToolsEnabled(false);
+                            }
+                        }
+                    });
+                }
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -442,6 +457,10 @@ pub fn run() {
             commands::start_station,
             commands::rotor_track_started,
             commands::get_rotor_diagnostics,
+            commands::get_wave_recorder_status,
+            commands::set_wave_recording,
+            commands::export_wave_report,
+            commands::clear_wave_recorder,
             commands::get_active_window_info,
             commands::get_audio_proxy_port,
             commands::get_local_folders,

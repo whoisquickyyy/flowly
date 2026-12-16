@@ -474,3 +474,33 @@ export interface RotorDiagnostics {
   rawBatchWindows: WindowDiversityStats[];
   queueWindows: WindowDiversityStats[];
 }
+
+export interface TopArtistStat {
+  artist: string;
+  count: number;
+  sharePct: number;
+}
+
+export interface WaveSessionSummary {
+  recordingEnabled: boolean;
+  totalPlayed: number;
+  uniqueTracks: number;
+  uniqueArtists: number;
+  topArtists: TopArtistStat[];
+  repeatedTracksCount: number;
+  crossSessionRepeatsCount: number;
+  previouslySkippedReappearedCount: number;
+  feedbackAccepted: number;
+  feedbackFailed: number;
+  batchRefreshCount: number;
+  avgBatchFetchMs: number;
+  maxBatchFetchMs: number;
+  batchBoundaryPausesCount: number;
+  maxBatchBoundaryPauseMs: number;
+  rawRotorTracksTotal: number;
+  rawRotorUniqueTracks: number;
+  rawRotorUniqueArtists: number;
+  rawTopArtists: TopArtistStat[];
+  filteredOutCount: number;
+  storageBytes: number;
+}

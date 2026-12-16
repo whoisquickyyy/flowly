@@ -83,6 +83,7 @@ pub struct AppState {
     pub analysis_v2: Arc<crate::analysis_v2::AnalysisCoordinator>,
     pub rotor_diag: Arc<std::sync::Mutex<RotorDiagnostics>>,
     pub wave_diversity: Arc<std::sync::Mutex<WaveDiversityTracker>>,
+    pub wave_recorder: Arc<std::sync::Mutex<crate::wave_recorder::WaveRecorder>>,
 }
 
 impl AppState {
@@ -227,6 +228,10 @@ impl AppState {
             ..Default::default()
         }));
 
+        let wave_recorder = Arc::new(std::sync::Mutex::new(
+            crate::wave_recorder::WaveRecorder::load(&app_data_dir),
+        ));
+
         Self {
             player: Arc::new(RwLock::new(player)),
             registry: Arc::new(RwLock::new(registry)),
@@ -253,6 +258,7 @@ impl AppState {
             analysis_v2,
             rotor_diag,
             wave_diversity: Arc::new(std::sync::Mutex::new(WaveDiversityTracker::default())),
+            wave_recorder,
         }
     }
 }

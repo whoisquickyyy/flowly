@@ -44,6 +44,7 @@ class AudioEngine {
   private beatmatchRaf = new WeakMap<HTMLAudioElement, number>();
   private extraAttached = new WeakSet<HTMLAudioElement>();
   private extraEls = new Set<HTMLAudioElement>();
+  private lastEffects: AudioEffectsConfig | null = null;
   private transitionSeq = 0;
   private transitionDiag: Array<{
     transitionId: number;
@@ -488,6 +489,14 @@ class AudioEngine {
 
       this.limiter.connect(this.analyser);
       this.analyser.connect(this.ctx.destination);
+      this.ctx.addEventListener('statechange', () => {
+        if (this.ctx?.state === 'running' && this.lastEffects) {
+          this.applyEffects(this.lastEffects);
+        }
+      });
+      if (this.lastEffects) {
+        this.applyEffects(this.lastEffects);
+      }
     } catch (e) {
       console.warn('Web Audio API init failed:', e);
     }
@@ -983,6 +992,9 @@ class AudioEngine {
     if (this.ctx && this.ctx.state === 'suspended') {
       try {
         await this.ctx.resume();
+        if (this.lastEffects) {
+          this.applyEffects(this.lastEffects);
+        }
       } catch {
         // ignore
       }
@@ -999,24 +1011,68 @@ class AudioEngine {
     }
   }
 
+  getEqDiagnostics() {
+    const exp = this.lastEffects;
+    const autoEq = getActiveAutoEq();
+    const expectedBands = exp
+      ? EQ_FREQS.map((_, idx) => {
+          if (!exp.eq_enabled) return 0;
+          const autoBand = autoEq ? (autoEq.bands[idx] ?? 0) : 0;
+          return Math.max(-18, Math.min(18, (exp.bands[idx] ?? 0) + autoBand));
+        })
+      : [];
+    const actualBands = this.filters.map((f) => Math.round(f.gain.value * 100) / 100);
+    const mismatchCount = expectedBands.reduce(
+      (acc, v, i) => (Math.abs((actualBands[i] ?? 0) - v) > 0.05 ? acc + 1 : acc),
+      0,
+    );
+    return {
+      initialized: this.initialized,
+      ctxState: this.ctx?.state ?? 'uninitialized',
+      expectedPreset: exp?.preset ?? null,
+      expectedEnabled: exp?.eq_enabled ?? null,
+      expectedPreampDb: exp?.preamp_db ?? 0,
+      expectedBands,
+      actualPreampGain: this.preampGain ? Math.round(this.preampGain.gain.value * 1000) / 1000 : null,
+      actualBands,
+      mismatchCount,
+    };
+  }
+
   applyEffects(effects: AudioEffectsConfig) {
+    this.lastEffects = effects;
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
+    const immediate = this.ctx.state === 'suspended';
 
     const autoEq = getActiveAutoEq();
     if (this.preampGain) {
       const autoPreamp = autoEq ? autoEq.preampDb : 0;
       const clampedDb = Math.max(-24, Math.min(6, (effects.preamp_db ?? 0) + autoPreamp));
       const linear = effects.eq_enabled ? Math.pow(10, clampedDb / 20) : 1.0;
-      this.preampGain.gain.setTargetAtTime(linear, now, 0.03);
+      this.preampGain.gain.cancelScheduledValues(0);
+      if (immediate) {
+        this.preampGain.gain.setValueAtTime(linear, now);
+      } else {
+        this.preampGain.gain.setTargetAtTime(linear, now, 0.03);
+      }
     }
 
     this.filters.forEach((f, idx) => {
       const autoBand = autoEq ? (autoEq.bands[idx] ?? 0) : 0;
       const rawGain = (effects.bands[idx] ?? 0) + autoBand;
       const targetGain = effects.eq_enabled ? Math.max(-18, Math.min(18, rawGain)) : 0;
-      f.gain.setTargetAtTime(targetGain, now, 0.03);
+      f.gain.cancelScheduledValues(0);
+      if (immediate) {
+        f.gain.setValueAtTime(targetGain, now);
+      } else {
+        f.gain.setTargetAtTime(targetGain, now, 0.03);
+      }
     });
+
+    if (typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).__flowlyEqDiagnostics = this.getEqDiagnostics();
+    }
 
     if (this.bassFilter) {
       const bassDb = (effects.bass_boost / 100) * 10.5;

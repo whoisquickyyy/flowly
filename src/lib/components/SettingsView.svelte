@@ -24,6 +24,7 @@
     SourceKind,
     SourceStatus,
     Track,
+    WaveSessionSummary,
   } from '../types';
 
   type SettingsTabId = 'general' | 'appearance' | 'sound' | 'account' | 'services' | 'advanced' | 'about';
@@ -177,6 +178,65 @@
     recordingHotkey = null;
   }
 
+  let waveSummary = $state<WaveSessionSummary | null>(null);
+  let waveRecBusy = $state(false);
+  let waveRecStatus = $state('');
+
+  async function refreshWaveRecorder() {
+    waveSummary = await api.getWaveRecorderStatus();
+  }
+
+  async function handleToggleWaveRecording() {
+    if (waveRecBusy) return;
+    waveRecBusy = true;
+    waveRecStatus = '';
+    try {
+      const next = !(waveSummary?.recordingEnabled ?? false);
+      waveSummary = await api.setWaveRecording(next);
+    } finally {
+      waveRecBusy = false;
+    }
+  }
+
+  async function handleExportWaveReport(format: 'txt' | 'json') {
+    if (waveRecBusy) return;
+    waveRecBusy = true;
+    waveRecStatus = '';
+    try {
+      const content = await api.exportWaveReport(format);
+      if (!content) {
+        waveRecStatus = 'Нет данных для экспорта';
+        return;
+      }
+      const mime = format === 'json' ? 'application/json' : 'text/plain;charset=utf-8';
+      const blob = new Blob([content], { type: mime });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      const dateStr = new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-');
+      a.href = url;
+      a.download = `flowly-wave-report-${dateStr}.${format}`;
+      a.click();
+      URL.revokeObjectURL(url);
+      waveRecStatus = `Экспортировано (${format.toUpperCase()})`;
+    } catch (e) {
+      waveRecStatus = `Ошибка экспорта: ${String(e)}`;
+    } finally {
+      waveRecBusy = false;
+    }
+  }
+
+  async function handleClearWaveRecorder() {
+    if (waveRecBusy) return;
+    waveRecBusy = true;
+    waveRecStatus = '';
+    try {
+      waveSummary = await api.clearWaveRecorder();
+      waveRecStatus = 'История очищена';
+    } finally {
+      waveRecBusy = false;
+    }
+  }
+
   async function handleExportBackup() {
     if (backupBusy) return;
     backupBusy = true;
@@ -309,6 +369,7 @@
 
   onMount(() => {
     void refreshAudioOutputs();
+    void refreshWaveRecorder();
     const md = navigator?.mediaDevices;
     if (!md?.addEventListener) return;
     const onDeviceChange = () => void refreshAudioOutputs();
@@ -1531,6 +1592,103 @@
       </div>
     {/if}
   </div>
+  <!-- Диагностика Моей волны (PC 5.2.1) -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="card-title">
+        <Bug size={16} />
+        <span class="net-title">Запись диагностики Моей волны</span>
+      </div>
+      <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={waveRecBusy}
+          onclick={handleToggleWaveRecording}
+        >
+          <span>{waveSummary?.recordingEnabled ? 'Остановить запись' : 'Начать запись Волны'}</span>
+        </button>
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={waveRecBusy}
+          onclick={() => handleExportWaveReport('txt')}
+        >
+          <Download size={12} />
+          <span>TXT</span>
+        </button>
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={waveRecBusy}
+          onclick={() => handleExportWaveReport('json')}
+        >
+          <Download size={12} />
+          <span>JSON</span>
+        </button>
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={waveRecBusy}
+          onclick={handleClearWaveRecorder}
+        >
+          <Trash2 size={12} />
+          <span>Очистить</span>
+        </button>
+      </div>
+    </div>
+    <p class="active-src-desc">
+      Локально записывает рекомендации Rotor и воспроизведение Волны (до 10 МБ, сохраняется между перезапусками).
+      {#if waveRecStatus} · {waveRecStatus}{/if}
+    </p>
+    {#if waveSummary}
+      <div class="cache-rows">
+        <div class="cache-row">
+          <div class="cache-row-left">
+            <span class="cache-dot" style="background: {waveSummary.recordingEnabled ? '#34d399' : '#94a3b8'}"></span>
+            <span>Статус: {waveSummary.recordingEnabled ? 'Запись активна' : 'Остановлена'}</span>
+          </div>
+          <div class="cache-row-right">
+            <span class="cache-size">
+              Треков: {waveSummary.totalPlayed} · Уник.: {waveSummary.uniqueTracks} · Артистов: {waveSummary.uniqueArtists}
+            </span>
+          </div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left">
+            <span>Повторы / между сессиями / ранее скипнутые</span>
+          </div>
+          <div class="cache-row-right">
+            <span class="cache-size">
+              {waveSummary.repeatedTracksCount} / {waveSummary.crossSessionRepeatsCount} / {waveSummary.previouslySkippedReappearedCount}
+            </span>
+          </div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left">
+            <span>Feedback (ok / err) · Батчи (ср. мс)</span>
+          </div>
+          <div class="cache-row-right">
+            <span class="cache-size">
+              {waveSummary.feedbackAccepted} / {waveSummary.feedbackFailed} · {waveSummary.batchRefreshCount} ({waveSummary.avgBatchFetchMs} мс)
+            </span>
+          </div>
+        </div>
+        {#if waveSummary.topArtists.length > 0}
+          <div class="cache-row">
+            <div class="cache-row-left">
+              <span>Топ артистов</span>
+            </div>
+            <div class="cache-row-right">
+              <span class="cache-size">
+                {waveSummary.topArtists.slice(0, 3).map((a) => `${a.artist} (${a.count})`).join(', ')}
+              </span>
+            </div>
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
   {/if}
 
   {#if settingsTab === 'advanced' && advancedTab === 'integrations'}
@@ -1894,6 +2052,103 @@
             </div>
           </div>
         {/each}
+      </div>
+    {/if}
+  </div>
+  <!-- Диагностика Моей волны (PC 5.2.1) -->
+  <div class="service-card">
+    <div class="card-top">
+      <div class="card-title">
+        <Bug size={16} />
+        <span class="net-title">Запись диагностики Моей волны</span>
+      </div>
+      <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={waveRecBusy}
+          onclick={handleToggleWaveRecording}
+        >
+          <span>{waveSummary?.recordingEnabled ? 'Остановить запись' : 'Начать запись Волны'}</span>
+        </button>
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={waveRecBusy}
+          onclick={() => handleExportWaveReport('txt')}
+        >
+          <Download size={12} />
+          <span>TXT</span>
+        </button>
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={waveRecBusy}
+          onclick={() => handleExportWaveReport('json')}
+        >
+          <Download size={12} />
+          <span>JSON</span>
+        </button>
+        <button
+          type="button"
+          class="btn-sm"
+          disabled={waveRecBusy}
+          onclick={handleClearWaveRecorder}
+        >
+          <Trash2 size={12} />
+          <span>Очистить</span>
+        </button>
+      </div>
+    </div>
+    <p class="active-src-desc">
+      Локально записывает рекомендации Rotor и воспроизведение Волны (до 10 МБ, сохраняется между перезапусками).
+      {#if waveRecStatus} · {waveRecStatus}{/if}
+    </p>
+    {#if waveSummary}
+      <div class="cache-rows">
+        <div class="cache-row">
+          <div class="cache-row-left">
+            <span class="cache-dot" style="background: {waveSummary.recordingEnabled ? '#34d399' : '#94a3b8'}"></span>
+            <span>Статус: {waveSummary.recordingEnabled ? 'Запись активна' : 'Остановлена'}</span>
+          </div>
+          <div class="cache-row-right">
+            <span class="cache-size">
+              Треков: {waveSummary.totalPlayed} · Уник.: {waveSummary.uniqueTracks} · Артистов: {waveSummary.uniqueArtists}
+            </span>
+          </div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left">
+            <span>Повторы / между сессиями / ранее скипнутые</span>
+          </div>
+          <div class="cache-row-right">
+            <span class="cache-size">
+              {waveSummary.repeatedTracksCount} / {waveSummary.crossSessionRepeatsCount} / {waveSummary.previouslySkippedReappearedCount}
+            </span>
+          </div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left">
+            <span>Feedback (ok / err) · Батчи (ср. мс)</span>
+          </div>
+          <div class="cache-row-right">
+            <span class="cache-size">
+              {waveSummary.feedbackAccepted} / {waveSummary.feedbackFailed} · {waveSummary.batchRefreshCount} ({waveSummary.avgBatchFetchMs} мс)
+            </span>
+          </div>
+        </div>
+        {#if waveSummary.topArtists.length > 0}
+          <div class="cache-row">
+            <div class="cache-row-left">
+              <span>Топ артистов</span>
+            </div>
+            <div class="cache-row-right">
+              <span class="cache-size">
+                {waveSummary.topArtists.slice(0, 3).map((a) => `${a.artist} (${a.count})`).join(', ')}
+              </span>
+            </div>
+          </div>
+        {/if}
       </div>
     {/if}
   </div>

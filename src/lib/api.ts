@@ -12,6 +12,7 @@ import type {
   MusicIndexStats,
   RotorDiagnostics,
   ShadowComparisonReport,
+  WaveSessionSummary,
   RecapPeriod,
   TrackSamplesResponse,
   LibrarySection,
@@ -576,9 +577,15 @@ export async function reportWaveFeedback(
   track: Track,
   positive: boolean,
   playedSec?: number,
+  switchReason?: string,
 ): Promise<void> {
   if (!isTauri()) return;
-  await invoke('report_wave_feedback', { track, positive, playedSec: playedSec ?? null }).catch(() => {});
+  await invoke('report_wave_feedback', {
+    track,
+    positive,
+    playedSec: playedSec ?? null,
+    switchReason: switchReason ?? null,
+  }).catch(() => {});
 }
 
 export async function getWaveState(): Promise<[boolean, SourceKind | null]> {
@@ -806,5 +813,25 @@ export async function findTrackClip(
 export async function getRotorDiagnostics(): Promise<RotorDiagnostics | null> {
   if (!isTauri()) return null;
   return invoke<RotorDiagnostics>('get_rotor_diagnostics').catch(() => null);
+}
+
+export async function getWaveRecorderStatus(): Promise<WaveSessionSummary | null> {
+  if (!isTauri()) return null;
+  return invoke<WaveSessionSummary>('get_wave_recorder_status').catch(() => null);
+}
+
+export async function setWaveRecording(enabled: boolean): Promise<WaveSessionSummary | null> {
+  if (!isTauri()) return null;
+  return invoke<WaveSessionSummary>('set_wave_recording', { enabled }).catch(() => null);
+}
+
+export async function exportWaveReport(format: 'txt' | 'json'): Promise<string> {
+  if (!isTauri()) return '';
+  return invoke<string>('export_wave_report', { format });
+}
+
+export async function clearWaveRecorder(): Promise<WaveSessionSummary | null> {
+  if (!isTauri()) return null;
+  return invoke<WaveSessionSummary>('clear_wave_recorder').catch(() => null);
 }
 

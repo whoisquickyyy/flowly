@@ -135,16 +135,27 @@
   let quickSearch = $state('');
   let sources = $state<SourceStatus[]>([]);
   let playlists = $state<Playlist[]>([]);
-  let effects = $state<AudioEffectsConfig>({
-    eq_enabled: true,
-    preset: 'Flat',
-    bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-    crossfade_sec: 4,
-    normalize_volume: true,
-    loudness_target_lufs: -14,
-    bass_boost: 0,
-    spatial_audio: false,
-  });
+  let effects = $state<AudioEffectsConfig>(
+    (() => {
+      const defaults: AudioEffectsConfig = {
+        eq_enabled: true,
+        preset: 'Flat',
+        bands: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        crossfade_sec: 4,
+        normalize_volume: true,
+        loudness_target_lufs: -14,
+        bass_boost: 0,
+        spatial_audio: false,
+      };
+      try {
+        const raw = typeof localStorage !== 'undefined' ? localStorage.getItem('flowly_effects') : null;
+        if (raw) return { ...defaults, ...(JSON.parse(raw) as Partial<AudioEffectsConfig>) };
+      } catch {
+        // ignore
+      }
+      return defaults;
+    })(),
+  );
   const loudnessMemoryCache = new Map<string, number>();
   let player = $state<PlayerState>({
     current_track: null,
@@ -632,6 +643,7 @@
         const map = raw ? (JSON.parse(raw) as Record<string, { preset: string; bands: number[]; eq_enabled: boolean }>) : {};
         map[dev] = { preset: next.preset, bands: next.bands, eq_enabled: next.eq_enabled };
         localStorage.setItem(DEVICE_EQ_KEY, JSON.stringify(map));
+        localStorage.setItem('flowly_effects', JSON.stringify(next));
       } catch {
         // ignore storage errors
       }
@@ -1284,6 +1296,8 @@
       }
       if (eqR.status === 'fulfilled') {
         effects = eqR.value;
+        refreshActiveAutoEqForDevice(getCurrentOutputDeviceKey());
+        audioEngine.applyEffects(eqR.value);
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('flowly_effects', JSON.stringify(eqR.value));
         }
@@ -2152,7 +2166,7 @@
 
   async function handleDislikeTrack(track: Track) {
     if (waveActive) {
-      api.reportWaveFeedback(track, false);
+      api.reportWaveFeedback(track, false, undefined, 'dislike');
     }
     const token = ++switchToken;
     const nextLiked = new Set(likedIds);
@@ -2218,10 +2232,22 @@
       const cur = getActiveAudio();
       const share = cur && cur.duration > 0 ? cur.currentTime / cur.duration : 0;
       const positive = isNaturalEndTransition || share >= 0.7;
+      const reason = isNaturalEndTransition
+        ? mixConfig.enabled
+          ? 'AutoMix'
+          : 'trackFinished'
+        : manual
+          ? 'skip'
+          : 'trackFinished';
       // Дожидаемся постановки skip/trackFinished в rotor_deferred (с коротким таймаутом),
       // чтобы nextTrack/refill_wave_if_needed гарантированно унёс фидбек в /tracks.
       await Promise.race([
-        api.reportWaveFeedback(player.current_track, positive, Math.round(cur?.currentTime ?? 0)),
+        api.reportWaveFeedback(
+          player.current_track,
+          positive,
+          Math.round(cur?.currentTime ?? 0),
+          reason,
+        ),
         new Promise<void>((resolve) => setTimeout(resolve, 120)),
       ]);
     }
@@ -2992,6 +3018,20 @@
   let lastNonZeroVolume = 75;
 
   function handleKeydown(e: KeyboardEvent) {
+    const isDev = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+    if (!isDev) {
+      const k = e.key.toLowerCase();
+      const mod = e.ctrlKey || e.metaKey;
+      if (
+        e.key === 'F5' ||
+        e.key === 'F12' ||
+        (mod && (k === 'r' || k === 'p' || k === 's')) ||
+        (mod && e.shiftKey && (k === 'i' || k === 'j' || k === 'c' || k === 'r'))
+      ) {
+        e.preventDefault();
+        return;
+      }
+    }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       showCommandPalette = !showCommandPalette;
