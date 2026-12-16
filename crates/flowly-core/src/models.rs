@@ -306,6 +306,12 @@ pub struct PlayerState {
     pub playback_context: PlaybackContext,
     #[serde(default)]
     pub queue_generation: u64,
+    #[serde(default)]
+    pub queue_revision: u64,
+    #[serde(default)]
+    pub current_queue_entry_id: Option<String>,
+    #[serde(default)]
+    pub queue_entry_ids: Vec<String>,
 }
 
 impl Default for PlayerState {
@@ -321,6 +327,9 @@ impl Default for PlayerState {
             shuffle_order: Vec::new(),
             playback_context: PlaybackContext::Neutral,
             queue_generation: 0,
+            queue_revision: 0,
+            current_queue_entry_id: None,
+            queue_entry_ids: Vec::new(),
         }
     }
 }

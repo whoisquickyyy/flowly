@@ -68,7 +68,7 @@ fn iso8601_utc_now() -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
-fn new_play_id() -> String {
+pub fn new_play_id() -> String {
     let mut b: [u8; 16] = rand::random();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
@@ -1709,6 +1709,29 @@ impl YandexMusicProvider {
         context_item: &str,
         is_wave: bool,
     ) -> Option<(Client, String, String, String, serde_json::Value)> {
+        self.prepare_play_report_request_full(
+            track_id,
+            played_sec,
+            track_duration_sec,
+            None,
+            finished,
+            context,
+            context_item,
+            is_wave,
+        )
+    }
+
+    pub fn prepare_play_report_request_full(
+        &self,
+        track_id: &str,
+        played_sec: f64,
+        track_duration_sec: Option<f64>,
+        play_id: Option<&str>,
+        finished: bool,
+        context: &str,
+        context_item: &str,
+        is_wave: bool,
+    ) -> Option<(Client, String, String, String, serde_json::Value)> {
         let token = self.token.clone()?;
         let raw = track_id.trim_start_matches("ym:").to_string();
         let now_secs = std::time::SystemTime::now()
@@ -1721,8 +1744,12 @@ impl YandexMusicProvider {
             .unwrap_or(played_clamped)
             .max(played_clamped)
             .max(1.0);
+        let pid = play_id
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(new_play_id);
         let mut play = serde_json::json!({
-            "playId": new_play_id(),
+            "playId": pid,
             "trackId": raw,
             "from": if is_wave {
                 "desktop-wave_landing_screen-my_wave-radio-default"
@@ -3592,5 +3619,30 @@ mod tests {
         handle.abort();
         let _ = handle.await;
         assert_eq!(ym.auth_epoch(), initial_epoch);
+    }
+
+    #[test]
+    fn plays_and_rotor_timestamps_match_strict_rfc3339_millis_z() {
+        let ts = iso8601_utc_now();
+        assert_eq!(ts.len(), 24, "Expected YYYY-MM-DDThh:mm:ss.SSSZ, got {ts}");
+        assert!(ts.ends_with('Z'));
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[7..8], "-");
+        assert_eq!(&ts[10..11], "T");
+        assert_eq!(&ts[13..14], ":");
+        assert_eq!(&ts[16..17], ":");
+        assert_eq!(&ts[19..20], ".");
+        assert!(ts[20..23].chars().all(|c| c.is_ascii_digit()));
+
+        let fb = YandexMusicProvider::build_rotor_feedback_body(
+            "skip",
+            Some("ym:999"),
+            Some(12.345),
+            Some("batch-xyz"),
+        );
+        assert_eq!(fb["batchId"], "batch-xyz");
+        assert_eq!(fb["event"]["batchId"], "batch-xyz");
+        assert_eq!(fb["event"]["timestamp"].as_str().unwrap().len(), 24);
+        assert!(fb["event"]["timestamp"].as_str().unwrap().ends_with('Z'));
     }
 }
