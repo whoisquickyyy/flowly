@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -45,7 +45,7 @@ pub struct AudioCacheV2 {
     inflight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     evict_lock: std::sync::Mutex<()>,
     protected_recent: std::sync::Mutex<Vec<PathBuf>>,
-    protected_explicit: std::sync::Mutex<HashSet<PathBuf>>,
+    protected_explicit: std::sync::Mutex<HashMap<PathBuf, usize>>,
 }
 
 impl AudioCacheV2 {
@@ -58,7 +58,7 @@ impl AudioCacheV2 {
             inflight: tokio::sync::Mutex::new(HashMap::new()),
             evict_lock: std::sync::Mutex::new(()),
             protected_recent: std::sync::Mutex::new(Vec::new()),
-            protected_explicit: std::sync::Mutex::new(HashSet::new()),
+            protected_explicit: std::sync::Mutex::new(HashMap::new()),
         };
         cache.cleanup_abandoned_tmp(Duration::from_secs(0));
         cache
@@ -91,17 +91,25 @@ impl AudioCacheV2 {
     }
 
     pub fn protect_path(&self, path: PathBuf) {
-        self.protected_explicit
+        let mut guard = self
+            .protected_explicit
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(path);
+            .unwrap_or_else(|e| e.into_inner());
+        *guard.entry(path).or_insert(0) += 1;
     }
 
     pub fn unprotect_path(&self, path: &Path) {
-        self.protected_explicit
+        let mut guard = self
+            .protected_explicit
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(path);
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(cnt) = guard.get_mut(path) {
+            if *cnt <= 1 {
+                guard.remove(path);
+            } else {
+                *cnt -= 1;
+            }
+        }
     }
 
     fn is_protected(&self, path: &Path) -> bool {
@@ -117,7 +125,10 @@ impl AudioCacheV2 {
         self.protected_explicit
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(path)
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+            > 0
     }
 
     /// Acquires a per-key mutex so concurrent requests for the same `cache_key` deduplicate.
@@ -891,6 +902,35 @@ mod tests {
         assert!(cache.lookup("ym_u1_q0_rw").is_some());
 
         drop(_reader);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audio_cache_v2_refcounted_protection() {
+        let dir = std::env::temp_dir().join(format!("flowly_refcnt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = AudioCacheV2::new(dir.clone(), 50);
+        let mut payload = b"fLaC\x00\x00\x00\x22\x00\x00\x00\x00".to_vec();
+        payload.resize(20 * 1024, 0x33);
+        let p = cache.store_bytes_atomic("ym_u1_q2_flac", &payload).unwrap();
+        cache
+            .protected_recent
+            .lock()
+            .unwrap()
+            .clear();
+
+        cache.protect_path(p.clone());
+        cache.protect_path(p.clone());
+        cache.unprotect_path(&p);
+        // Still protected because refcount == 1
+        cache.clear_all();
+        assert!(p.exists());
+
+        cache.unprotect_path(&p);
+        // Now unprotected (refcount == 0)
+        cache.clear_all();
+        assert!(!p.exists());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
