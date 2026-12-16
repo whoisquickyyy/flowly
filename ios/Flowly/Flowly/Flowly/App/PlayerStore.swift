@@ -222,10 +222,27 @@ final class PlayerStore {
         let durationSec: Double
         let strategy: String
         let isScheduled: Bool
+        let fromBpm: Double?
+        let toBpm: Double?
+        let fromCamelot: String?
+        let toCamelot: String?
+        let fallbackReason: String?
+        let incomingTrackId: String
     }
     private(set) var activeTransitionCue: AutoMixCueInfo?
+
+    var nextUpcomingTrack: FfiTrack? {
+        if let cue = activeTransitionCue,
+           let match = queue.first(where: { $0.id == cue.incomingTrackId }) {
+            return match
+        }
+        guard let idx = resolvedCurrentQueueIndex, idx + 1 < queue.count else { return nil }
+        return queue[idx + 1]
+    }
     private var networkMonitor: NWPathMonitor?
     private var wasNetworkSatisfied = true
+    private var pendingWavePlayIntent = false
+    private var userManuallyPausedWave = false
 
     private(set) var currentBpm: Double?
 
@@ -621,6 +638,7 @@ final class PlayerStore {
             if let name = snap.accountName, !name.isEmpty {
                 self.accountName = name
             }
+            restoreWaveHistoryForAccount(snap.accountIdHash)
             self.likedTracks = snap.likedTracks.map { $0.toFfi() }
             self.likedTracksById = Dictionary(uniqueKeysWithValues: self.likedTracks.map { ($0.id, $0) })
             if let ordered = snap.orderedLikedTrackIds, !ordered.isEmpty {
@@ -767,6 +785,7 @@ final class PlayerStore {
             self.activeAccountHash = stableKey
             HomeSnapshotStore.lastActiveAccountKey = stableKey
             self.accountName = info.accountName
+            restoreWaveHistoryForAccount(stableKey)
             self.authState = .authenticated
             self.errorMessage = nil
 
@@ -845,6 +864,8 @@ final class PlayerStore {
         for (_, t) in activePreloadTasks { t.cancel() }
         activePreloadTasks.removeAll()
         recentSkipTimestamps.removeAll()
+        pendingWavePlayIntent = false
+        userManuallyPausedWave = false
         PerformanceCoordinator.shared.isFrequentSkipMode = false
         PerformanceCoordinator.shared.smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
         audioEngine.clearPreparedDeck()
@@ -867,6 +888,7 @@ final class PlayerStore {
         queue = []
         unshuffledQueue = []
         currentTrack = nil
+        uncutStatus = .unknownOriginal
         activeTransitionCue = nil
         currentArtwork = nil
         previousArtwork = nil
@@ -956,6 +978,126 @@ final class PlayerStore {
         diag.feedbackSentCount += Int(batch.diagnostics.deferredSentCount) + (batch.diagnostics.radioStartedSent ? 1 : 0)
         diag.lastError = nil
         PerformanceCoordinator.shared.waveDiagnostics = diag
+        persistWaveHistoryForAccount()
+        recordWaveEvent(
+            kind: "rotor_batch",
+            endpoint: "/rotor/tracks",
+            httpStatus: 200,
+            sessionId: batch.sessionId,
+            batchId: batch.batchId,
+            generation: batch.generation,
+            rawCount: UInt32(batch.diagnostics.rawCount),
+            acceptedCount: UInt32(batch.diagnostics.acceptedCount),
+            excludedQueueCount: UInt32(batch.diagnostics.excludedQueueCount),
+            excludedHistoryCount: UInt32(batch.diagnostics.excludedHistoryCount),
+            remainingQueue: UInt32(queue.count),
+            details: "mode=\(batch.diagnostics.sessionMode) prefetch=\(isPrefetch) softRelaxed=\(batch.diagnostics.softHistoryRelaxed)"
+        )
+    }
+
+    private func waveHistoryDefaultsKey(for accountHash: String) -> String {
+        "flowly_wave_history_\(accountHash)"
+    }
+
+    private func persistWaveHistoryForAccount() {
+        guard let core, let accountHash = activeAccountHash, !accountHash.isEmpty else { return }
+        let ids = core.exportWaveHistory()
+        if !ids.isEmpty {
+            UserDefaults.standard.set(ids, forKey: waveHistoryDefaultsKey(for: accountHash))
+        }
+    }
+
+    private func restoreWaveHistoryForAccount(_ accountHash: String) {
+        guard let core, !accountHash.isEmpty else { return }
+        if let ids = UserDefaults.standard.stringArray(forKey: waveHistoryDefaultsKey(for: accountHash)), !ids.isEmpty {
+            core.restoreWaveHistory(ids: ids)
+        }
+    }
+
+    private func recordWaveEvent(
+        kind: String,
+        endpoint: String? = nil,
+        httpStatus: UInt16? = nil,
+        sessionId: String? = nil,
+        batchId: String? = nil,
+        generation: UInt64? = nil,
+        track: FfiTrack? = nil,
+        rawCount: UInt32? = nil,
+        acceptedCount: UInt32? = nil,
+        excludedQueueCount: UInt32? = nil,
+        excludedHistoryCount: UInt32? = nil,
+        remainingQueue: UInt32? = nil,
+        details: String
+    ) {
+        guard let core, core.waveRecorderIsRecording() else { return }
+        core.waveRecorderRecord(event: WaveRecordedEvent(
+            seq: 0,
+            tsIso: "",
+            kind: kind,
+            endpoint: endpoint,
+            httpStatus: httpStatus,
+            sessionId: sessionId,
+            batchId: batchId,
+            generation: generation ?? rustWaveGeneration ?? 0,
+            trackId: track?.id,
+            artist: track?.artist,
+            title: track?.title,
+            rawCount: rawCount,
+            acceptedCount: acceptedCount,
+            excludedQueueCount: excludedQueueCount,
+            excludedHistoryCount: excludedHistoryCount,
+            remainingQueue: remainingQueue ?? UInt32(queue.count),
+            details: details
+        ))
+    }
+
+    func waveRecorderSummary() -> WaveRecorderSummary? {
+        core?.waveRecorderSummary()
+    }
+
+    func waveRecorderStart() {
+        core?.waveRecorderStart()
+    }
+
+    func waveRecorderStop() {
+        core?.waveRecorderStop()
+    }
+
+    func waveRecorderClear() {
+        core?.waveRecorderClear()
+    }
+
+    func waveRecorderExportJson() -> String? {
+        core?.waveRecorderExportJson()
+    }
+
+    func waveRecorderExportTxt() -> String? {
+        core?.waveRecorderExportTxt()
+    }
+
+    private func sendWaveTrackStartedFeedback(core: FlowlyCore, track: FfiTrack) {
+        let gen = rustWaveGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let res = core.waveTrackStartedDetailed(trackId: track.id)
+            await MainActor.run {
+                var diag = PerformanceCoordinator.shared.waveDiagnostics
+                diag.lastFeedbackHttpStatus = Int(res.feedbackStatus)
+                if res.feedbackOk {
+                    diag.feedbackSentCount += 1
+                } else {
+                    diag.feedbackFailedCount += 1
+                }
+                PerformanceCoordinator.shared.waveDiagnostics = diag
+                self?.recordWaveEvent(
+                    kind: "track_started",
+                    endpoint: "/feedback",
+                    httpStatus: res.feedbackStatus > 0 ? res.feedbackStatus : nil,
+                    generation: gen,
+                    track: track,
+                    details: res.feedbackError ?? "trackStarted ok"
+                )
+            }
+        }
     }
 
     private func adaptiveWavePrefetchThreshold() -> Int {
@@ -1013,11 +1155,37 @@ final class PlayerStore {
                 self.rustWaveGeneration = batch.generation
                 self.recordWaveBatchDiagnostics(batch, isPrefetch: true, stationType: stationType, latencyMs: elapsedMs)
                 let existing = Set(self.queue.map(\.id))
-                let fresh = self.deduplicatedTracks(batch.tracks).filter { !existing.contains($0.id) }
+                var fresh = self.deduplicatedTracks(batch.tracks).filter { !existing.contains($0.id) }
+                if fresh.isEmpty {
+                    // PC 5.4.3 two-stage recovery: retry with minimal excludeIds, then rawTracks
+                    let relaxedExcludes = [self.currentTrack?.id].compactMap { $0 }
+                    let retryBatch = try? await Task.detached(priority: .utility) {
+                        try core.waveNextBatch(
+                            expectedGeneration: batch.generation,
+                            currentTrackId: upcomingTrackId,
+                            excludeIds: relaxedExcludes
+                        )
+                    }.value
+                    if let retryBatch,
+                       self.queueGeneration == expectedQGen,
+                       self.authGeneration == expectedAuthGen,
+                       self.waveGeneration == expectedWaveGen,
+                       self.playbackContext.isWave {
+                        self.rustWaveGeneration = retryBatch.generation
+                        self.recordWaveBatchDiagnostics(retryBatch, isPrefetch: true, stationType: stationType, latencyMs: elapsedMs)
+                        fresh = self.deduplicatedTracks(retryBatch.tracks).filter { !existing.contains($0.id) }
+                        if fresh.isEmpty {
+                            fresh = self.deduplicatedTracks(retryBatch.rawTracks).filter { !existing.contains($0.id) }
+                        }
+                    } else {
+                        fresh = self.deduplicatedTracks(batch.rawTracks).filter { !existing.contains($0.id) }
+                    }
+                }
                 if !fresh.isEmpty {
                     let wasAtTail = (self.currentTrack.flatMap { cur in self.queue.firstIndex(where: { $0.id == cur.id }) } ?? 0) >= self.queue.count - 2
                     self.queue.append(contentsOf: fresh)
                     self.unshuffledQueue.append(contentsOf: fresh)
+                    self.pendingWavePlayIntent = false
                     if wasAtTail {
                         self.preloadNextTrack()
                     }
@@ -1089,17 +1257,10 @@ final class PlayerStore {
                 self.unshuffledQueue = uniqueTracks
                 self.isWaveConfirmedActive = true
                 self.waveErrorMessage = nil
+                self.pendingWavePlayIntent = false
+                self.userManuallyPausedWave = false
                 self.recordWaveBatchDiagnostics(batch, isPrefetch: false, stationType: self.playbackContext.redactedType, latencyMs: rotorMs)
-                Task.detached(priority: .utility) {
-                    let ok = core.waveTrackStarted(trackId: first.id)
-                    await MainActor.run {
-                        if ok {
-                            PerformanceCoordinator.shared.waveDiagnostics.feedbackSentCount += 1
-                        } else {
-                            PerformanceCoordinator.shared.waveDiagnostics.feedbackFailedCount += 1
-                        }
-                    }
-                }
+                self.sendWaveTrackStartedFeedback(core: core, track: first)
                 let rejected = batch.tracks.count - uniqueTracks.count
                 PerformanceCoordinator.shared.recordEvent(
                     category: "Wave",
@@ -1191,11 +1352,39 @@ final class PlayerStore {
             self.rustWaveGeneration = batch.generation
             self.recordWaveBatchDiagnostics(batch, isPrefetch: false, stationType: self.playbackContext.redactedType, latencyMs: rotorMs)
             let existing = Set(self.queue.map(\.id))
-            let fresh = deduplicatedTracks(batch.tracks).filter { !existing.contains($0.id) }
+            var fresh = deduplicatedTracks(batch.tracks).filter { !existing.contains($0.id) }
+            if fresh.isEmpty {
+                // PC 5.4.3 two-stage recovery when batch is all-filtered: retry with minimal excludeIds, then rawTracks
+                let relaxedExcludes = [prevTrack?.id].compactMap { $0 }
+                let retryBatch = try? await Task.detached(priority: .userInitiated) {
+                    try core.waveNextBatch(
+                        expectedGeneration: batch.generation,
+                        currentTrackId: prevTrack?.id,
+                        excludeIds: relaxedExcludes
+                    )
+                }.value
+                if let retryBatch,
+                   self.waveGeneration == myWaveGen,
+                   self.authGeneration == myAuthGen,
+                   self.playbackContext.isWave {
+                    self.rustWaveGeneration = retryBatch.generation
+                    self.recordWaveBatchDiagnostics(retryBatch, isPrefetch: false, stationType: self.playbackContext.redactedType, latencyMs: rotorMs)
+                    fresh = deduplicatedTracks(retryBatch.tracks).filter { !existing.contains($0.id) }
+                    if fresh.isEmpty {
+                        fresh = deduplicatedTracks(retryBatch.rawTracks).filter { $0.id != prevTrack?.id }
+                    }
+                } else {
+                    fresh = deduplicatedTracks(batch.rawTracks).filter { $0.id != prevTrack?.id }
+                }
+            }
             guard let nextTrack = fresh.first else {
+                if !self.userManuallyPausedWave {
+                    self.pendingWavePlayIntent = true
+                }
                 self.waveErrorMessage = "Не удалось продолжить Мою волну"
                 return
             }
+            self.pendingWavePlayIntent = false
             self.queue.append(contentsOf: fresh)
             self.unshuffledQueue.append(contentsOf: fresh)
             self.waveErrorMessage = nil
@@ -1203,9 +1392,17 @@ final class PlayerStore {
             Task { await self.checkAi(tracks: fresh) }
         } catch {
             guard self.waveGeneration == myWaveGen, self.authGeneration == myAuthGen else { return }
+            if !self.userManuallyPausedWave {
+                self.pendingWavePlayIntent = true
+            }
             self.waveErrorMessage = "Не удалось продолжить Мою волну"
             PerformanceCoordinator.shared.waveDiagnostics.retryOrErrorCount += 1
             PerformanceCoordinator.shared.waveDiagnostics.lastError = "continueWave failed"
+            self.recordWaveEvent(
+                kind: "wave_error",
+                endpoint: "/rotor/tracks",
+                details: "continueWave failed: \(error.localizedDescription)"
+            )
         }
     }
 
@@ -1343,6 +1540,74 @@ final class PlayerStore {
         }
     }
 
+    static func localizedFallbackReason(_ reason: String) -> String {
+        switch reason {
+        case "Tempo difference too large for beatmatching":
+            return "Слишком большая разница темпа"
+        case "Audio analysis not ready: beatmatching skipped":
+            return "Анализ аудио ещё не готов"
+        case "Low BPM or beat grid reliability: beatmatching skipped":
+            return "Низкая достоверность ритма или сетки"
+        case "Unstable tempo detected: safe smooth fade selected":
+            return "Нестабильный темп в зоне перехода"
+        case "Insufficient remaining time or very short track", "Short track or limited remaining time":
+            return "Недостаточно времени до конца трека"
+        case "Insufficient lead time for hardware schedule":
+            return "Недостаточно запаса времени для планирования"
+        default:
+            return reason
+        }
+    }
+
+    private static func computeMusicalTransitionSharePct() -> Double {
+        let history = PerformanceCoordinator.shared.transitionHistory
+        let completed = history.filter { $0.state == "Completed" }
+        guard !completed.isEmpty else { return 0 }
+        let musical = completed.filter {
+            $0.executedStrategy == "Phrase Mix" || $0.executedStrategy == "Beat Blend" || $0.executedStrategy == "Bass Swap" || $0.executedStrategy == "Manual"
+        }.count
+        return (Double(musical) / Double(completed.count) * 100.0).rounded()
+    }
+
+    func optimizePlaylistMix(playlist: FfiPlaylist) async -> PlaylistMixResult? {
+        guard let core, !playlist.tracks.isEmpty else { return nil }
+        let contextId = playlist.title
+        let settings = AutoMixSettingsInput(
+            enabled: crossfadeSec > 0 || smartAutoMixEnabled,
+            smartAutomixEnabled: smartAutoMixEnabled,
+            preferredCrossfadeSec: max(crossfadeSec, 2.0),
+            targetLufs: loudnessNormalizationMode.targetLufs,
+            preservePitchTempoSync: true,
+            maxTempoShiftRatio: 0.06
+        )
+        let tracks = playlist.tracks
+        let manualRules = TransitionStore.shared.rules
+        return await Task.detached(priority: .userInitiated) {
+            var inputs: [PlaylistMixCandidateInput] = []
+            inputs.reserveCapacity(tracks.count)
+            for (idx, t) in tracks.enumerated() {
+                let entryId = "\(idx):\(t.id)"
+                let analysis = core.getCachedAudioAnalysis(trackId: t.id)
+                let hasManual: Bool = {
+                    guard idx > 0 else { return false }
+                    let key = TransitionRule.makeId(contextId: contextId, from: tracks[idx - 1].id, to: t.id)
+                    return manualRules[key] != nil
+                }()
+                inputs.append(PlaylistMixCandidateInput(
+                    entryId: entryId,
+                    trackId: t.id,
+                    artist: t.artist,
+                    durationSec: analysis?.durationSec ?? Double(t.durationSec),
+                    originalIndex: UInt32(idx),
+                    analysis: analysis,
+                    hasManualTransition: hasManual,
+                    isPinnedWithPrev: hasManual
+                ))
+            }
+            return core.planPlaylistMix(tracks: inputs, settings: settings)
+        }.value
+    }
+
     func playShuffled(tracks: [FfiTrack], contextName: String) async {
         if contextName == "Любимые треки",
            tracks.count < max(orderedLikedTrackIds.count, likedTracks.count, totalLikedCount) {
@@ -1385,6 +1650,8 @@ final class PlayerStore {
             self.playbackContext = nextCtx
             if !nextCtx.isWave {
                 self.isWaveConfirmedActive = false
+                self.pendingWavePlayIntent = false
+                self.userManuallyPausedWave = false
             }
         }
         if let queueContext, !queueContext.isEmpty {
@@ -1657,16 +1924,7 @@ final class PlayerStore {
                 PerformanceCoordinator.shared.waveDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
             }
             if playbackContext.isWave, isWaveConfirmedActive, queueContext == nil {
-                Task.detached(priority: .utility) {
-                    let ok = core.waveTrackStarted(trackId: track.id)
-                    await MainActor.run {
-                        if ok {
-                            PerformanceCoordinator.shared.waveDiagnostics.feedbackSentCount += 1
-                        } else {
-                            PerformanceCoordinator.shared.waveDiagnostics.feedbackFailedCount += 1
-                        }
-                    }
-                }
+                sendWaveTrackStartedFeedback(core: core, track: track)
             }
             isLoadingTrack = false
 
@@ -1802,15 +2060,36 @@ final class PlayerStore {
         guard let core, let track else { return }
         let ctx = apiContext ?? playbackContext.apiContext
         let sendRotorFeedback = ctx.isWave && !skipRotorQueue
-        Task.detached(priority: .background) {
-            core.reportPlay(
+        let trackDurSec = track.durationSec > 0 ? Double(track.durationSec) : nil
+        let gen = rustWaveGeneration
+        Task.detached(priority: .background) { [weak self] in
+            let res = core.reportPlayDetailed(
                 trackId: track.id,
                 playedSec: playedSec,
+                trackDurationSec: trackDurSec,
                 finished: finished,
                 context: ctx.context,
                 contextItem: ctx.item,
                 isWave: sendRotorFeedback
             )
+            await MainActor.run {
+                var diag = PerformanceCoordinator.shared.waveDiagnostics
+                diag.lastPlaysHttpStatus = Int(res.playsStatus)
+                if res.playsOk {
+                    diag.playsSentCount += 1
+                } else {
+                    diag.playsFailedCount += 1
+                }
+                PerformanceCoordinator.shared.waveDiagnostics = diag
+                self?.recordWaveEvent(
+                    kind: finished ? "play_finished" : "play_skip",
+                    endpoint: "/plays",
+                    httpStatus: res.playsStatus > 0 ? res.playsStatus : nil,
+                    generation: gen,
+                    track: track,
+                    details: res.playsError ?? "played=\(Int(playedSec))s finished=\(finished)"
+                )
+            }
         }
     }
 
@@ -1847,6 +2126,12 @@ final class PlayerStore {
             return
         }
         audioEngine.togglePlayPause()
+        if playbackContext.isWave {
+            userManuallyPausedWave = !audioEngine.isPlaying
+            if userManuallyPausedWave {
+                pendingWavePlayIntent = false
+            }
+        }
         saveState()
         if let track = currentTrack {
             nowPlaying.update(
@@ -1872,7 +2157,10 @@ final class PlayerStore {
                 let recovered = !self.wasNetworkSatisfied && satisfied
                 self.wasNetworkSatisfied = satisfied
                 if recovered {
-                    if self.currentTrack != nil {
+                    if self.pendingWavePlayIntent && !self.userManuallyPausedWave && self.playbackContext.isWave && !self.isLoadingWave {
+                        self.pendingWavePlayIntent = false
+                        Task { await self.continueWave(prevTrack: self.currentTrack, prevPlayed: 0, finished: true, skipRotorFeedback: true) }
+                    } else if self.currentTrack != nil {
                         self.preloadNextTrack()
                     }
                     if self.isAuthorized && self.isLibraryPartialFromCache {
@@ -1966,6 +2254,7 @@ final class PlayerStore {
             if core.waveQueueFeedback(kind: "dislike", trackId: track.id, playedSec: played) {
                 PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
             }
+            recordWaveEvent(kind: "track_dislike", endpoint: "/feedback", track: track, details: "played=\(Int(played))s")
         }
         Task.detached {
             // Rotor dislike is already queued with sessionId/batchId/playedSec via waveQueueFeedback;
@@ -2307,6 +2596,10 @@ final class PlayerStore {
                 }
             }
             self.updateShuffleDiagnostics()
+            let warmIds = likedTracks.map(\.id)
+            Task.detached(priority: .utility) {
+                _ = await TrackAnalyzer.shared.warmIndexFromCache(core: core, candidateIds: warmIds)
+            }
         }
         if let playlists = fetchedPlaylists {
             self.playlists = playlists
@@ -2679,7 +2972,7 @@ final class PlayerStore {
                     settings: settings,
                     weights: nil,
                     windowSize: UInt32(sampleLimit),
-                    lookaheadDepth: 2,
+                    lookaheadDepth: 3,
                     accountEpoch: epoch,
                     queueGeneration: qGen,
                     isProtectedContext: false
@@ -2701,11 +2994,24 @@ final class PlayerStore {
 
             let sel = decision.selectedScore
             let orig = decision.originalNextScore
+            let idxCount = await TrackAnalyzer.shared.knownAnalyzedTrackIds().count
+            let hitCount = Int(decision.analyzedCandidateCount)
+            let missCount = max(0, Int(decision.candidateCount) - hitCount)
+            let missingReason = missCount > 0 ? "Not yet played/preloaded (\(missCount)/\(decision.candidateCount))" : "—"
+            let totalCol = max(self.displayedLikedCount, self.queue.count, 1)
+            let coveragePct = min(100.0, (Double(idxCount) / Double(totalCol) * 100.0))
             PerformanceCoordinator.shared.smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot(
                 smartMixEnabled: true,
                 state: decision.fallbackReason != nil ? "Fallback" : "Active",
                 candidateCount: Int(decision.candidateCount),
-                analyzedCandidateCount: Int(decision.analyzedCandidateCount),
+                analyzedCandidateCount: hitCount,
+                compatibleCandidateCount: Int(decision.compatibleCandidateCount),
+                analyzedIndexCount: idxCount,
+                musicalIndexCoveragePct: coveragePct,
+                musicalTransitionSharePct: Self.computeMusicalTransitionSharePct(),
+                analysisCacheHitCount: hitCount,
+                analysisCacheMissCount: missCount,
+                missingAnalysisReasons: missingReason,
                 selectedCandidatePos: Int(decision.selectedOriginalIndex) + 1,
                 compatibilityScore: sel?.totalScore,
                 compatibilityConfidence: sel?.confidence,
@@ -3339,7 +3645,13 @@ final class PlayerStore {
                 outStartSourceSec: plan.outStartSourceSec,
                 durationSec: plan.durationSec,
                 strategy: Self.strategyLabel(plan.strategy),
-                isScheduled: true
+                isScheduled: true,
+                fromBpm: plan.fromBpm,
+                toBpm: plan.toBpm,
+                fromCamelot: plan.fromCamelot,
+                toCamelot: plan.toCamelot,
+                fallbackReason: plan.fallbackReason,
+                incomingTrackId: toId
             )
             let scheduled = self.audioEngine.scheduleAutoMixTransition(
                 url: nextURL,
@@ -3379,6 +3691,7 @@ final class PlayerStore {
                 }
                 self.previousArtwork = self.currentArtwork
                 self.currentTrack = nextTrack
+                self.uncutStatus = (self.resolvedPathCache[toId]?.isClean == true) ? .confirmedUncut : .unknownOriginal
                 self.activeTransitionCue = nil
                 self.manualPinnedTrackIds.remove(toId)
                 self.deferredTrackCounts.removeValue(forKey: toId)
@@ -3439,17 +3752,8 @@ final class PlayerStore {
                 self.saveState()
                 self.preloadNextTrack()
 
-                if isWaveCtx, self.isWaveConfirmedActive {
-                    Task.detached(priority: .utility) {
-                        let ok = core.waveTrackStarted(trackId: toId)
-                        await MainActor.run {
-                            if ok {
-                                PerformanceCoordinator.shared.waveDiagnostics.feedbackSentCount += 1
-                            } else {
-                                PerformanceCoordinator.shared.waveDiagnostics.feedbackFailedCount += 1
-                            }
-                        }
-                    }
+                if isWaveCtx, self.isWaveConfirmedActive, let toTrack = self.currentTrack {
+                    self.sendWaveTrackStartedFeedback(core: core, track: toTrack)
                 }
             }
 
@@ -3546,7 +3850,7 @@ final class PlayerStore {
 
         let perf = PerformanceCoordinator.shared
         let windowSize: UInt32 = (perf.profile == .normal && !perf.isLowPowerMode) ? 12 : 4
-        let lookahead: UInt32 = (perf.profile == .normal && !perf.isLowPowerMode) ? 2 : 1
+        let lookahead: UInt32 = (perf.profile == .normal && !perf.isLowPowerMode) ? 3 : 1
         let pinned = manualPinnedTrackIds
         let tailTracks = Array(queue[(idx + 1)...])
         let windowCount = min(tailTracks.count, Int(windowSize))
@@ -3662,6 +3966,7 @@ final class PlayerStore {
             )
             let decision = core.planSmartQueue(req: req)
             guard !Task.isCancelled else { return }
+            let idxCount = await TrackAnalyzer.shared.knownAnalyzedTrackIds().count
 
             await MainActor.run { [weak self] in
                 guard let self,
@@ -3717,11 +4022,23 @@ final class PlayerStore {
 
                 let sel = decision.selectedScore
                 let orig = decision.originalNextScore
+                let hitCount = Int(decision.analyzedCandidateCount)
+                let missCount = max(0, Int(decision.candidateCount) - hitCount)
+                let missingReason = missCount > 0 ? "Not yet played/preloaded (\(missCount)/\(decision.candidateCount))" : "—"
+                let totalCol = max(self.displayedLikedCount, self.queue.count, 1)
+                let coveragePct = min(100.0, (Double(idxCount) / Double(totalCol) * 100.0))
                 PerformanceCoordinator.shared.smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot(
                     smartMixEnabled: true,
                     state: decision.fallbackReason != nil ? "Fallback" : "Active",
                     candidateCount: Int(decision.candidateCount),
-                    analyzedCandidateCount: Int(decision.analyzedCandidateCount),
+                    analyzedCandidateCount: hitCount,
+                    compatibleCandidateCount: Int(decision.compatibleCandidateCount),
+                    analyzedIndexCount: idxCount,
+                    musicalIndexCoveragePct: coveragePct,
+                    musicalTransitionSharePct: Self.computeMusicalTransitionSharePct(),
+                    analysisCacheHitCount: hitCount,
+                    analysisCacheMissCount: missCount,
+                    missingAnalysisReasons: missingReason,
                     selectedCandidatePos: Int(decision.selectedOriginalIndex) + 1,
                     compatibilityScore: sel?.totalScore,
                     compatibilityConfidence: sel?.confidence,
@@ -3831,7 +4148,13 @@ final class PlayerStore {
                     outStartSourceSec: plan.outStartSourceSec,
                     durationSec: plan.durationSec,
                     strategy: Self.strategyLabel(plan.strategy),
-                    isScheduled: self.audioEngine.transitionState == .scheduled || self.audioEngine.transitionState == .mixing
+                    isScheduled: self.audioEngine.transitionState == .scheduled || self.audioEngine.transitionState == .mixing,
+                    fromBpm: plan.fromBpm,
+                    toBpm: plan.toBpm,
+                    fromCamelot: plan.fromCamelot,
+                    toCamelot: plan.toCamelot,
+                    fallbackReason: plan.fallbackReason,
+                    incomingTrackId: toId
                 )
                 let idealLead = max((fromDur - plan.outStartSourceSec) + 3.5, 8.0)
                 self.audioEngine.transitionPrepLeadSec = min(idealLead, max(fromDur - 6.0, 8.0))

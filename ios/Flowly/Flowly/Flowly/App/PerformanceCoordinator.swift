@@ -73,6 +73,10 @@ struct WaveDiagnosticsSnapshot: Codable {
     var feedbackQueuedCount: Int = 0
     var feedbackSentCount: Int = 0
     var feedbackFailedCount: Int = 0
+    var playsSentCount: Int = 0
+    var playsFailedCount: Int = 0
+    var lastPlaysHttpStatus: Int = 0
+    var lastFeedbackHttpStatus: Int = 0
     var retryOrErrorCount: Int = 0
     var lastError: String?
 }
@@ -231,6 +235,13 @@ struct SmartQueueDiagnosticsSnapshot: Codable {
     var state: String = "Disabled"
     var candidateCount: Int = 0
     var analyzedCandidateCount: Int = 0
+    var compatibleCandidateCount: Int = 0
+    var analyzedIndexCount: Int = 0
+    var musicalIndexCoveragePct: Double = 0
+    var musicalTransitionSharePct: Double = 0
+    var analysisCacheHitCount: Int = 0
+    var analysisCacheMissCount: Int = 0
+    var missingAnalysisReasons: String = "—"
     var selectedCandidatePos: Int = 0
     var compatibilityScore: Double?
     var compatibilityConfidence: Double?

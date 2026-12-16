@@ -752,6 +752,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func dataDir()  -> String
     
+    func exportWaveHistory()  -> [String]
+    
     func fetchAlbumTracks(albumId: String) throws  -> [FfiTrack]
     
     func fetchArtistInfo(artistName: String) throws  -> FfiArtistInfo?
@@ -780,6 +782,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func isAnalyzingAudio(trackId: String)  -> Bool
     
+    func planPlaylistMix(tracks: [PlaylistMixCandidateInput], settings: AutoMixSettingsInput)  -> PlaylistMixResult
+    
     func planSmartQueue(req: SmartQueueRequest)  -> SmartQueueDecision
     
     func planTransition(req: TransitionPlanRequest)  -> TransitionPlan
@@ -787,6 +791,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     func pollYandexDeviceAuth(deviceCode: String) throws  -> String?
     
     func reportPlay(trackId: String, playedSec: Double, finished: Bool, context: String, contextItem: String, isWave: Bool) 
+    
+    func reportPlayDetailed(trackId: String, playedSec: Double, trackDurationSec: Double?, finished: Bool, context: String, contextItem: String, isWave: Bool)  -> FfiPostReportResult
     
     /**
      * Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`
@@ -799,6 +805,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
      * Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
      */
     func resolveCleanTrackId(trackId: String)  -> String?
+    
+    func restoreWaveHistory(ids: [String]) 
     
     func searchTracks(query: String) throws  -> [FfiTrack]
     
@@ -845,6 +853,22 @@ public protocol FlowlyCoreProtocol : AnyObject {
      */
     func waveQueueFeedback(kind: String, trackId: String?, playedSec: Double?)  -> Bool
     
+    func waveRecorderClear() 
+    
+    func waveRecorderExportJson()  -> String
+    
+    func waveRecorderExportTxt()  -> String
+    
+    func waveRecorderIsRecording()  -> Bool
+    
+    func waveRecorderRecord(event: WaveRecordedEvent) 
+    
+    func waveRecorderStart() 
+    
+    func waveRecorderStop() 
+    
+    func waveRecorderSummary()  -> WaveRecorderSummary
+    
     func waveReportPlay(trackId: String, playedSec: Double, finished: Bool) 
     
     /**
@@ -857,6 +881,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
      * Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
      */
     func waveTrackStarted(trackId: String)  -> Bool
+    
+    func waveTrackStartedDetailed(trackId: String)  -> FfiPostReportResult
     
 }
 
@@ -984,6 +1010,13 @@ open func dataDir() -> String {
 })
 }
     
+open func exportWaveHistory() -> [String] {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_export_wave_history(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func fetchAlbumTracks(albumId: String)throws  -> [FfiTrack] {
     return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_fetch_album_tracks(self.uniffiClonePointer(),
@@ -1094,6 +1127,15 @@ open func isAnalyzingAudio(trackId: String) -> Bool {
 })
 }
     
+open func planPlaylistMix(tracks: [PlaylistMixCandidateInput], settings: AutoMixSettingsInput) -> PlaylistMixResult {
+    return try!  FfiConverterTypePlaylistMixResult.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_plan_playlist_mix(self.uniffiClonePointer(),
+        FfiConverterSequenceTypePlaylistMixCandidateInput.lower(tracks),
+        FfiConverterTypeAutoMixSettingsInput.lower(settings),$0
+    )
+})
+}
+    
 open func planSmartQueue(req: SmartQueueRequest) -> SmartQueueDecision {
     return try!  FfiConverterTypeSmartQueueDecision.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_plan_smart_queue(self.uniffiClonePointer(),
@@ -1130,6 +1172,20 @@ open func reportPlay(trackId: String, playedSec: Double, finished: Bool, context
 }
 }
     
+open func reportPlayDetailed(trackId: String, playedSec: Double, trackDurationSec: Double?, finished: Bool, context: String, contextItem: String, isWave: Bool) -> FfiPostReportResult {
+    return try!  FfiConverterTypeFfiPostReportResult.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_report_play_detailed(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),
+        FfiConverterDouble.lower(playedSec),
+        FfiConverterOptionDouble.lower(trackDurationSec),
+        FfiConverterBool.lower(finished),
+        FfiConverterString.lower(context),
+        FfiConverterString.lower(contextItem),
+        FfiConverterBool.lower(isWave),$0
+    )
+})
+}
+    
     /**
      * Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`
      * is already an `http(s)://` URL from FckCensorData), streams it atomically into the bounded
@@ -1152,6 +1208,13 @@ open func resolveCleanTrackId(trackId: String) -> String? {
         FfiConverterString.lower(trackId),$0
     )
 })
+}
+    
+open func restoreWaveHistory(ids: [String]) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_restore_wave_history(self.uniffiClonePointer(),
+        FfiConverterSequenceString.lower(ids),$0
+    )
+}
 }
     
 open func searchTracks(query: String)throws  -> [FfiTrack] {
@@ -1299,6 +1362,59 @@ open func waveQueueFeedback(kind: String, trackId: String?, playedSec: Double?) 
 })
 }
     
+open func waveRecorderClear() {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_recorder_clear(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+open func waveRecorderExportJson() -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_recorder_export_json(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func waveRecorderExportTxt() -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_recorder_export_txt(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func waveRecorderIsRecording() -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_recorder_is_recording(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func waveRecorderRecord(event: WaveRecordedEvent) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_recorder_record(self.uniffiClonePointer(),
+        FfiConverterTypeWaveRecordedEvent.lower(event),$0
+    )
+}
+}
+    
+open func waveRecorderStart() {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_recorder_start(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+open func waveRecorderStop() {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_recorder_stop(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
+open func waveRecorderSummary() -> WaveRecorderSummary {
+    return try!  FfiConverterTypeWaveRecorderSummary.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_recorder_summary(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func waveReportPlay(trackId: String, playedSec: Double, finished: Bool) {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_wave_report_play(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),
@@ -1328,6 +1444,14 @@ open func waveStart(seeds: [String], excludeIds: [String], currentTrackId: Strin
 open func waveTrackStarted(trackId: String) -> Bool {
     return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_wave_track_started(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+open func waveTrackStartedDetailed(trackId: String) -> FfiPostReportResult {
+    return try!  FfiConverterTypeFfiPostReportResult.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_wave_track_started_detailed(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
     )
 })
@@ -3222,6 +3346,104 @@ public func FfiConverterTypeFfiPlaylist_lower(_ value: FfiPlaylist) -> RustBuffe
 }
 
 
+public struct FfiPostReportResult {
+    public var playsOk: Bool
+    public var playsStatus: UInt16
+    public var playsError: String?
+    public var feedbackOk: Bool
+    public var feedbackStatus: UInt16
+    public var feedbackError: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(playsOk: Bool, playsStatus: UInt16, playsError: String?, feedbackOk: Bool, feedbackStatus: UInt16, feedbackError: String?) {
+        self.playsOk = playsOk
+        self.playsStatus = playsStatus
+        self.playsError = playsError
+        self.feedbackOk = feedbackOk
+        self.feedbackStatus = feedbackStatus
+        self.feedbackError = feedbackError
+    }
+}
+
+
+
+extension FfiPostReportResult: Equatable, Hashable {
+    public static func ==(lhs: FfiPostReportResult, rhs: FfiPostReportResult) -> Bool {
+        if lhs.playsOk != rhs.playsOk {
+            return false
+        }
+        if lhs.playsStatus != rhs.playsStatus {
+            return false
+        }
+        if lhs.playsError != rhs.playsError {
+            return false
+        }
+        if lhs.feedbackOk != rhs.feedbackOk {
+            return false
+        }
+        if lhs.feedbackStatus != rhs.feedbackStatus {
+            return false
+        }
+        if lhs.feedbackError != rhs.feedbackError {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(playsOk)
+        hasher.combine(playsStatus)
+        hasher.combine(playsError)
+        hasher.combine(feedbackOk)
+        hasher.combine(feedbackStatus)
+        hasher.combine(feedbackError)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPostReportResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPostReportResult {
+        return
+            try FfiPostReportResult(
+                playsOk: FfiConverterBool.read(from: &buf), 
+                playsStatus: FfiConverterUInt16.read(from: &buf), 
+                playsError: FfiConverterOptionString.read(from: &buf), 
+                feedbackOk: FfiConverterBool.read(from: &buf), 
+                feedbackStatus: FfiConverterUInt16.read(from: &buf), 
+                feedbackError: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPostReportResult, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.playsOk, into: &buf)
+        FfiConverterUInt16.write(value.playsStatus, into: &buf)
+        FfiConverterOptionString.write(value.playsError, into: &buf)
+        FfiConverterBool.write(value.feedbackOk, into: &buf)
+        FfiConverterUInt16.write(value.feedbackStatus, into: &buf)
+        FfiConverterOptionString.write(value.feedbackError, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPostReportResult_lift(_ buf: RustBuffer) throws -> FfiPostReportResult {
+    return try FfiConverterTypeFfiPostReportResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPostReportResult_lower(_ value: FfiPostReportResult) -> RustBuffer {
+    return FfiConverterTypeFfiPostReportResult.lower(value)
+}
+
+
 public struct FfiSimilarArtist {
     public var id: String
     public var name: String
@@ -3455,15 +3677,17 @@ public struct FfiWaveBatch {
     public var batchId: String?
     public var generation: UInt64
     public var tracks: [FfiTrack]
+    public var rawTracks: [FfiTrack]
     public var diagnostics: FfiWaveDiagnostics
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sessionId: String, batchId: String?, generation: UInt64, tracks: [FfiTrack], diagnostics: FfiWaveDiagnostics) {
+    public init(sessionId: String, batchId: String?, generation: UInt64, tracks: [FfiTrack], rawTracks: [FfiTrack], diagnostics: FfiWaveDiagnostics) {
         self.sessionId = sessionId
         self.batchId = batchId
         self.generation = generation
         self.tracks = tracks
+        self.rawTracks = rawTracks
         self.diagnostics = diagnostics
     }
 }
@@ -3484,6 +3708,9 @@ extension FfiWaveBatch: Equatable, Hashable {
         if lhs.tracks != rhs.tracks {
             return false
         }
+        if lhs.rawTracks != rhs.rawTracks {
+            return false
+        }
         if lhs.diagnostics != rhs.diagnostics {
             return false
         }
@@ -3495,6 +3722,7 @@ extension FfiWaveBatch: Equatable, Hashable {
         hasher.combine(batchId)
         hasher.combine(generation)
         hasher.combine(tracks)
+        hasher.combine(rawTracks)
         hasher.combine(diagnostics)
     }
 }
@@ -3511,6 +3739,7 @@ public struct FfiConverterTypeFfiWaveBatch: FfiConverterRustBuffer {
                 batchId: FfiConverterOptionString.read(from: &buf), 
                 generation: FfiConverterUInt64.read(from: &buf), 
                 tracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf), 
+                rawTracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf), 
                 diagnostics: FfiConverterTypeFfiWaveDiagnostics.read(from: &buf)
         )
     }
@@ -3520,6 +3749,7 @@ public struct FfiConverterTypeFfiWaveBatch: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.batchId, into: &buf)
         FfiConverterUInt64.write(value.generation, into: &buf)
         FfiConverterSequenceTypeFfiTrack.write(value.tracks, into: &buf)
+        FfiConverterSequenceTypeFfiTrack.write(value.rawTracks, into: &buf)
         FfiConverterTypeFfiWaveDiagnostics.write(value.diagnostics, into: &buf)
     }
 }
@@ -4020,12 +4250,371 @@ public func FfiConverterTypeMixCompatibilityScore_lower(_ value: MixCompatibilit
 }
 
 
+public struct PlaylistMixCandidateInput {
+    public var entryId: String
+    public var trackId: String
+    public var artist: String
+    public var durationSec: Double
+    public var originalIndex: UInt32
+    public var analysis: AudioAnalysisV2?
+    public var hasManualTransition: Bool
+    public var isPinnedWithPrev: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(entryId: String, trackId: String, artist: String, durationSec: Double, originalIndex: UInt32, analysis: AudioAnalysisV2?, hasManualTransition: Bool, isPinnedWithPrev: Bool) {
+        self.entryId = entryId
+        self.trackId = trackId
+        self.artist = artist
+        self.durationSec = durationSec
+        self.originalIndex = originalIndex
+        self.analysis = analysis
+        self.hasManualTransition = hasManualTransition
+        self.isPinnedWithPrev = isPinnedWithPrev
+    }
+}
+
+
+
+extension PlaylistMixCandidateInput: Equatable, Hashable {
+    public static func ==(lhs: PlaylistMixCandidateInput, rhs: PlaylistMixCandidateInput) -> Bool {
+        if lhs.entryId != rhs.entryId {
+            return false
+        }
+        if lhs.trackId != rhs.trackId {
+            return false
+        }
+        if lhs.artist != rhs.artist {
+            return false
+        }
+        if lhs.durationSec != rhs.durationSec {
+            return false
+        }
+        if lhs.originalIndex != rhs.originalIndex {
+            return false
+        }
+        if lhs.analysis != rhs.analysis {
+            return false
+        }
+        if lhs.hasManualTransition != rhs.hasManualTransition {
+            return false
+        }
+        if lhs.isPinnedWithPrev != rhs.isPinnedWithPrev {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(entryId)
+        hasher.combine(trackId)
+        hasher.combine(artist)
+        hasher.combine(durationSec)
+        hasher.combine(originalIndex)
+        hasher.combine(analysis)
+        hasher.combine(hasManualTransition)
+        hasher.combine(isPinnedWithPrev)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePlaylistMixCandidateInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PlaylistMixCandidateInput {
+        return
+            try PlaylistMixCandidateInput(
+                entryId: FfiConverterString.read(from: &buf), 
+                trackId: FfiConverterString.read(from: &buf), 
+                artist: FfiConverterString.read(from: &buf), 
+                durationSec: FfiConverterDouble.read(from: &buf), 
+                originalIndex: FfiConverterUInt32.read(from: &buf), 
+                analysis: FfiConverterOptionTypeAudioAnalysisV2.read(from: &buf), 
+                hasManualTransition: FfiConverterBool.read(from: &buf), 
+                isPinnedWithPrev: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PlaylistMixCandidateInput, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.entryId, into: &buf)
+        FfiConverterString.write(value.trackId, into: &buf)
+        FfiConverterString.write(value.artist, into: &buf)
+        FfiConverterDouble.write(value.durationSec, into: &buf)
+        FfiConverterUInt32.write(value.originalIndex, into: &buf)
+        FfiConverterOptionTypeAudioAnalysisV2.write(value.analysis, into: &buf)
+        FfiConverterBool.write(value.hasManualTransition, into: &buf)
+        FfiConverterBool.write(value.isPinnedWithPrev, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaylistMixCandidateInput_lift(_ buf: RustBuffer) throws -> PlaylistMixCandidateInput {
+    return try FfiConverterTypePlaylistMixCandidateInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaylistMixCandidateInput_lower(_ value: PlaylistMixCandidateInput) -> RustBuffer {
+    return FfiConverterTypePlaylistMixCandidateInput.lower(value)
+}
+
+
+public struct PlaylistMixResult {
+    public var reorderedEntryIds: [String]
+    public var transitions: [PlaylistMixTransitionSummary]
+    public var analyzedCount: UInt32
+    public var totalCount: UInt32
+    public var compatiblePairsCount: UInt32
+    public var musicalTransitionRatio: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(reorderedEntryIds: [String], transitions: [PlaylistMixTransitionSummary], analyzedCount: UInt32, totalCount: UInt32, compatiblePairsCount: UInt32, musicalTransitionRatio: Double) {
+        self.reorderedEntryIds = reorderedEntryIds
+        self.transitions = transitions
+        self.analyzedCount = analyzedCount
+        self.totalCount = totalCount
+        self.compatiblePairsCount = compatiblePairsCount
+        self.musicalTransitionRatio = musicalTransitionRatio
+    }
+}
+
+
+
+extension PlaylistMixResult: Equatable, Hashable {
+    public static func ==(lhs: PlaylistMixResult, rhs: PlaylistMixResult) -> Bool {
+        if lhs.reorderedEntryIds != rhs.reorderedEntryIds {
+            return false
+        }
+        if lhs.transitions != rhs.transitions {
+            return false
+        }
+        if lhs.analyzedCount != rhs.analyzedCount {
+            return false
+        }
+        if lhs.totalCount != rhs.totalCount {
+            return false
+        }
+        if lhs.compatiblePairsCount != rhs.compatiblePairsCount {
+            return false
+        }
+        if lhs.musicalTransitionRatio != rhs.musicalTransitionRatio {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(reorderedEntryIds)
+        hasher.combine(transitions)
+        hasher.combine(analyzedCount)
+        hasher.combine(totalCount)
+        hasher.combine(compatiblePairsCount)
+        hasher.combine(musicalTransitionRatio)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePlaylistMixResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PlaylistMixResult {
+        return
+            try PlaylistMixResult(
+                reorderedEntryIds: FfiConverterSequenceString.read(from: &buf), 
+                transitions: FfiConverterSequenceTypePlaylistMixTransitionSummary.read(from: &buf), 
+                analyzedCount: FfiConverterUInt32.read(from: &buf), 
+                totalCount: FfiConverterUInt32.read(from: &buf), 
+                compatiblePairsCount: FfiConverterUInt32.read(from: &buf), 
+                musicalTransitionRatio: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PlaylistMixResult, into buf: inout [UInt8]) {
+        FfiConverterSequenceString.write(value.reorderedEntryIds, into: &buf)
+        FfiConverterSequenceTypePlaylistMixTransitionSummary.write(value.transitions, into: &buf)
+        FfiConverterUInt32.write(value.analyzedCount, into: &buf)
+        FfiConverterUInt32.write(value.totalCount, into: &buf)
+        FfiConverterUInt32.write(value.compatiblePairsCount, into: &buf)
+        FfiConverterDouble.write(value.musicalTransitionRatio, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaylistMixResult_lift(_ buf: RustBuffer) throws -> PlaylistMixResult {
+    return try FfiConverterTypePlaylistMixResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaylistMixResult_lower(_ value: PlaylistMixResult) -> RustBuffer {
+    return FfiConverterTypePlaylistMixResult.lower(value)
+}
+
+
+public struct PlaylistMixTransitionSummary {
+    public var fromEntryId: String
+    public var toEntryId: String
+    public var fromTrackId: String
+    public var toTrackId: String
+    public var strategy: TransitionStrategy
+    public var durationSec: Double
+    public var compatibilityScore: Double
+    public var fromBpm: Double?
+    public var toBpm: Double?
+    public var fromCamelot: String?
+    public var toCamelot: String?
+    public var fallbackReason: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(fromEntryId: String, toEntryId: String, fromTrackId: String, toTrackId: String, strategy: TransitionStrategy, durationSec: Double, compatibilityScore: Double, fromBpm: Double?, toBpm: Double?, fromCamelot: String?, toCamelot: String?, fallbackReason: String?) {
+        self.fromEntryId = fromEntryId
+        self.toEntryId = toEntryId
+        self.fromTrackId = fromTrackId
+        self.toTrackId = toTrackId
+        self.strategy = strategy
+        self.durationSec = durationSec
+        self.compatibilityScore = compatibilityScore
+        self.fromBpm = fromBpm
+        self.toBpm = toBpm
+        self.fromCamelot = fromCamelot
+        self.toCamelot = toCamelot
+        self.fallbackReason = fallbackReason
+    }
+}
+
+
+
+extension PlaylistMixTransitionSummary: Equatable, Hashable {
+    public static func ==(lhs: PlaylistMixTransitionSummary, rhs: PlaylistMixTransitionSummary) -> Bool {
+        if lhs.fromEntryId != rhs.fromEntryId {
+            return false
+        }
+        if lhs.toEntryId != rhs.toEntryId {
+            return false
+        }
+        if lhs.fromTrackId != rhs.fromTrackId {
+            return false
+        }
+        if lhs.toTrackId != rhs.toTrackId {
+            return false
+        }
+        if lhs.strategy != rhs.strategy {
+            return false
+        }
+        if lhs.durationSec != rhs.durationSec {
+            return false
+        }
+        if lhs.compatibilityScore != rhs.compatibilityScore {
+            return false
+        }
+        if lhs.fromBpm != rhs.fromBpm {
+            return false
+        }
+        if lhs.toBpm != rhs.toBpm {
+            return false
+        }
+        if lhs.fromCamelot != rhs.fromCamelot {
+            return false
+        }
+        if lhs.toCamelot != rhs.toCamelot {
+            return false
+        }
+        if lhs.fallbackReason != rhs.fallbackReason {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(fromEntryId)
+        hasher.combine(toEntryId)
+        hasher.combine(fromTrackId)
+        hasher.combine(toTrackId)
+        hasher.combine(strategy)
+        hasher.combine(durationSec)
+        hasher.combine(compatibilityScore)
+        hasher.combine(fromBpm)
+        hasher.combine(toBpm)
+        hasher.combine(fromCamelot)
+        hasher.combine(toCamelot)
+        hasher.combine(fallbackReason)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePlaylistMixTransitionSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PlaylistMixTransitionSummary {
+        return
+            try PlaylistMixTransitionSummary(
+                fromEntryId: FfiConverterString.read(from: &buf), 
+                toEntryId: FfiConverterString.read(from: &buf), 
+                fromTrackId: FfiConverterString.read(from: &buf), 
+                toTrackId: FfiConverterString.read(from: &buf), 
+                strategy: FfiConverterTypeTransitionStrategy.read(from: &buf), 
+                durationSec: FfiConverterDouble.read(from: &buf), 
+                compatibilityScore: FfiConverterDouble.read(from: &buf), 
+                fromBpm: FfiConverterOptionDouble.read(from: &buf), 
+                toBpm: FfiConverterOptionDouble.read(from: &buf), 
+                fromCamelot: FfiConverterOptionString.read(from: &buf), 
+                toCamelot: FfiConverterOptionString.read(from: &buf), 
+                fallbackReason: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PlaylistMixTransitionSummary, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.fromEntryId, into: &buf)
+        FfiConverterString.write(value.toEntryId, into: &buf)
+        FfiConverterString.write(value.fromTrackId, into: &buf)
+        FfiConverterString.write(value.toTrackId, into: &buf)
+        FfiConverterTypeTransitionStrategy.write(value.strategy, into: &buf)
+        FfiConverterDouble.write(value.durationSec, into: &buf)
+        FfiConverterDouble.write(value.compatibilityScore, into: &buf)
+        FfiConverterOptionDouble.write(value.fromBpm, into: &buf)
+        FfiConverterOptionDouble.write(value.toBpm, into: &buf)
+        FfiConverterOptionString.write(value.fromCamelot, into: &buf)
+        FfiConverterOptionString.write(value.toCamelot, into: &buf)
+        FfiConverterOptionString.write(value.fallbackReason, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaylistMixTransitionSummary_lift(_ buf: RustBuffer) throws -> PlaylistMixTransitionSummary {
+    return try FfiConverterTypePlaylistMixTransitionSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePlaylistMixTransitionSummary_lower(_ value: PlaylistMixTransitionSummary) -> RustBuffer {
+    return FfiConverterTypePlaylistMixTransitionSummary.lower(value)
+}
+
+
 public struct SmartQueueDecision {
     public var selectedTrackId: String?
     public var selectedOriginalIndex: UInt32
     public var reorderedTrackIds: [String]
     public var candidateCount: UInt32
     public var analyzedCandidateCount: UInt32
+    public var compatibleCandidateCount: UInt32
     public var selectedScore: MixCompatibilityScore?
     public var originalNextScore: MixCompatibilityScore?
     public var selectionReason: String
@@ -4036,12 +4625,13 @@ public struct SmartQueueDecision {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(selectedTrackId: String?, selectedOriginalIndex: UInt32, reorderedTrackIds: [String], candidateCount: UInt32, analyzedCandidateCount: UInt32, selectedScore: MixCompatibilityScore?, originalNextScore: MixCompatibilityScore?, selectionReason: String, fallbackReason: String?, planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64) {
+    public init(selectedTrackId: String?, selectedOriginalIndex: UInt32, reorderedTrackIds: [String], candidateCount: UInt32, analyzedCandidateCount: UInt32, compatibleCandidateCount: UInt32, selectedScore: MixCompatibilityScore?, originalNextScore: MixCompatibilityScore?, selectionReason: String, fallbackReason: String?, planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64) {
         self.selectedTrackId = selectedTrackId
         self.selectedOriginalIndex = selectedOriginalIndex
         self.reorderedTrackIds = reorderedTrackIds
         self.candidateCount = candidateCount
         self.analyzedCandidateCount = analyzedCandidateCount
+        self.compatibleCandidateCount = compatibleCandidateCount
         self.selectedScore = selectedScore
         self.originalNextScore = originalNextScore
         self.selectionReason = selectionReason
@@ -4069,6 +4659,9 @@ extension SmartQueueDecision: Equatable, Hashable {
             return false
         }
         if lhs.analyzedCandidateCount != rhs.analyzedCandidateCount {
+            return false
+        }
+        if lhs.compatibleCandidateCount != rhs.compatibleCandidateCount {
             return false
         }
         if lhs.selectedScore != rhs.selectedScore {
@@ -4101,6 +4694,7 @@ extension SmartQueueDecision: Equatable, Hashable {
         hasher.combine(reorderedTrackIds)
         hasher.combine(candidateCount)
         hasher.combine(analyzedCandidateCount)
+        hasher.combine(compatibleCandidateCount)
         hasher.combine(selectedScore)
         hasher.combine(originalNextScore)
         hasher.combine(selectionReason)
@@ -4124,6 +4718,7 @@ public struct FfiConverterTypeSmartQueueDecision: FfiConverterRustBuffer {
                 reorderedTrackIds: FfiConverterSequenceString.read(from: &buf), 
                 candidateCount: FfiConverterUInt32.read(from: &buf), 
                 analyzedCandidateCount: FfiConverterUInt32.read(from: &buf), 
+                compatibleCandidateCount: FfiConverterUInt32.read(from: &buf), 
                 selectedScore: FfiConverterOptionTypeMixCompatibilityScore.read(from: &buf), 
                 originalNextScore: FfiConverterOptionTypeMixCompatibilityScore.read(from: &buf), 
                 selectionReason: FfiConverterString.read(from: &buf), 
@@ -4140,6 +4735,7 @@ public struct FfiConverterTypeSmartQueueDecision: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.reorderedTrackIds, into: &buf)
         FfiConverterUInt32.write(value.candidateCount, into: &buf)
         FfiConverterUInt32.write(value.analyzedCandidateCount, into: &buf)
+        FfiConverterUInt32.write(value.compatibleCandidateCount, into: &buf)
         FfiConverterOptionTypeMixCompatibilityScore.write(value.selectedScore, into: &buf)
         FfiConverterOptionTypeMixCompatibilityScore.write(value.originalNextScore, into: &buf)
         FfiConverterString.write(value.selectionReason, into: &buf)
@@ -5019,6 +5615,338 @@ public func FfiConverterTypeTransitionPlanRequest_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeTransitionPlanRequest_lower(_ value: TransitionPlanRequest) -> RustBuffer {
     return FfiConverterTypeTransitionPlanRequest.lower(value)
+}
+
+
+public struct WaveRecordedEvent {
+    public var seq: UInt64
+    public var tsIso: String
+    public var kind: String
+    public var endpoint: String?
+    public var httpStatus: UInt16?
+    public var sessionId: String?
+    public var batchId: String?
+    public var generation: UInt64
+    public var trackId: String?
+    public var artist: String?
+    public var title: String?
+    public var rawCount: UInt32?
+    public var acceptedCount: UInt32?
+    public var excludedQueueCount: UInt32?
+    public var excludedHistoryCount: UInt32?
+    public var remainingQueue: UInt32?
+    public var details: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(seq: UInt64, tsIso: String, kind: String, endpoint: String?, httpStatus: UInt16?, sessionId: String?, batchId: String?, generation: UInt64, trackId: String?, artist: String?, title: String?, rawCount: UInt32?, acceptedCount: UInt32?, excludedQueueCount: UInt32?, excludedHistoryCount: UInt32?, remainingQueue: UInt32?, details: String) {
+        self.seq = seq
+        self.tsIso = tsIso
+        self.kind = kind
+        self.endpoint = endpoint
+        self.httpStatus = httpStatus
+        self.sessionId = sessionId
+        self.batchId = batchId
+        self.generation = generation
+        self.trackId = trackId
+        self.artist = artist
+        self.title = title
+        self.rawCount = rawCount
+        self.acceptedCount = acceptedCount
+        self.excludedQueueCount = excludedQueueCount
+        self.excludedHistoryCount = excludedHistoryCount
+        self.remainingQueue = remainingQueue
+        self.details = details
+    }
+}
+
+
+
+extension WaveRecordedEvent: Equatable, Hashable {
+    public static func ==(lhs: WaveRecordedEvent, rhs: WaveRecordedEvent) -> Bool {
+        if lhs.seq != rhs.seq {
+            return false
+        }
+        if lhs.tsIso != rhs.tsIso {
+            return false
+        }
+        if lhs.kind != rhs.kind {
+            return false
+        }
+        if lhs.endpoint != rhs.endpoint {
+            return false
+        }
+        if lhs.httpStatus != rhs.httpStatus {
+            return false
+        }
+        if lhs.sessionId != rhs.sessionId {
+            return false
+        }
+        if lhs.batchId != rhs.batchId {
+            return false
+        }
+        if lhs.generation != rhs.generation {
+            return false
+        }
+        if lhs.trackId != rhs.trackId {
+            return false
+        }
+        if lhs.artist != rhs.artist {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.rawCount != rhs.rawCount {
+            return false
+        }
+        if lhs.acceptedCount != rhs.acceptedCount {
+            return false
+        }
+        if lhs.excludedQueueCount != rhs.excludedQueueCount {
+            return false
+        }
+        if lhs.excludedHistoryCount != rhs.excludedHistoryCount {
+            return false
+        }
+        if lhs.remainingQueue != rhs.remainingQueue {
+            return false
+        }
+        if lhs.details != rhs.details {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(seq)
+        hasher.combine(tsIso)
+        hasher.combine(kind)
+        hasher.combine(endpoint)
+        hasher.combine(httpStatus)
+        hasher.combine(sessionId)
+        hasher.combine(batchId)
+        hasher.combine(generation)
+        hasher.combine(trackId)
+        hasher.combine(artist)
+        hasher.combine(title)
+        hasher.combine(rawCount)
+        hasher.combine(acceptedCount)
+        hasher.combine(excludedQueueCount)
+        hasher.combine(excludedHistoryCount)
+        hasher.combine(remainingQueue)
+        hasher.combine(details)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeWaveRecordedEvent: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> WaveRecordedEvent {
+        return
+            try WaveRecordedEvent(
+                seq: FfiConverterUInt64.read(from: &buf), 
+                tsIso: FfiConverterString.read(from: &buf), 
+                kind: FfiConverterString.read(from: &buf), 
+                endpoint: FfiConverterOptionString.read(from: &buf), 
+                httpStatus: FfiConverterOptionUInt16.read(from: &buf), 
+                sessionId: FfiConverterOptionString.read(from: &buf), 
+                batchId: FfiConverterOptionString.read(from: &buf), 
+                generation: FfiConverterUInt64.read(from: &buf), 
+                trackId: FfiConverterOptionString.read(from: &buf), 
+                artist: FfiConverterOptionString.read(from: &buf), 
+                title: FfiConverterOptionString.read(from: &buf), 
+                rawCount: FfiConverterOptionUInt32.read(from: &buf), 
+                acceptedCount: FfiConverterOptionUInt32.read(from: &buf), 
+                excludedQueueCount: FfiConverterOptionUInt32.read(from: &buf), 
+                excludedHistoryCount: FfiConverterOptionUInt32.read(from: &buf), 
+                remainingQueue: FfiConverterOptionUInt32.read(from: &buf), 
+                details: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: WaveRecordedEvent, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.seq, into: &buf)
+        FfiConverterString.write(value.tsIso, into: &buf)
+        FfiConverterString.write(value.kind, into: &buf)
+        FfiConverterOptionString.write(value.endpoint, into: &buf)
+        FfiConverterOptionUInt16.write(value.httpStatus, into: &buf)
+        FfiConverterOptionString.write(value.sessionId, into: &buf)
+        FfiConverterOptionString.write(value.batchId, into: &buf)
+        FfiConverterUInt64.write(value.generation, into: &buf)
+        FfiConverterOptionString.write(value.trackId, into: &buf)
+        FfiConverterOptionString.write(value.artist, into: &buf)
+        FfiConverterOptionString.write(value.title, into: &buf)
+        FfiConverterOptionUInt32.write(value.rawCount, into: &buf)
+        FfiConverterOptionUInt32.write(value.acceptedCount, into: &buf)
+        FfiConverterOptionUInt32.write(value.excludedQueueCount, into: &buf)
+        FfiConverterOptionUInt32.write(value.excludedHistoryCount, into: &buf)
+        FfiConverterOptionUInt32.write(value.remainingQueue, into: &buf)
+        FfiConverterString.write(value.details, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeWaveRecordedEvent_lift(_ buf: RustBuffer) throws -> WaveRecordedEvent {
+    return try FfiConverterTypeWaveRecordedEvent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeWaveRecordedEvent_lower(_ value: WaveRecordedEvent) -> RustBuffer {
+    return FfiConverterTypeWaveRecordedEvent.lower(value)
+}
+
+
+public struct WaveRecorderSummary {
+    public var enabled: Bool
+    public var eventCount: UInt32
+    public var approxBytes: UInt64
+    public var maxBytes: UInt64
+    public var droppedEventsCount: UInt64
+    public var uniqueTracksCount: UInt32
+    public var uniqueArtistsCount: UInt32
+    public var batchesCount: UInt32
+    public var playsOk: UInt32
+    public var playsFail: UInt32
+    public var feedbackOk: UInt32
+    public var feedbackFail: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(enabled: Bool, eventCount: UInt32, approxBytes: UInt64, maxBytes: UInt64, droppedEventsCount: UInt64, uniqueTracksCount: UInt32, uniqueArtistsCount: UInt32, batchesCount: UInt32, playsOk: UInt32, playsFail: UInt32, feedbackOk: UInt32, feedbackFail: UInt32) {
+        self.enabled = enabled
+        self.eventCount = eventCount
+        self.approxBytes = approxBytes
+        self.maxBytes = maxBytes
+        self.droppedEventsCount = droppedEventsCount
+        self.uniqueTracksCount = uniqueTracksCount
+        self.uniqueArtistsCount = uniqueArtistsCount
+        self.batchesCount = batchesCount
+        self.playsOk = playsOk
+        self.playsFail = playsFail
+        self.feedbackOk = feedbackOk
+        self.feedbackFail = feedbackFail
+    }
+}
+
+
+
+extension WaveRecorderSummary: Equatable, Hashable {
+    public static func ==(lhs: WaveRecorderSummary, rhs: WaveRecorderSummary) -> Bool {
+        if lhs.enabled != rhs.enabled {
+            return false
+        }
+        if lhs.eventCount != rhs.eventCount {
+            return false
+        }
+        if lhs.approxBytes != rhs.approxBytes {
+            return false
+        }
+        if lhs.maxBytes != rhs.maxBytes {
+            return false
+        }
+        if lhs.droppedEventsCount != rhs.droppedEventsCount {
+            return false
+        }
+        if lhs.uniqueTracksCount != rhs.uniqueTracksCount {
+            return false
+        }
+        if lhs.uniqueArtistsCount != rhs.uniqueArtistsCount {
+            return false
+        }
+        if lhs.batchesCount != rhs.batchesCount {
+            return false
+        }
+        if lhs.playsOk != rhs.playsOk {
+            return false
+        }
+        if lhs.playsFail != rhs.playsFail {
+            return false
+        }
+        if lhs.feedbackOk != rhs.feedbackOk {
+            return false
+        }
+        if lhs.feedbackFail != rhs.feedbackFail {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(enabled)
+        hasher.combine(eventCount)
+        hasher.combine(approxBytes)
+        hasher.combine(maxBytes)
+        hasher.combine(droppedEventsCount)
+        hasher.combine(uniqueTracksCount)
+        hasher.combine(uniqueArtistsCount)
+        hasher.combine(batchesCount)
+        hasher.combine(playsOk)
+        hasher.combine(playsFail)
+        hasher.combine(feedbackOk)
+        hasher.combine(feedbackFail)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeWaveRecorderSummary: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> WaveRecorderSummary {
+        return
+            try WaveRecorderSummary(
+                enabled: FfiConverterBool.read(from: &buf), 
+                eventCount: FfiConverterUInt32.read(from: &buf), 
+                approxBytes: FfiConverterUInt64.read(from: &buf), 
+                maxBytes: FfiConverterUInt64.read(from: &buf), 
+                droppedEventsCount: FfiConverterUInt64.read(from: &buf), 
+                uniqueTracksCount: FfiConverterUInt32.read(from: &buf), 
+                uniqueArtistsCount: FfiConverterUInt32.read(from: &buf), 
+                batchesCount: FfiConverterUInt32.read(from: &buf), 
+                playsOk: FfiConverterUInt32.read(from: &buf), 
+                playsFail: FfiConverterUInt32.read(from: &buf), 
+                feedbackOk: FfiConverterUInt32.read(from: &buf), 
+                feedbackFail: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: WaveRecorderSummary, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.enabled, into: &buf)
+        FfiConverterUInt32.write(value.eventCount, into: &buf)
+        FfiConverterUInt64.write(value.approxBytes, into: &buf)
+        FfiConverterUInt64.write(value.maxBytes, into: &buf)
+        FfiConverterUInt64.write(value.droppedEventsCount, into: &buf)
+        FfiConverterUInt32.write(value.uniqueTracksCount, into: &buf)
+        FfiConverterUInt32.write(value.uniqueArtistsCount, into: &buf)
+        FfiConverterUInt32.write(value.batchesCount, into: &buf)
+        FfiConverterUInt32.write(value.playsOk, into: &buf)
+        FfiConverterUInt32.write(value.playsFail, into: &buf)
+        FfiConverterUInt32.write(value.feedbackOk, into: &buf)
+        FfiConverterUInt32.write(value.feedbackFail, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeWaveRecorderSummary_lift(_ buf: RustBuffer) throws -> WaveRecorderSummary {
+    return try FfiConverterTypeWaveRecorderSummary.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeWaveRecorderSummary_lower(_ value: WaveRecorderSummary) -> RustBuffer {
+    return FfiConverterTypeWaveRecorderSummary.lower(value)
 }
 
 // Note that we don't yet support `indirect` for enums.
@@ -6638,6 +7566,56 @@ fileprivate struct FfiConverterSequenceTypeMixCandidateInput: FfiConverterRustBu
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypePlaylistMixCandidateInput: FfiConverterRustBuffer {
+    typealias SwiftType = [PlaylistMixCandidateInput]
+
+    public static func write(_ value: [PlaylistMixCandidateInput], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePlaylistMixCandidateInput.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PlaylistMixCandidateInput] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PlaylistMixCandidateInput]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePlaylistMixCandidateInput.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypePlaylistMixTransitionSummary: FfiConverterRustBuffer {
+    typealias SwiftType = [PlaylistMixTransitionSummary]
+
+    public static func write(_ value: [PlaylistMixTransitionSummary], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePlaylistMixTransitionSummary.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PlaylistMixTransitionSummary] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PlaylistMixTransitionSummary]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePlaylistMixTransitionSummary.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTrackPhraseSegment: FfiConverterRustBuffer {
     typealias SwiftType = [TrackPhraseSegment]
 
@@ -6717,6 +7695,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_data_dir() != 51278) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_export_wave_history() != 64912) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_album_tracks() != 25712) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6759,6 +7740,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_is_analyzing_audio() != 30697) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_plan_playlist_mix() != 29075) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_plan_smart_queue() != 57468) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6771,10 +7755,16 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_report_play() != 38356) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_report_play_detailed() != 65400) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track() != 54604) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_clean_track_id() != 54946) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_restore_wave_history() != 10050) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_search_tracks() != 63911) {
@@ -6828,6 +7818,30 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_wave_queue_feedback() != 13390) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_recorder_clear() != 33550) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_recorder_export_json() != 64033) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_recorder_export_txt() != 21929) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_recorder_is_recording() != 49088) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_recorder_record() != 4045) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_recorder_start() != 10189) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_recorder_stop() != 23968) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_recorder_summary() != 13102) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_wave_report_play() != 40907) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6835,6 +7849,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_wave_track_started() != 29655) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_wave_track_started_detailed() != 61009) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_constructor_flowlycore_new() != 5479) {

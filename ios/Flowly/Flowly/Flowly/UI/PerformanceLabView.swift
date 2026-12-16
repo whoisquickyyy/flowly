@@ -99,6 +99,8 @@ struct PerformanceLabView: View {
     @State private var motionMB: UInt64 = 0
     @State private var sampleTimer: Timer?
     @State private var exportedFileURL: URL?
+    @State private var waveExportedFileURL: URL?
+    @State private var waveRecorderSummary: WaveRecorderSummary?
     @State private var sessionNameInput: String = "Flowly Session"
 
     private var perf: PerformanceCoordinator { PerformanceCoordinator.shared }
@@ -135,7 +137,7 @@ struct PerformanceLabView: View {
         NavigationStack {
             List {
                 Section("Система и профиль") {
-                    row("App", "\(appVersion) (\(appBuild)) • 12C.2.2")
+                    row("App", "\(appVersion) (\(appBuild)) • 12C.2.5")
                     row("Device", "\(deviceMachineId) • \(ProcessInfo.processInfo.operatingSystemVersionString)")
                     row("Profile", perf.profile.rawValue)
                     row("Visual Mode", "\(perf.visualMode.shortTitle) -> \(perf.effectiveVisualStyle.rawValue)\(perf.isClassicRecommendedDevice ? " (Rec: Classic)" : "")")
@@ -188,7 +190,8 @@ struct PerformanceLabView: View {
                     row("Session", "\(wd.sessionMode) (\(wd.sessionPrefix) / \(wd.batchPrefix))")
                     row("Last Batch", "raw=\(wd.lastRawCount) -> acc=\(wd.lastAcceptedCount)")
                     row("Excluded", "queue=\(wd.lastExcludedQueueCount), hist=\(wd.lastExcludedHistoryCount)\(wd.softHistoryRelaxed ? " (relaxed)" : "")")
-                    row("Feedback", "q=\(wd.feedbackQueuedCount) ok=\(wd.feedbackSentCount) fail=\(wd.feedbackFailedCount)")
+                    row("Feedback (/feedback)", "q=\(wd.feedbackQueuedCount) ok=\(wd.feedbackSentCount) fail=\(wd.feedbackFailedCount) status=\(wd.lastFeedbackHttpStatus)")
+                    row("Plays (/plays)", "ok=\(wd.playsSentCount) fail=\(wd.playsFailedCount) status=\(wd.lastPlaysHttpStatus)")
                     row("Prefetch / Err", "pref=\(wd.prefetchCount) hit=\(wd.prefetchHitCount) miss=\(wd.prefetchMissCount) starv=\(wd.queueStarvationCount) err=\(wd.retryOrErrorCount)")
                     row(
                         "Latencies (ms)",
@@ -196,6 +199,60 @@ struct PerformanceLabView: View {
                     )
                     if let err = wd.lastError, !err.isEmpty {
                         row("Last Error", err)
+                    }
+                }
+
+                Section("Wave Session Recorder") {
+                    let rec = waveRecorderSummary ?? playerStore.waveRecorderSummary()
+                    let isRec = rec?.enabled ?? false
+                    row("Status", isRec ? "Recording (10 MB cap)" : "Stopped (default off)")
+                    if let rec {
+                        row("Events / Size", "\(rec.eventCount) (drop=\(rec.droppedEventsCount)) • \(rec.approxBytes / 1024) KB")
+                        row("Unique", "\(rec.uniqueTracksCount) tracks • \(rec.uniqueArtistsCount) artists • \(rec.batchesCount) batches")
+                        row("HTTP", "/plays \(rec.playsOk)/\(rec.playsFail) • /feedback \(rec.feedbackOk)/\(rec.feedbackFail)")
+                    }
+                    HStack {
+                        Button(isRec ? "Stop Recording" : "Start Recording") {
+                            if isRec {
+                                playerStore.waveRecorderStop()
+                            } else {
+                                playerStore.waveRecorderStart()
+                            }
+                            waveRecorderSummary = playerStore.waveRecorderSummary()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isRec ? .orange : AtmospherePalette.primaryAccent)
+
+                        Button("Clear Log") {
+                            playerStore.waveRecorderClear()
+                            waveExportedFileURL = nil
+                            waveRecorderSummary = playerStore.waveRecorderSummary()
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    HStack {
+                        Button("Export JSON") {
+                            if let json = playerStore.waveRecorderExportJson() {
+                                let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_wave_session.json")
+                                try? json.write(to: url, atomically: true, encoding: .utf8)
+                                waveExportedFileURL = url
+                            }
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button("Export TXT") {
+                            if let txt = playerStore.waveRecorderExportTxt() {
+                                let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_wave_session.txt")
+                                try? txt.write(to: url, atomically: true, encoding: .utf8)
+                                waveExportedFileURL = url
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    if let waveExportedFileURL {
+                        ShareLink(item: waveExportedFileURL) {
+                            Label("Share Wave Session Log", systemImage: "square.and.arrow.up")
+                        }
                     }
                 }
 
@@ -273,7 +330,13 @@ struct PerformanceLabView: View {
                 Section("Smart Queue (12C.2.1)") {
                     let sq = perf.smartQueueDiagnostics
                     row("Smart Mix / State", "\(sq.smartMixEnabled ? "On" : "Off") / \(sq.state)")
-                    row("Candidates (Total / Analyzed)", "\(sq.candidateCount) / \(sq.analyzedCandidateCount)")
+                    row("Candidates (Tot/An/Compat)", "\(sq.candidateCount) / \(sq.analyzedCandidateCount) / \(sq.compatibleCandidateCount)")
+                    row("Musical Index / Cov", "\(sq.analyzedIndexCount) (\(String(format: "%.1f%%", sq.musicalIndexCoveragePct)))")
+                    row("Musical Mix Share", String(format: "%.0f%%", sq.musicalTransitionSharePct))
+                    row("Cache Hit / Miss", "\(sq.analysisCacheHitCount) / \(sq.analysisCacheMissCount)")
+                    if sq.missingAnalysisReasons != "—" && !sq.missingAnalysisReasons.isEmpty {
+                        row("Missing Analysis", sq.missingAnalysisReasons)
+                    }
                     row("Candidate Source", sq.candidateSource)
                     row("Selected Pos", sq.selectedCandidatePos > 0 ? "#\(sq.selectedCandidatePos)" : "—")
                     let scoreText = sq.compatibilityScore.map { String(format: "%.1f", $0) } ?? "—"
@@ -443,7 +506,7 @@ struct PerformanceLabView: View {
             generatedAt: ISO8601DateFormatter().string(from: Date()),
             appVersion: appVersion,
             appBuild: appBuild,
-            buildIdentifier: "\(appVersion) (\(appBuild)) • Phase 12C.2.2",
+            buildIdentifier: "\(appVersion) (\(appBuild)) • Phase 12C.2.5",
             deviceModel: deviceMachineId,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             performanceProfile: perf.profile.rawValue,

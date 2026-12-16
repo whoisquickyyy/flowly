@@ -8,6 +8,7 @@ pub mod providers;
 pub mod smart_queue;
 pub mod track_cache;
 pub mod transition_planner;
+pub mod wave_recorder;
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -17,7 +18,10 @@ use tokio::sync::RwLock;
 
 use audio_analyzer::{AudioAnalysisV2, AudioAnalyzerEngine, AudioAnalyzerSession};
 use lyrics_v2::engine::{LyricsEngine, LyricsFetchToken};
-use smart_queue::{plan_smart_queue, SmartQueueDecision, SmartQueueRequest};
+use smart_queue::{
+    plan_playlist_mix, plan_smart_queue, PlaylistMixCandidateInput, PlaylistMixResult,
+    SmartQueueDecision, SmartQueueRequest,
+};
 use transition_planner::{TransitionPlan, TransitionPlanRequest, TransitionPlannerEngine};
 use lyrics_v2::models::{LyricsDocument, LyricsFetchOptions, LyricsResultState, LyricsSyncType};
 use lyrics_v2::providers_impl::{
@@ -28,6 +32,7 @@ use models::{ArtistRelease, ArtistYandexInfo, ProxyConfig, SimilarArtist, Source
 use providers::yandex::YandexMusicProvider;
 use providers::{MusicProvider, ProviderError};
 use track_cache::TrackCache;
+use wave_recorder::{WaveRecordedEvent, WaveRecorderSummary, WaveSessionRecorder};
 
 uniffi::setup_scaffolding!();
 
@@ -417,7 +422,18 @@ pub struct FfiWaveBatch {
     pub batch_id: Option<String>,
     pub generation: u64,
     pub tracks: Vec<FfiTrack>,
+    pub raw_tracks: Vec<FfiTrack>,
     pub diagnostics: FfiWaveDiagnostics,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPostReportResult {
+    pub plays_ok: bool,
+    pub plays_status: u16,
+    pub plays_error: Option<String>,
+    pub feedback_ok: bool,
+    pub feedback_status: u16,
+    pub feedback_error: Option<String>,
 }
 
 #[derive(uniffi::Object)]
@@ -436,6 +452,7 @@ pub struct FlowlyCore {
     lyrics_v2: Arc<LyricsEngine>,
     audio_analyzer: Arc<AudioAnalyzerEngine>,
     transition_planner: Arc<TransitionPlannerEngine>,
+    wave_recorder: Arc<WaveSessionRecorder>,
 }
 
 #[uniffi::export]
@@ -464,6 +481,7 @@ impl FlowlyCore {
         let lyrics_token = Arc::new(RwLock::new(None));
         let audio_analyzer = Arc::new(AudioAnalyzerEngine::new(&cache_path));
         let transition_planner = Arc::new(TransitionPlannerEngine::new());
+        let wave_recorder = Arc::new(WaveSessionRecorder::default());
         let lyrics_v2 = Arc::new(LyricsEngine::new(
             &data_path,
             &cache_path,
@@ -493,6 +511,7 @@ impl FlowlyCore {
             lyrics_v2,
             audio_analyzer,
             transition_planner,
+            wave_recorder,
         }))
     }
 
@@ -622,6 +641,7 @@ impl FlowlyCore {
                 batch_id: batch.session.batch_id,
                 generation: ym.wave_generation(),
                 tracks: batch.tracks.into_iter().map(FfiTrack::from).collect(),
+                raw_tracks: batch.raw_tracks.into_iter().map(FfiTrack::from).collect(),
                 diagnostics: FfiWaveDiagnostics {
                     session_mode: batch.diagnostics.session_mode,
                     used_seeds: batch.diagnostics.used_seeds,
@@ -665,6 +685,7 @@ impl FlowlyCore {
                 batch_id: batch.session.batch_id,
                 generation: ym.wave_generation(),
                 tracks: batch.tracks.into_iter().map(FfiTrack::from).collect(),
+                raw_tracks: batch.raw_tracks.into_iter().map(FfiTrack::from).collect(),
                 diagnostics: FfiWaveDiagnostics {
                     session_mode: batch.diagnostics.session_mode,
                     used_seeds: batch.diagnostics.used_seeds,
@@ -682,31 +703,102 @@ impl FlowlyCore {
 
     /// Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
     pub fn wave_track_started(&self, track_id: String) -> bool {
+        self.wave_track_started_detailed(track_id).feedback_ok
+    }
+
+    pub fn wave_track_started_detailed(&self, track_id: String) -> FfiPostReportResult {
         self.rt.block_on(async {
             let req = {
                 let ym = self.yandex.read().await;
                 ym.prepare_track_started_request(&track_id)
             };
-            if let Some((client, token, device_header, url, body)) = req {
-                if let Ok(resp) = client
-                    .post(&url)
-                    .header("Authorization", format!("OAuth {}", token))
-                    .header("User-Agent", "Yandex-Music-API")
-                    .header(
-                        "X-Yandex-Music-Client",
-                        "YandexMusicDesktopAppWindows/5.126.1",
-                    )
-                    .header("X-Yandex-Music-Device", device_header)
-                    .header("X-Yandex-Music-Without-Invocation-Info", "1")
-                    .json(&body)
-                    .send()
-                    .await
+            if let Some((client, url, token, device_header, body)) = req {
+                match YandexMusicProvider::send_prepared_post(
+                    client,
+                    url,
+                    token,
+                    device_header,
+                    body,
+                )
+                .await
                 {
-                    return resp.status().is_success();
+                    Ok(status) => FfiPostReportResult {
+                        plays_ok: false,
+                        plays_status: 0,
+                        plays_error: None,
+                        feedback_ok: true,
+                        feedback_status: status,
+                        feedback_error: None,
+                    },
+                    Err(err) => {
+                        let status = err
+                            .strip_prefix("HTTP ")
+                            .and_then(|s| s.split(':').next())
+                            .and_then(|n| n.parse::<u16>().ok())
+                            .unwrap_or(0);
+                        FfiPostReportResult {
+                            plays_ok: false,
+                            plays_status: 0,
+                            plays_error: None,
+                            feedback_ok: false,
+                            feedback_status: status,
+                            feedback_error: Some(err),
+                        }
+                    }
+                }
+            } else {
+                FfiPostReportResult {
+                    plays_ok: false,
+                    plays_status: 0,
+                    plays_error: None,
+                    feedback_ok: false,
+                    feedback_status: 0,
+                    feedback_error: Some("no active wave session".to_string()),
                 }
             }
-            false
         })
+    }
+
+    pub fn export_wave_history(&self) -> Vec<String> {
+        let ym = self.yandex.blocking_read();
+        ym.export_wave_history()
+    }
+
+    pub fn restore_wave_history(&self, ids: Vec<String>) {
+        let mut ym = self.yandex.blocking_write();
+        ym.restore_wave_history(&ids);
+    }
+
+    pub fn wave_recorder_is_recording(&self) -> bool {
+        self.wave_recorder.is_recording()
+    }
+
+    pub fn wave_recorder_start(&self) {
+        self.wave_recorder.start();
+    }
+
+    pub fn wave_recorder_stop(&self) {
+        self.wave_recorder.stop();
+    }
+
+    pub fn wave_recorder_clear(&self) {
+        self.wave_recorder.clear();
+    }
+
+    pub fn wave_recorder_record(&self, event: WaveRecordedEvent) {
+        self.wave_recorder.record(event);
+    }
+
+    pub fn wave_recorder_summary(&self) -> WaveRecorderSummary {
+        self.wave_recorder.summary()
+    }
+
+    pub fn wave_recorder_export_json(&self) -> String {
+        self.wave_recorder.export_json()
+    }
+
+    pub fn wave_recorder_export_txt(&self) -> String {
+        self.wave_recorder.export_txt()
     }
 
     /// Синхронно кладёт deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
@@ -735,18 +827,76 @@ impl FlowlyCore {
         context_item: String,
         is_wave: bool,
     ) {
+        let _ = self.report_play_detailed(
+            track_id,
+            played_sec,
+            None,
+            finished,
+            context,
+            context_item,
+            is_wave,
+        );
+    }
+
+    pub fn report_play_detailed(
+        &self,
+        track_id: String,
+        played_sec: f64,
+        track_duration_sec: Option<f64>,
+        finished: bool,
+        context: String,
+        context_item: String,
+        is_wave: bool,
+    ) -> FfiPostReportResult {
         self.rt.block_on(async {
-            let mut ym = self.yandex.write().await;
-            ym.report_play_with_context(
-                &track_id,
-                played_sec,
-                finished,
-                &context,
-                &context_item,
-                is_wave,
-            )
-            .await;
-        });
+            let play_req = {
+                let ym = self.yandex.read().await;
+                ym.prepare_play_report_request_with_duration(
+                    &track_id,
+                    played_sec,
+                    track_duration_sec,
+                    finished,
+                    &context,
+                    &context_item,
+                    is_wave,
+                )
+            };
+            let mut result = FfiPostReportResult {
+                plays_ok: false,
+                plays_status: 0,
+                plays_error: None,
+                feedback_ok: false,
+                feedback_status: 0,
+                feedback_error: None,
+            };
+            if let Some((client, url, token, device_header, body)) = play_req {
+                match YandexMusicProvider::send_prepared_post(
+                    client,
+                    url,
+                    token,
+                    device_header,
+                    body,
+                )
+                .await
+                {
+                    Ok(status) => {
+                        result.plays_ok = true;
+                        result.plays_status = status;
+                    }
+                    Err(err) => {
+                        result.plays_status = err
+                            .strip_prefix("HTTP ")
+                            .and_then(|s| s.split(':').next())
+                            .and_then(|n| n.parse::<u16>().ok())
+                            .unwrap_or(0);
+                        result.plays_error = Some(err);
+                    }
+                }
+            } else {
+                result.plays_error = Some("missing auth token".to_string());
+            }
+            result
+        })
     }
 
     pub fn wave_report_play(&self, track_id: String, played_sec: f64, finished: bool) {
@@ -1269,6 +1419,14 @@ impl FlowlyCore {
 
     pub fn plan_smart_queue(&self, req: SmartQueueRequest) -> SmartQueueDecision {
         plan_smart_queue(&req)
+    }
+
+    pub fn plan_playlist_mix(
+        &self,
+        tracks: Vec<PlaylistMixCandidateInput>,
+        settings: transition_planner::AutoMixSettingsInput,
+    ) -> PlaylistMixResult {
+        plan_playlist_mix(&tracks, &settings)
     }
 }
 
