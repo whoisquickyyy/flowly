@@ -566,6 +566,10 @@ class AudioEngine {
     }
   }
 
+  getClockTime(): number {
+    return this.ctx ? this.ctx.currentTime : performance.now() / 1000;
+  }
+
   crossfadeTo(
     target: 'A' | 'B',
     durationSec: number,

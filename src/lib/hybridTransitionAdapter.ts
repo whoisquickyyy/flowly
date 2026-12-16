@@ -82,6 +82,49 @@ export function mapHybridPlanToExecution(
   };
 }
 
+export function isMusicalHybridStrategy(strategy: string): boolean {
+  return (
+    strategy === 'BeatBlend' ||
+    strategy === 'PhraseMix' ||
+    strategy === 'BassSwap' ||
+    strategy === 'EnergyMatch'
+  );
+}
+
+export function resolveSafeHybridStartSec(
+  outStartSourceSec: number,
+  currentSourceSec: number,
+  durationSec: number,
+  fallbackXfSec: number,
+): { plannedStartSec: number; isLatePlan: boolean } {
+  const maxTrigger = Math.max(4, durationSec - 1.5);
+  const minWindow = Math.max(4, durationSec - 22);
+  if (!Number.isFinite(outStartSourceSec) || outStartSourceSec <= 0) {
+    return {
+      plannedStartSec: Math.max(currentSourceSec + 0.15, Math.min(maxTrigger, durationSec - fallbackXfSec)),
+      isLatePlan: false,
+    };
+  }
+  const candidate = Math.max(minWindow, Math.min(maxTrigger, outStartSourceSec));
+  if (candidate <= currentSourceSec) {
+    const adjusted = Math.max(
+      currentSourceSec + 0.15,
+      Math.min(maxTrigger, Math.max(currentSourceSec + 0.15, durationSec - fallbackXfSec)),
+    );
+    return { plannedStartSec: adjusted, isLatePlan: true };
+  }
+  return { plannedStartSec: candidate, isLatePlan: false };
+}
+
+export function computeAudioClockDelaySec(
+  plannedSourceSec: number,
+  currentSourceSec: number,
+  playbackRate = 1,
+): number {
+  const rate = Number.isFinite(playbackRate) && playbackRate > 0.2 ? playbackRate : 1;
+  return Math.max(0, (plannedSourceSec - currentSourceSec) / rate);
+}
+
 export function computeTimingErrorMs(plannedStartSec: number, actualStartSec: number): number {
   if (!Number.isFinite(plannedStartSec) || !Number.isFinite(actualStartSec)) return 0;
   return Math.round((actualStartSec - plannedStartSec) * 1000);

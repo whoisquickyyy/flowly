@@ -84,7 +84,13 @@
   import { extractCoverPalette, normalizeAccentHex, getOnAccentColor, getAccentTextColor, type CoverPalette } from './lib/colorExtract';
   import { refreshActiveAutoEqForDevice } from './lib/autoeq';
   import { planAutoTransition } from './lib/transitionPlanner';
-  import { computeTimingErrorMs, mapHybridPlanToExecution } from './lib/hybridTransitionAdapter';
+  import {
+    computeAudioClockDelaySec,
+    computeTimingErrorMs,
+    isMusicalHybridStrategy,
+    mapHybridPlanToExecution,
+    resolveSafeHybridStartSec,
+  } from './lib/hybridTransitionAdapter';
   import type { AutoMixHybridDiagnostics, AutoMixPlannerMode, HybridTransitionPlan } from './lib/types';
   import { analyzeTrackAudio, injectV2AnalysisSnapshot } from './lib/trackAnalyzer';
   import * as api from './lib/api';
@@ -198,6 +204,11 @@
   let hybridPlanInFlightKey = '';
   let hybridPreloadedNextTrack: Track | null = null;
   let hybridTriggerTimer: ReturnType<typeof setTimeout> | null = null;
+  let hybridTransitionSeq = 0;
+  let activeScheduledTransitionId = 0;
+  let activePlannedSourceSec = 0;
+  let activePlannedCtxSec = 0;
+  let activePlannedQueueRev = 0;
   let hybridDiag = $state<AutoMixHybridDiagnostics>({
     plannerMode:
       typeof localStorage !== 'undefined' && localStorage.getItem('flowly_automix_planner_mode') === 'hybrid'
@@ -238,6 +249,9 @@
       clearTimeout(hybridTriggerTimer);
       hybridTriggerTimer = null;
     }
+    activeScheduledTransitionId = 0;
+    activePlannedSourceSec = 0;
+    activePlannedCtxSec = 0;
   }
 
   function syncHybridDiagWindow() {
@@ -289,6 +303,8 @@
         if (!hp || player.current_track?.id !== curTr.id || automixPlannerMode !== 'hybrid') return;
 
         pendingHybridPlan = hp;
+        activePlannedQueueRev = player.queue_revision ?? 0;
+        clearHybridTriggerTimer();
         const readA = hp.fromAnalysisReady ? 'ready' : 'missing';
         const readB = hp.toAnalysisReady ? 'ready' : 'missing';
         hybridDiag = {
@@ -2197,10 +2213,10 @@
                   ...hybridDiag,
                   plannerMode: 'hybrid',
                   requestedPlanner: 'hybrid',
-                  executedPlanner: exec.fallbackReason ? 'smooth_fade_fallback' : 'hybrid',
+                  executedPlanner: isMusicalHybridStrategy(hp.strategy) ? 'hybrid' : 'smooth_fade_fallback',
                   analysisReadinessA: hp.fromAnalysisReady ? 'ready' : 'missing',
                   analysisReadinessB: hp.toAnalysisReady ? 'ready' : 'missing',
-                  planStatus: exec.fallbackReason ? 'fallback' : 'ready',
+                  planStatus: isMusicalHybridStrategy(hp.strategy) ? 'ready' : 'fallback',
                   planningTimeUs: hp.planningTimeUs,
                   strategy: hp.strategy,
                   fromBpm: hp.fromBpm,
@@ -3072,27 +3088,40 @@
       void api.warmUpNextTracks(3);
     }
 
-    // Auto-Mix / Crossfade за N секунд до конца трека (или по Hybrid outStartSourceSec)
+    // Cancel stale scheduled trigger on pause or queue_revision change
+    if (!player.is_playing || (activeScheduledTransitionId > 0 && activePlannedQueueRev !== (player.queue_revision ?? 0))) {
+      clearHybridTriggerTimer();
+    }
+
+    // Auto-Mix / Crossfade за N секунд до конца трека (или по Hybrid outStartSourceSec + AudioContext clock)
     const xf = effectiveCrossfadeSec() + (mixConfig.preset === 'auto' ? 2.5 : 0);
     const expectedDur = player.current_track?.duration ?? 0;
-    const hybridTriggerAt =
+    const hasMatchingPlan =
       automixPlannerMode === 'hybrid' &&
       pendingHybridPlan &&
       pendingHybridPlan.fromTrackId === trackId &&
       Number.isFinite(el.duration) &&
-      pendingHybridPlan.outStartSourceSec > 0
-        ? Math.max(
-            Math.max(4, el.duration - 22),
-            Math.min(Math.max(4, el.duration - 1.5), pendingHybridPlan.outStartSourceSec),
-          )
-        : null;
-    const plannedStartAt = hybridTriggerAt ?? (Number.isFinite(el.duration) ? Math.max(0, el.duration - xf) : 0);
+      pendingHybridPlan.outStartSourceSec > 0;
+
+    const safePlanStart = hasMatchingPlan && pendingHybridPlan
+      ? resolveSafeHybridStartSec(pendingHybridPlan.outStartSourceSec, el.currentTime, el.duration, xf)
+      : null;
+
+    const plannedStartAt =
+      activeScheduledTransitionId > 0
+        ? activePlannedSourceSec
+        : safePlanStart
+          ? safePlanStart.plannedStartSec
+          : Number.isFinite(el.duration)
+            ? Math.max(0, el.duration - xf)
+            : 0;
+
     const shouldTriggerAutoMix =
-      hybridTriggerAt !== null
-        ? el.currentTime >= hybridTriggerAt
+      safePlanStart !== null && !safePlanStart.isLatePlan
+        ? el.currentTime >= plannedStartAt
         : el.duration - el.currentTime <= xf;
 
-    const fireAutoMixTrigger = () => {
+    const fireAutoMixTrigger = (expectedTransitionId?: number) => {
       if (
         crossfadeTriggeredForId === trackId ||
         !player.is_playing ||
@@ -3100,19 +3129,27 @@
       ) {
         return;
       }
+      if (expectedTransitionId && expectedTransitionId !== activeScheduledTransitionId) {
+        return;
+      }
+      const ctxNow = audioEngine.getClockTime();
+      const actSec = el.currentTime;
+      const errMs =
+        expectedTransitionId && activePlannedCtxSec > 0
+          ? computeTimingErrorMs(activePlannedCtxSec, ctxNow)
+          : computeTimingErrorMs(plannedStartAt, actSec);
       clearHybridTriggerTimer();
       crossfadeTriggeredForId = trackId;
       isNaturalEndTransition = true;
-      const actSec = el.currentTime;
       hybridDiag = {
         ...hybridDiag,
         plannedStartSec: Math.round(plannedStartAt * 1000) / 1000,
         actualStartSec: Math.round(actSec * 1000) / 1000,
-        timingErrorMs: computeTimingErrorMs(plannedStartAt, actSec),
+        timingErrorMs: errMs,
       };
       syncHybridDiagWindow();
       console.info(
-        `[advance] кроссфейд-триггер (${automixPlannerMode}) → next: "${player.current_track?.title}" pos=${Math.round(actSec)}/${Math.round(el.duration)}s (осталось ${(el.duration - actSec).toFixed(1)}s, xf=${xf})`
+        `[advance] кроссфейд-триггер (${automixPlannerMode}) → next: "${player.current_track?.title}" pos=${Math.round(actSec)}/${Math.round(el.duration)}s (осталось ${(el.duration - actSec).toFixed(1)}s, err=${errMs}ms)`
       );
       handleNext();
     };
@@ -3129,12 +3166,17 @@
     ) {
       if (shouldTriggerAutoMix) {
         fireAutoMixTrigger();
-      } else if (!hybridTriggerTimer && plannedStartAt > el.currentTime && plannedStartAt - el.currentTime <= 1.2) {
-        const waitMs = Math.max(0, Math.round((plannedStartAt - el.currentTime) * 1000));
+      } else if (!hybridTriggerTimer && plannedStartAt > el.currentTime && plannedStartAt - el.currentTime <= 1.5) {
+        const delaySec = computeAudioClockDelaySec(plannedStartAt, el.currentTime, el.playbackRate || 1);
+        const tid = ++hybridTransitionSeq;
+        activeScheduledTransitionId = tid;
+        activePlannedSourceSec = plannedStartAt;
+        activePlannedCtxSec = audioEngine.getClockTime() + delaySec;
+        activePlannedQueueRev = player.queue_revision ?? 0;
         hybridTriggerTimer = setTimeout(() => {
           hybridTriggerTimer = null;
-          fireAutoMixTrigger();
-        }, waitMs);
+          fireAutoMixTrigger(tid);
+        }, Math.max(0, Math.round(delaySec * 1000)));
       }
     }
   }
