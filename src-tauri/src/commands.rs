@@ -862,6 +862,8 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
         )
     };
     let fetch_started = std::time::Instant::now();
+    let mut retry_count: u8 = 0;
+    let mut recovery_reason: Option<String> = None;
     let (mut more, mut raw_more) = match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
         &state.registry,
         wave_src,
@@ -873,49 +875,73 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     {
         Ok(pair) => pair,
         Err(e) => {
-            if at_boundary {
-                // На границе исчерпанной очереди пробуем 1 повтор (ослабив play_history, сохраняя disliked_ids и текущую очередь)
-                let relaxed_exclude = {
-                    let player = state.player.read().await;
-                    let mut ex: std::collections::HashSet<String> =
-                        player.queue.iter().map(|t| t.id.clone()).collect();
-                    let vault = state.vault.read().await;
-                    ex.extend(vault.data.disliked_ids.iter().cloned());
-                    ex
-                };
-                match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
-                    &state.registry,
-                    wave_src,
-                    &relaxed_exclude,
-                    ym_seed.as_deref(),
-                    &weights_snap,
-                )
-                .await
-                {
-                    Ok(pair) => {
-                        exclude_ids = relaxed_exclude;
-                        pair
-                    }
-                    Err(e2) => {
-                        eprintln!("[wave] boundary top-up retry failed (no library fallback): {e2}");
+            retry_count += 1;
+            recovery_reason = Some(format!("first_fetch_err:{e}"));
+            let relaxed_exclude = {
+                let player = state.player.read().await;
+                let mut ex: std::collections::HashSet<String> =
+                    player.queue.iter().map(|t| t.id.clone()).collect();
+                let vault = state.vault.read().await;
+                ex.extend(vault.data.disliked_ids.iter().cloned());
+                ex
+            };
+            match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
+                &state.registry,
+                wave_src,
+                &relaxed_exclude,
+                ym_seed.as_deref(),
+                &weights_snap,
+            )
+            .await
+            {
+                Ok(pair) => {
+                    exclude_ids = relaxed_exclude;
+                    pair
+                }
+                Err(e2) => {
+                    if !at_boundary {
+                        let now_ms_val = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        if let Ok(mut rec) = state.wave_recorder.lock() {
+                            rec.record_refill_event(crate::wave_recorder::WaveRefillEvent {
+                                refill_requested_at_ms: now_ms_val,
+                                refill_started_at_ms: now_ms_val,
+                                refill_completed_at_ms: now_ms_val,
+                                trigger_reason: "proactive_low_tail".to_string(),
+                                remaining_before: 0,
+                                remaining_after: 0,
+                                raw_count: 0,
+                                accepted_count: 0,
+                                enqueued_count: 0,
+                                rejection_reasons: vec![e2.to_string()],
+                                retry_count,
+                                session_recovery_reason: recovery_reason,
+                                final_outcome: "failed".to_string(),
+                                skip_reason: Some(e2.to_string()),
+                            });
+                        }
                         return Ok(false);
                     }
+                    (Vec::new(), Vec::new())
                 }
-            } else {
-                eprintln!("[wave] top-up failed (no library fallback): {e}");
-                return Ok(false);
             }
         }
     };
     if at_boundary && more.is_empty() {
         // Ограниченное восстановление (до 2 дополнительных попыток с backoff + контролируемый reset_rotor)
         for attempt in 0..2 {
+            retry_count += 1;
             tokio::time::sleep(std::time::Duration::from_millis(150 * (attempt as u64 + 1))).await;
             if attempt == 1 {
+                recovery_reason = Some("boundary_reset_rotor".to_string());
                 let mut reg = state.registry.write().await;
                 if reg.yandex.auth_epoch() == start_epoch {
                     reg.yandex.reset_rotor();
                 }
+            } else {
+                recovery_reason = Some("boundary_retry".to_string());
             }
             let relaxed_exclude = {
                 let player = state.player.read().await;
@@ -1047,8 +1073,8 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
             accepted_count: more.len(),
             enqueued_count: accepted_for_queue.len(),
             rejection_reasons,
-            retry_count: 0,
-            session_recovery_reason: None,
+            retry_count,
+            session_recovery_reason: recovery_reason,
             final_outcome: if accepted_for_queue.is_empty() {
                 "empty".to_string()
             } else {
@@ -2219,6 +2245,10 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
             player.queue.retain(|t| t.id != tid);
         }
         sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
+        let remaining_after_remove = match removed_idx {
+            Some(i) => player.queue.len().saturating_sub(i),
+            None => 0,
+        };
         if let Ok(mut rec) = state.wave_recorder.lock() {
             rec.record_queue_mutation(crate::wave_recorder::QueueMutationEvent {
                 timestamp_ms: std::time::SystemTime::now()
@@ -2234,7 +2264,7 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
                 affected_queue_entry_ids: removed_qe,
                 queue_length_before: len_before,
                 queue_length_after: player.queue.len(),
-                remaining_tracks: player.queue.len(),
+                remaining_tracks: remaining_after_remove,
             });
         }
         {
@@ -4324,6 +4354,9 @@ mod wave_regression_tests {
             )
             .expect("prepared request");
         assert!(url.contains("/plays?clientNow="));
+        let client_now = url.split("clientNow=").nth(1).unwrap_or("");
+        assert_eq!(client_now.len(), 24);
+        assert!(client_now.ends_with('Z'));
         let play = &body["plays"][0];
         assert_eq!(play["trackId"], "12345");
         assert!(play["playId"].as_str().unwrap_or("").len() >= 32);
@@ -4331,6 +4364,180 @@ mod wave_regression_tests {
         assert_eq!(play["totalPlayedSeconds"], 42.5);
         assert!(play["timestamp"].as_str().unwrap_or("").ends_with('Z'));
         assert_eq!(play["changeReason"], "skip");
+    }
+
+    #[tokio::test]
+    async fn long_running_wave_200_transitions_no_stall_or_rewind() {
+        let dir = std::env::temp_dir().join(format!("flowly_wave_200_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let batch_seq = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let batch_seq_srv = std::sync::Arc::clone(&batch_seq);
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let req = String::from_utf8_lossy(&buf);
+                let body = if req.contains("/rotor/session/") && req.contains("/feedback") {
+                    r#"{"result":"ok"}"#.to_string()
+                } else {
+                    let b_idx = batch_seq_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let start_id = b_idx * 5 + 1;
+                    let items: Vec<String> = (0..5)
+                        .map(|i| {
+                            let id = start_id + i;
+                            format!(
+                                r#"{{"track":{{"id":"{id}","title":"Track {id}","durationMs":180000,"artists":[{{"name":"Artist {id}"}}]}}}}"#
+                            )
+                        })
+                        .collect();
+                    format!(
+                        r#"{{"result":{{"radioSessionId":"sess-200","batchId":"batch-{b_idx}","sequence":[{}]}}}}"#,
+                        items.join(",")
+                    )
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let state = AppState::new(dir.clone(), 0);
+        {
+            let mut reg = state.registry.write().await;
+            reg.yandex.set_credentials(Some("mock-token".into()), None, None);
+            reg.yandex.set_rotor_base_url(format!("http://{addr}"));
+        }
+
+        // Start wave
+        let (init_tracks, _) = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree_with_raw(
+            &state.registry,
+            Some(SourceKind::Yandex),
+            &HashSet::new(),
+            None,
+            &std::collections::HashMap::new(),
+        )
+        .await
+        .unwrap();
+        *state.wave_active.write().await = true;
+        {
+            let mut p = state.player.write().await;
+            p.playback_context = crate::models::PlaybackContext::WavePersonal;
+            p.queue = init_tracks;
+            p.current_track = Some(p.queue[0].clone());
+            p.is_playing = true;
+            sync_queue_entries_and_bump_revision(&mut p, &state.queue_entry_seq, true);
+        }
+
+        let mut seen_ids = HashSet::new();
+        let mut last_rev = 0u64;
+        for step in 0..200 {
+            let need_refill = {
+                let p = state.player.read().await;
+                let cur_idx = p
+                    .current_track
+                    .as_ref()
+                    .and_then(|c| p.queue.iter().position(|t| t.id == c.id))
+                    .unwrap();
+                assert!(p.queue_revision >= last_rev);
+                last_rev = p.queue_revision;
+                assert!(p.current_queue_entry_id.as_ref().is_some_and(|qe| p.queue_entry_ids.contains(qe)));
+                assert!(p.queue.len() <= 120, "Queue grew unbounded at step {step}");
+                cur_idx + 5 >= p.queue.len()
+            };
+            if need_refill {
+                let ok = refill_wave_if_needed(&state).await.unwrap();
+                assert!(ok, "Refill failed at step {step}");
+            }
+            let next_track_item = {
+                let mut p = state.player.write().await;
+                let cur_idx = p
+                    .current_track
+                    .as_ref()
+                    .and_then(|c| p.queue.iter().position(|t| t.id == c.id));
+                let next_idx = pick_next_index_no_shuffle(cur_idx, p.queue.len(), RepeatMode::All, true)
+                    .expect("Wave must have next track across 200 transitions");
+                let nt = p.queue[next_idx].clone();
+                if let Some(cur) = p.current_track.clone() {
+                    let mut h = state.play_history.write().await;
+                    h.push(cur);
+                    if h.len() > 100 {
+                        h.remove(0);
+                    }
+                }
+                p.current_track = Some(nt.clone());
+                sync_queue_entries_and_bump_revision(&mut p, &state.queue_entry_seq, false);
+                nt
+            };
+            assert!(
+                seen_ids.insert(next_track_item.id.clone()),
+                "Track {} repeated/rewound at step {step}",
+                next_track_item.id
+            );
+            // Simulate dislike at step 28 (~29 tracks)
+            if step == 28 {
+                let mut p = state.player.write().await;
+                let cur_id = p.current_track.as_ref().unwrap().id.clone();
+                let r_idx = p.queue.iter().position(|t| t.id == cur_id).unwrap();
+                p.queue.remove(r_idx);
+                if r_idx < p.queue_entry_ids.len() {
+                    p.queue_entry_ids.remove(r_idx);
+                }
+                if r_idx >= p.queue.len() {
+                    drop(p);
+                    let _ = refill_wave_if_needed(&state).await;
+                    let mut p2 = state.player.write().await;
+                    p2.current_track = Some(p2.queue[r_idx].clone());
+                    sync_queue_entries_and_bump_revision(&mut p2, &state.queue_entry_seq, false);
+                } else {
+                    p.current_track = Some(p.queue[r_idx].clone());
+                    sync_queue_entries_and_bump_revision(&mut p, &state.queue_entry_seq, false);
+                }
+            }
+        }
+        assert_eq!(seen_ids.len(), 200);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "hits live Yandex Music API using local vault credentials"]
+    async fn real_yandex_plays_and_rotor_smoke_test() {
+        let app_data = std::path::PathBuf::from(std::env::var("APPDATA").unwrap()).join("com.flowly.music");
+        let store = crate::auth::SecretStore::load(app_data);
+        let token = store.data.yandex_token.clone().expect("yandex_token in vault");
+        let mut ym = flowly_core::providers::yandex::YandexMusicProvider::new(
+            flowly_core::models::ProxyConfig::direct(),
+            Some(token),
+            None,
+        );
+        if let Some(did) = store.data.yandex_device_id.clone() {
+            ym.set_device_id(did);
+        }
+        let (client, url, tok, dev_hdr, body) = ym
+            .prepare_play_report_request_full(
+                "ym:559303",
+                12.0,
+                Some(200.0),
+                None,
+                false,
+                "radio",
+                "user:onyourwave",
+                false,
+            )
+            .unwrap();
+        let res = flowly_core::providers::yandex::YandexMusicProvider::send_prepared_post(
+            client, url, tok, dev_hdr, body,
+        )
+        .await;
+        println!("REAL /plays result: {res:?}");
+        assert!(res.is_ok(), "Expected 2xx from /plays, got {res:?}");
     }
 
     #[test]

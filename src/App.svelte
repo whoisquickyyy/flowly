@@ -2251,7 +2251,7 @@
       }
       return;
     }
-    if (waveActive && player.current_track) {
+    if (waveActive && player.current_track && player.is_playing) {
       const cur = getActiveAudio();
       const share = cur && cur.duration > 0 ? cur.currentTime / cur.duration : 0;
       const positive = isNaturalEndTransition || share >= 0.7;

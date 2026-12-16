@@ -277,11 +277,13 @@ impl WaveRecorder {
             }
             let in_hist = recent_history.contains(&raw_id);
             let prev_skip = skipped_ids.contains(&raw_id);
-            // Не перезаписываем исходную принадлежность трека к первому батчу
-            self.data
-                .track_origin
-                .entry(raw_id.clone())
-                .or_insert((batch_number, idx + 1, in_hist, prev_skip));
+            // Привязываем trackOrigin только к принятому экземпляру, а не к отклонённому в раннем батче
+            if accepted {
+                self.data
+                    .track_origin
+                    .entry(raw_id.clone())
+                    .or_insert((batch_number, idx + 1, in_hist, prev_skip));
+            }
             items.push(WaveRawBatchTrack {
                 track_id: raw_id,
                 title: t.title.clone(),
