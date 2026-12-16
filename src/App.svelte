@@ -3554,9 +3554,23 @@
       (activeScheduledTransitionId > 0 && activePlannedQueueRev !== (player.queue_revision ?? 0)) ||
       (hybridPlanSlots.pendingPlan && hybridPlanSlots.pendingQueueGeneration !== (player.queue_revision ?? 0))
     ) {
-      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'queue_change', player.queue_revision ?? 0);
-      pendingHybridPlan = hybridPlanSlots.pendingPlan;
-      clearHybridTriggerTimer('queue_change');
+      const curRev = player.queue_revision ?? 0;
+      const nextAfterRev = resolveUpcomingTrackForPlan();
+      if (
+        hybridPlanSlots.pendingPlan &&
+        nextAfterRev &&
+        nextAfterRev.id === hybridPlanSlots.pendingPlan.toTrackId
+      ) {
+        hybridPlanSlots = { ...hybridPlanSlots, pendingQueueGeneration: curRev };
+        activePlannedQueueRev = curRev;
+      } else {
+        hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'queue_change', curRev);
+        pendingHybridPlan = hybridPlanSlots.pendingPlan;
+        clearHybridTriggerTimer('queue_change');
+        if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track && nextAfterRev) {
+          scheduleHybridPlanForPair(player.current_track, nextAfterRev, true);
+        }
+      }
     }
 
     // Auto-Mix / Crossfade за N секунд до конца трека (или по Hybrid outStartSourceSec + AudioContext clock)
