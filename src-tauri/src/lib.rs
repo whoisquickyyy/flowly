@@ -418,6 +418,8 @@ pub fn run() {
             commands::update_network_lyrics_settings,
             commands::test_doh_server,
             commands::get_track_lyrics,
+            commands::get_lyrics_offset,
+            commands::set_lyrics_offset,
             commands::get_artist_yandex_info,
             commands::get_artist_preview_track,
             commands::get_yandex_album_tracks,

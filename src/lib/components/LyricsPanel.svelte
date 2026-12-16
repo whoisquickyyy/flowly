@@ -1,8 +1,8 @@
 <script lang="ts">
   import { Loader2, Music } from 'lucide-svelte';
   import * as api from '../api';
+  import { audioEngine } from '../audioEngine';
   import type { LyricsLine, LyricsResponse, Track } from '../types';
-  import { fetchWordSyncedLyrics } from '../lyricsWordSync';
 
   interface Props {
     track: Track;
@@ -49,7 +49,8 @@
   // Плавное обновление времени: RAF крутится ТОЛЬКО для играющего синхронного текста
   // (как tickOn в yamusic-client) — иначе пустой цикл жжет CPU впустую
   $effect(() => {
-    const baseMs = positionSec * 1000;
+    const offsetMs = (lyrics?.providerOffsetMs ?? 0) + (lyrics?.userOffsetMs ?? 0);
+    const baseMs = Math.max(0, positionSec * 1000 + offsetMs);
     smoothMs = baseMs;
     if (!isPlaying) return;
     const synced = !!lyrics?.synced && lyrics.lines.length > 0;
@@ -61,7 +62,8 @@
     function tick(now: number) {
       if (now - lastPush >= 16) {
         lastPush = now;
-        smoothMs = baseMs + Math.min(980, now - startPerf);
+        const speed = audioEngine.getPlaybackSpeed();
+        smoothMs = baseMs + Math.min(980 * speed, (now - startPerf) * speed);
         updateDots();
       }
       raf = requestAnimationFrame(tick);
@@ -115,39 +117,12 @@
 
     void (async () => {
       try {
-        const [wordRes, autoRes] = await Promise.all([
-          fetchWordSyncedLyrics(current).catch(() => null),
-          withTimeout(
-            api.getTrackLyrics(current, 'auto'),
-            { synced: false, source: 'Таймаут', lines: [] } as LyricsResponse,
-          ),
-        ]);
+        const autoRes = await withTimeout(
+          api.getTrackLyrics(current, 'auto'),
+          { synced: false, source: 'Таймаут', lines: [] } as LyricsResponse,
+          12000,
+        );
         if (cancelled) return;
-
-        if (wordRes && wordRes.lines.length > 0) {
-          lyrics = { synced: true, source: wordRes.source, lines: wordRes.lines };
-          return;
-        }
-
-        if (autoRes.synced && autoRes.lines.length > 0) {
-          lyrics = autoRes;
-          return;
-        }
-
-        // Если auto не нашёл синхронный текст и трек из ЯМ — пробуем Яндекс автоматически
-        if (current.source === 'yandex') {
-          const ymRes = await withTimeout(
-            api.getTrackLyrics(current, 'yandex'),
-            { synced: false, source: '', lines: [] } as LyricsResponse,
-            7000,
-          );
-          if (cancelled) return;
-          if (ymRes.lines.length > 0 && (ymRes.synced || autoRes.lines.length === 0)) {
-            lyrics = ymRes;
-            return;
-          }
-        }
-
         lyrics = autoRes;
       } catch {
         if (!cancelled) lyrics = { synced: false, source: 'Ошибка', lines: [] };
@@ -200,26 +175,22 @@
     wIdx: number,
     nextLineMs: number | null,
   ): number {
-    if (line.words && line.words.length === words.length) {
+    if (
+      lyrics?.syncType === 'wordSynced' &&
+      line.words &&
+      line.words.length === words.length
+    ) {
       const start = line.words[wIdx].timeMs;
       const end =
+        line.words[wIdx].endMs ??
         line.words[wIdx + 1]?.timeMs ??
         nextLineMs ??
         start + Math.max(280, words[wIdx].length * 75);
       const span = Math.max(120, end - start);
       return Math.max(0, Math.min(100, ((smoothMs - start) / span) * 100));
     }
-    let totalWeight = 0;
-    let beforeWeight = 0;
-    for (let i = 0; i < words.length; i++) {
-      const w = Math.max(2, words[i].length + 1);
-      if (i < wIdx) beforeWeight += w;
-      totalWeight += w;
-    }
-    const curWeight = Math.max(2, words[wIdx].length + 1);
-    const wStart = (beforeWeight / totalWeight) * 100;
-    const wEnd = ((beforeWeight + curWeight) / totalWeight) * 100;
-    return Math.max(0, Math.min(100, ((activeProgressPct - wStart) / Math.max(1, wEnd - wStart)) * 100));
+    // Не выдаём приблизительные пословные тайминги за оригинальную пословную синхронизацию
+    return 100;
   }
 
   $effect(() => {
@@ -238,6 +209,11 @@
     <div class="l-state">
       <Loader2 size={18} class="spin" />
       <span>Ищем текст песни...</span>
+    </div>
+  {:else if lyrics?.state === 'instrumental'}
+    <div class="l-state">
+      <Music size={18} />
+      <span>Инструментальная композиция</span>
     </div>
   {:else if !lyrics || lyrics.lines.length === 0}
     <div class="l-state">

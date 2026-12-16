@@ -382,8 +382,26 @@ export async function testDohServer(provider: string): Promise<number> {
   return invoke<number>('test_doh_server', { provider });
 }
 
-export async function getTrackLyrics(track: Track, mode?: string): Promise<LyricsResponse> {
-  return invoke<LyricsResponse>('get_track_lyrics', { track, mode: mode ?? null });
+export async function getTrackLyrics(
+  track: Track,
+  mode?: string,
+  forceRefresh = false,
+): Promise<LyricsResponse> {
+  return invoke<LyricsResponse>('get_track_lyrics', {
+    track,
+    mode: mode ?? null,
+    forceRefresh,
+  });
+}
+
+export async function getLyricsOffset(track: Track): Promise<number> {
+  if (!isTauri()) return 0;
+  return invoke<number>('get_lyrics_offset', { track });
+}
+
+export async function setLyricsOffset(track: Track, offsetMs: number): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('set_lyrics_offset', { track, offsetMs });
 }
 
 export async function getAudioProxyPort(): Promise<number> {

@@ -2,7 +2,7 @@ use std::process::Command;
 
 use tauri::State;
 
-use crate::lyrics::{fetch_lyrics, LyricsResponse};
+use crate::lyrics::LyricsResponse;
 use crate::models::{
     AudioEffectsConfig, GroupedSearchResult, LibrarySection, PlayerState, Playlist, ProxyConfig,
     ProxyMode, RepeatMode, SourceKind, SourceStatus, Track,
@@ -1063,9 +1063,10 @@ pub async fn connect_yandex(
 
     {
         let mut vault = state.vault.write().await;
-        vault.data.yandex_token = Some(clean_token);
+        vault.data.yandex_token = Some(clean_token.clone());
         vault.data.yandex_account = Some(account);
         vault.save()?;
+        *state.lyrics_token.write().await = Some(clean_token);
     }
 
     let registry = state.registry.read().await;
@@ -1435,7 +1436,10 @@ pub async fn disconnect_source(
 
     let mut registry = state.registry.write().await;
     match source {
-        SourceKind::Yandex => registry.yandex.set_credentials(None, None, None),
+        SourceKind::Yandex => {
+            registry.yandex.set_credentials(None, None, None);
+            *state.lyrics_token.write().await = None;
+        }
         SourceKind::SoundCloud => registry.soundcloud.set_credentials(None, None, None),
         SourceKind::Local => {}
     }
@@ -2393,26 +2397,91 @@ pub async fn get_track_lyrics(
     state: State<'_, AppState>,
     track: Track,
     mode: Option<String>,
+    force_refresh: Option<bool>,
 ) -> Result<LyricsResponse, String> {
-    let (client, ym_token) = {
-        let registry = state.registry.read().await;
-        let vault = state.vault.read().await;
-        (
-            registry.yandex.client().clone(),
-            vault.data.yandex_token.clone(),
-        )
+    let token = {
+        let mut guard = state.active_lyrics_fetch.lock().await;
+        guard.0 = guard.0.wrapping_add(1);
+        if let Some(prev) = guard.1.take() {
+            prev.cancel();
+        }
+        let next = flowly_core::lyrics_v2::LyricsFetchToken::new();
+        guard.1 = Some(next.clone());
+        (guard.0, next)
     };
-    let res = tokio::time::timeout(
+    let (fetch_gen, fetch_token) = token;
+    let user_offset_ms = state.lyrics_engine.user_offset_ms(&track);
+
+    if track.source == SourceKind::Local {
+        if let Some(local_doc) = crate::lyrics::try_load_local_lyrics(&track) {
+            return Ok(crate::lyrics::document_to_response(&local_doc, user_offset_ms));
+        }
+    }
+
+    let options = flowly_core::lyrics_v2::LyricsFetchOptions {
+        prefer_word_sync: true,
+        allow_network: true,
+        force_refresh: force_refresh.unwrap_or(false),
+        provider_mode: mode.unwrap_or_else(|| "auto".to_string()),
+    };
+
+    let doc_opt = tokio::time::timeout(
         std::time::Duration::from_secs(12),
-        fetch_lyrics(&client, ym_token.as_deref(), mode.as_deref().unwrap_or("auto"), &track),
+        state
+            .lyrics_engine
+            .fetch::<fn(flowly_core::lyrics_v2::LyricsDocument)>(&track, options, &fetch_token, None),
     )
     .await
-    .unwrap_or(LyricsResponse {
-        synced: false,
-        source: "Таймаут".into(),
-        lines: Vec::new(),
-    });
-    Ok(res)
+    .ok()
+    .flatten();
+
+    let current_gen = state.active_lyrics_fetch.lock().await.0;
+    if current_gen != fetch_gen || fetch_token.is_cancelled() {
+        return Ok(LyricsResponse {
+            synced: false,
+            source: String::new(),
+            lines: Vec::new(),
+            sync_type: None,
+            state: None,
+            confidence: None,
+            provider_offset_ms: 0,
+            user_offset_ms,
+            canonical_key: None,
+        });
+    }
+
+    match doc_opt {
+        Some(doc) => Ok(crate::lyrics::document_to_response(&doc, user_offset_ms)),
+        None => Ok(LyricsResponse {
+            synced: false,
+            source: "Таймаут".into(),
+            lines: Vec::new(),
+            sync_type: Some(flowly_core::lyrics_v2::LyricsSyncType::None),
+            state: Some(flowly_core::lyrics_v2::LyricsResultState::TemporaryFailure),
+            confidence: Some(0.0),
+            provider_offset_ms: 0,
+            user_offset_ms,
+            canonical_key: None,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn get_lyrics_offset(
+    state: State<'_, AppState>,
+    track: Track,
+) -> Result<i32, String> {
+    Ok(state.lyrics_engine.user_offset_ms(&track))
+}
+
+#[tauri::command]
+pub async fn set_lyrics_offset(
+    state: State<'_, AppState>,
+    track: Track,
+    offset_ms: i32,
+) -> Result<(), String> {
+    state.lyrics_engine.set_user_offset_ms(&track, offset_ms);
+    Ok(())
 }
 
 #[tauri::command]
@@ -3002,9 +3071,10 @@ pub async fn poll_yandex_device_auth(
     };
     {
         let mut vault = state.vault.write().await;
-        vault.data.yandex_token = Some(token);
+        vault.data.yandex_token = Some(token.clone());
         vault.data.yandex_account = Some(account);
         vault.data.yandex_device_id = Some(device_id);
+        *state.lyrics_token.write().await = Some(token);
         let _ = vault.save();
     }
     let reg = state.registry.read().await;

@@ -207,21 +207,33 @@ export interface LoudnessResult {
   gain_linear: number;
 }
 
+export type LyricsSyncType = 'none' | 'lineSynced' | 'wordSynced' | 'instrumental';
+export type LyricsResultState = 'found' | 'instrumental' | 'notFound' | 'temporaryFailure';
+
 export interface LyricsWord {
   timeMs: number;
+  endMs?: number | null;
   text: string;
 }
 
 export interface LyricsLine {
   timeMs: number | null;
+  endMs?: number | null;
   text: string;
   words?: LyricsWord[];
+  isInstrumentalBreak?: boolean;
 }
 
 export interface LyricsResponse {
   synced: boolean;
   source: string;
   lines: LyricsLine[];
+  syncType?: LyricsSyncType | null;
+  state?: LyricsResultState | null;
+  confidence?: number | null;
+  providerOffsetMs?: number;
+  userOffsetMs?: number;
+  canonicalKey?: string | null;
 }
 
 export interface NetworkLyricsSettings {

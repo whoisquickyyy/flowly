@@ -32,6 +32,10 @@ class AudioEngine {
   private deckNormTrackKey: Record<'A' | 'B', string | null> = { A: null, B: null };
   private deckNormGainLinear: Record<'A' | 'B', number> = { A: 1.0, B: 1.0 };
   private playbackSpeed = 1.0;
+
+  getPlaybackSpeed(): number {
+    return this.playbackSpeed;
+  }
   private pitchAuto = true;
   private pitchSemitones = 0;
   private vibeReverbAmount = 0;

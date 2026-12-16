@@ -30,6 +30,9 @@ pub struct AppState {
     pub sc_refresh_lock: tokio::sync::Mutex<()>,
     /// Троттл сохранения сессии (позиция/playing в vault) — не чаще раза в 5 секунд
     pub session_save_at: std::sync::Mutex<Option<std::time::Instant>>,
+    pub lyrics_token: Arc<RwLock<Option<String>>>,
+    pub lyrics_engine: Arc<flowly_core::lyrics_v2::LyricsEngine>,
+    pub active_lyrics_fetch: Arc<tokio::sync::Mutex<(u64, Option<flowly_core::lyrics_v2::LyricsFetchToken>)>>,
 }
 
 impl AppState {
@@ -140,6 +143,8 @@ impl AppState {
         });
 
         let sc_oauth = SoundCloudOAuthState::from_secrets(&store.data);
+        let lyrics_token = Arc::new(RwLock::new(store.data.yandex_token.clone()));
+        let lyrics_engine = crate::lyrics::build_desktop_lyrics_engine(&app_data_dir, Arc::clone(&lyrics_token));
 
         Self {
             player: Arc::new(RwLock::new(player)),
@@ -161,6 +166,9 @@ impl AppState {
             loudness_cache,
             sc_oauth: Arc::new(RwLock::new(sc_oauth)),
             sc_refresh_lock: tokio::sync::Mutex::new(()),
+            lyrics_token,
+            lyrics_engine,
+            active_lyrics_fetch: Arc::new(tokio::sync::Mutex::new((0, None))),
         }
     }
 }
