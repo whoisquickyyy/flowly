@@ -1734,10 +1734,6 @@ impl YandexMusicProvider {
     ) -> Option<(Client, String, String, String, serde_json::Value)> {
         let token = self.token.clone()?;
         let raw = track_id.trim_start_matches("ym:").to_string();
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
         let ts_iso = iso8601_utc_now();
         let played_clamped = (played_sec.max(0.0).min(3600.0) * 1000.0).round() / 1000.0;
         let track_len = track_duration_sec
@@ -1776,7 +1772,7 @@ impl YandexMusicProvider {
                 play["radioSessionId"] = serde_json::json!(sid);
             }
         }
-        let url = format!("{}/plays?clientNow={}", self.rotor_base_url, now_secs);
+        let url = format!("{}/plays?clientNow={}", self.rotor_base_url, ts_iso);
         Some((
             self.client.clone(),
             url,
