@@ -1,7 +1,9 @@
 # Flowly Intelligent AutoMix — Roadmap & Architecture Plan
 
 > Статус: **Утверждённое направление развития** (только документация).
-> Связанный документ: [FLOWLY_DESKTOP_MIGRATION_PLAN.md](file:///c:/Projects/music-zcode/docs/roadmap/FLOWLY_DESKTOP_MIGRATION_PLAN.md) — все остальные этапы существующего roadmap сохраняются без изменений.
+> Связанные документы:
+> - [FLOWLY_DESKTOP_MIGRATION_PLAN.md](file:///c:/Projects/music-zcode/docs/roadmap/FLOWLY_DESKTOP_MIGRATION_PLAN.md) — все остальные этапы существующего roadmap сохраняются без изменений.
+> - [FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md](file:///c:/Projects/music-zcode/docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md) — архитектура будущего нативного Dual Deck движка (CPAL + Symphonia + `signalsmith-stretch`) с опорой на референсы `SoundCloud-Core` / `SoundCloud-Desktop`.
 > Текущий приоритет перед началом новых этапов: **завершение и приёмка PC 7.3**.
 
 ---
@@ -20,8 +22,9 @@
 - **Общий Rust Core (`crates/flowly-core`):**
   - Анализ аудио (`AudioAnalysisV2`, `MusicIndex`): BPM, confidence, tempo stability, beat grid, downbeats, Camelot key, энергия, фразы, вокальные участки, EBU R128 loudness.
   - Планирование (`TransitionPlan` + будущий `TransitionFxPlan`): выбор музыкальной стратегии, cue points (`out_start`, `in_start`), параметров DSP, эффектов, автоматизации и timeline.
-- **Платформенные аудиодвижки (Desktop Web Audio, iOS `AVAudioEngine`, Android):**
-  - Точное исполнение `TransitionPlan` / `TransitionFxPlan` по аудиочасам платформы (`AudioContext.currentTime` на Desktop, `AVAudioTime` на iOS), отмена устаревшей автоматизации при seek/skip/pause и защита от клиппинга.
+- **Платформенные аудиодвижки (Desktop Web Audio → будущий Native Dual Deck Engine, iOS `AVAudioEngine`, Android):**
+  - Точное исполнение `TransitionPlan` / `TransitionFxPlan` по аудиочасам платформы (`AudioContext.currentTime` на Desktop сейчас, sample-accurate `AudioClock` в Native Audio Engine, `AVAudioTime` на iOS), отмена устаревшей автоматизации при seek/skip/pause и защита от клиппинга.
+  - В будущем Native Audio Engine (см. [FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md](file:///c:/Projects/music-zcode/docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md)) DSP-автоматизация (`Bass Swap`, `Filter Sweep`, `Echo Out`, `Reverb Tail`, `Beat Loop`, `signalsmith-stretch` tempo recovery) исполняется прямо в сэмпловом микшере Dual Deck без зависимости от `setTimeout`/`timeupdate` и WebView2.
 
 ---
 
@@ -50,17 +53,25 @@
 - Отсутствие реактивных циклов диагностики и счётчики вызовов/replan/dedup + история последних 20 переходов.
 - Подтверждение реального выполнения `BeatBlend`, `PhraseMix`, `BassSwap`, `EnergyMatch` на совместимых парах.
 
-### PC 7.5 — Общий Transition FX Engine (с сохранением Legacy-эффектов)
-- Вынесение описательной модели эффектов (`TransitionFxPlan`) в `flowly-core` без привязки к Web Audio / Apple API.
-- Совместимое отображение всех Legacy-эффектов (`Muffle`, `Rise`, `Vinyl Brake`, `Tape Whoosh`, `Clean Whip`, `Echo Tail`, `Filter Cut`) поверх общего Core-контракта.
+### PC 7.5 — Общий Transition FX Engine (после приёмки PC 6.6)
+- Вынесение описательной модели эффектов (`TransitionFxPlan`) в `flowly-core` без привязки к Web Audio / Apple / CPAL API.
+- Совместимое отображение всех Legacy-эффектов (`Muffle`, `Rise`, `Vinyl Brake`, `Tape Whoosh`, `Clean Whip`, `Echo Tail`, `Filter Cut`), единый lifecycle автоматизации (generation guards, отмена при seek/skip) и контрактные тесты.
+- **WebAudio** сохраняется как рабочий альтернативный движок до полной приёмки Native Audio Engine.
 
-### PC 7.6 — Echo Out, Filter Sweep, Reverb Tail, Phrase Cut
-- Реализация планирования (в Core) и DSP-исполнения (в Web Audio Engine) для `Echo Out`, `Filter Sweep`, `Reverb Tail` и `Phrase Cut` с привязкой к beat grid и фразам.
+### PC 7.5.1–7.5.5 — Native Audio Engine (Dual Deck, Portable DSP, A/B, Tray 2.0)
+- **PC 7.5.1 — Native Audio Prototype:** CPAL output, Symphonia, выбор устройства и stall recovery без WebAudio.
+- **PC 7.5.2 — Streaming Dual Deck + AudioClock:** потоковые Deck A / Deck B поверх `AudioCacheV2`, sample-accurate `AudioClock` и unity-bypass `signalsmith-stretch`.
+- **PC 7.5.3 — Legacy DSP Migration:** перенос portable DSP (отделённого от платформенного вывода для будущего iOS/Android) в Native Dual Deck с жёсткими realtime-инвариантами (без аллокаций, mutex, I/O и IPC в callback).
+- **PC 7.5.4 — Native vs WebAudio A/B:** сравнительное A/B-прослушивание обоих движков на одинаковых парах треков.
+- **PC 7.5.5 — Tray Mode 2.0 + Spectrum Pipeline:** спектр только при активной подписке, выгрузка WebView2 в трее и реальные бенчмарки CPU/RAM (до бенчмарков цели считаются предварительными).
 
-### PC 7.7 — Beat Loop, Loop Roll, Flanger, Beat Repeat
-- Beat-synced техники уровня Traktor (`Beat Loop`, `Loop Roll`, `Flanger`, `Beat Repeat`) с жёсткой проверкой `beat_grid_reliability` и автоматическим откатом при нестабильном темпе.
+### PC 7.6 — Echo Out, Filter Sweep, Reverb Tail, Phrase Cut (на Native DSP)
+- Реализация планирования (в Core) и sample-accurate DSP-исполнения (в Native DSP и WebAudio-фолбэке) для `Echo Out`, `Filter Sweep`, `Reverb Tail` и `Phrase Cut` с привязкой к beat grid и фразам.
 
-### PC 7.8 — Интеллектуальное комбинирование техник и DSP Automation
+### PC 7.7 — Beat Loop, Loop Roll, Flanger, Beat Repeat (на Native DSP)
+- Beat-synced техники уровня Traktor (`Beat Loop`, `Loop Roll`, `Flanger`, `Beat Repeat`) на Native DSP с жёсткой проверкой `beat_grid_reliability` и автоматическим откатом при нестабильном темпе.
+
+### PC 7.8 — Интеллектуальное комбинирование техник и DSP Automation (на Native DSP)
 - Комбинирование техник (например, `Phrase Cut` + `Echo Out`, `Bass Swap` + `Filter Sweep`) по музыкальному контексту, энергии и вокалу, с точной кривой автоматизации и защитой от перегрузки.
 
 ### PC 7.9 — Реальное A/B-прослушивание и настройка качества
