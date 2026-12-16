@@ -228,6 +228,8 @@ pub fn spawn_source_decoder(
 
                 if producer.vacant_len() < 4096 {
                     let dc = clock.deck(deck);
+                    let total = (producer.occupied_len() + producer.vacant_len()).max(1) as f32;
+                    dc.set_buffer_fill_ratio(producer.occupied_len() as f32 / total);
                     if dc.state() == EngineState::Buffering {
                         dc.set_state(buffering_target_state);
                     }
@@ -296,6 +298,8 @@ pub fn spawn_source_decoder(
                         offset += pushed;
 
                         let dc = clock.deck(deck);
+                        let total = (producer.occupied_len() + producer.vacant_len()).max(1) as f32;
+                        dc.set_buffer_fill_ratio(producer.occupied_len() as f32 / total);
                         if dc.state() == EngineState::Buffering
                             && producer.occupied_len() >= PREBUFFER_FRAMES * 2
                         {

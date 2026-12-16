@@ -910,3 +910,59 @@ export async function openDiagnosticsFolder(): Promise<string | null> {
   return invoke<string>('open_diagnostics_folder').catch(() => null);
 }
 
+export async function getAudioEngineBackend(): Promise<import('./types').AudioEngineBackend> {
+  if (!isTauri()) return 'webaudio';
+  const res = await invoke<string>('get_audio_engine_backend').catch(() => 'webaudio');
+  return res === 'native' ? 'native' : 'webaudio';
+}
+
+export async function setAudioEngineBackend(
+  backend: import('./types').AudioEngineBackend,
+): Promise<import('./types').AudioEngineBackend> {
+  if (!isTauri()) return 'webaudio';
+  const res = await invoke<string>('set_audio_engine_backend', { backend }).catch(() => 'webaudio');
+  return res === 'native' ? 'native' : 'webaudio';
+}
+
+export async function nativeAudioLoadAndPlay(
+  url: string,
+  volume: number,
+  startPlaying: boolean,
+): Promise<import('./types').NativeAudioDiagnostics | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').NativeAudioDiagnostics>('native_audio_load_and_play', {
+    url,
+    volume,
+    startPlaying,
+  });
+}
+
+export async function nativeAudioSetPlaying(
+  playing: boolean,
+): Promise<import('./types').NativeAudioDiagnostics | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').NativeAudioDiagnostics>('native_audio_set_playing', { playing }).catch(() => null);
+}
+
+export async function nativeAudioSeek(
+  positionSec: number,
+): Promise<import('./types').NativeAudioDiagnostics | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').NativeAudioDiagnostics>('native_audio_seek', { positionSec }).catch(() => null);
+}
+
+export async function nativeAudioSetVolume(volume: number): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('native_audio_set_volume', { volume }).catch(() => {});
+}
+
+export async function nativeAudioStop(): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('native_audio_stop').catch(() => {});
+}
+
+export async function getNativeAudioDiagnostics(): Promise<import('./types').NativeAudioDiagnostics | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').NativeAudioDiagnostics>('get_native_audio_diagnostics').catch(() => null);
+}
+

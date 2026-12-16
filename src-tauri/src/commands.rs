@@ -4915,6 +4915,81 @@ pub async fn install_ota_update(app: tauri::AppHandle, beta: bool) -> Result<boo
     Ok(true)
 }
 
+#[tauri::command]
+pub async fn get_audio_engine_backend(state: State<'_, AppState>) -> Result<String, String> {
+    let ctrl = state.native_audio.lock().await;
+    Ok(ctrl.backend().as_str().to_string())
+}
+
+#[tauri::command]
+pub async fn set_audio_engine_backend(
+    state: State<'_, AppState>,
+    backend: String,
+) -> Result<String, String> {
+    let next = crate::native_audio::AudioEngineBackend::from_str_lossy(&backend);
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.set_backend(next);
+    Ok(ctrl.backend().as_str().to_string())
+}
+
+#[tauri::command]
+pub async fn native_audio_load_and_play(
+    state: State<'_, AppState>,
+    url: String,
+    volume: u8,
+    start_playing: bool,
+) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
+    let rt = tokio::runtime::Handle::current();
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.load_and_play(&url, volume, start_playing, rt)?;
+    Ok(ctrl.diagnostics())
+}
+
+#[tauri::command]
+pub async fn native_audio_set_playing(
+    state: State<'_, AppState>,
+    playing: bool,
+) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.set_playing(playing);
+    Ok(ctrl.diagnostics())
+}
+
+#[tauri::command]
+pub async fn native_audio_seek(
+    state: State<'_, AppState>,
+    position_sec: f64,
+) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.seek(position_sec)?;
+    Ok(ctrl.diagnostics())
+}
+
+#[tauri::command]
+pub async fn native_audio_set_volume(
+    state: State<'_, AppState>,
+    volume: u8,
+) -> Result<(), String> {
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.set_volume(volume);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn native_audio_stop(state: State<'_, AppState>) -> Result<(), String> {
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.stop();
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_native_audio_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
+    let mut ctrl = state.native_audio.lock().await;
+    Ok(ctrl.diagnostics())
+}
+
 #[cfg(test)]
 mod wave_regression_tests {
     use super::*;

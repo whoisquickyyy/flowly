@@ -48,6 +48,7 @@ pub struct DeckClock {
     clear_ring_seq: AtomicU64,
     eof_flag: AtomicBool,
     underrun_count: AtomicU64,
+    buffer_fill_bits: std::sync::atomic::AtomicU32,
 }
 
 impl DeckClock {
@@ -60,6 +61,7 @@ impl DeckClock {
             clear_ring_seq: AtomicU64::new(0),
             eof_flag: AtomicBool::new(false),
             underrun_count: AtomicU64::new(0),
+            buffer_fill_bits: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
         }
     }
 
@@ -121,6 +123,17 @@ impl DeckClock {
 
     pub fn is_eof(&self) -> bool {
         self.eof_flag.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn set_buffer_fill_ratio(&self, ratio: f32) {
+        self.buffer_fill_bits
+            .store(ratio.clamp(0.0, 1.0).to_bits(), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn buffer_fill_ratio(&self) -> f32 {
+        f32::from_bits(self.buffer_fill_bits.load(Ordering::Acquire))
     }
 }
 

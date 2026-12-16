@@ -48,6 +48,7 @@ pub enum MixerCommand {
         deck: DeckId,
         gain_linear: f32,
     },
+    SetMasterVolume(f32),
     SetMasterEq(MasterEqSettings),
     CancelTransition,
 }
@@ -104,6 +105,7 @@ struct DualDeckCallbackState {
     clock: AudioClock,
     fx_stage: Box<dyn TransitionFxStage>,
     dsp: DualDeckDsp,
+    master_volume: f32,
     last_clear_a: u64,
     last_clear_b: u64,
     transition: PendingTransition,
@@ -130,7 +132,7 @@ fn read_deck_into(
     if frames_read > 0 {
         dc.record_frames_consumed(frames_read);
     }
-    if had_underrun && !is_eof {
+    if had_underrun && !is_eof && dc.state() == EngineState::Playing {
         dc.record_underrun();
     }
 }
@@ -220,6 +222,13 @@ impl DualDeckCallbackState {
                         DeckId::A => self.dsp.norm_gain_a = g,
                         DeckId::B => self.dsp.norm_gain_b = g,
                     }
+                }
+                MixerCommand::SetMasterVolume(vol) => {
+                    self.master_volume = if vol.is_finite() {
+                        vol.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
                 }
                 MixerCommand::SetMasterEq(settings) => {
                     self.dsp.apply_master_eq(&settings);
@@ -521,6 +530,11 @@ impl DualDeckCallbackState {
 
     #[inline]
     fn finish_master_chain(&mut self, samples: usize, sample_rate: u32, batch_frames: usize) {
+        if (self.master_volume - 1.0).abs() > 1e-5 {
+            for s in &mut self.mix_scratch[..samples] {
+                *s *= self.master_volume;
+            }
+        }
         self.dsp.process_master_bus(&mut self.mix_scratch[..samples]);
         let pos = self.clock.position_sec();
         self.fx_stage
@@ -603,6 +617,7 @@ pub fn open_dual_deck_stream(
         clock,
         fx_stage,
         dsp: DualDeckDsp::new(sample_rate),
+        master_volume: 1.0,
         last_clear_a,
         last_clear_b,
         transition: PendingTransition::None,

@@ -16,6 +16,7 @@ mod loudness;
 mod lyrics;
 mod media_controls;
 mod models;
+mod native_audio;
 mod network;
 mod player;
 mod providers;
@@ -520,6 +521,14 @@ pub fn run() {
             commands::sync_from_ynison,
             commands::report_wave_feedback,
             commands::open_external_url,
+            commands::get_audio_engine_backend,
+            commands::set_audio_engine_backend,
+            commands::native_audio_load_and_play,
+            commands::native_audio_set_playing,
+            commands::native_audio_seek,
+            commands::native_audio_set_volume,
+            commands::native_audio_stop,
+            commands::get_native_audio_diagnostics,
             together::commands::together_host,
             together::commands::together_join,
             together::commands::together_leave,

@@ -16,11 +16,13 @@
   import type {
     ActivityConfig,
     AudioEffectsConfig,
+    AudioEngineBackend,
     AutoMixHybridDiagnostics,
     AutoMixPlannerMode,
     CustomBgConfig,
     HybridTransitionPlan,
     MixConfig,
+    NativeAudioDiagnostics,
     NetworkLyricsSettings,
     Playlist,
     ProxyConfig,
@@ -208,6 +210,12 @@
       ? 'hybrid'
       : 'legacy'
   );
+  let audioEngineBackend = $state<AudioEngineBackend>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_audio_engine_backend') === 'native'
+      ? 'native'
+      : 'webaudio'
+  );
+  let nativeAudioDiag = $state<NativeAudioDiagnostics | null>(null);
   let hybridDiag = $state<AutoMixHybridDiagnostics | null>(
     typeof window !== 'undefined'
       ? ((window as unknown as Record<string, unknown>).__flowlyHybridDiag as AutoMixHybridDiagnostics | null) ?? null
@@ -240,6 +248,32 @@
     }
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('flowly:automix-mode-changed', { detail: mode }));
+    }
+  }
+
+  async function refreshNativeAudioDiag() {
+    nativeAudioDiag = await api.getNativeAudioDiagnostics();
+  }
+
+  $effect(() => {
+    if (audioEngineBackend !== 'native') {
+      nativeAudioDiag = null;
+      return;
+    }
+    void refreshNativeAudioDiag();
+    const timer = setInterval(() => {
+      void refreshNativeAudioDiag();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+
+  function setAudioEngineBackend(backend: AudioEngineBackend) {
+    audioEngineBackend = backend;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_audio_engine_backend', backend);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('flowly:audio-engine-backend-changed', { detail: backend }));
     }
   }
 
@@ -1833,6 +1867,37 @@
         </div>
       </div>
       <div class="cache-row">
+        <div class="cache-row-left"><span>Audio Engine (Experimental)</span></div>
+        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+          <button
+            type="button"
+            class="btn-sm"
+            style={audioEngineBackend === 'webaudio' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => setAudioEngineBackend('webaudio')}
+          >
+            WebAudio
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            style={audioEngineBackend === 'native' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => setAudioEngineBackend('native')}
+          >
+            Native Rust
+          </button>
+        </div>
+      </div>
+      {#if audioEngineBackend === 'native' && nativeAudioDiag}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Native Audio · State / Device</span></div>
+          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Buffer / Underruns / RSS</span></div>
+          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
+        </div>
+      {/if}
+      <div class="cache-row">
         <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
         <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
           <button
@@ -2478,6 +2543,37 @@
           </button>
         </div>
       </div>
+      <div class="cache-row">
+        <div class="cache-row-left"><span>Audio Engine (Experimental)</span></div>
+        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+          <button
+            type="button"
+            class="btn-sm"
+            style={audioEngineBackend === 'webaudio' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => setAudioEngineBackend('webaudio')}
+          >
+            WebAudio
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            style={audioEngineBackend === 'native' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => setAudioEngineBackend('native')}
+          >
+            Native Rust
+          </button>
+        </div>
+      </div>
+      {#if audioEngineBackend === 'native' && nativeAudioDiag}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Native Audio · State / Device</span></div>
+          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Buffer / Underruns / RSS</span></div>
+          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
+        </div>
+      {/if}
       <div class="cache-row">
         <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
         <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">

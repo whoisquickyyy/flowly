@@ -43,6 +43,9 @@ pub struct PlaybackSnapshot {
     pub crossfade_active: bool,
     pub transition_timing_error_ms: f64,
     pub reconnect_count: u64,
+    pub buffer_fill_ratio: f32,
+    pub device_lost: bool,
+    pub device_name: Option<String>,
     pub eof: bool,
     pub deck_a: DeckSnapshot,
     pub deck_b: DeckSnapshot,
@@ -154,6 +157,21 @@ impl NativeAudioEngine {
         path: &Path,
         start_playing: bool,
     ) -> Result<TrackMediaInfo, EngineError> {
+        self.load_deck_source(
+            deck,
+            AudioSourceKind::LocalFile(path.to_path_buf()),
+            Some(path.to_path_buf()),
+            start_playing,
+        )
+    }
+
+    pub fn load_deck_source(
+        &mut self,
+        deck: DeckId,
+        source: AudioSourceKind,
+        local_path: Option<PathBuf>,
+        start_playing: bool,
+    ) -> Result<TrackMediaInfo, EngineError> {
         let device_rate = self.ensure_output_open()?;
         self.stop_deck(deck);
 
@@ -174,7 +192,7 @@ impl NativeAudioEngine {
 
         let (info, decoder) = spawn_source_decoder(
             deck,
-            AudioSourceKind::LocalFile(path.to_path_buf()),
+            source,
             device_rate,
             producer,
             self.clock.clone(),
@@ -185,7 +203,7 @@ impl NativeAudioEngine {
             let slot = self.slot_mut(deck);
             slot.decoder = Some(decoder);
             slot.media_info = Some(info.clone());
-            slot.local_path = Some(path.to_path_buf());
+            slot.local_path = local_path;
         }
 
         if start_playing {
@@ -410,6 +428,10 @@ impl NativeAudioEngine {
         self.send_cmd(MixerCommand::SetMasterEq(settings));
     }
 
+    pub fn set_master_volume(&mut self, gain_linear: f32) {
+        self.send_cmd(MixerCommand::SetMasterVolume(gain_linear));
+    }
+
     /// Schedule a sample-accurate gapless handoff from `from` deck to `to` deck.
     /// Returns the planned `at_output_frame`.
     pub fn schedule_gapless(
@@ -531,6 +553,9 @@ impl NativeAudioEngine {
             crossfade_active: self.clock.is_crossfade_active(),
             transition_timing_error_ms: self.clock.transition_timing_error_ms(),
             reconnect_count: self.supervisor.reconnect_count(),
+            buffer_fill_ratio: self.clock.deck(active).buffer_fill_ratio(),
+            device_lost: self.supervisor.is_device_lost(),
+            device_name: self.supervisor.selected_device_name().map(str::to_string),
             eof: active_snap.eof,
             deck_a,
             deck_b,

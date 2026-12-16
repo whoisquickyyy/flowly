@@ -97,7 +97,13 @@
     setPendingHybridPlan,
   } from './lib/hybridTransitionAdapter';
   import { withFxPlanTiming } from './lib/transitionFxPlan';
-  import type { AutoMixHybridDiagnostics, AutoMixPlannerMode, HybridTransitionPlan, TransitionFxPlan } from './lib/types';
+  import type {
+    AudioEngineBackend,
+    AutoMixHybridDiagnostics,
+    AutoMixPlannerMode,
+    HybridTransitionPlan,
+    TransitionFxPlan,
+  } from './lib/types';
   import { analyzeTrackAudio, injectV2AnalysisSnapshot } from './lib/trackAnalyzer';
   import * as api from './lib/api';
   import type {
@@ -206,6 +212,12 @@
       ? 'hybrid'
       : 'legacy'
   );
+  let audioEngineBackend = $state<AudioEngineBackend>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_audio_engine_backend') === 'native'
+      ? 'native'
+      : 'webaudio'
+  );
+  let nativeEofAdvanceTrackId = '';
   let hybridPlanSlots = createInitialHybridPlanSlotState();
   let pendingHybridPlan = $state<HybridTransitionPlan | null>(null);
   let hybridPlanInFlightKey = '';
@@ -497,6 +509,27 @@
   }
 
   $effect(() => {
+    if (audioEngineBackend !== 'native' || !api.isTauri()) return;
+    const timer = setInterval(async () => {
+      if (!player.is_playing || !player.current_track) return;
+      const diag = await api.getNativeAudioDiagnostics();
+      if (!diag || diag.backend !== 'native') return;
+      const sec = Math.max(0, Math.floor(diag.positionSec));
+      if (player.position_sec !== sec) {
+        player.position_sec = sec;
+      }
+      if (
+        (diag.eof || (diag.durationSec > 1 && diag.positionSec >= diag.durationSec - 0.15)) &&
+        nativeEofAdvanceTrackId !== player.current_track.id
+      ) {
+        nativeEofAdvanceTrackId = player.current_track.id;
+        void handleNext(false);
+      }
+    }, 350);
+    return () => clearInterval(timer);
+  });
+
+  $effect(() => {
     if (typeof window === 'undefined') return;
     const onModeChange = (ev: Event) => {
       const nextMode = (ev as CustomEvent<AutoMixPlannerMode>).detail === 'hybrid' ? 'hybrid' : 'legacy';
@@ -523,6 +556,40 @@
       }
     };
     window.addEventListener('flowly:automix-mode-changed', onModeChange);
+
+    const onBackendChange = async (ev: Event) => {
+      const nextBackend: AudioEngineBackend =
+        (ev as CustomEvent<AudioEngineBackend>).detail === 'native' ? 'native' : 'webaudio';
+      audioEngineBackend = nextBackend;
+      await api.setAudioEngineBackend(nextBackend);
+      if (nextBackend === 'native') {
+        clearDeckTimers('A');
+        clearDeckTimers('B');
+        audioA?.pause();
+        audioA?.removeAttribute('src');
+        audioB?.pause();
+        audioB?.removeAttribute('src');
+        void audioEngine.suspend();
+        const url = player.current_track?.playbackUrl;
+        if (url) {
+          const resumeSec = Number(player.position_sec ?? 0);
+          await api.nativeAudioLoadAndPlay(url, player.volume, player.is_playing).catch(() => {});
+          if (resumeSec > 1) {
+            await api.nativeAudioSeek(resumeSec);
+          }
+        }
+      } else {
+        void audioEngine.resume();
+        if (player.current_track?.playbackUrl && audioA && audioB) {
+          lastLoadedUrl = null;
+          resumeSeekArmed = (player.position_sec ?? 0) > 1;
+        }
+      }
+    };
+    window.addEventListener('flowly:audio-engine-backend-changed', onBackendChange);
+    if (audioEngineBackend === 'native') {
+      void api.setAudioEngineBackend('native');
+    }
 
     let unlistenAnalysis: (() => void) | null = null;
     if (api.isTauri()) {
@@ -986,6 +1053,27 @@
     if (typeof localStorage === 'undefined') return 'default';
     return localStorage.getItem('flowly_audio_output_id') || 'default';
   }
+
+  $effect(() => {
+    if (audioEngineBackend !== 'native' || !api.isTauri()) return;
+    const timer = setInterval(async () => {
+      if (!player.is_playing || !player.current_track) return;
+      const diag = await api.getNativeAudioDiagnostics();
+      if (!diag || diag.backend !== 'native') return;
+      const sec = Math.max(0, Math.floor(diag.positionSec));
+      if (player.position_sec !== sec) {
+        player.position_sec = sec;
+      }
+      if (
+        (diag.eof || (diag.durationSec > 1 && diag.positionSec >= diag.durationSec - 0.15)) &&
+        nativeEofAdvanceTrackId !== player.current_track.id
+      ) {
+        nativeEofAdvanceTrackId = player.current_track.id;
+        void handleNext(false);
+      }
+    }, 350);
+    return () => clearInterval(timer);
+  });
 
   $effect(() => {
     if (typeof window === 'undefined') return;
@@ -2292,6 +2380,27 @@
         Boolean(prevDeck && !prevDeck.paused);
 
       if (url) {
+        if (audioEngineBackend === 'native') {
+          clearDeckTimers('A');
+          clearDeckTimers('B');
+          audioA.pause();
+          audioA.removeAttribute('src');
+          audioB.pause();
+          audioB.removeAttribute('src');
+          void audioEngine.suspend();
+          const resumeAt = resumeSeekArmed ? Number(player.position_sec ?? 0) : 0;
+          resumeSeekArmed = false;
+          nativeEofAdvanceTrackId = '';
+          void api
+            .nativeAudioLoadAndPlay(url, player.volume, player.is_playing)
+            .then(() => {
+              if (resumeAt > 3) {
+                return api.nativeAudioSeek(resumeAt);
+              }
+            })
+            .catch(() => {});
+          return;
+        }
         const targetDeck: 'A' | 'B' =
           (canCrossfade || isManualSkipHandoff) && prevDeck && !prevDeck.paused
             ? (activeDeck === 'A' ? 'B' : 'A')
@@ -3050,8 +3159,14 @@
     if (toggleInFlight) return;
     toggleInFlight = true;
     try {
-      void audioEngine.resume();
-      applyStatePreservingPosition(await api.togglePlayback());
+      if (audioEngineBackend === 'native') {
+        const next = await api.togglePlayback();
+        applyStatePreservingPosition(next);
+        void api.nativeAudioSetPlaying(next.is_playing);
+      } else {
+        void audioEngine.resume();
+        applyStatePreservingPosition(await api.togglePlayback());
+      }
     } finally {
       toggleInFlight = false;
     }
@@ -3736,9 +3851,13 @@
         syncHybridDiagWindow();
       }
     }
-    const cur = getActiveAudio();
-    if (cur && player.current_track?.playbackUrl) {
-      cur.currentTime = val;
+    if (audioEngineBackend === 'native') {
+      void api.nativeAudioSeek(val);
+    } else {
+      const cur = getActiveAudio();
+      if (cur && player.current_track?.playbackUrl) {
+        cur.currentTime = val;
+      }
     }
     const sec = Math.max(0, Math.floor(val));
     if (player.position_sec !== sec) {
@@ -3764,9 +3883,13 @@
     const clamped = Math.max(0, Math.min(100, Math.round(val)));
     const audioVol = toAudioVolume(clamped);
     player.volume = clamped;
-    if (audioA) audioA.volume = audioVol;
-    if (audioB) audioB.volume = audioVol;
-    audioEngine.resume();
+    if (audioEngineBackend === 'native') {
+      void api.nativeAudioSetVolume(clamped);
+    } else {
+      if (audioA) audioA.volume = audioVol;
+      if (audioB) audioB.volume = audioVol;
+      audioEngine.resume();
+    }
 
     if (volumeSaveTimer) clearTimeout(volumeSaveTimer);
     volumeSaveTimer = setTimeout(() => {

@@ -1,0 +1,478 @@
+use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use flowly_audio::{
+    AudioSourceKind, DeckId, EngineState, NativeAudioEngine, StreamReadiness,
+    StreamingMediaSource,
+};
+use serde::{Deserialize, Serialize};
+use symphonia::core::io::MediaSource;
+
+const HTTP_CHUNK_BYTES: usize = 128 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum AudioEngineBackend {
+    #[default]
+    Webaudio,
+    Native,
+}
+
+impl AudioEngineBackend {
+    pub fn from_str_lossy(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("native") {
+            Self::Native
+        } else {
+            Self::Webaudio
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Webaudio => "webaudio",
+            Self::Native => "native",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NativeAudioDiagnostics {
+    pub backend: String,
+    pub active: bool,
+    pub state: String,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub sample_rate: u32,
+    pub buffer_fill_pct: f32,
+    pub underrun_count: u64,
+    pub callback_count: u64,
+    pub reconnect_count: u64,
+    pub device_lost: bool,
+    pub device_name: Option<String>,
+    pub eof: bool,
+    pub process_rss_mb: f64,
+    pub last_error: Option<String>,
+}
+
+/// Progressive HTTP Range `MediaSource` for `proxy_server.rs` (`AudioCacheV2`)
+/// and remote HTTP streams, keeping only a bounded 128 KB chunk in RAM.
+pub struct HttpRangeMediaSource {
+    url: String,
+    client: reqwest::Client,
+    rt: tokio::runtime::Handle,
+    pos: u64,
+    total_bytes: Option<u64>,
+    seekable: bool,
+    chunk_start: u64,
+    chunk_buf: Vec<u8>,
+    available_bytes: Arc<AtomicU64>,
+    complete: Arc<AtomicBool>,
+}
+
+impl HttpRangeMediaSource {
+    pub fn open(url: String, rt: tokio::runtime::Handle) -> Result<Self, String> {
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| format!("reqwest client error: {e}"))?;
+
+        let (total_bytes, seekable, first_chunk) = rt.block_on(async {
+            let resp = client
+                .get(&url)
+                .header(reqwest::header::RANGE, format!("bytes=0-{}", HTTP_CHUNK_BYTES - 1))
+                .send()
+                .await
+                .map_err(|e| format!("HTTP range probe error: {e}"))?;
+
+            let status = resp.status();
+            if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                return Err(format!("HTTP status {status}"));
+            }
+            let seekable = status == reqwest::StatusCode::PARTIAL_CONTENT
+                || resp
+                    .headers()
+                    .get(reqwest::header::ACCEPT_RANGES)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.eq_ignore_ascii_case("bytes"))
+                    .unwrap_or(false);
+
+            let total_bytes = resp
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|cr| cr.split('/').nth(1))
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .or_else(|| {
+                    if status == reqwest::StatusCode::OK {
+                        resp.content_length()
+                    } else {
+                        None
+                    }
+                });
+
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| format!("HTTP initial chunk error: {e}"))?;
+            Ok::<_, String>((total_bytes, seekable, bytes.to_vec()))
+        })?;
+
+        let avail = first_chunk.len() as u64;
+        let is_complete = total_bytes.map(|t| avail >= t).unwrap_or(false);
+
+        Ok(Self {
+            url,
+            client,
+            rt,
+            pos: 0,
+            total_bytes,
+            seekable,
+            chunk_start: 0,
+            chunk_buf: first_chunk,
+            available_bytes: Arc::new(AtomicU64::new(avail)),
+            complete: Arc::new(AtomicBool::new(is_complete)),
+        })
+    }
+
+    fn fetch_chunk_at(&mut self, offset: u64) -> std::io::Result<usize> {
+        if let Some(total) = self.total_bytes {
+            if offset >= total {
+                return Ok(0);
+            }
+        }
+        let end = offset.saturating_add(HTTP_CHUNK_BYTES as u64 - 1);
+        let range_hdr = format!("bytes={offset}-{end}");
+        let mut last_err = String::new();
+
+        for attempt in 0..3 {
+            let res = self.rt.block_on(async {
+                let resp = self
+                    .client
+                    .get(&self.url)
+                    .header(reqwest::header::RANGE, &range_hdr)
+                    .send()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let status = resp.status();
+                if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+                    return Err(format!("HTTP {status}"));
+                }
+                let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+                Ok::<Vec<u8>, String>(bytes.to_vec())
+            });
+
+            match res {
+                Ok(data) => {
+                    let len = data.len();
+                    self.chunk_start = offset;
+                    self.chunk_buf = data;
+                    self.available_bytes
+                        .fetch_max(offset + len as u64, Ordering::AcqRel);
+                    if let Some(total) = self.total_bytes {
+                        if offset + len as u64 >= total {
+                            self.complete.store(true, Ordering::Release);
+                        }
+                    }
+                    return Ok(len);
+                }
+                Err(err) => {
+                    last_err = err;
+                    std::thread::sleep(Duration::from_millis(120 * (attempt + 1) as u64));
+                }
+            }
+        }
+
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("HTTP range fetch failed: {last_err}"),
+        ))
+    }
+}
+
+impl Read for HttpRangeMediaSource {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(total) = self.total_bytes {
+            if self.pos >= total {
+                return Ok(0);
+            }
+        }
+        let chunk_end = self.chunk_start + self.chunk_buf.len() as u64;
+        if self.pos < self.chunk_start || self.pos >= chunk_end {
+            let fetched = self.fetch_chunk_at(self.pos)?;
+            if fetched == 0 {
+                return Ok(0);
+            }
+        }
+        let local_off = (self.pos - self.chunk_start) as usize;
+        let available = self.chunk_buf.len().saturating_sub(local_off);
+        let to_copy = available.min(buf.len());
+        buf[..to_copy].copy_from_slice(&self.chunk_buf[local_off..local_off + to_copy]);
+        self.pos += to_copy as u64;
+        Ok(to_copy)
+    }
+}
+
+impl Seek for HttpRangeMediaSource {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let next: i64 = match pos {
+            SeekFrom::Start(n) => n as i64,
+            SeekFrom::Current(delta) => self.pos as i64 + delta,
+            SeekFrom::End(delta) => {
+                let total = self.total_bytes.ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::Unsupported, "Unknown byte length")
+                })?;
+                total as i64 + delta
+            }
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Negative seek position",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
+    }
+}
+
+impl MediaSource for HttpRangeMediaSource {
+    fn is_seekable(&self) -> bool {
+        self.seekable
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.total_bytes
+    }
+}
+
+impl StreamingMediaSource for HttpRangeMediaSource {
+    fn readiness(&self) -> StreamReadiness {
+        StreamReadiness {
+            available_bytes: self.available_bytes.load(Ordering::Acquire),
+            total_bytes: self.total_bytes,
+            is_complete: self.complete.load(Ordering::Acquire),
+        }
+    }
+}
+
+pub struct NativeAudioController {
+    backend: AudioEngineBackend,
+    engine: Option<NativeAudioEngine>,
+    last_error: Option<String>,
+    current_url: Option<String>,
+}
+
+impl NativeAudioController {
+    pub fn new() -> Self {
+        Self {
+            backend: AudioEngineBackend::Webaudio,
+            engine: None,
+            last_error: None,
+            current_url: None,
+        }
+    }
+
+    pub fn backend(&self) -> AudioEngineBackend {
+        self.backend
+    }
+
+    pub fn set_backend(&mut self, backend: AudioEngineBackend) {
+        self.backend = backend;
+        if backend == AudioEngineBackend::Webaudio {
+            if let Some(mut eng) = self.engine.take() {
+                eng.stop();
+            }
+            self.current_url = None;
+            self.last_error = None;
+        }
+    }
+
+    fn ensure_engine(&mut self) -> &mut NativeAudioEngine {
+        self.engine.get_or_insert_with(NativeAudioEngine::new)
+    }
+
+    fn volume_to_linear(volume: u8) -> f32 {
+        let norm = (volume.min(100) as f32) / 100.0;
+        norm * norm
+    }
+
+    pub fn load_and_play(
+        &mut self,
+        url_or_path: &str,
+        volume: u8,
+        start_playing: bool,
+        rt: tokio::runtime::Handle,
+    ) -> Result<(), String> {
+        self.backend = AudioEngineBackend::Native;
+        self.last_error = None;
+        self.current_url = Some(url_or_path.to_string());
+
+        let vol_lin = Self::volume_to_linear(volume);
+        let res = if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
+            let ext_hint = url_or_path
+                .split('?')
+                .next()
+                .and_then(|p| p.rsplit('.').next())
+                .filter(|ext| ext.len() <= 6 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
+                .map(|s| s.to_string());
+            let src = HttpRangeMediaSource::open(url_or_path.to_string(), rt)?;
+            let eng = self.ensure_engine();
+            eng.set_master_volume(vol_lin);
+            eng.load_deck_source(
+                DeckId::A,
+                AudioSourceKind::Custom {
+                    extension_hint: ext_hint,
+                    source: Box::new(src),
+                },
+                None,
+                start_playing,
+            )
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+        } else {
+            let path = if let Some(stripped) = url_or_path.strip_prefix("file:///") {
+                PathBuf::from(stripped.replace('/', "\\"))
+            } else {
+                PathBuf::from(url_or_path)
+            };
+            let eng = self.ensure_engine();
+            eng.set_master_volume(vol_lin);
+            eng.load_deck_file(DeckId::A, &path, start_playing)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        };
+
+        if let Err(ref e) = res {
+            self.last_error = Some(e.clone());
+        }
+        res
+    }
+
+    pub fn set_playing(&mut self, playing: bool) {
+        if let Some(eng) = self.engine.as_mut() {
+            if playing {
+                eng.resume();
+            } else {
+                eng.pause();
+            }
+        }
+    }
+
+    pub fn seek(&mut self, position_sec: f64) -> Result<(), String> {
+        if let Some(eng) = self.engine.as_mut() {
+            eng.seek(position_sec).map_err(|e| e.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: u8) {
+        if let Some(eng) = self.engine.as_mut() {
+            eng.set_master_volume(Self::volume_to_linear(volume));
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(eng) = self.engine.as_mut() {
+            eng.stop();
+        }
+        self.current_url = None;
+    }
+
+    pub fn diagnostics(&mut self) -> NativeAudioDiagnostics {
+        let rss_mb = current_process_rss_mb();
+        if let Some(eng) = self.engine.as_mut() {
+            let _ = eng.check_device_health();
+            let snap = eng.snapshot();
+            let state_str = match snap.state {
+                EngineState::Playing => "Playing",
+                EngineState::Paused => "Paused",
+                EngineState::Buffering => "Buffering",
+                EngineState::Ready => "Ready",
+                EngineState::Stopped => "Stopped",
+            };
+            NativeAudioDiagnostics {
+                backend: self.backend.as_str().to_string(),
+                active: snap.state != EngineState::Stopped,
+                state: state_str.to_string(),
+                position_sec: snap.position_sec,
+                duration_sec: snap.duration_sec,
+                sample_rate: snap.sample_rate,
+                buffer_fill_pct: (snap.buffer_fill_ratio * 100.0).round(),
+                underrun_count: snap.underrun_count,
+                callback_count: snap.callback_count,
+                reconnect_count: snap.reconnect_count,
+                device_lost: snap.device_lost,
+                device_name: snap.device_name,
+                eof: snap.eof,
+                process_rss_mb: rss_mb,
+                last_error: self.last_error.clone(),
+            }
+        } else {
+            NativeAudioDiagnostics {
+                backend: self.backend.as_str().to_string(),
+                active: false,
+                state: "Idle".to_string(),
+                position_sec: 0.0,
+                duration_sec: 0.0,
+                sample_rate: 0,
+                buffer_fill_pct: 0.0,
+                underrun_count: 0,
+                callback_count: 0,
+                reconnect_count: 0,
+                device_lost: false,
+                device_name: None,
+                eof: false,
+                process_rss_mb: rss_mb,
+                last_error: self.last_error.clone(),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn current_process_rss_mb() -> f64 {
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(
+            process: isize,
+            ppsmem_counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    unsafe {
+        let mut counters: ProcessMemoryCounters = std::mem::zeroed();
+        counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) != 0 {
+            return (counters.working_set_size as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0;
+        }
+    }
+    0.0
+}
+
+#[cfg(not(target_os = "windows"))]
+fn current_process_rss_mb() -> f64 {
+    0.0
+}

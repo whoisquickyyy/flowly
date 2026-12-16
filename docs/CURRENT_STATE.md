@@ -14,6 +14,7 @@ Updated: 2026-12-16
 - **Branch `desktop-native-audio` (PC 7.5.1)**: Prototype `crates/flowly-audio` (CPAL 0.17 + Symphonia 0.5 + bounded SPSC `ringbuf`, lock-free `AudioClock`, `TransitionFxStage` hook, play/pause/seek/stop, MP3/FLAC verified).
 - **Branch `desktop-native-audio` (PC 7.5.2)**: Streaming Dual Deck (`DeckId::A/B`), sample-based `AudioClock`, sample-accurate equal-power crossfade & gapless handoff, seek prebuffer gate (`0` underruns), `rubato` 0.16 sinc resampler, `AudioSourceKind` streaming abstraction, and `DeviceSupervisor`.
 - **Branch `desktop-native-audio` (PC 7.5.3)**: Legacy DSP migration in `crates/flowly-audio/src/dsp/` (RBJ `StereoBiquad`, 10-band `MasterEqChain` + 75 Hz bass boost with Unity Bypass, `MasterLimiter`, `LegacyFxPreset` `Fade`/`Rise`/`Muffle`/`BassSwap`/`BassCut`, `ManualSkipStyle` `VinylBrake`/`TapeWhoosh`/`CleanWhip`/`EchoTail`/`FilterCut`, per-deck normalization, pre-allocated zero-alloc callback).
+- **Branch `desktop-native-audio` (PC 7.5.4)**: Experimental `Native` Audio Engine backend in `src-tauri` (`native_audio.rs`, `HttpRangeMediaSource` 128 KB chunked streaming over `proxy_server`/`AudioCacheV2`), Developer Settings toggle (`WebAudio` default / `Native Rust`), compact Native Audio diagnostics, and `App.svelte` backend sync.
 
 ## Completed Phases
 - **PC 0 – PC 5.4.3**: Shared `flowly-core`, Yandex reliability, `AudioCacheV2`, Rotor Session 2.0, `PlaybackContext`, Lyrics V2, `AudioAnalysisV2` + `MusicIndex`.
@@ -23,6 +24,7 @@ Updated: 2026-12-16
 - **PC 7.5.1 (`desktop-native-audio`)**: `flowly-audio` native prototype (CPAL + Symphonia + SPSC `ringbuf`, `AudioClock`, `TransitionFxStage`).
 - **PC 7.5.2 (`desktop-native-audio`)**: Dual Deck streaming, sample-accurate scheduling, seek buffering fix, `rubato` resampling, `DeviceSupervisor`, `StreamingMediaSource` abstraction.
 - **PC 7.5.3 (`desktop-native-audio`)**: Portable Legacy DSP migration (`dsp/`), `TransitionFxPlan` FX curves, manual skip FX, 10-band EQ, limiter, Unity Bypass.
+- **PC 7.5.4 (`desktop-native-audio`)**: Experimental Native Audio backend in `src-tauri` + Developer Settings A/B toggle (`WebAudio` default).
 
 ## Verified Checks
 - `cargo test --manifest-path src-tauri/Cargo.toml -p flowly-core -- --quiet`: **108 passed, 0 failed**.
@@ -30,12 +32,13 @@ Updated: 2026-12-16
 - `npm run check` (`svelte-check`): **0 errors**.
 - `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `npm run build` + `cargo build`: **0 errors**.
 - `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **5 passed, 0 failed**.
-- `play_bench` Dual Deck (`MP3->FLAC` & `FLAC->MP3` `BassSwap` @ `48 kHz`): `timing_err=0.000ms`, `WorkingSet=16.3 MB`, `PrivateMem ~7.4–7.5 MB`, `CPU ~0.16–0.19s` over `3.44s` wall.
+- `npm run check` (`svelte-check`): **0 errors**.
+- `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `cargo build --manifest-path src-tauri/Cargo.toml` (dev): **0 errors**.
 
 ## Known Notes
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib` exits with `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND` for `WebView2Loader.dll` in test output dir); use `cargo check --tests` + `cargo test -p flowly-core` + `cargo build` + live runtime.
 - `scripts/dev-desktop.ps1` manages Vite (`localhost:1420`) and `src-tauri/target/debug/aura-music.exe` without touching release binaries.
 
 ## Roadmap Next
-- **PC 7.5.4 – 7.5.5**: Native vs WebAudio A/B, Tray Mode 2.0 (`docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md`).
+- **PC 7.5.5**: Tray Mode 2.0 + Spectrum Pipeline (`docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md`), plus live Desktop A/B acceptance of `Native Rust` backend on Yandex Music / UGC / censored replacements.
 - **PC 7.6 – 7.9, PC 8 – 9**: Intelligent AutoMix FX & Mix Studio (`docs/roadmap/FLOWLY_INTELLIGENT_AUTOMIX_PLAN.md`).

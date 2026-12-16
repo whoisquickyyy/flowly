@@ -464,6 +464,25 @@ export interface MusicIndexStats {
 }
 
 export type AutoMixPlannerMode = 'legacy' | 'hybrid';
+export type AudioEngineBackend = 'webaudio' | 'native';
+
+export interface NativeAudioDiagnostics {
+  backend: AudioEngineBackend;
+  active: boolean;
+  state: string;
+  positionSec: number;
+  durationSec: number;
+  sampleRate: number;
+  bufferFillPct: number;
+  underrunCount: number;
+  callbackCount: number;
+  reconnectCount: number;
+  deviceLost: boolean;
+  deviceName: string | null;
+  eof: boolean;
+  processRssMb: number;
+  lastError: string | null;
+}
 
 export type LegacyFxPreset = 'fade' | 'rise' | 'muffle' | 'bass-swap' | 'bass-cut';
 export type FxVolumeCurve = 'equal-power' | 's-curve' | 'linear';

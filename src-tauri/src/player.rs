@@ -139,6 +139,7 @@ pub struct AppState {
     pub diagnostics_recorders: Arc<std::sync::Mutex<crate::diagnostics_recorders::DiagnosticsRecorders>>,
     pub timeline: RwLock<Option<flowly_core::smart_queue::timeline::PlaybackTimeline>>,
     pub smart_queue_diag: Arc<std::sync::Mutex<Option<SmartQueueDiagnostics>>>,
+    pub native_audio: Arc<tokio::sync::Mutex<crate::native_audio::NativeAudioController>>,
 }
 
 impl AppState {
@@ -377,6 +378,7 @@ impl AppState {
             diagnostics_recorders,
             timeline: RwLock::new(restored_timeline),
             smart_queue_diag: Arc::new(std::sync::Mutex::new(None)),
+            native_audio: Arc::new(tokio::sync::Mutex::new(crate::native_audio::NativeAudioController::new())),
         }
     }
 }
