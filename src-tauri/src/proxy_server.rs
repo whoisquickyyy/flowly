@@ -368,12 +368,12 @@ pub async fn run_proxy_server(
                 } else {
                     &client
                 };
-                let mut req = use_client.get(&fetch_url).timeout(std::time::Duration::from_secs(8));
+                let mut req = use_client.get(&fetch_url);
                 if let Some(ref rng) = range_header {
                     req = req.header("Range", rng);
                 }
-                match req.send().await {
-                    Ok(r) => {
+                match tokio::time::timeout(std::time::Duration::from_secs(10), req.send()).await {
+                    Ok(Ok(r)) => {
                         if r.status().is_server_error() && attempt < 2 {
                             eprintln!("[proxy] upstream {} for {}", r.status(), fetch_url);
                             continue;
@@ -381,8 +381,14 @@ pub async fn run_proxy_server(
                         upstream = Some(r);
                         break;
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         eprintln!("[proxy] attempt {} error for {}: {}", attempt + 1, fetch_url, e);
+                        if attempt < 2 {
+                            continue;
+                        }
+                    }
+                    Err(_) => {
+                        eprintln!("[proxy] attempt {} headers timeout for {}", attempt + 1, fetch_url);
                         if attempt < 2 {
                             continue;
                         }
@@ -459,11 +465,45 @@ pub async fn run_proxy_server(
                 None
             };
             let mut cache_ok = stream_writer.is_some();
+            let mut writer_ok = true;
             let mut bytes_sent: u64 = 0;
             let mut resume_retries: u32 = 0;
 
             loop {
-                match upstream.chunk().await {
+                let chunk_res = match tokio::time::timeout(
+                    std::time::Duration::from_secs(20),
+                    upstream.chunk(),
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(_) => {
+                        eprintln!(
+                            "[proxy] chunk read timeout at byte {}",
+                            start_offset + bytes_sent
+                        );
+                        if resume_retries >= 2 || bytes_sent == 0 {
+                            cache_ok = false;
+                            break;
+                        }
+                        resume_retries += 1;
+                        let resume_from = start_offset + bytes_sent;
+                        let req = client
+                            .get(&fetch_url)
+                            .header("Range", format!("bytes={}-", resume_from));
+                        match tokio::time::timeout(std::time::Duration::from_secs(10), req.send()).await {
+                            Ok(Ok(r)) if r.status().as_u16() == 206 => {
+                                upstream = r;
+                                continue;
+                            }
+                            _ => {
+                                cache_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                };
+                match chunk_res {
                     Ok(Some(chunk)) => {
                         bytes_sent += chunk.len() as u64;
                         if cache_ok {
@@ -473,8 +513,10 @@ pub async fn run_proxy_server(
                                 }
                             }
                         }
-                        if writer.write_all(&chunk).await.is_err() {
-                            cache_ok = false;
+                        if writer_ok && writer.write_all(&chunk).await.is_err() {
+                            writer_ok = false;
+                        }
+                        if !writer_ok && !cache_ok {
                             break;
                         }
                     }
@@ -497,10 +539,9 @@ pub async fn run_proxy_server(
                         .await;
                         let req = client
                             .get(&fetch_url)
-                            .timeout(std::time::Duration::from_secs(10))
                             .header("Range", format!("bytes={}-", resume_from));
-                        match req.send().await {
-                            Ok(r) if r.status().as_u16() == 206 => {
+                        match tokio::time::timeout(std::time::Duration::from_secs(10), req.send()).await {
+                            Ok(Ok(r)) if r.status().as_u16() == 206 => {
                                 upstream = r;
                             }
                             _ => {
