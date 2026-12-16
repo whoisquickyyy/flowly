@@ -27,39 +27,71 @@ pub struct DiagnosticsConfig {
 pub struct AutoMixEvent {
     pub timestamp_ms: u64,
     pub event_kind: String, // plan | replan | analysis_request | preload_done | preload_cancel | transition_executed | transition_cancelled
+    #[serde(default)]
     pub transition_id: Option<u64>,
+    #[serde(default)]
     pub from_track_id: Option<String>,
+    #[serde(default)]
     pub from_title: Option<String>,
+    #[serde(default)]
     pub from_artist: Option<String>,
+    #[serde(default)]
     pub to_track_id: Option<String>,
+    #[serde(default)]
     pub to_title: Option<String>,
+    #[serde(default)]
     pub to_artist: Option<String>,
+    #[serde(default)]
     pub from_bpm: Option<f64>,
+    #[serde(default)]
     pub to_bpm: Option<f64>,
+    #[serde(default)]
     pub from_camelot: Option<String>,
+    #[serde(default)]
     pub to_camelot: Option<String>,
+    #[serde(default)]
     pub confidence: Option<f64>,
+    #[serde(default)]
     pub readiness_a: Option<String>,
+    #[serde(default)]
     pub readiness_b: Option<String>,
+    #[serde(default)]
     pub requested_planner: Option<String>,
+    #[serde(default)]
     pub planned_strategy: Option<String>,
+    #[serde(default)]
     pub executed_strategy: Option<String>,
     #[serde(default)]
     pub planned_dsp_preset: Option<String>,
+    #[serde(default)]
     pub actual_dsp_preset: Option<String>,
+    #[serde(default)]
     pub in_start_sec: Option<f64>,
+    #[serde(default)]
     pub out_start_sec: Option<f64>,
+    #[serde(default)]
     pub duration_sec: Option<f64>,
+    #[serde(default)]
     pub stretch_ratio: Option<f64>,
+    #[serde(default)]
     pub planned_start_sec: Option<f64>,
+    #[serde(default)]
     pub actual_start_sec: Option<f64>,
+    #[serde(default)]
     pub timing_error_ms: Option<i64>,
+    #[serde(default)]
     pub fallback_reason: Option<String>,
+    #[serde(default)]
     pub cancel_reason: Option<String>,
+    #[serde(default)]
     pub replan_reason: Option<String>,
+    #[serde(default)]
     pub analysis_requests: Option<u64>,
+    #[serde(default)]
     pub cache_hits: Option<u64>,
+    #[serde(default)]
     pub cache_misses: Option<u64>,
+    #[serde(default)]
     pub dedup_hits: Option<u64>,
 }
 
@@ -127,6 +159,12 @@ pub struct QueueEvent {
     pub is_repeat: bool,
     pub is_unexplored: bool,
     pub compatibility_bucket: String, // analyzed_compatible | analyzed_incompatible | unknown
+    #[serde(default)]
+    pub current_track_id: Option<String>,
+    #[serde(default)]
+    pub planned_next_track_id: Option<String>,
+    #[serde(default)]
+    pub actual_next_track_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +209,18 @@ pub struct QueueSessionSummary {
     pub near_tie_selections_count: usize,
     pub storage_bytes: u64,
     pub session_file: String,
+    #[serde(default)]
+    pub analysis_requested_count: u64,
+    #[serde(default)]
+    pub analysis_pending_count: usize,
+    #[serde(default)]
+    pub analysis_completed_count: u64,
+    #[serde(default)]
+    pub analysis_failed_count: u64,
+    #[serde(default)]
+    pub analysis_cache_hits: u64,
+    #[serde(default)]
+    pub analysis_last_failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -550,6 +600,12 @@ impl DiagnosticsRecorders {
             near_tie_selections_count: near_ties,
             storage_bytes: dir_size_bytes(&self.queue_dir),
             session_file: self.queue_file.to_string_lossy().to_string(),
+            analysis_requested_count: 0,
+            analysis_pending_count: 0,
+            analysis_completed_count: 0,
+            analysis_failed_count: 0,
+            analysis_cache_hits: 0,
+            analysis_last_failure_reason: None,
         }
     }
 

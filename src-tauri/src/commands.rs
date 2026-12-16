@@ -462,6 +462,50 @@ async fn play_track_inner_with_order(
             track.playback_url = Some(url);
         }
     }
+    {
+        let (a_scope, a_q, a_epoch) = match track.source {
+            SourceKind::Yandex => {
+                let reg = state.registry.read().await;
+                (
+                    reg.yandex.account_scope(),
+                    reg.yandex.quality(),
+                    reg.yandex.auth_epoch(),
+                )
+            }
+            SourceKind::SoundCloud => ("sc".to_string(), 0, 0),
+            SourceKind::Local => ("local".to_string(), 0, 0),
+        };
+        let _ = state.analysis_v2.schedule_or_get(
+            track.clone(),
+            crate::analysis_v2::AnalysisPriority::Next,
+            &state.track_cache,
+            &a_scope,
+            a_q,
+            a_epoch,
+        );
+    }
+    if !*state.wave_active.read().await {
+        let (a_scope, a_q, a_epoch) = match track.source {
+            SourceKind::Yandex => {
+                let reg = state.registry.read().await;
+                (
+                    reg.yandex.account_scope(),
+                    reg.yandex.quality(),
+                    reg.yandex.auth_epoch(),
+                )
+            }
+            SourceKind::SoundCloud => ("sc".to_string(), 0, 0),
+            SourceKind::Local => ("local".to_string(), 0, 0),
+        };
+        let _ = state.analysis_v2.schedule_or_get(
+            track.clone(),
+            crate::analysis_v2::AnalysisPriority::Current,
+            &state.track_cache,
+            &a_scope,
+            a_q,
+            a_epoch,
+        );
+    }
 
     let mut q_mut_op = "advance";
     let mut len_before = 0usize;
@@ -740,6 +784,9 @@ async fn play_track_inner_with_order(
                         is_repeat,
                         is_unexplored: !cur_analyzed,
                         compatibility_bucket: compat_bucket.clone(),
+                        current_track_id: Some(track.id.clone()),
+                        planned_next_track_id: player.shuffle_order.first().cloned().or_else(|| player.queue.get(cur_idx + 1).map(|t| t.id.clone())),
+                        actual_next_track_id: None,
                     });
                 }
                 drec.record_queue_event(crate::diagnostics_recorders::QueueEvent {
@@ -767,6 +814,9 @@ async fn play_track_inner_with_order(
                     is_repeat,
                     is_unexplored: !cur_analyzed,
                     compatibility_bucket: compat_bucket,
+                    current_track_id: prev_id,
+                    planned_next_track_id: player.shuffle_order.first().cloned(),
+                    actual_next_track_id: Some(track.id.clone()),
                 });
             }
         }
@@ -3341,6 +3391,50 @@ pub async fn preload_next_track(state: State<'_, AppState>) -> Result<Option<Tra
             track.playback_url = Some(url);
         }
     }
+    {
+        let (a_scope, a_q, a_epoch) = match track.source {
+            SourceKind::Yandex => {
+                let reg = state.registry.read().await;
+                (
+                    reg.yandex.account_scope(),
+                    reg.yandex.quality(),
+                    reg.yandex.auth_epoch(),
+                )
+            }
+            SourceKind::SoundCloud => ("sc".to_string(), 0, 0),
+            SourceKind::Local => ("local".to_string(), 0, 0),
+        };
+        let _ = state.analysis_v2.schedule_or_get(
+            track.clone(),
+            crate::analysis_v2::AnalysisPriority::Next,
+            &state.track_cache,
+            &a_scope,
+            a_q,
+            a_epoch,
+        );
+    }
+    if !*state.wave_active.read().await {
+        let (a_scope, a_q, a_epoch) = match track.source {
+            SourceKind::Yandex => {
+                let reg = state.registry.read().await;
+                (
+                    reg.yandex.account_scope(),
+                    reg.yandex.quality(),
+                    reg.yandex.auth_epoch(),
+                )
+            }
+            SourceKind::SoundCloud => ("sc".to_string(), 0, 0),
+            SourceKind::Local => ("local".to_string(), 0, 0),
+        };
+        let _ = state.analysis_v2.schedule_or_get(
+            track.clone(),
+            crate::analysis_v2::AnalysisPriority::Current,
+            &state.track_cache,
+            &a_scope,
+            a_q,
+            a_epoch,
+        );
+    }
     // В фоне считаем EBU R128 громкость для предзагруженного трека, чтобы на старте гейн уже был готов
     let bg_track = track.clone();
     let bg_loudness = std::sync::Arc::clone(&state.loudness_cache);
@@ -4196,7 +4290,18 @@ pub fn get_diagnostics_overview(
         .lock()
         .map_err(|_| "diagnostics_recorders lock poisoned".to_string())?;
     rec.flush_dirty();
-    Ok(rec.overview())
+    let mut ov = rec.overview();
+    let astats = state.analysis_v2.stats();
+    ov.queue.analysis_requested_count = astats.diagnostics.requested_count;
+    ov.queue.analysis_pending_count = astats.diagnostics.pending_cache_count + astats.diagnostics.queue_depth;
+    ov.queue.analysis_completed_count = astats.diagnostics.analyzed_tracks_count;
+    ov.queue.analysis_failed_count = astats.diagnostics.failed_count;
+    ov.queue.analysis_cache_hits = astats.diagnostics.cache_hits;
+    ov.queue.analysis_last_failure_reason = astats.diagnostics.last_failure_reason;
+    ov.automix.analysis_requests = ov.automix.analysis_requests.max(astats.diagnostics.requested_count);
+    ov.automix.cache_hits = ov.automix.cache_hits.max(astats.diagnostics.cache_hits);
+    ov.automix.cache_misses = ov.automix.cache_misses.max(astats.diagnostics.cache_misses);
+    Ok(ov)
 }
 
 #[tauri::command]

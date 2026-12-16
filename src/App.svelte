@@ -205,6 +205,7 @@
   let hybridPreloadedNextTrack: Track | null = null;
   let hybridTriggerTimer: ReturnType<typeof setTimeout> | null = null;
   let hybridTransitionSeq = 0;
+  let activePairPlanId = 0;
   let activeScheduledTransitionId = 0;
   let activePlannedSourceSec = 0;
   let activePlannedCtxSec = 0;
@@ -336,10 +337,10 @@
     hybridPlanInFlightKey = pairKey;
     lastPlannedSignature = sig;
     const rate = recordPlannerCallRate();
-    if (!isSamePairReplan || activeScheduledTransitionId === 0) {
-      activeScheduledTransitionId = ++hybridTransitionSeq;
+    if (!isSamePairReplan || activePairPlanId === 0) {
+      activePairPlanId = ++hybridTransitionSeq;
     }
-    const pairTransitionId = activeScheduledTransitionId;
+    const pairTransitionId = activePairPlanId;
     const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
     const posNow = getActiveAudio()?.currentTime ?? player.position_sec;
     hybridDiag = {
@@ -349,7 +350,15 @@
       plannerCallsCount: rate.total,
       plannerCallsPerSec: rate.perSec,
       replanCount: forceReplan && isSamePairReplan ? hybridDiag.replanCount + 1 : hybridDiag.replanCount,
-      ...(isSamePairReplan ? {} : { timingErrorMs: null, plannedStartSec: null, actualStartSec: null }),
+      ...(isSamePairReplan
+        ? {}
+        : {
+            executedPlanner: 'hybrid',
+            fallbackReason: null,
+            timingErrorMs: null,
+            plannedStartSec: null,
+            actualStartSec: null,
+          }),
     };
     syncHybridDiagWindow();
 
@@ -368,10 +377,10 @@
         hybridDiag = {
           ...hybridDiag,
           requestedPlanner: 'hybrid',
-          executedPlanner: isMusicalHybridStrategy(hp.strategy) ? 'hybrid' : 'smooth_fade_fallback',
+          executedPlanner: 'hybrid',
           analysisReadinessA: readA,
           analysisReadinessB: readB,
-          planStatus: hp.fallbackReason ? 'fallback' : 'ready',
+          planStatus: !readA || readA !== 'ready' || readB !== 'ready' || hp.fallbackReason ? 'fallback' : 'ready',
           planningTimeUs: hp.planningTimeUs,
           strategy: hp.strategy,
           fromBpm: hp.fromBpm,
@@ -2499,6 +2508,43 @@
                   fallbackReason: hybridDiag.fallbackReason ?? 'Hybrid plan not ready before transition',
                   completedTransitions: hybridDiag.completedTransitions + 1,
                 };
+                void api.recordAutomixDiagnosticEvent({
+                  timestampMs: Date.now(),
+                  eventKind: 'transition_executed',
+                  transitionId: activePairPlanId || activeScheduledTransitionId || ++hybridTransitionSeq,
+                  fromTrackId: outgoingTrackForMix?.id ?? null,
+                  fromTitle: outgoingTrackForMix?.title ?? null,
+                  fromArtist: outgoingTrackForMix?.artist ?? null,
+                  toTrackId: player.current_track?.id ?? null,
+                  toTitle: player.current_track?.title ?? null,
+                  toArtist: player.current_track?.artist ?? null,
+                  fromBpm: null,
+                  toBpm: null,
+                  fromCamelot: null,
+                  toCamelot: null,
+                  confidence: 0,
+                  readinessA: hybridDiag.analysisReadinessA,
+                  readinessB: hybridDiag.analysisReadinessB,
+                  requestedPlanner: 'hybrid',
+                  plannedStrategy: hybridDiag.strategy,
+                  executedStrategy: 'SmoothFade',
+                  plannedDspPreset: 'fade',
+                  actualDspPreset: chosenPreset,
+                  inStartSec: 0,
+                  outStartSec: null,
+                  durationSec: xfTargetSec,
+                  stretchRatio: 1.0,
+                  plannedStartSec: hybridDiag.plannedStartSec,
+                  actualStartSec: hybridDiag.actualStartSec,
+                  timingErrorMs: hybridDiag.timingErrorMs,
+                  fallbackReason: hybridDiag.fallbackReason ?? 'Hybrid plan not ready before transition',
+                  cancelReason: null,
+                  replanReason: null,
+                  analysisRequests: hybridDiag.analysisRequestsCount,
+                  cacheHits: null,
+                  cacheMisses: null,
+                  dedupHits: hybridDiag.dedupHitsCount,
+                });
                 syncHybridDiagWindow();
               }
             } else {
@@ -2571,6 +2617,43 @@
                 timingErrorMs: hybridDiag.timingErrorMs,
                 fallbackReason: null,
                 timestampMs: Date.now(),
+              });
+              void api.recordAutomixDiagnosticEvent({
+                timestampMs: Date.now(),
+                eventKind: 'transition_executed',
+                transitionId: activePairPlanId || ++hybridTransitionSeq,
+                fromTrackId: outgoingTrackForMix?.id ?? null,
+                fromTitle: outgoingTrackForMix?.title ?? null,
+                fromArtist: outgoingTrackForMix?.artist ?? null,
+                toTrackId: player.current_track?.id ?? null,
+                toTitle: player.current_track?.title ?? null,
+                toArtist: player.current_track?.artist ?? null,
+                fromBpm: plan.bpmOut || null,
+                toBpm: plan.bpmIn || null,
+                fromCamelot: null,
+                toCamelot: null,
+                confidence: null,
+                readinessA: hybridDiag.analysisReadinessA,
+                readinessB: hybridDiag.analysisReadinessB,
+                requestedPlanner: 'legacy',
+                plannedStrategy: `Legacy(${plan.preset})`,
+                executedStrategy: `Legacy(${plan.preset})`,
+                plannedDspPreset: plan.preset,
+                actualDspPreset: chosenPreset,
+                inStartSec: plan.incomingCueSec,
+                outStartSec: null,
+                durationSec: xfTargetSec,
+                stretchRatio: 1.0,
+                plannedStartSec: hybridDiag.plannedStartSec,
+                actualStartSec: hybridDiag.actualStartSec,
+                timingErrorMs: hybridDiag.timingErrorMs,
+                fallbackReason: null,
+                cancelReason: null,
+                replanReason: null,
+                analysisRequests: hybridDiag.analysisRequestsCount,
+                cacheHits: null,
+                cacheMisses: null,
+                dedupHits: hybridDiag.dedupHitsCount,
               });
               syncHybridDiagWindow();
             }

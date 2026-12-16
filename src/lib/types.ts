@@ -658,6 +658,12 @@ export interface AutoMixSessionSummary {
   fallbackCounts: Record<string, number>;
   storageBytes: number;
   sessionFile: string;
+  analysisRequestedCount?: number;
+  analysisPendingCount?: number;
+  analysisCompletedCount?: number;
+  analysisFailedCount?: number;
+  analysisCacheHits?: number;
+  analysisLastFailureReason?: string | null;
 }
 
 export interface QueueSessionSummary {
@@ -686,6 +692,12 @@ export interface QueueSessionSummary {
   nearTieSelectionsCount: number;
   storageBytes: number;
   sessionFile: string;
+  analysisRequestedCount?: number;
+  analysisPendingCount?: number;
+  analysisCompletedCount?: number;
+  analysisFailedCount?: number;
+  analysisCacheHits?: number;
+  analysisLastFailureReason?: string | null;
 }
 
 export interface DiagnosticsOverview {

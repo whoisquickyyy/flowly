@@ -256,7 +256,14 @@ pub fn run() {
             let registry = Arc::clone(&state.registry);
             let track_cache = state.track_cache.clone();
             let player_arc = Arc::clone(&state.player);
-            tauri::async_runtime::spawn(proxy_server::run_proxy_server(listener, Arc::clone(&registry), track_cache, player_arc));
+            let analysis_v2 = Arc::clone(&state.analysis_v2);
+            tauri::async_runtime::spawn(proxy_server::run_proxy_server(
+                listener,
+                Arc::clone(&registry),
+                track_cache,
+                player_arc,
+                Some(analysis_v2),
+            ));
             app.manage(media_controls::SmtcHandle::spawn(app.handle()));
             taskbar_controls::init(app.handle());
             app.manage(together::state::TogetherState::default());

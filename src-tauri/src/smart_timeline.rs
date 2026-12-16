@@ -570,6 +570,9 @@ pub fn record_smart_mix_decision(
         is_repeat: false,
         is_unexplored: diag.analyzed_candidate_count == 0,
         compatibility_bucket: bucket.to_string(),
+        current_track_id: player.current_track.as_ref().map(|t| t.id.clone()),
+        planned_next_track_id: diag.after_top_10.first().cloned(),
+        actual_next_track_id: None,
     });
 }
 
@@ -722,6 +725,9 @@ pub async fn apply_order_mode(
                     is_repeat: false,
                     is_unexplored: false,
                     compatibility_bucket: "unknown".to_string(),
+                    current_track_id: player.current_track.as_ref().map(|t| t.id.clone()),
+                    planned_next_track_id: diag.as_ref().and_then(|d| d.after_top_10.first().cloned()),
+                    actual_next_track_id: None,
                 });
             }
             if let Some(mut d) = diag {
@@ -843,6 +849,9 @@ pub async fn append_partial_collection_tracks(
                         is_repeat: false,
                         is_unexplored: false,
                         compatibility_bucket: "unknown".to_string(),
+                        current_track_id: player.current_track.as_ref().map(|t| t.id.clone()),
+                        planned_next_track_id: diag.as_ref().and_then(|d| d.after_top_10.first().cloned()),
+                        actual_next_track_id: None,
                     });
                 }
                 if let Some(mut d) = diag {

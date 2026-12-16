@@ -96,6 +96,14 @@ pub struct AnalysisDiagnostics {
     pub extra_downloads_count: u64,
     #[serde(default)]
     pub dedup_hits: u64,
+    #[serde(default)]
+    pub requested_count: u64,
+    #[serde(default)]
+    pub pending_cache_count: usize,
+    #[serde(default)]
+    pub failed_count: u64,
+    #[serde(default)]
+    pub last_failure_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,6 +402,12 @@ struct QueuedJob {
     priority: AnalysisPriority,
 }
 
+#[derive(Debug, Clone)]
+struct PendingCacheJob {
+    track: Track,
+    priority: AnalysisPriority,
+}
+
 /// Manages single-worker background audio analysis (`max_concurrency = 1`),
 /// deduplication, cancellation, MusicIndex updates, and shadow transition comparison.
 pub struct AnalysisCoordinator {
@@ -403,9 +417,13 @@ pub struct AnalysisCoordinator {
     worker_sem: Arc<Semaphore>,
     queue: Arc<Mutex<VecDeque<QueuedJob>>>,
     in_flight: Arc<Mutex<HashSet<String>>>,
+    pending_cache: Arc<Mutex<HashMap<String, PendingCacheJob>>>,
     last_duration_ms: AtomicU64,
     total_duration_ms: AtomicU64,
     analyzed_count: AtomicU64,
+    requested_count: AtomicU64,
+    failed_count: AtomicU64,
+    last_failure_reason: Mutex<Option<String>>,
     cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cancelled_tasks: AtomicU64,
@@ -424,9 +442,13 @@ impl AnalysisCoordinator {
             worker_sem: Arc::new(Semaphore::new(1)),
             queue: Arc::new(Mutex::new(VecDeque::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
+            pending_cache: Arc::new(Mutex::new(HashMap::new())),
             last_duration_ms: AtomicU64::new(0),
             total_duration_ms: AtomicU64::new(0),
             analyzed_count: AtomicU64::new(0),
+            requested_count: AtomicU64::new(0),
+            failed_count: AtomicU64::new(0),
+            last_failure_reason: Mutex::new(None),
             cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cancelled_tasks: AtomicU64::new(0),
@@ -507,20 +529,70 @@ impl AnalysisCoordinator {
         quality: u8,
         auth_epoch: u64,
     ) -> Option<LegacyAnalysisSnapshot> {
+        self.requested_count.fetch_add(1, Ordering::Relaxed);
         if let Some(cached) = self.engine.get_cached(&track.id) {
             self.cache_hits.fetch_add(1, Ordering::Relaxed);
             return Some(to_legacy_snapshot(&cached));
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
 
-        let audio_path =
-            Self::resolve_ready_audio_path(&track, track_cache, account_scope, quality, auth_epoch)?;
+        if let Some(audio_path) =
+            Self::resolve_ready_audio_path(&track, track_cache, account_scope, quality, auth_epoch)
+        {
+            self.enqueue_with_path(track, priority, audio_path);
+            return None;
+        }
 
+        // Cache file is not ready yet (.part downloading or pending): register deferred job
+        if track.source != SourceKind::Local {
+            if let Some(url) = track.playback_url.as_deref() {
+                let source_tag = match track.source {
+                    SourceKind::Yandex => "yandex",
+                    SourceKind::SoundCloud => "soundcloud",
+                    SourceKind::Local => "local",
+                };
+                let scoped_key = TrackCache::scoped_key(source_tag, account_scope, quality, url);
+                if let Ok(mut pending) = self.pending_cache.lock() {
+                    if pending.len() >= 64 {
+                        if let Some(drop_key) = pending.keys().next().cloned() {
+                            pending.remove(&drop_key);
+                        }
+                    }
+                    pending.insert(scoped_key, PendingCacheJob { track, priority });
+                }
+            } else if let Ok(mut r) = self.last_failure_reason.lock() {
+                *r = Some(format!("No playback_url for {} while cache pending", track.id));
+            }
+        } else if let Ok(mut r) = self.last_failure_reason.lock() {
+            *r = Some(format!("Local audio file missing for {}", track.id));
+        }
+        None
+    }
+
+    pub fn on_cache_committed(self: &Arc<Self>, scoped_key: &str, path: &Path) {
+        let job = self
+            .pending_cache
+            .lock()
+            .ok()
+            .and_then(|mut p| p.remove(scoped_key));
+        if let Some(job) = job {
+            if self.engine.get_cached(&job.track.id).is_none() {
+                self.enqueue_with_path(job.track, job.priority, path.to_path_buf());
+            }
+        }
+    }
+
+    fn enqueue_with_path(
+        self: &Arc<Self>,
+        track: Track,
+        priority: AnalysisPriority,
+        audio_path: PathBuf,
+    ) {
         {
             let inf = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if inf.contains(&track.id) {
                 self.dedup_hits.fetch_add(1, Ordering::Relaxed);
-                return None;
+                return;
             }
         }
         {
@@ -530,7 +602,7 @@ impl AnalysisCoordinator {
                 if (priority as u8) < (existing.priority as u8) {
                     existing.priority = priority;
                 }
-                return None;
+                return;
             }
             let job = QueuedJob {
                 track,
@@ -554,7 +626,6 @@ impl AnalysisCoordinator {
         tokio::spawn(async move {
             coord.run_next_worker().await;
         });
-        None
     }
 
     async fn run_next_worker(self: Arc<Self>) {
@@ -596,18 +667,32 @@ impl AnalysisCoordinator {
             .unwrap_or_else(|e| e.into_inner())
             .remove(&job.track.id);
 
-        if let Ok(Ok((analysis, peak_bytes))) = res {
-            let ready_id = analysis.track_id.clone();
-            index.upsert_from_analysis(source, &analysis);
-            self.last_duration_ms.store(elapsed_ms, Ordering::Relaxed);
-            self.total_duration_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
-            self.analyzed_count.fetch_add(1, Ordering::Relaxed);
-            self.peak_decoded_buffer_bytes
-                .fetch_max(peak_bytes, Ordering::Relaxed);
-            if let Ok(g) = self.app_handle.lock() {
-                if let Some(ref handle) = *g {
-                    use tauri::Emitter;
-                    let _ = handle.emit("analysis-v2-ready", ready_id);
+        match res {
+            Ok(Ok((analysis, peak_bytes))) => {
+                let ready_id = analysis.track_id.clone();
+                index.upsert_from_analysis(source, &analysis);
+                self.last_duration_ms.store(elapsed_ms, Ordering::Relaxed);
+                self.total_duration_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
+                self.analyzed_count.fetch_add(1, Ordering::Relaxed);
+                self.peak_decoded_buffer_bytes
+                    .fetch_max(peak_bytes, Ordering::Relaxed);
+                if let Ok(g) = self.app_handle.lock() {
+                    if let Some(ref handle) = *g {
+                        use tauri::Emitter;
+                        let _ = handle.emit("analysis-v2-ready", ready_id);
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                self.failed_count.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut r) = self.last_failure_reason.lock() {
+                    *r = Some(format!("{}: {err}", job.track.id));
+                }
+            }
+            Err(join_err) => {
+                self.failed_count.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut r) = self.last_failure_reason.lock() {
+                    *r = Some(format!("{}: worker panic {join_err}", job.track.id));
                 }
             }
         }
@@ -619,6 +704,12 @@ impl AnalysisCoordinator {
         let total_ms = self.total_duration_ms.load(Ordering::Relaxed);
         let avg_duration_ms = if count > 0 { total_ms / count } else { 0 };
         let queue_depth = self.queue.lock().unwrap_or_else(|e| e.into_inner()).len();
+        let pending_cache_count = self.pending_cache.lock().map(|p| p.len()).unwrap_or(0);
+        let last_failure_reason = self
+            .last_failure_reason
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
         MusicIndexStats {
             schema_version: MUSIC_INDEX_SCHEMA_VERSION,
             indexed_tracks,
@@ -636,6 +727,10 @@ impl AnalysisCoordinator {
                 peak_decoded_buffer_bytes: self.peak_decoded_buffer_bytes.load(Ordering::Relaxed),
                 extra_downloads_count: 0,
                 dedup_hits: self.dedup_hits.load(Ordering::Relaxed),
+                requested_count: self.requested_count.load(Ordering::Relaxed),
+                pending_cache_count,
+                failed_count: self.failed_count.load(Ordering::Relaxed),
+                last_failure_reason,
             },
         }
     }

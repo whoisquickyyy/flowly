@@ -74,6 +74,7 @@ pub async fn run_proxy_server(
     registry: Arc<RwLock<ProviderRegistry>>,
     cache: crate::track_cache::TrackCache,
     player: Arc<RwLock<crate::models::PlayerState>>,
+    analysis_v2: Option<Arc<crate::analysis_v2::AnalysisCoordinator>>,
 ) {
     let listener = match TcpListener::from_std(std_listener) {
         Ok(l) => l,
@@ -97,6 +98,7 @@ pub async fn run_proxy_server(
         let fb = fallback_client.clone();
         let cache = cache.clone();
         let player = Arc::clone(&player);
+        let analysis_v2 = analysis_v2.clone();
 
         tokio::spawn(async move {
             let (reader, mut writer) = socket.split();
@@ -506,7 +508,11 @@ pub async fn run_proxy_server(
             let complete = expected_total.is_none_or(|t| bytes_sent == t);
             if let Some(sw) = stream_writer {
                 if cache_ok && complete {
-                    let _ = sw.commit().await;
+                    if let Ok(committed_path) = sw.commit().await {
+                        if let Some(ref av2) = analysis_v2 {
+                            av2.on_cache_committed(&scoped_key, &committed_path);
+                        }
+                    }
                 } else {
                     sw.abort().await;
                 }

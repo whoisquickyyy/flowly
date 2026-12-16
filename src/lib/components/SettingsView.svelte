@@ -1961,6 +1961,10 @@
           <div class="cache-row-left"><span>Queue Recorder</span></div>
           <div class="cache-row-right"><span class="cache-size">Треков: {diagOverview.queue.totalPlayed} (уник. {diagOverview.queue.uniqueTracks}) · Покрытие: {diagOverview.queue.musicIndexCoveragePct}% · Unexplored: {diagOverview.queue.unexploredRatioPct}% · Overlap: {diagOverview.queue.sessionOverlapWithPreviousPct}% · Compat: {diagOverview.queue.analyzedCompatibilityPct}% (ok={diagOverview.queue.analyzedCompatibleCount}/bad={diagOverview.queue.analyzedIncompatibleCount}/unk={diagOverview.queue.unknownCompatCount})</span></div>
         </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Analysis V2 (req/pend/done/fail/hit)</span></div>
+          <div class="cache-row-right"><span class="cache-size">{diagOverview.queue.analysisRequestedCount ?? 0} / {diagOverview.queue.analysisPendingCount ?? 0} / {diagOverview.queue.analysisCompletedCount ?? 0} / {diagOverview.queue.analysisFailedCount ?? 0} / {diagOverview.queue.analysisCacheHits ?? 0}{diagOverview.queue.analysisLastFailureReason ? ` · ${diagOverview.queue.analysisLastFailureReason}` : ''}</span></div>
+        </div>
       {/if}
     </div>
   </div>
@@ -2602,6 +2606,10 @@
         <div class="cache-row">
           <div class="cache-row-left"><span>Queue Recorder</span></div>
           <div class="cache-row-right"><span class="cache-size">Треков: {diagOverview.queue.totalPlayed} (уник. {diagOverview.queue.uniqueTracks}) · Покрытие: {diagOverview.queue.musicIndexCoveragePct}% · Unexplored: {diagOverview.queue.unexploredRatioPct}% · Overlap: {diagOverview.queue.sessionOverlapWithPreviousPct}% · Compat: {diagOverview.queue.analyzedCompatibilityPct}% (ok={diagOverview.queue.analyzedCompatibleCount}/bad={diagOverview.queue.analyzedIncompatibleCount}/unk={diagOverview.queue.unknownCompatCount})</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Analysis V2 (req/pend/done/fail/hit)</span></div>
+          <div class="cache-row-right"><span class="cache-size">{diagOverview.queue.analysisRequestedCount ?? 0} / {diagOverview.queue.analysisPendingCount ?? 0} / {diagOverview.queue.analysisCompletedCount ?? 0} / {diagOverview.queue.analysisFailedCount ?? 0} / {diagOverview.queue.analysisCacheHits ?? 0}{diagOverview.queue.analysisLastFailureReason ? ` · ${diagOverview.queue.analysisLastFailureReason}` : ''}</span></div>
         </div>
       {/if}
     </div>
