@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::shuffle::fisher_yates_shuffle;
+use super::shuffle::{fisher_yates_shuffle, merge_paginated_into_shuffled_tail};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TimelineOrderMode {
@@ -281,6 +281,90 @@ impl PlaybackTimeline {
         } else {
             None
         }
+    }
+
+    /// Moves `current_index` to an existing track in the timeline (preferring `>= current_index`).
+    pub fn jump_to_track_id(&mut self, track_id: &str) -> Option<u64> {
+        let pos = self
+            .entries
+            .iter()
+            .enumerate()
+            .skip(self.current_index)
+            .find(|(_, e)| e.track_id == track_id)
+            .map(|(i, _)| i)
+            .or_else(|| self.entries.iter().position(|e| e.track_id == track_id))?;
+        self.current_index = pos;
+        if self.committed_frontier < pos {
+            self.committed_frontier = pos;
+        }
+        Some(self.entries[pos].entry_id)
+    }
+
+    /// Appends newly paginated tracks from a partial collection without altering played/committed prefix.
+    pub fn append_paginated_tracks(&mut self, track_ids: &[String], shuffle_seed: u64) -> usize {
+        let existing: std::collections::HashSet<String> = self
+            .unshuffled_entries
+            .iter()
+            .map(|e| e.track_id.clone())
+            .collect();
+        let mut added_entries = Vec::new();
+        for id in track_ids {
+            if !existing.contains(id) {
+                let entry_id = self.next_entry_id;
+                self.next_entry_id += 1;
+                added_entries.push(TimelineEntry {
+                    entry_id,
+                    track_id: id.clone(),
+                    is_manual_pinned: false,
+                });
+            }
+        }
+        if added_entries.is_empty() {
+            return 0;
+        }
+        let added_count = added_entries.len();
+        self.unshuffled_entries.extend(added_entries.clone());
+        self.queue_generation = self.queue_generation.wrapping_add(1);
+
+        if self.order_mode == TimelineOrderMode::Original || self.entries.is_empty() {
+            self.entries.extend(added_entries);
+        } else {
+            let locked_end = self.current_index.max(self.committed_frontier);
+            let split = (locked_end + 1).min(self.entries.len());
+            let prefix = &self.entries[..split];
+            let tail = &self.entries[split..];
+            self.entries = merge_paginated_into_shuffled_tail(prefix, tail, &added_entries, shuffle_seed);
+        }
+        added_count
+    }
+
+    /// Removes a track by ID (e.g. dislike) while preserving valid `current_index` and `committed_frontier`.
+    pub fn remove_track_id(&mut self, track_id: &str) -> bool {
+        let before = self.entries.len();
+        let mut removed_idx = None;
+        if let Some(pos) = self.entries.iter().position(|e| e.track_id == track_id) {
+            removed_idx = Some(pos);
+            self.entries.remove(pos);
+        }
+        self.unshuffled_entries.retain(|e| e.track_id != track_id);
+        if let Some(pos) = removed_idx {
+            if self.entries.is_empty() {
+                self.current_index = 0;
+                self.committed_frontier = 0;
+            } else {
+                if pos < self.current_index {
+                    self.current_index = self.current_index.saturating_sub(1);
+                } else if self.current_index >= self.entries.len() {
+                    self.current_index = self.entries.len() - 1;
+                }
+                if pos <= self.committed_frontier && self.committed_frontier > 0 {
+                    self.committed_frontier = self.committed_frontier.saturating_sub(1);
+                }
+                self.committed_frontier = self.committed_frontier.min(self.entries.len() - 1);
+            }
+            self.queue_generation = self.queue_generation.wrapping_add(1);
+        }
+        self.entries.len() < before
     }
 }
 

@@ -152,6 +152,15 @@ pub enum RepeatMode {
     One,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum PlaybackOrderMode {
+    #[default]
+    Original,
+    Shuffle,
+    SmartMix,
+}
+
 fn default_target_lufs() -> f64 {
     -14.0
 }
@@ -298,6 +307,8 @@ pub struct PlayerState {
     pub position_sec: u32,
     pub volume: u8,
     pub shuffle: bool,
+    #[serde(default)]
+    pub order_mode: PlaybackOrderMode,
     pub repeat: RepeatMode,
     pub queue: Vec<Track>,
     #[serde(default)]
@@ -322,6 +333,7 @@ impl Default for PlayerState {
             position_sec: 0,
             volume: 80,
             shuffle: false,
+            order_mode: PlaybackOrderMode::Original,
             repeat: RepeatMode::All,
             queue: Vec::new(),
             shuffle_order: Vec::new(),
