@@ -1,0 +1,1330 @@
+pub mod ai;
+pub mod audio_analyzer;
+pub mod lyrics;
+pub mod lyrics_v2;
+pub mod models;
+pub mod network;
+pub mod providers;
+pub mod smart_queue;
+pub mod track_cache;
+pub mod transition_planner;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::runtime::Runtime;
+use tokio::sync::RwLock;
+
+use audio_analyzer::{AudioAnalysisV2, AudioAnalyzerEngine, AudioAnalyzerSession};
+use lyrics_v2::engine::{LyricsEngine, LyricsFetchToken};
+use smart_queue::{plan_smart_queue, SmartQueueDecision, SmartQueueRequest};
+use transition_planner::{TransitionPlan, TransitionPlanRequest, TransitionPlannerEngine};
+use lyrics_v2::models::{LyricsDocument, LyricsFetchOptions, LyricsResultState, LyricsSyncType};
+use lyrics_v2::providers_impl::{
+    BetterLyricsProvider, BiniLyricsProvider, KugouProvider, LrcRedProvider, LrclibProvider,
+    LyricsPlusProvider, YandexLyricsProvider,
+};
+use models::{ArtistRelease, ArtistYandexInfo, ProxyConfig, SimilarArtist, SourceKind, Track};
+use providers::yandex::YandexMusicProvider;
+use providers::{MusicProvider, ProviderError};
+use track_cache::TrackCache;
+
+uniffi::setup_scaffolding!();
+
+#[derive(Debug, thiserror::Error, uniffi::Error)]
+pub enum FlowlyError {
+    #[error("Network error: {msg}")]
+    Network { msg: String },
+    #[error("Auth required: {msg}")]
+    Auth { msg: String },
+    #[error("Not found: {msg}")]
+    NotFound { msg: String },
+    #[error("Internal error: {msg}")]
+    Internal { msg: String },
+}
+
+impl From<ProviderError> for FlowlyError {
+    fn from(err: ProviderError) -> Self {
+        match err {
+            ProviderError::Unauthorized => Self::Auth {
+                msg: err.to_string(),
+            },
+            ProviderError::RateLimited { .. } => Self::Network {
+                msg: err.to_string(),
+            },
+            ProviderError::Network(e) => Self::Network { msg: e.to_string() },
+            ProviderError::Http(e) => Self::Network { msg: e.to_string() },
+            ProviderError::InvalidResponse(msg) | ProviderError::Api(msg) => Self::Internal { msg },
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTrack {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub album: String,
+    pub artwork_url: String,
+    pub duration_sec: u32,
+    pub genre: Option<String>,
+    pub release_year: Option<u16>,
+    pub external_url: String,
+    pub accent_color: String,
+    pub is_ai: bool,
+    pub has_clean_version: bool,
+    pub background_video_url: Option<String>,
+}
+
+impl From<Track> for FfiTrack {
+    fn from(t: Track) -> Self {
+        Self {
+            id: t.id,
+            title: t.title,
+            artist: t.artist,
+            album: t.album,
+            artwork_url: t.artwork,
+            duration_sec: t.duration,
+            genre: t.genre,
+            release_year: t.release_year,
+            external_url: t.external_url,
+            accent_color: t.accent_color,
+            is_ai: false,
+            has_clean_version: false,
+            background_video_url: t.background_video_url,
+        }
+    }
+}
+
+impl FfiTrack {
+    fn to_core_track(&self) -> Track {
+        Track {
+            id: self.id.clone(),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            artwork: self.artwork_url.clone(),
+            duration: self.duration_sec,
+            source: SourceKind::Yandex,
+            genre: self.genre.clone(),
+            release_year: self.release_year,
+            playback_url: None,
+            external_url: self.external_url.clone(),
+            audio_quality: None,
+            rating: None,
+            accent_color: self.accent_color.clone(),
+            background_video_url: self.background_video_url.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiDeviceAuth {
+    pub verification_url: String,
+    pub user_code: String,
+    pub device_code: String,
+    pub interval_sec: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAccountInfo {
+    pub account_name: String,
+    pub uid: u64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsLine {
+    pub time_ms: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsResponse {
+    pub synced: bool,
+    pub source: String,
+    pub lines: Vec<FfiLyricsLine>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiLyricsSyncType {
+    None,
+    LineSynced,
+    WordSynced,
+    Instrumental,
+}
+
+impl From<LyricsSyncType> for FfiLyricsSyncType {
+    fn from(v: LyricsSyncType) -> Self {
+        match v {
+            LyricsSyncType::None => Self::None,
+            LyricsSyncType::LineSynced => Self::LineSynced,
+            LyricsSyncType::WordSynced => Self::WordSynced,
+            LyricsSyncType::Instrumental => Self::Instrumental,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiLyricsResultState {
+    Found,
+    Instrumental,
+    NotFound,
+    TemporaryFailure,
+}
+
+impl From<LyricsResultState> for FfiLyricsResultState {
+    fn from(v: LyricsResultState) -> Self {
+        match v {
+            LyricsResultState::Found => Self::Found,
+            LyricsResultState::Instrumental => Self::Instrumental,
+            LyricsResultState::NotFound => Self::NotFound,
+            LyricsResultState::TemporaryFailure => Self::TemporaryFailure,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsWord {
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsLineV2 {
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+    pub text: String,
+    pub words: Vec<FfiLyricsWord>,
+    pub is_instrumental_break: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsDocument {
+    pub canonical_key: String,
+    pub sync_type: FfiLyricsSyncType,
+    pub state: FfiLyricsResultState,
+    pub source: String,
+    pub confidence: f32,
+    pub provider_offset_ms: i32,
+    pub user_offset_ms: i32,
+    pub language: Option<String>,
+    pub lines: Vec<FfiLyricsLineV2>,
+    pub cached_at_epoch_ms: u64,
+}
+
+impl FfiLyricsDocument {
+    fn from_core(doc: LyricsDocument, user_offset_ms: i32) -> Self {
+        Self {
+            canonical_key: doc.canonical_key,
+            sync_type: doc.sync_type.into(),
+            state: doc.state.into(),
+            source: doc.source,
+            confidence: doc.confidence,
+            provider_offset_ms: doc.provider_offset_ms,
+            user_offset_ms,
+            language: doc.language,
+            lines: doc
+                .lines
+                .into_iter()
+                .map(|l| FfiLyricsLineV2 {
+                    start_ms: l.start_ms,
+                    end_ms: l.end_ms,
+                    text: l.text,
+                    words: l
+                        .words
+                        .into_iter()
+                        .map(|w| FfiLyricsWord {
+                            start_ms: w.start_ms,
+                            end_ms: w.end_ms,
+                            text: w.text,
+                        })
+                        .collect(),
+                    is_instrumental_break: l.is_instrumental_break,
+                })
+                .collect(),
+            cached_at_epoch_ms: doc.cached_at_epoch_ms,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiLyricsFetchOptions {
+    pub prefer_word_sync: bool,
+    pub allow_network: bool,
+    pub force_refresh: bool,
+    pub provider_mode: String,
+}
+
+impl From<FfiLyricsFetchOptions> for LyricsFetchOptions {
+    fn from(o: FfiLyricsFetchOptions) -> Self {
+        Self {
+            prefer_word_sync: o.prefer_word_sync,
+            allow_network: o.allow_network,
+            force_refresh: o.force_refresh,
+            provider_mode: if o.provider_mode.is_empty() {
+                "auto".to_string()
+            } else {
+                o.provider_mode
+            },
+        }
+    }
+}
+
+#[uniffi::export(callback_interface)]
+pub trait LyricsUpgradeListener: Send + Sync {
+    fn on_lyrics_upgraded(&self, track_id: String, document: FfiLyricsDocument);
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiPlaylist {
+    pub id: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub artwork_url: Option<String>,
+    pub tracks: Vec<FfiTrack>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiArtistRelease {
+    pub id: String,
+    pub title: String,
+    pub artwork_url: String,
+    pub year: Option<u16>,
+    pub release_type: Option<String>,
+    pub track_count: Option<u32>,
+}
+
+impl From<ArtistRelease> for FfiArtistRelease {
+    fn from(r: ArtistRelease) -> Self {
+        Self {
+            id: r.id,
+            title: r.title,
+            artwork_url: r.artwork,
+            year: r.year,
+            release_type: r.release_type,
+            track_count: r.track_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSimilarArtist {
+    pub id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+}
+
+impl From<SimilarArtist> for FfiSimilarArtist {
+    fn from(s: SimilarArtist) -> Self {
+        Self {
+            id: s.id,
+            name: s.name,
+            artwork_url: s.artwork,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiArtistInfo {
+    pub id: String,
+    pub name: String,
+    pub artwork_url: Option<String>,
+    pub monthly_listeners: Option<u64>,
+    pub popular_tracks: Vec<FfiTrack>,
+    pub albums: Vec<FfiArtistRelease>,
+    pub singles: Vec<FfiArtistRelease>,
+    pub similar_artists: Vec<FfiSimilarArtist>,
+    pub genres: Vec<String>,
+}
+
+impl From<ArtistYandexInfo> for FfiArtistInfo {
+    fn from(a: ArtistYandexInfo) -> Self {
+        Self {
+            id: a.id,
+            name: a.name,
+            artwork_url: a.artwork,
+            monthly_listeners: a.monthly_listeners,
+            popular_tracks: a.popular_tracks.into_iter().map(FfiTrack::from).collect(),
+            albums: a.albums.into_iter().map(FfiArtistRelease::from).collect(),
+            singles: a.singles.into_iter().map(FfiArtistRelease::from).collect(),
+            similar_artists: a
+                .similar_artists
+                .into_iter()
+                .map(FfiSimilarArtist::from)
+                .collect(),
+            genres: a.genres,
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAiResult {
+    pub id: String,
+    pub is_ai: bool,
+    pub score: Option<f64>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAudioEffects {
+    pub eq_enabled: bool,
+    pub preset: String,
+    pub bands_db: Vec<f32>,
+    pub preamp_db: f32,
+    pub crossfade_sec: u8,
+    pub normalize_volume: bool,
+    pub loudness_target_lufs: f64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiConnectSnapshot {
+    pub device_id: String,
+    pub device_name: String,
+    pub is_active: bool,
+    pub track: Option<FfiTrack>,
+    pub position_ms: u64,
+    pub is_playing: bool,
+    pub volume: f32,
+    pub wave_seeds: Vec<String>,
+    pub censor_bypass: bool,
+    pub updated_at_ms: u64,
+}
+
+#[uniffi::export(callback_interface)]
+pub trait FlowlyEventListener: Send + Sync {
+    fn on_wave_updated(&self, tracks: Vec<FfiTrack>);
+    fn on_connect_snapshot(&self, snapshot: FfiConnectSnapshot);
+    fn on_track_cached(&self, track_id: String, local_path: String);
+    fn on_error(&self, message: String);
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWaveDiagnostics {
+    pub session_mode: String,
+    pub used_seeds: Vec<String>,
+    pub raw_count: u32,
+    pub accepted_count: u32,
+    pub excluded_queue_count: u32,
+    pub excluded_history_count: u32,
+    pub soft_history_relaxed: bool,
+    pub deferred_sent_count: u32,
+    pub radio_started_sent: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiWaveBatch {
+    pub session_id: String,
+    pub batch_id: Option<String>,
+    pub generation: u64,
+    pub tracks: Vec<FfiTrack>,
+    pub diagnostics: FfiWaveDiagnostics,
+}
+
+#[derive(uniffi::Object)]
+pub struct FlowlyCore {
+    rt: Runtime,
+    data_dir: PathBuf,
+    cache_dir: PathBuf,
+    yandex: Arc<RwLock<YandexMusicProvider>>,
+    wave_fetch_lock: Arc<tokio::sync::Mutex<()>>,
+    #[allow(dead_code)]
+    track_cache: TrackCache,
+    ios_audio_cache: Arc<track_cache::AudioCacheV2>,
+    censor_map: Arc<RwLock<Option<HashMap<String, String>>>>,
+    listener: Arc<RwLock<Option<Box<dyn FlowlyEventListener>>>>,
+    lyrics_token: Arc<RwLock<Option<String>>>,
+    lyrics_v2: Arc<LyricsEngine>,
+    audio_analyzer: Arc<AudioAnalyzerEngine>,
+    transition_planner: Arc<TransitionPlannerEngine>,
+}
+
+#[uniffi::export]
+impl FlowlyCore {
+    #[uniffi::constructor]
+    pub fn new(data_dir: String, cache_dir: String) -> Result<Arc<Self>, FlowlyError> {
+        let rt = Runtime::new().map_err(|e| FlowlyError::Internal {
+            msg: format!("Failed to create tokio runtime: {e}"),
+        })?;
+        let data_path = PathBuf::from(&data_dir);
+        let cache_path = PathBuf::from(&cache_dir);
+        let _ = std::fs::create_dir_all(&data_path);
+        let _ = std::fs::create_dir_all(&cache_path);
+
+        let track_cache = TrackCache::new_with_dir(&data_path, Some(&cache_path));
+        let ios_audio_cache = Arc::new(track_cache::AudioCacheV2::new(
+            cache_path.join("ios_audio"),
+            1024,
+        ));
+        let mut yandex = YandexMusicProvider::new(ProxyConfig::direct(), None, None);
+        yandex.set_device_id(providers::yandex::load_or_create_device_id(&data_path));
+        yandex.set_device_os("iOS");
+        // Use 320kbps MP3 on iOS for universal AVAudioFile compatibility & fast mobile caching
+        yandex.set_quality(1);
+
+        let lyrics_token = Arc::new(RwLock::new(None));
+        let audio_analyzer = Arc::new(AudioAnalyzerEngine::new(&cache_path));
+        let transition_planner = Arc::new(TransitionPlannerEngine::new());
+        let lyrics_v2 = Arc::new(LyricsEngine::new(
+            &data_path,
+            &cache_path,
+            vec![
+                Arc::new(YandexLyricsProvider::new(lyrics_token.clone())),
+                Arc::new(LrclibProvider::default()),
+                Arc::new(KugouProvider::default()),
+                Arc::new(LrcRedProvider::default()),
+                Arc::new(BiniLyricsProvider::default()),
+                Arc::new(LyricsPlusProvider::default()),
+                Arc::new(BetterLyricsProvider::apple()),
+                Arc::new(BetterLyricsProvider::qq()),
+            ],
+        ));
+
+        Ok(Arc::new(Self {
+            rt,
+            data_dir: data_path,
+            cache_dir: cache_path,
+            yandex: Arc::new(RwLock::new(yandex)),
+            wave_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
+            track_cache,
+            ios_audio_cache,
+            censor_map: Arc::new(RwLock::new(None)),
+            listener: Arc::new(RwLock::new(None)),
+            lyrics_token,
+            lyrics_v2,
+            audio_analyzer,
+            transition_planner,
+        }))
+    }
+
+    pub fn set_listener(&self, listener: Box<dyn FlowlyEventListener>) {
+        let mut guard = self.listener.blocking_write();
+        *guard = Some(listener);
+    }
+
+    pub fn data_dir(&self) -> String {
+        self.data_dir.to_string_lossy().to_string()
+    }
+
+    pub fn cache_dir(&self) -> String {
+        self.cache_dir.to_string_lossy().to_string()
+    }
+
+    pub fn set_yandex_credentials(
+        &self,
+        token: Option<String>,
+        account_name: Option<String>,
+        uid: Option<u64>,
+    ) {
+        *self.lyrics_token.blocking_write() = token.clone();
+        let prev_scope = {
+            let mut ym = self.yandex.blocking_write();
+            let old_scope = ym.account_scope();
+            ym.set_credentials(token.clone(), account_name, uid);
+            old_scope
+        };
+        if token.is_none()
+            || (uid.is_some() && prev_scope != format!("ym_uid_{}", uid.unwrap_or(0)))
+        {
+            self.ios_audio_cache.clear_account_scope(&prev_scope);
+        }
+    }
+
+    pub fn set_audio_quality(&self, quality: u8) {
+        let mut ym = self.yandex.blocking_write();
+        ym.set_quality(quality);
+    }
+
+    pub fn set_wave_seeds(&self, seeds: Vec<String>) {
+        let mut ym = self.yandex.blocking_write();
+        ym.set_wave_tuned_seeds(seeds);
+    }
+
+    pub fn start_yandex_device_auth(&self) -> Result<FfiDeviceAuth, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let (device_code, user_code, interval_sec) = ym.start_device_auth().await?;
+            Ok(FfiDeviceAuth {
+                verification_url: "https://ya.ru/device".to_string(),
+                user_code,
+                device_code,
+                interval_sec,
+            })
+        })
+    }
+
+    pub fn poll_yandex_device_auth(
+        &self,
+        device_code: String,
+    ) -> Result<Option<String>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let token = ym.poll_device_auth(&device_code).await?;
+            Ok(token)
+        })
+    }
+
+    pub fn verify_yandex_token(&self, token: String) -> Result<FfiAccountInfo, FlowlyError> {
+        self.rt.block_on(async {
+            let (client, start_epoch, prev_scope) = {
+                let ym = self.yandex.read().await;
+                (ym.client().clone(), ym.auth_epoch(), ym.account_scope())
+            };
+            let (account_name, uid) =
+                YandexMusicProvider::fetch_account_status_with_client(&client, &token).await?;
+            {
+                let mut ym = self.yandex.write().await;
+                if ym.auth_epoch() == start_epoch {
+                    ym.set_credentials(Some(token.clone()), Some(account_name.clone()), Some(uid));
+                }
+            }
+            *self.lyrics_token.write().await = Some(token);
+            let new_scope = format!("ym_uid_{uid}");
+            if prev_scope != new_scope && prev_scope != "ym_anon" {
+                self.ios_audio_cache.clear_account_scope(&prev_scope);
+            }
+            Ok(FfiAccountInfo { account_name, uid })
+        })
+    }
+
+    /// Запускает новую Rotor-сессию с указанными seeds, сохраняя cross-mood историю.
+    /// Не удерживает write lock на `yandex` во время сетевых запросов.
+    pub fn wave_start(
+        &self,
+        seeds: Vec<String>,
+        exclude_ids: Vec<String>,
+        current_track_id: Option<String>,
+    ) -> Result<FfiWaveBatch, FlowlyError> {
+        self.rt.block_on(async {
+            let (snapshot, my_gen) = {
+                let mut ym = self.yandex.write().await;
+                ym.set_wave_tuned_seeds(seeds);
+                let g = ym.wave_generation();
+                (ym.prepare_rotor_fetch(Some(g))?, g)
+            };
+            let _guard = self.wave_fetch_lock.lock().await;
+            let current_gen = self.yandex.read().await.wave_generation();
+            if current_gen != my_gen {
+                return Err(FlowlyError::Internal {
+                    msg: "Stale wave generation".into(),
+                });
+            }
+            let exclude_set: std::collections::HashSet<String> = exclude_ids.into_iter().collect();
+            let outcome = YandexMusicProvider::execute_rotor_fetch(
+                snapshot,
+                &exclude_set,
+                current_track_id.as_deref(),
+            )
+            .await?;
+            let mut ym = self.yandex.write().await;
+            let batch = ym.commit_rotor_fetch(outcome)?;
+            Ok(FfiWaveBatch {
+                session_id: batch.session.session_id,
+                batch_id: batch.session.batch_id,
+                generation: ym.wave_generation(),
+                tracks: batch.tracks.into_iter().map(FfiTrack::from).collect(),
+                diagnostics: FfiWaveDiagnostics {
+                    session_mode: batch.diagnostics.session_mode,
+                    used_seeds: batch.diagnostics.used_seeds,
+                    raw_count: batch.diagnostics.raw_count,
+                    accepted_count: batch.diagnostics.accepted_count,
+                    excluded_queue_count: batch.diagnostics.excluded_queue_count,
+                    excluded_history_count: batch.diagnostics.excluded_history_count,
+                    soft_history_relaxed: batch.diagnostics.soft_history_relaxed,
+                    deferred_sent_count: batch.diagnostics.deferred_sent_count,
+                    radio_started_sent: batch.diagnostics.radio_started_sent,
+                },
+            })
+        })
+    }
+
+    /// Продолжает активную Rotor-сессию (prefetch или дозагрузка в конце очереди)
+    /// без сброса сессии и без блокировки остальных запросов.
+    pub fn wave_next_batch(
+        &self,
+        expected_generation: Option<u64>,
+        current_track_id: Option<String>,
+        exclude_ids: Vec<String>,
+    ) -> Result<FfiWaveBatch, FlowlyError> {
+        self.rt.block_on(async {
+            let _guard = self.wave_fetch_lock.lock().await;
+            let snapshot = {
+                let ym = self.yandex.read().await;
+                ym.prepare_rotor_fetch(expected_generation)?
+            };
+            let exclude_set: std::collections::HashSet<String> = exclude_ids.into_iter().collect();
+            let outcome = YandexMusicProvider::execute_rotor_fetch(
+                snapshot,
+                &exclude_set,
+                current_track_id.as_deref(),
+            )
+            .await?;
+            let mut ym = self.yandex.write().await;
+            let batch = ym.commit_rotor_fetch(outcome)?;
+            Ok(FfiWaveBatch {
+                session_id: batch.session.session_id,
+                batch_id: batch.session.batch_id,
+                generation: ym.wave_generation(),
+                tracks: batch.tracks.into_iter().map(FfiTrack::from).collect(),
+                diagnostics: FfiWaveDiagnostics {
+                    session_mode: batch.diagnostics.session_mode,
+                    used_seeds: batch.diagnostics.used_seeds,
+                    raw_count: batch.diagnostics.raw_count,
+                    accepted_count: batch.diagnostics.accepted_count,
+                    excluded_queue_count: batch.diagnostics.excluded_queue_count,
+                    excluded_history_count: batch.diagnostics.excluded_history_count,
+                    soft_history_relaxed: batch.diagnostics.soft_history_relaxed,
+                    deferred_sent_count: batch.diagnostics.deferred_sent_count,
+                    radio_started_sent: batch.diagnostics.radio_started_sent,
+                },
+            })
+        })
+    }
+
+    /// Отправляет событие `trackStarted` для активной Rotor-сессии без удержания блокировки.
+    pub fn wave_track_started(&self, track_id: String) -> bool {
+        self.rt.block_on(async {
+            let req = {
+                let ym = self.yandex.read().await;
+                ym.prepare_track_started_request(&track_id)
+            };
+            if let Some((client, token, device_header, url, body)) = req {
+                if let Ok(resp) = client
+                    .post(&url)
+                    .header("Authorization", format!("OAuth {}", token))
+                    .header("User-Agent", "Yandex-Music-API")
+                    .header(
+                        "X-Yandex-Music-Client",
+                        "YandexMusicDesktopAppWindows/5.126.1",
+                    )
+                    .header("X-Yandex-Music-Device", device_header)
+                    .header("X-Yandex-Music-Without-Invocation-Info", "1")
+                    .json(&body)
+                    .send()
+                    .await
+                {
+                    return resp.status().is_success();
+                }
+            }
+            false
+        })
+    }
+
+    /// Синхронно кладёт deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
+    /// до вызова `wave_next_batch`.
+    pub fn wave_queue_feedback(
+        &self,
+        kind: String,
+        track_id: Option<String>,
+        played_sec: Option<f64>,
+    ) -> bool {
+        let mut ym = self.yandex.blocking_write();
+        ym.queue_rotor_feedback(&kind, track_id.as_deref(), played_sec)
+    }
+
+    pub fn wave_next(&self) -> Result<Vec<FfiTrack>, FlowlyError> {
+        let batch = self.wave_next_batch(None, None, Vec::new())?;
+        Ok(batch.tracks)
+    }
+
+    pub fn report_play(
+        &self,
+        track_id: String,
+        played_sec: f64,
+        finished: bool,
+        context: String,
+        context_item: String,
+        is_wave: bool,
+    ) {
+        self.rt.block_on(async {
+            let mut ym = self.yandex.write().await;
+            ym.report_play_with_context(
+                &track_id,
+                played_sec,
+                finished,
+                &context,
+                &context_item,
+                is_wave,
+            )
+            .await;
+        });
+    }
+
+    pub fn wave_report_play(&self, track_id: String, played_sec: f64, finished: bool) {
+        self.rt.block_on(async {
+            let mut ym = self.yandex.write().await;
+            ym.rotor_report_play(&track_id, played_sec, finished).await;
+        });
+    }
+
+    pub fn set_track_like(&self, track_id: String, liked: bool) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            ym.set_track_like(&track_id, liked).await?;
+            Ok(())
+        })
+    }
+
+    pub fn set_track_dislike_with_context(
+        &self,
+        track_id: String,
+        is_wave: bool,
+    ) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            ym.set_track_dislike_with_context(&track_id, is_wave)
+                .await?;
+            Ok(())
+        })
+    }
+
+    pub fn set_track_dislike(&self, track_id: String) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            ym.set_track_dislike(&track_id).await?;
+            Ok(())
+        })
+    }
+
+    pub fn similar_tracks(&self, track_id: String) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let tracks = ym.fetch_similar_tracks(&track_id).await?;
+            Ok(tracks.into_iter().map(FfiTrack::from).collect())
+        })
+    }
+
+    pub fn search_tracks(&self, query: String) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let tracks = ym.search(&query).await?;
+            Ok(tracks.into_iter().map(FfiTrack::from).collect())
+        })
+    }
+
+    pub fn fetch_liked_tracks(&self) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let tracks = ym.fetch_liked_tracks().await?;
+            Ok(tracks.into_iter().map(FfiTrack::from).collect())
+        })
+    }
+
+    pub fn fetch_liked_track_ids(&self) -> Result<Vec<String>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let ids = ym.fetch_liked_track_ids().await?;
+            Ok(ids)
+        })
+    }
+
+    pub fn fetch_tracks_by_ids(&self, track_ids: Vec<String>) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let tracks = ym.fetch_tracks_by_ids(&track_ids).await?;
+            Ok(tracks.into_iter().map(FfiTrack::from).collect())
+        })
+    }
+
+    pub fn fetch_playlists(&self) -> Result<Vec<FfiPlaylist>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let playlists = ym.fetch_playlists().await?;
+            Ok(playlists
+                .into_iter()
+                .map(|p| FfiPlaylist {
+                    id: p.id,
+                    title: p.title,
+                    description: p.description,
+                    artwork_url: p.artwork,
+                    tracks: p.tracks.into_iter().map(FfiTrack::from).collect(),
+                })
+                .collect())
+        })
+    }
+
+    pub fn fetch_chart_tracks(&self) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let mut chart_uri: Option<String> = None;
+
+            if let Ok((sk, tabs)) = ym.fetch_landing_skeleton().await {
+                let find_chart_uri = |root: &serde_json::Value| -> Option<String> {
+                    let blocks = root.pointer("/blocks").and_then(|b| b.as_array())?;
+                    for b in blocks {
+                        let btype = b["type"].as_str().unwrap_or("");
+                        let uri = b
+                            .pointer("/data/source/uri")
+                            .or_else(|| b.pointer("/source/uri"))
+                            .and_then(|u| u.as_str())
+                            .unwrap_or("");
+                        if btype == "CHART_TRACKS" || uri.contains("chart") {
+                            if !uri.is_empty() {
+                                return Some(uri.to_string());
+                            }
+                        }
+                    }
+                    None
+                };
+
+                chart_uri = find_chart_uri(&sk).or_else(|| tabs.as_ref().and_then(find_chart_uri));
+            }
+
+            let candidate_uris: Vec<String> = if let Some(uri) = chart_uri {
+                vec![uri, "/landing3/chart".to_string()]
+            } else {
+                vec!["/landing3/chart".to_string()]
+            };
+
+            for uri in candidate_uris {
+                let Ok(val) = ym.yandex_get(&uri).await else {
+                    continue;
+                };
+                let items_opt = val
+                    .pointer("/chart/tracks")
+                    .or_else(|| val.pointer("/result/chart/tracks"))
+                    .or_else(|| val.pointer("/items"))
+                    .and_then(|v| v.as_array());
+
+                if let Some(items) = items_opt {
+                    let mut out = Vec::new();
+                    for item in items {
+                        let t_val = if item.get("track").is_some() {
+                            &item["track"]
+                        } else if item.get("data").and_then(|d| d.get("track")).is_some() {
+                            &item["data"]["track"]
+                        } else {
+                            item
+                        };
+                        if let Some(track) = YandexMusicProvider::parse_track(t_val) {
+                            out.push(FfiTrack::from(track));
+                        }
+                    }
+                    if !out.is_empty() {
+                        return Ok(out);
+                    }
+                }
+            }
+
+            Ok(Vec::new())
+        })
+    }
+
+    pub fn fetch_lyrics(&self, track: FfiTrack) -> FfiLyricsResponse {
+        self.rt.block_on(async {
+            let (client, token) = {
+                let ym = self.yandex.read().await;
+                (ym.client().clone(), ym.token_ref().map(String::from))
+            };
+            let core_track = track.to_core_track();
+            let resp = lyrics::fetch_lyrics(&client, token.as_deref(), "auto", &core_track).await;
+            FfiLyricsResponse {
+                synced: resp.synced,
+                source: resp.source,
+                lines: resp
+                    .lines
+                    .into_iter()
+                    .map(|l| FfiLyricsLine {
+                        time_ms: l.time_ms,
+                        text: l.text,
+                    })
+                    .collect(),
+            }
+        })
+    }
+
+    pub fn fetch_lyrics_v2(
+        &self,
+        track: FfiTrack,
+        options: FfiLyricsFetchOptions,
+        upgrade_listener: Option<Box<dyn LyricsUpgradeListener>>,
+    ) -> FfiLyricsDocument {
+        let core_track = track.to_core_track();
+        let user_offset = self.lyrics_v2.user_offset_ms(&core_track);
+        let track_id = track.id.clone();
+        let opts: LyricsFetchOptions = options.into();
+        let token = LyricsFetchToken::new();
+
+        self.rt.block_on(async {
+            let cb = upgrade_listener.map(|listener| {
+                let tid = track_id.clone();
+                move |upgraded: LyricsDocument| {
+                    let ffi_doc = FfiLyricsDocument::from_core(upgraded, user_offset);
+                    listener.on_lyrics_upgraded(tid, ffi_doc);
+                }
+            });
+
+            match self.lyrics_v2.fetch(&core_track, opts, &token, cb).await {
+                Some(doc) => FfiLyricsDocument::from_core(doc, user_offset),
+                None => FfiLyricsDocument::from_core(
+                    LyricsDocument::temporary_failure(String::new(), "Cancelled"),
+                    user_offset,
+                ),
+            }
+        })
+    }
+
+    pub fn get_lyrics_user_offset_ms(&self, track: FfiTrack) -> i32 {
+        let core_track = track.to_core_track();
+        self.lyrics_v2.user_offset_ms(&core_track)
+    }
+
+    pub fn set_lyrics_user_offset_ms(&self, track: FfiTrack, offset_ms: i32) {
+        let core_track = track.to_core_track();
+        self.lyrics_v2.set_user_offset_ms(&core_track, offset_ms);
+    }
+
+    pub fn check_ai_tracks(&self, ids: Vec<String>) -> Vec<FfiAiResult> {
+        self.rt.block_on(async {
+            let results = ai::ai_check_tracks(ids).await.unwrap_or_default();
+            results
+                .into_iter()
+                .map(|r| FfiAiResult {
+                    id: r.id,
+                    is_ai: r.ai,
+                    score: r.score,
+                })
+                .collect()
+        })
+    }
+
+    pub fn fetch_artist_info(
+        &self,
+        artist_name: String,
+    ) -> Result<Option<FfiArtistInfo>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let info = ym.fetch_artist_info(&artist_name).await?;
+            Ok(info.map(FfiArtistInfo::from))
+        })
+    }
+
+    pub fn fetch_album_tracks(&self, album_id: String) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let tracks = ym.fetch_album_tracks(&album_id).await?;
+            Ok(tracks.into_iter().map(FfiTrack::from).collect())
+        })
+    }
+
+    pub fn translate_lines(&self, lines: Vec<String>, target_lang: String) -> Vec<String> {
+        if lines.is_empty() {
+            return Vec::new();
+        }
+        self.rt.block_on(async {
+            let client = network::proxy::shared_direct_client();
+
+            // Preserve line count by replacing empty lines with a placeholder
+            let normalized: Vec<String> = lines
+                .iter()
+                .map(|l| {
+                    if l.trim().is_empty() {
+                        "—".to_string()
+                    } else {
+                        l.clone()
+                    }
+                })
+                .collect();
+            let joined = normalized.join("\n");
+
+            if let Ok(resp) = client
+                .post("https://translate.googleapis.com/translate_a/single")
+                .form(&[
+                    ("client", "gtx"),
+                    ("sl", "auto"),
+                    ("tl", target_lang.as_str()),
+                    ("dt", "t"),
+                    ("q", joined.as_str()),
+                ])
+                .send()
+                .await
+            {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let mut full = String::new();
+                    if let Some(chunks) = json.get(0).and_then(|v| v.as_array()) {
+                        for chunk in chunks {
+                            if let Some(part) = chunk.get(0).and_then(|s| s.as_str()) {
+                                full.push_str(part);
+                            }
+                        }
+                    }
+                    if !full.is_empty() {
+                        return full
+                            .split('\n')
+                            .map(|s| {
+                                let t = s.trim();
+                                if t == "—" || t == "-" {
+                                    String::new()
+                                } else {
+                                    t.to_string()
+                                }
+                            })
+                            .collect();
+                    }
+                }
+            }
+            Vec::new()
+        })
+    }
+
+    pub fn fetch_track_videoshot(&self, track_id: String) -> Option<String> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let raw_id = track_id.strip_prefix("ym:").unwrap_or(&track_id);
+            let val = ym.yandex_get(&format!("/tracks/{raw_id}")).await.ok()?;
+            val["result"]
+                .as_array()
+                .and_then(|arr| arr.first())
+                .and_then(|t| t["backgroundVideoUri"].as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(String::from)
+        })
+    }
+
+    pub fn audio_cache_mb(&self) -> u64 {
+        self.ios_audio_cache.total_bytes() / (1024 * 1024)
+    }
+
+    pub fn clear_audio_cache(&self) {
+        self.ios_audio_cache.clear_all();
+    }
+
+    /// Warms up the fckcensordata map in the background without blocking playback.
+    pub fn warm_censor_cache(&self) {
+        self.rt.block_on(async {
+            {
+                if self.censor_map.read().await.is_some() {
+                    return;
+                }
+            }
+            if let Ok(val) = ai::censor_fetch_list().await {
+                let mut parsed = HashMap::new();
+                if let Some(obj) = val.as_object() {
+                    for (k, v) in obj {
+                        if let Some(clean_id) = v.as_str() {
+                            parsed.insert(k.clone(), clean_id.to_string());
+                        } else if let Some(clean_id) = v.get("id").and_then(|x| x.as_str()) {
+                            parsed.insert(k.clone(), clean_id.to_string());
+                        }
+                    }
+                }
+                *self.censor_map.write().await = Some(parsed);
+            }
+        });
+    }
+
+    /// Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
+    pub fn resolve_clean_track_id(&self, track_id: String) -> Option<String> {
+        let guard = self.censor_map.blocking_read();
+        let map = guard.as_ref()?;
+        let raw = track_id.strip_prefix("ym:").unwrap_or(&track_id);
+        map.get(raw).cloned()
+    }
+
+    /// Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`
+    /// is already an `http(s)://` URL from FckCensorData), streams it atomically into the bounded
+    /// LRU `AudioCacheV2` with per-key deduplication and account/quality isolation, and returns the local file path.
+    pub fn resolve_and_cache_track(&self, track_id: String) -> Result<String, FlowlyError> {
+        self.rt.block_on(async {
+            let is_direct_url = track_id.starts_with("http://") || track_id.starts_with("https://");
+            let (start_epoch, account_scope, quality) = {
+                let ym = self.yandex.read().await;
+                (ym.auth_epoch(), ym.account_scope(), ym.quality())
+            };
+
+            let cache_key: String = if is_direct_url {
+                use md5::{Digest, Md5};
+                let mut h = Md5::new();
+                h.update(track_id.as_bytes());
+                format!("public_direct_{:x}", h.finalize())
+            } else {
+                let safe_id: String = track_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("{account_scope}_ym_q{quality}_{safe_id}")
+            };
+
+            let key_mutex = self.ios_audio_cache.key_lock(&cache_key).await;
+            let _inflight_guard = key_mutex.lock().await;
+
+            if let Some(hit) = self.ios_audio_cache.lookup(&cache_key) {
+                return Ok(hit.to_string_lossy().to_string());
+            }
+
+            let mut retried_expired = false;
+            let out_path = loop {
+                let (url, client) = if is_direct_url {
+                    (track_id.clone(), network::proxy::shared_direct_client())
+                } else {
+                    let ym = self.yandex.read().await;
+                    if ym.auth_epoch() != start_epoch {
+                        return Err(FlowlyError::Auth {
+                            msg: "Account changed during track resolution".to_string(),
+                        });
+                    }
+                    let url = ym.resolve_playback_url(&track_id).await?.ok_or_else(|| {
+                        FlowlyError::NotFound {
+                            msg: format!("No playback URL for track {track_id}"),
+                        }
+                    })?;
+                    (url, ym.client().clone())
+                };
+
+                let resp = client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
+
+                let status = resp.status();
+                if !is_direct_url
+                    && !retried_expired
+                    && (status == reqwest::StatusCode::FORBIDDEN
+                        || status == reqwest::StatusCode::GONE)
+                {
+                    retried_expired = true;
+                    let ym = self.yandex.read().await;
+                    ym.invalidate_resolved_url(&track_id);
+                    continue;
+                }
+
+                if !status.is_success() {
+                    return Err(FlowlyError::Network {
+                        msg: format!("HTTP {} fetching audio", status),
+                    });
+                }
+
+                if !is_direct_url {
+                    let ym = self.yandex.read().await;
+                    if ym.auth_epoch() != start_epoch {
+                        return Err(FlowlyError::Auth {
+                            msg: "Account changed during audio download".to_string(),
+                        });
+                    }
+                }
+
+                break self
+                    .ios_audio_cache
+                    .stream_response_to_cache(&cache_key, resp)
+                    .await
+                    .map_err(|msg| FlowlyError::Internal { msg })?;
+            };
+
+            let path_str = out_path.to_string_lossy().to_string();
+            if let Some(listener) = self.listener.read().await.as_ref() {
+                listener.on_track_cached(track_id, path_str.clone());
+            }
+
+            Ok(path_str)
+        })
+    }
+
+    pub fn get_cached_audio_analysis(&self, track_id: String) -> Option<AudioAnalysisV2> {
+        self.audio_analyzer.get_cached(&track_id)
+    }
+
+    pub fn is_analyzing_audio(&self, track_id: String) -> bool {
+        self.audio_analyzer.is_analyzing(&track_id)
+    }
+
+    pub fn cancel_audio_analysis(&self, track_id: String) {
+        self.audio_analyzer.cancel(&track_id);
+    }
+
+    pub fn clear_audio_analysis_cache(&self) {
+        self.audio_analyzer.clear_cache();
+    }
+
+    pub fn begin_audio_analysis(
+        &self,
+        track_id: String,
+        sample_rate_hz: u32,
+        channels: u16,
+        duration_sec: f64,
+    ) -> Arc<FfiAudioAnalyzerSession> {
+        let inner = self
+            .audio_analyzer
+            .begin_session(track_id, sample_rate_hz, channels, duration_sec);
+        Arc::new(FfiAudioAnalyzerSession { inner })
+    }
+
+    pub fn plan_transition(&self, req: TransitionPlanRequest) -> TransitionPlan {
+        self.transition_planner.plan(&req)
+    }
+
+    pub fn invalidate_transition_plans(&self, account_epoch: u64, queue_generation: u64) {
+        self.transition_planner
+            .invalidate_for_context(account_epoch, queue_generation);
+    }
+
+    pub fn clear_transition_plans(&self) {
+        self.transition_planner.clear();
+    }
+
+    pub fn plan_smart_queue(&self, req: SmartQueueRequest) -> SmartQueueDecision {
+        plan_smart_queue(&req)
+    }
+}
+
+#[derive(uniffi::Object)]
+pub struct FfiAudioAnalyzerSession {
+    inner: AudioAnalyzerSession,
+}
+
+#[uniffi::export]
+impl FfiAudioAnalyzerSession {
+    pub fn push_planar_f32(&self, left: Vec<f32>, right: Option<Vec<f32>>) {
+        self.inner.push_planar_f32(&left, right.as_deref());
+    }
+
+    pub fn push_interleaved_f32(&self, samples: Vec<f32>) {
+        self.inner.push_interleaved_f32(&samples);
+    }
+
+    pub fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+
+    pub fn finish(&self) -> Option<AudioAnalysisV2> {
+        self.inner.finish()
+    }
+}
+
+#[cfg(test)]
+mod core_phase11c_tests {
+    use super::*;
+
+    #[test]
+    fn set_credentials_syncs_lyrics_token_and_clears_on_logout() {
+        let base = std::env::temp_dir().join(format!("flowly_core_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let data_dir = base.join("data");
+        let cache_dir = base.join("cache");
+        let core = FlowlyCore::new(
+            data_dir.to_string_lossy().to_string(),
+            cache_dir.to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        core.set_yandex_credentials(Some("secret_tok".into()), Some("Tester".into()), Some(42));
+        assert_eq!(
+            core.lyrics_token.blocking_read().as_deref(),
+            Some("secret_tok")
+        );
+
+        core.set_yandex_credentials(None, None, None);
+        assert!(core.lyrics_token.blocking_read().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

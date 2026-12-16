@@ -1,0 +1,578 @@
+pub mod cache;
+pub mod dsp;
+pub mod models;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cache::AnalysisCache;
+use dsp::StreamingAnalyzerState;
+pub use models::{
+    AnalysisReliability, AudioAnalysisV2, TrackPhraseSegment, AUDIO_ANALYSIS_SCHEMA_VERSION,
+};
+
+pub struct AudioAnalyzerEngine {
+    cache: Arc<AnalysisCache>,
+    active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl AudioAnalyzerEngine {
+    pub fn new(cache_root: &Path) -> Self {
+        Self {
+            cache: Arc::new(AnalysisCache::new(cache_root)),
+            active: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn get_cached(&self, track_id: &str) -> Option<AudioAnalysisV2> {
+        self.cache.get(track_id)
+    }
+
+    pub fn is_analyzing(&self, track_id: &str) -> bool {
+        self.active
+            .lock()
+            .map(|m| m.get(track_id).map(|f| !f.load(Ordering::Relaxed)).unwrap_or(false))
+            .unwrap_or(false)
+    }
+
+    pub fn cancel(&self, track_id: &str) {
+        if let Ok(m) = self.active.lock() {
+            if let Some(flag) = m.get(track_id) {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn clear_cache(&self) {
+        self.cache.clear();
+    }
+
+    pub fn begin_session(
+        &self,
+        track_id: String,
+        sample_rate_hz: u32,
+        channels: u16,
+        expected_duration_sec: f64,
+    ) -> AudioAnalyzerSession {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        if let Ok(mut m) = self.active.lock() {
+            if let Some(prev) = m.insert(track_id.clone(), cancelled.clone()) {
+                prev.store(true, Ordering::Relaxed);
+            }
+        }
+        AudioAnalyzerSession {
+            track_id,
+            state: Mutex::new(Some(StreamingAnalyzerState::new(
+                String::new(),
+                sample_rate_hz,
+                channels,
+                expected_duration_sec,
+            ))),
+            cancelled,
+            cache: self.cache.clone(),
+            active: self.active.clone(),
+        }
+    }
+}
+
+pub struct AudioAnalyzerSession {
+    track_id: String,
+    state: Mutex<Option<StreamingAnalyzerState>>,
+    cancelled: Arc<AtomicBool>,
+    cache: Arc<AnalysisCache>,
+    active: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+}
+
+impl AudioAnalyzerSession {
+    pub fn push_planar_f32(&self, left: &[f32], right: Option<&[f32]>) {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(ref mut st) = *guard {
+                st.push_planar_f32(left, right, &self.cancelled);
+            }
+        }
+    }
+
+    pub fn push_interleaved_f32(&self, samples: &[f32]) {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Ok(mut guard) = self.state.lock() {
+            if let Some(ref mut st) = *guard {
+                st.push_interleaved_f32(samples, &self.cancelled);
+            }
+        }
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+
+    pub fn finish(&self) -> Option<AudioAnalysisV2> {
+        let taken = self.state.lock().ok().and_then(|mut g| g.take());
+        if let Ok(mut m) = self.active.lock() {
+            if let Some(cur) = m.get(&self.track_id) {
+                if Arc::ptr_eq(cur, &self.cancelled) {
+                    m.remove(&self.track_id);
+                }
+            }
+        }
+        let st = taken?;
+        if self.cancelled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let mut analysis = st.finish(&self.cancelled)?;
+        analysis.track_id = self.track_id.clone();
+        self.cache.put(&analysis);
+        Some(analysis)
+    }
+}
+
+impl Drop for AudioAnalyzerSession {
+    fn drop(&mut self) {
+        if let Ok(mut m) = self.active.lock() {
+            if let Some(cur) = m.get(&self.track_id) {
+                if Arc::ptr_eq(cur, &self.cancelled) {
+                    m.remove(&self.track_id);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::f32::consts::PI;
+
+    fn temp_cache_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "flowly_analyzer_test_{}_{}",
+            name,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn synth_beat_track(sr: u32, duration_sec: f64, bpm: f64, accent_every_4: bool) -> Vec<f32> {
+        let total = (sr as f64 * duration_sec) as usize;
+        let mut out = vec![0.0f32; total];
+        let beat_interval = (sr as f64 * 60.0 / bpm) as usize;
+        let pulse_len = (sr as f64 * 0.045) as usize;
+
+        let mut beat_idx = 0usize;
+        let mut pos = (sr as f64 * 0.25) as usize; // start at 0.25s
+        while pos < total {
+            let is_downbeat = accent_every_4 && (beat_idx % 4 == 0);
+            let amp = if is_downbeat { 0.85 } else { 0.45 };
+            let freq = if is_downbeat { 70.0 } else { 220.0 };
+            for i in 0..pulse_len.min(total - pos) {
+                let t = i as f32 / sr as f32;
+                let env = (-t * 55.0).exp();
+                out[pos + i] += amp * env * (2.0 * PI * freq * t).sin();
+            }
+            pos += beat_interval;
+            beat_idx += 1;
+        }
+        out
+    }
+
+    fn synth_chord(sr: u32, duration_sec: f64, freqs: &[f32], amp: f32) -> Vec<f32> {
+        let total = (sr as f64 * duration_sec) as usize;
+        let mut out = vec![0.0f32; total];
+        let norm = amp / freqs.len().max(1) as f32;
+        for i in 0..total {
+            let t = i as f32 / sr as f32;
+            let mut s = 0.0f32;
+            for &f in freqs {
+                s += (2.0 * PI * f * t).sin();
+            }
+            out[i] = s * norm;
+        }
+        out
+    }
+
+    fn feed_chunks(session: &AudioAnalyzerSession, mono: &[f32], chunk_size: usize) {
+        for chunk in mono.chunks(chunk_size) {
+            session.push_planar_f32(chunk, Some(chunk));
+        }
+    }
+
+    #[test]
+    fn bpm_and_beat_grid_120_bpm_clicks() {
+        let dir = temp_cache_dir("bpm120");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+        let pcm = synth_beat_track(sr, 24.0, 120.0, true);
+
+        let session = engine.begin_session("t_120".into(), sr, 2, 24.0);
+        feed_chunks(&session, &pcm, 8192);
+        let res = session.finish().expect("analysis should succeed");
+
+        let bpm = res.bpm.expect("bpm should be detected");
+        assert!(
+            (bpm - 120.0).abs() <= 1.5,
+            "expected ~120 BPM, got {}",
+            bpm
+        );
+        assert_ne!(res.bpm_reliability, AnalysisReliability::Unavailable);
+        assert!(res.beat_grid_sec.len() >= 36);
+        assert!(!res.downbeats_sec.is_empty());
+        assert_ne!(res.beat_grid_reliability, AnalysisReliability::Unavailable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bpm_92_no_high_bpm_bias() {
+        let dir = temp_cache_dir("bpm92");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+        let pcm = synth_beat_track(sr, 24.0, 92.0, true);
+
+        let session = engine.begin_session("t_92".into(), sr, 2, 24.0);
+        feed_chunks(&session, &pcm, 8192);
+        let res = session.finish().expect("analysis should succeed");
+
+        let bpm = res.bpm.expect("bpm should be detected");
+        assert!(
+            (bpm - 92.0).abs() <= 2.0,
+            "expected ~92 BPM (no high-BPM bias), got {}",
+            bpm
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn half_double_tempo_disambiguation() {
+        let dir = temp_cache_dir("halfdouble");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+        let kick = synth_beat_track(sr, 24.0, 90.0, true);
+        let mut hat = synth_beat_track(sr, 24.0, 180.0, false);
+        for (h, k) in hat.iter_mut().zip(kick.iter()) {
+            *h = 0.2 * *h + 0.8 * *k;
+        }
+
+        let session = engine.begin_session("t_hd".into(), sr, 2, 24.0);
+        feed_chunks(&session, &hat, 8192);
+        let res = session.finish().expect("analysis should succeed");
+
+        let bpm = res.bpm.expect("bpm should be detected");
+        assert!(
+            (bpm - 90.0).abs() <= 2.5 || (bpm - 180.0).abs() <= 2.5,
+            "expected 90 or 180 BPM, got {}",
+            bpm
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn key_detection_c_major_and_a_minor() {
+        let dir = temp_cache_dir("key");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+
+        // C major: C4 (261.63), E4 (329.63), G4 (392.00)
+        let c_maj = synth_chord(sr, 10.0, &[261.63, 329.63, 392.00], 0.5);
+        let s1 = engine.begin_session("t_cmaj".into(), sr, 2, 10.0);
+        feed_chunks(&s1, &c_maj, 8192);
+        let r1 = s1.finish().expect("c major analysis");
+        assert_eq!(r1.key_name.as_deref(), Some("C major"));
+        assert_eq!(r1.camelot_key.as_deref(), Some("8B"));
+        assert_ne!(r1.key_reliability, AnalysisReliability::Unavailable);
+
+        // A minor: A3 (220.00), C4 (261.63), E4 (329.63)
+        let a_min = synth_chord(sr, 10.0, &[220.00, 261.63, 329.63], 0.5);
+        let s2 = engine.begin_session("t_amin".into(), sr, 2, 10.0);
+        feed_chunks(&s2, &a_min, 8192);
+        let r2 = s2.finish().expect("a minor analysis");
+        assert_eq!(r2.key_name.as_deref(), Some("A minor"));
+        assert_eq!(r2.camelot_key.as_deref(), Some("8A"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loudness_ebur128_sine_wave() {
+        let dir = temp_cache_dir("lufs");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+        // Amplitude 0.2 -> peak ~ -14 dBFS, RMS ~ -17 dBFS -> ~ -14 LUFS
+        let pcm = synth_chord(sr, 10.0, &[1000.0], 0.2);
+
+        let s = engine.begin_session("t_lufs".into(), sr, 2, 10.0);
+        feed_chunks(&s, &pcm, 8192);
+        let r = s.finish().expect("lufs analysis");
+
+        let lufs = r.integrated_lufs.expect("LUFS should be present");
+        assert!(
+            (-18.0..-10.0).contains(&lufs),
+            "expected LUFS near -14, got {}",
+            lufs
+        );
+        let peak = r.sample_peak_db.expect("peak should be present");
+        assert!((-15.0..-13.0).contains(&peak), "expected peak ~-14 dBFS, got {}", peak);
+        assert_eq!(r.loudness_reliability, AnalysisReliability::Reliable);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn silence_returns_unavailable() {
+        let dir = temp_cache_dir("silence");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+        let pcm = vec![0.0f32; sr as usize * 12];
+
+        let s = engine.begin_session("t_sil".into(), sr, 2, 12.0);
+        feed_chunks(&s, &pcm, 8192);
+        let r = s.finish().expect("silence should return Unavailable state");
+
+        assert!(r.bpm.is_none());
+        assert_eq!(r.bpm_reliability, AnalysisReliability::Unavailable);
+        assert_eq!(r.beat_grid_reliability, AnalysisReliability::Unavailable);
+        assert_eq!(r.key_reliability, AnalysisReliability::Unavailable);
+        assert_eq!(r.loudness_reliability, AnalysisReliability::Unavailable);
+        assert!(r.limitations.iter().any(|l| l.contains("silent")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_track_returns_unavailable() {
+        let dir = temp_cache_dir("short");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+        let pcm = synth_beat_track(sr, 4.0, 120.0, true);
+
+        let s = engine.begin_session("t_short".into(), sr, 2, 4.0);
+        feed_chunks(&s, &pcm, 8192);
+        let r = s.finish().expect("short track returns Unavailable rhythm");
+
+        assert!(r.bpm.is_none());
+        assert_eq!(r.bpm_reliability, AnalysisReliability::Unavailable);
+        assert_eq!(r.beat_grid_reliability, AnalysisReliability::Unavailable);
+        assert!(r.limitations.iter().any(|l| l.contains("Short track")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn variable_tempo_low_stability() {
+        let dir = temp_cache_dir("vartempo");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+        let mut pcm = synth_beat_track(sr, 15.0, 95.0, true);
+        pcm.extend(synth_beat_track(sr, 15.0, 138.0, true));
+
+        let s = engine.begin_session("t_var".into(), sr, 2, 30.0);
+        feed_chunks(&s, &pcm, 8192);
+        let r = s.finish().expect("variable tempo analysis");
+
+        assert!(
+            r.tempo_stability < 0.70,
+            "expected low tempo stability, got {}",
+            r.tempo_stability
+        );
+        assert!(r.limitations.iter().any(|l| l.contains("Variable tempo")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancellation_discards_result_and_does_not_cache() {
+        let dir = temp_cache_dir("cancel");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+        let pcm = synth_beat_track(sr, 12.0, 120.0, true);
+
+        let s = engine.begin_session("t_cancel".into(), sr, 2, 12.0);
+        s.push_planar_f32(&pcm[..8192], Some(&pcm[..8192]));
+        assert!(engine.is_analyzing("t_cancel"));
+        s.cancel();
+        assert!(s.is_cancelled());
+        assert!(s.finish().is_none());
+        assert!(!engine.is_analyzing("t_cancel"));
+        assert!(engine.get_cached("t_cancel").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_versioned_cache_roundtrip() {
+        let dir = temp_cache_dir("cache");
+        let sr = 44100;
+        let pcm = synth_beat_track(sr, 12.0, 124.0, true);
+
+        {
+            let engine1 = AudioAnalyzerEngine::new(&dir);
+            let s = engine1.begin_session("yandex:998877".into(), sr, 2, 12.0);
+            feed_chunks(&s, &pcm, 8192);
+            let r1 = s.finish().expect("finish");
+            assert_eq!(r1.schema_version, AUDIO_ANALYSIS_SCHEMA_VERSION);
+        }
+
+        let engine2 = AudioAnalyzerEngine::new(&dir);
+        let cached = engine2
+            .get_cached("yandex:998877")
+            .expect("should load from persistent disk cache");
+        assert_eq!(cached.track_id, "yandex:998877");
+        assert_eq!(cached.schema_version, AUDIO_ANALYSIS_SCHEMA_VERSION);
+        assert!(cached.bpm.is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn synth_syncopated_trap_pcm(sr: u32, duration_sec: f64, bpm: f64) -> Vec<f32> {
+        let total = (sr as f64 * duration_sec) as usize;
+        let mut out = vec![0.0f32; total];
+        let beat_samples = (sr as f64 * 60.0 / bpm).round() as usize;
+        let eighth = beat_samples / 2;
+        let mut idx = 0usize;
+        let mut step = 0usize;
+        while idx < total {
+            let is_beat = step % 2 == 0;
+            let is_snare = step % 4 == 2;
+            let is_syncopated_hat = step % 3 == 1 || step % 2 == 1;
+            let burst_len = (sr as f64 * 0.045) as usize;
+            for k in 0..burst_len.min(total - idx) {
+                let t = k as f32 / sr as f32;
+                let env = (-t * 45.0).exp();
+                let mut sample = 0.0f32;
+                if is_beat {
+                    sample += (2.0 * std::f32::consts::PI * 62.0 * t).sin() * 0.65;
+                }
+                if is_snare {
+                    sample += (2.0 * std::f32::consts::PI * 210.0 * t).sin() * 0.40;
+                }
+                if is_syncopated_hat {
+                    sample += (2.0 * std::f32::consts::PI * 5200.0 * t).sin() * 0.22;
+                }
+                out[idx + k] += sample * env;
+            }
+            idx += eighth.max(1);
+            step += 1;
+        }
+        out
+    }
+
+    fn plan_from_analyses(from: AudioAnalysisV2, to: AudioAnalysisV2) -> crate::transition_planner::TransitionPlan {
+        use crate::transition_planner::planner::build_transition_plan;
+        use crate::transition_planner::{AutoMixSettingsInput, TransitionPlanRequest};
+        let req = TransitionPlanRequest {
+            from_track_id: from.track_id.clone(),
+            to_track_id: to.track_id.clone(),
+            from_duration_sec: from.duration_sec,
+            to_duration_sec: to.duration_sec,
+            from_position_sec: (from.duration_sec - 20.0).max(0.0),
+            from_analysis: Some(from),
+            to_analysis: Some(to),
+            settings: AutoMixSettingsInput {
+                enabled: true,
+                smart_automix_enabled: true,
+                preferred_crossfade_sec: 4.0,
+                target_lufs: -14.0,
+                preserve_pitch_tempo_sync: true,
+                max_tempo_shift_ratio: 0.06,
+            },
+            manual_override: None,
+            account_epoch: 1,
+            queue_generation: 1,
+        };
+        build_transition_plan(&req)
+    }
+
+    #[test]
+    fn pcm_to_planner_steady_and_syncopated_trap_succeed_with_beatmatch() {
+        use crate::transition_planner::TransitionStrategy;
+        let dir = temp_cache_dir("pcm_planner_trap");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+
+        let pcm_a = synth_beat_track(sr, 45.0, 120.0, true);
+        let s_a = engine.begin_session("pcm_steady_a".into(), sr, 2, 45.0);
+        feed_chunks(&s_a, &pcm_a, 16384);
+        let a = s_a.finish().expect("steady A");
+
+        let pcm_b = synth_syncopated_trap_pcm(sr, 45.0, 122.0);
+        let s_b = engine.begin_session("pcm_trap_b".into(), sr, 2, 45.0);
+        feed_chunks(&s_b, &pcm_b, 16384);
+        let b = s_b.finish().expect("trap B");
+
+        assert!(a.tempo_stability >= 0.65, "steady stability={}", a.tempo_stability);
+        assert!(b.tail_tempo_stability.max(b.tempo_stability) >= 0.65, "trap stability={}/{}", b.tempo_stability, b.head_tempo_stability);
+
+        let plan = plan_from_analyses(a, b);
+        assert!(
+            matches!(plan.strategy, TransitionStrategy::BeatBlend | TransitionStrategy::PhraseMix | TransitionStrategy::BassSwap),
+            "expected musical beatmatch, got {:?} ({:?})",
+            plan.strategy,
+            plan.failed_condition_detail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pcm_to_planner_half_double_and_quiet_intro_and_phrase_pauses() {
+        use crate::transition_planner::TransitionStrategy;
+        let dir = temp_cache_dir("pcm_planner_cases");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+
+        // Quiet 12s ambient intro + 36s steady 128 BPM beat
+        let mut quiet_intro_pcm = vec![0.002f32; (sr as f64 * 12.0) as usize];
+        quiet_intro_pcm.extend(synth_beat_track(sr, 36.0, 128.0, true));
+        let s_in = engine.begin_session("pcm_quiet_intro".into(), sr, 2, 48.0);
+        feed_chunks(&s_in, &quiet_intro_pcm, 16384);
+        let a_quiet_intro = s_in.finish().expect("quiet intro");
+
+        // Steady 64 BPM (half-time of 128 BPM) with a 4s phrase pause in the middle
+        let mut pause_pcm = synth_beat_track(sr, 22.0, 64.0, true);
+        pause_pcm.extend(vec![0.0f32; (sr as f64 * 4.0) as usize]);
+        pause_pcm.extend(synth_beat_track(sr, 22.0, 64.0, true));
+        let s_pause = engine.begin_session("pcm_pause_half".into(), sr, 2, 48.0);
+        feed_chunks(&s_pause, &pause_pcm, 16384);
+        let a_pause_half = s_pause.finish().expect("pause half");
+
+        let plan = plan_from_analyses(a_quiet_intro, a_pause_half);
+        assert!(
+            matches!(plan.strategy, TransitionStrategy::BeatBlend | TransitionStrategy::PhraseMix | TransitionStrategy::BassSwap),
+            "expected musical beatmatch across quiet intro + phrase pause + half/double, got {:?} ({:?})",
+            plan.strategy,
+            plan.failed_condition_detail
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pcm_to_planner_varying_tempo_falls_back_with_diagnostic_detail() {
+        use crate::transition_planner::TransitionStrategy;
+        let dir = temp_cache_dir("pcm_planner_varying");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100;
+
+        let mut var_pcm = synth_beat_track(sr, 18.0, 92.0, true);
+        var_pcm.extend(synth_beat_track(sr, 18.0, 142.0, true));
+        let s_var = engine.begin_session("pcm_var".into(), sr, 2, 36.0);
+        feed_chunks(&s_var, &var_pcm, 16384);
+        let a_var = s_var.finish().expect("varying tempo");
+
+        let steady_pcm = synth_beat_track(sr, 36.0, 120.0, true);
+        let s_st = engine.begin_session("pcm_steady".into(), sr, 2, 36.0);
+        feed_chunks(&s_st, &steady_pcm, 16384);
+        let a_st = s_st.finish().expect("steady");
+
+        let plan = plan_from_analyses(a_var, a_st);
+        assert!(
+            matches!(plan.strategy, TransitionStrategy::SmoothFade | TransitionStrategy::EnergyMatch),
+            "expected fallback strategy, got {:?}",
+            plan.strategy
+        );
+        assert!(plan.failed_condition_detail.is_some());
+        assert!(!plan.rejected_strategies.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

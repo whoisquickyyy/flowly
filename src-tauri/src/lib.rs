@@ -1,3 +1,6 @@
+#[allow(unused_imports)]
+use flowly_core as _;
+
 mod activity;
 mod ai;
 mod auth;
