@@ -30,6 +30,10 @@ impl AudioAnalyzerEngine {
         self.cache.get(track_id)
     }
 
+    pub fn cache_analysis(&self, analysis: &AudioAnalysisV2) {
+        let _ = self.cache.put(analysis);
+    }
+
     pub fn is_analyzing(&self, track_id: &str) -> bool {
         self.active
             .lock()
