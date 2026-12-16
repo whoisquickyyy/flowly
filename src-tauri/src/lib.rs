@@ -73,18 +73,22 @@ fn intersects_any_monitor(win: &tauri::WebviewWindow, x: i32, y: i32, w: u32, h:
 fn restore_window_state(win: &tauri::WebviewWindow, data_dir: &Path) {
     let path = window_state_path(data_dir);
     let Ok(raw) = std::fs::read_to_string(&path) else {
+        eprintln!("[window] restore_window_state: no saved state at {}", path.display());
         return;
     };
     let Ok(saved) = serde_json::from_str::<SavedWindowState>(&raw) else {
+        eprintln!("[window] restore_window_state: invalid json");
         return;
     };
     let w = saved.width.max(1060);
     let h = saved.height.max(740);
     if !intersects_any_monitor(win, saved.x, saved.y, w, h) {
+        eprintln!("[window] restore_window_state: off-screen ({},{} {}x{}), centering", saved.x, saved.y, w, h);
         let _ = win.set_size(PhysicalSize::new(1280, 840));
         let _ = win.center();
         return;
     }
+    eprintln!("[window] restore_window_state: applying ({},{} {}x{} max={})", saved.x, saved.y, w, h, saved.maximized);
     let _ = win.set_size(PhysicalSize::new(w, h));
     let _ = win.set_position(PhysicalPosition::new(saved.x, saved.y));
     if saved.maximized {
@@ -146,12 +150,21 @@ fn save_window_state(win: &tauri::WebviewWindow, data_dir: &Path) {
     }
 }
 
-fn show_and_focus_main(app: &tauri::AppHandle) {
+fn show_and_focus_main(app: &tauri::AppHandle, reason: &str) {
     set_tray_webview_suspended(app, false);
     if let Some(win) = app.get_webview_window("main") {
-        let _ = win.unminimize();
-        let _ = win.show();
-        let _ = win.set_focus();
+        let r_unmin = win.unminimize();
+        let r_show = win.show();
+        let r_focus = win.set_focus();
+        let vis = win.is_visible();
+        let min = win.is_minimized();
+        let pos = win.outer_position();
+        let sz = win.outer_size();
+        eprintln!(
+            "[window] show_and_focus_main({reason}): unmin={r_unmin:?} show={r_show:?} focus={r_focus:?} vis={vis:?} min={min:?} pos={pos:?} sz={sz:?}"
+        );
+    } else {
+        eprintln!("[window] show_and_focus_main({reason}): main window NOT found!");
     }
 }
 
@@ -197,7 +210,7 @@ fn spawn_instance_listener(app: tauri::AppHandle, data_dir: &Path) {
             drop(stream);
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || {
-                show_and_focus_main(&handle);
+                show_and_focus_main(&handle, "single-instance");
             });
         }
     });
@@ -250,8 +263,10 @@ pub fn run() {
                 let dir = app.state::<AppState>().app_data_dir.clone();
                 restore_window_state(&win, &dir);
                 if cfg!(debug_assertions) {
-                    show_and_focus_main(app.handle());
+                    show_and_focus_main(app.handle(), "setup-dev");
                 }
+            } else {
+                eprintln!("[window] setup: main window MISSING!");
             }
 
             // Прогреваем playback_url последнего трека в фоне после холодного старта
@@ -292,12 +307,7 @@ pub fn run() {
                 .tooltip("Flowly")
                 .on_menu_event(|app, event| match event.id().as_ref() {
                     "show" => {
-                        set_tray_webview_suspended(app, false);
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        show_and_focus_main(app, "tray-menu");
                     }
                     "quit" => {
                         if let Some(win) = app.get_webview_window("main") {
@@ -316,12 +326,7 @@ pub fn run() {
                     } = event
                     {
                         let app = tray.app_handle();
-                        set_tray_webview_suspended(app, false);
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        show_and_focus_main(app, "tray-click");
                     }
                 });
             if let Some(icon) = app.default_window_icon().cloned() {
@@ -359,7 +364,7 @@ pub fn run() {
             }
         })
         .on_page_load(|window, _| {
-            show_and_focus_main(window.app_handle());
+            show_and_focus_main(window.app_handle(), "on_page_load");
         })
         .invoke_handler(tauri::generate_handler![
             commands::get_library_section,
