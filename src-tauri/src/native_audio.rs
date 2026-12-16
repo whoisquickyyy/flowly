@@ -310,6 +310,32 @@ impl StreamingMediaSource for HttpRangeMediaSource {
     }
 }
 
+pub enum PreparedNativeSource {
+    Local(PathBuf),
+    Http {
+        source: HttpRangeMediaSource,
+        ext_hint: Option<String>,
+    },
+}
+
+pub async fn prepare_native_source(
+    url_or_path: &str,
+    rt: tokio::runtime::Handle,
+) -> Result<PreparedNativeSource, String> {
+    if let Some(local_path) = extract_local_query_path(url_or_path) {
+        return Ok(PreparedNativeSource::Local(local_path));
+    }
+    if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
+        let src = HttpRangeMediaSource::open_async(url_or_path.to_string(), rt).await?;
+        let ext_hint = src.extension_hint();
+        return Ok(PreparedNativeSource::Http {
+            source: src,
+            ext_hint,
+        });
+    }
+    Ok(PreparedNativeSource::Local(PathBuf::from(url_or_path)))
+}
+
 pub struct NativeAudioController {
     backend: AudioEngineBackend,
     engine: Option<NativeAudioEngine>,
@@ -351,59 +377,44 @@ impl NativeAudioController {
         norm * norm
     }
 
-    pub async fn load_and_play_async(
+    pub fn load_prepared(
         &mut self,
-        url_or_path: &str,
+        prepared: PreparedNativeSource,
         volume: u8,
         start_playing: bool,
-        rt: tokio::runtime::Handle,
     ) -> Result<(), String> {
         self.backend = AudioEngineBackend::Native;
         self.last_error = None;
         let vol_lin = Self::volume_to_linear(volume);
 
-        if let Some(local_path) = extract_local_query_path(url_or_path) {
-            self.source_kind = "local".to_string();
-            let eng = self.ensure_engine();
-            eng.set_master_volume(vol_lin);
-            let res = eng
-                .load_deck_file(DeckId::A, &local_path, start_playing)
-                .map(|_| ())
-                .map_err(|e| e.to_string());
-            if let Err(ref e) = res {
-                self.last_error = Some(e.clone());
+        let res = match prepared {
+            PreparedNativeSource::Local(path) => {
+                self.source_kind = "local".to_string();
+                let eng = self.ensure_engine();
+                eng.set_master_volume(vol_lin);
+                eng.load_deck_file(DeckId::A, &path, start_playing)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
             }
-            return res;
-        }
-
-        let res = if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
-            let src = HttpRangeMediaSource::open_async(url_or_path.to_string(), rt).await?;
-            let ext_hint = src.extension_hint();
-            self.source_kind = format!(
-                "http-range({})",
-                ext_hint.as_deref().unwrap_or("probe")
-            );
-            let eng = self.ensure_engine();
-            eng.set_master_volume(vol_lin);
-            eng.load_deck_source(
-                DeckId::A,
-                AudioSourceKind::Custom {
-                    extension_hint: ext_hint,
-                    source: Box::new(src),
-                },
-                None,
-                start_playing,
-            )
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-        } else {
-            self.source_kind = "local".to_string();
-            let path = PathBuf::from(url_or_path);
-            let eng = self.ensure_engine();
-            eng.set_master_volume(vol_lin);
-            eng.load_deck_file(DeckId::A, &path, start_playing)
+            PreparedNativeSource::Http { source, ext_hint } => {
+                self.source_kind = format!(
+                    "http-range({})",
+                    ext_hint.as_deref().unwrap_or("probe")
+                );
+                let eng = self.ensure_engine();
+                eng.set_master_volume(vol_lin);
+                eng.load_deck_source(
+                    DeckId::A,
+                    AudioSourceKind::Custom {
+                        extension_hint: ext_hint,
+                        source: Box::new(source),
+                    },
+                    None,
+                    start_playing,
+                )
                 .map(|_| ())
                 .map_err(|e| e.to_string())
+            }
         };
 
         if let Err(ref e) = res {

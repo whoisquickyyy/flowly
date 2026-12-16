@@ -4940,9 +4940,15 @@ pub async fn native_audio_load_and_play(
     start_playing: bool,
 ) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
     let rt = tokio::runtime::Handle::current();
-    let mut ctrl = state.native_audio.lock().await;
-    ctrl.load_and_play_async(&url, volume, start_playing, rt).await?;
-    Ok(ctrl.diagnostics())
+    let prepared = crate::native_audio::prepare_native_source(&url, rt).await?;
+    let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
+    tokio::task::spawn_blocking(move || {
+        let mut ctrl = ctrl_arc.blocking_lock();
+        ctrl.load_prepared(prepared, volume, start_playing)?;
+        Ok(ctrl.diagnostics())
+    })
+    .await
+    .map_err(|e| format!("native audio task join error: {e}"))?
 }
 
 #[tauri::command]
