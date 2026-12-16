@@ -341,7 +341,6 @@ impl NativeAudioEngine {
             position_sec.max(0.0)
         };
         self.clock.deck(deck).set_state(EngineState::Buffering);
-        self.clock.deck(deck).request_ring_clear();
         decoder.request_seek(clamped, was_playing);
         self.wait_until_deck_not_buffering(deck, 250);
         Ok(())

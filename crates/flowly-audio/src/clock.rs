@@ -46,6 +46,7 @@ pub struct DeckClock {
     seek_base_frames: AtomicU64,
     generation: AtomicU64,
     clear_ring_seq: AtomicU64,
+    clear_ack_seq: AtomicU64,
     eof_flag: AtomicBool,
     underrun_count: AtomicU64,
     buffer_fill_bits: std::sync::atomic::AtomicU32,
@@ -59,6 +60,7 @@ impl DeckClock {
             seek_base_frames: AtomicU64::new(0),
             generation: AtomicU64::new(1),
             clear_ring_seq: AtomicU64::new(0),
+            clear_ack_seq: AtomicU64::new(0),
             eof_flag: AtomicBool::new(false),
             underrun_count: AtomicU64::new(0),
             buffer_fill_bits: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
@@ -87,6 +89,14 @@ impl DeckClock {
 
     pub fn clear_ring_seq(&self) -> u64 {
         self.clear_ring_seq.load(Ordering::Acquire)
+    }
+
+    pub fn ack_ring_clear(&self, seq: u64) {
+        self.clear_ack_seq.store(seq, Ordering::Release);
+    }
+
+    pub fn clear_ack_seq(&self) -> u64 {
+        self.clear_ack_seq.load(Ordering::Acquire)
     }
 
     pub fn reset_position(&self, frame_offset: u64) {

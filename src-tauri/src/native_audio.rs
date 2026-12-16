@@ -11,7 +11,7 @@ use flowly_audio::{
 use serde::{Deserialize, Serialize};
 use symphonia::core::io::MediaSource;
 
-const HTTP_CHUNK_BYTES: usize = 128 * 1024;
+const HTTP_CHUNK_BYTES: usize = 256 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -55,11 +55,43 @@ pub struct NativeAudioDiagnostics {
     pub device_name: Option<String>,
     pub eof: bool,
     pub process_rss_mb: f64,
+    pub source_kind: String,
     pub last_error: Option<String>,
 }
 
+fn ext_from_content_type(ct: Option<&str>) -> Option<String> {
+    let ct = ct?.split(';').next()?.trim().to_ascii_lowercase();
+    match ct.as_str() {
+        "audio/mpeg" | "audio/mp3" => Some("mp3".to_string()),
+        "audio/flac" | "audio/x-flac" => Some("flac".to_string()),
+        "audio/mp4" | "audio/aac" | "audio/x-m4a" | "audio/aacp" => Some("m4a".to_string()),
+        "audio/ogg" | "audio/vorbis" | "application/ogg" => Some("ogg".to_string()),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => Some("wav".to_string()),
+        _ => None,
+    }
+}
+
+fn extract_local_query_path(url_or_path: &str) -> Option<PathBuf> {
+    if let Some(stripped) = url_or_path.strip_prefix("local://") {
+        return Some(PathBuf::from(stripped));
+    }
+    if let Some(stripped) = url_or_path.strip_prefix("file:///") {
+        return Some(PathBuf::from(stripped.replace('/', "\\")));
+    }
+    if url_or_path.contains("/local?") {
+        if let Ok(parsed) = url::Url::parse(url_or_path) {
+            for (k, v) in parsed.query_pairs() {
+                if k == "path" {
+                    return Some(PathBuf::from(v.into_owned()));
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Progressive HTTP Range `MediaSource` for `proxy_server.rs` (`AudioCacheV2`)
-/// and remote HTTP streams, keeping only a bounded 128 KB chunk in RAM.
+/// and remote HTTP streams, keeping only a bounded 256 KB chunk in RAM.
 pub struct HttpRangeMediaSource {
     url: String,
     client: reqwest::Client,
@@ -67,6 +99,7 @@ pub struct HttpRangeMediaSource {
     pos: u64,
     total_bytes: Option<u64>,
     seekable: bool,
+    extension_hint: Option<String>,
     chunk_start: u64,
     chunk_buf: Vec<u8>,
     available_bytes: Arc<AtomicU64>,
@@ -74,53 +107,62 @@ pub struct HttpRangeMediaSource {
 }
 
 impl HttpRangeMediaSource {
-    pub fn open(url: String, rt: tokio::runtime::Handle) -> Result<Self, String> {
+    pub async fn open_async(url: String, rt: tokio::runtime::Handle) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| format!("reqwest client error: {e}"))?;
 
-        let (total_bytes, seekable, first_chunk) = rt.block_on(async {
-            let resp = client
-                .get(&url)
-                .header(reqwest::header::RANGE, format!("bytes=0-{}", HTTP_CHUNK_BYTES - 1))
-                .send()
-                .await
-                .map_err(|e| format!("HTTP range probe error: {e}"))?;
+        let resp = client
+            .get(&url)
+            .header(
+                reqwest::header::RANGE,
+                format!("bytes=0-{}", HTTP_CHUNK_BYTES - 1),
+            )
+            .send()
+            .await
+            .map_err(|e| format!("HTTP range probe error: {e}"))?;
 
-            let status = resp.status();
-            if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
-                return Err(format!("HTTP status {status}"));
-            }
-            let seekable = status == reqwest::StatusCode::PARTIAL_CONTENT
-                || resp
-                    .headers()
-                    .get(reqwest::header::ACCEPT_RANGES)
-                    .and_then(|v| v.to_str().ok())
-                    .map(|v| v.eq_ignore_ascii_case("bytes"))
-                    .unwrap_or(false);
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::PARTIAL_CONTENT {
+            return Err(format!("HTTP status {status}"));
+        }
 
-            let total_bytes = resp
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.to_string());
+        let extension_hint = ext_from_content_type(content_type.as_deref());
+
+        let seekable = status == reqwest::StatusCode::PARTIAL_CONTENT
+            || resp
                 .headers()
-                .get(reqwest::header::CONTENT_RANGE)
+                .get(reqwest::header::ACCEPT_RANGES)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|cr| cr.split('/').nth(1))
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .or_else(|| {
-                    if status == reqwest::StatusCode::OK {
-                        resp.content_length()
-                    } else {
-                        None
-                    }
-                });
+                .map(|v| v.eq_ignore_ascii_case("bytes"))
+                .unwrap_or(false);
 
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| format!("HTTP initial chunk error: {e}"))?;
-            Ok::<_, String>((total_bytes, seekable, bytes.to_vec()))
-        })?;
+        let total_bytes = resp
+            .headers()
+            .get(reqwest::header::CONTENT_RANGE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|cr| cr.split('/').nth(1))
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .or_else(|| {
+                if status == reqwest::StatusCode::OK {
+                    resp.content_length()
+                } else {
+                    None
+                }
+            });
+
+        let first_chunk = resp
+            .bytes()
+            .await
+            .map_err(|e| format!("HTTP initial chunk error: {e}"))?
+            .to_vec();
 
         let avail = first_chunk.len() as u64;
         let is_complete = total_bytes.map(|t| avail >= t).unwrap_or(false);
@@ -132,11 +174,16 @@ impl HttpRangeMediaSource {
             pos: 0,
             total_bytes,
             seekable,
+            extension_hint,
             chunk_start: 0,
             chunk_buf: first_chunk,
             available_bytes: Arc::new(AtomicU64::new(avail)),
             complete: Arc::new(AtomicBool::new(is_complete)),
         })
+    }
+
+    pub fn extension_hint(&self) -> Option<String> {
+        self.extension_hint.clone()
     }
 
     fn fetch_chunk_at(&mut self, offset: u64) -> std::io::Result<usize> {
@@ -267,7 +314,7 @@ pub struct NativeAudioController {
     backend: AudioEngineBackend,
     engine: Option<NativeAudioEngine>,
     last_error: Option<String>,
-    current_url: Option<String>,
+    source_kind: String,
 }
 
 impl NativeAudioController {
@@ -276,7 +323,7 @@ impl NativeAudioController {
             backend: AudioEngineBackend::Webaudio,
             engine: None,
             last_error: None,
-            current_url: None,
+            source_kind: "none".to_string(),
         }
     }
 
@@ -290,7 +337,7 @@ impl NativeAudioController {
             if let Some(mut eng) = self.engine.take() {
                 eng.stop();
             }
-            self.current_url = None;
+            self.source_kind = "none".to_string();
             self.last_error = None;
         }
     }
@@ -304,7 +351,7 @@ impl NativeAudioController {
         norm * norm
     }
 
-    pub fn load_and_play(
+    pub async fn load_and_play_async(
         &mut self,
         url_or_path: &str,
         volume: u8,
@@ -313,17 +360,29 @@ impl NativeAudioController {
     ) -> Result<(), String> {
         self.backend = AudioEngineBackend::Native;
         self.last_error = None;
-        self.current_url = Some(url_or_path.to_string());
-
         let vol_lin = Self::volume_to_linear(volume);
+
+        if let Some(local_path) = extract_local_query_path(url_or_path) {
+            self.source_kind = "local".to_string();
+            let eng = self.ensure_engine();
+            eng.set_master_volume(vol_lin);
+            let res = eng
+                .load_deck_file(DeckId::A, &local_path, start_playing)
+                .map(|_| ())
+                .map_err(|e| e.to_string());
+            if let Err(ref e) = res {
+                self.last_error = Some(e.clone());
+            }
+            return res;
+        }
+
         let res = if url_or_path.starts_with("http://") || url_or_path.starts_with("https://") {
-            let ext_hint = url_or_path
-                .split('?')
-                .next()
-                .and_then(|p| p.rsplit('.').next())
-                .filter(|ext| ext.len() <= 6 && ext.chars().all(|c| c.is_ascii_alphanumeric()))
-                .map(|s| s.to_string());
-            let src = HttpRangeMediaSource::open(url_or_path.to_string(), rt)?;
+            let src = HttpRangeMediaSource::open_async(url_or_path.to_string(), rt).await?;
+            let ext_hint = src.extension_hint();
+            self.source_kind = format!(
+                "http-range({})",
+                ext_hint.as_deref().unwrap_or("probe")
+            );
             let eng = self.ensure_engine();
             eng.set_master_volume(vol_lin);
             eng.load_deck_source(
@@ -338,11 +397,8 @@ impl NativeAudioController {
             .map(|_| ())
             .map_err(|e| e.to_string())
         } else {
-            let path = if let Some(stripped) = url_or_path.strip_prefix("file:///") {
-                PathBuf::from(stripped.replace('/', "\\"))
-            } else {
-                PathBuf::from(url_or_path)
-            };
+            self.source_kind = "local".to_string();
+            let path = PathBuf::from(url_or_path);
             let eng = self.ensure_engine();
             eng.set_master_volume(vol_lin);
             eng.load_deck_file(DeckId::A, &path, start_playing)
@@ -384,7 +440,7 @@ impl NativeAudioController {
         if let Some(eng) = self.engine.as_mut() {
             eng.stop();
         }
-        self.current_url = None;
+        self.source_kind = "none".to_string();
     }
 
     pub fn diagnostics(&mut self) -> NativeAudioDiagnostics {
@@ -414,6 +470,7 @@ impl NativeAudioController {
                 device_name: snap.device_name,
                 eof: snap.eof,
                 process_rss_mb: rss_mb,
+                source_kind: self.source_kind.clone(),
                 last_error: self.last_error.clone(),
             }
         } else {
@@ -432,6 +489,7 @@ impl NativeAudioController {
                 device_name: None,
                 eof: false,
                 process_rss_mb: rss_mb,
+                source_kind: self.source_kind.clone(),
                 last_error: self.last_error.clone(),
             }
         }

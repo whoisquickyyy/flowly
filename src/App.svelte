@@ -570,10 +570,18 @@
         audioB?.pause();
         audioB?.removeAttribute('src');
         void audioEngine.suspend();
-        const url = player.current_track?.playbackUrl;
-        if (url) {
+        const tr = player.current_track;
+        const rawUrl = tr?.playbackUrl;
+        if (tr && rawUrl) {
+          const proxied =
+            audioProxyPort > 0 && rawUrl.startsWith('local://')
+              ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(rawUrl.slice(8))}`
+              : audioProxyPort > 0 && rawUrl.startsWith('http')
+                ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${tr.source}&url=${encodeURIComponent(rawUrl)}`
+                : rawUrl;
+          lastLoadedUrl = proxied;
           const resumeSec = Number(player.position_sec ?? 0);
-          await api.nativeAudioLoadAndPlay(url, player.volume, player.is_playing).catch(() => {});
+          await api.nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing).catch(() => {});
           if (resumeSec > 1) {
             await api.nativeAudioSeek(resumeSec);
           }
@@ -2381,6 +2389,7 @@
 
       if (url) {
         if (audioEngineBackend === 'native') {
+          lastLoadedUrl = url;
           clearDeckTimers('A');
           clearDeckTimers('B');
           audioA.pause();
@@ -2956,6 +2965,10 @@
         audioB.removeAttribute('src');
       }
     } else if (url) {
+      if (audioEngineBackend === 'native') {
+        void api.nativeAudioSetPlaying(player.is_playing);
+        return;
+      }
       const cur = getActiveAudio();
       if (!cur) return;
       cur.volume = toAudioVolume(player.volume);

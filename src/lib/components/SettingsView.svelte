@@ -1893,8 +1893,8 @@
           <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
         </div>
         <div class="cache-row">
-          <div class="cache-row-left"><span>Buffer / Underruns / RSS</span></div>
-          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
+          <div class="cache-row-left"><span>Buffer / Underruns / Source / RSS</span></div>
+          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · {nativeAudioDiag.sourceKind} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
         </div>
       {/if}
       <div class="cache-row">
@@ -2570,8 +2570,8 @@
           <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
         </div>
         <div class="cache-row">
-          <div class="cache-row-left"><span>Buffer / Underruns / RSS</span></div>
-          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
+          <div class="cache-row-left"><span>Buffer / Underruns / Source / RSS</span></div>
+          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · {nativeAudioDiag.sourceKind} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
         </div>
       {/if}
       <div class="cache-row">

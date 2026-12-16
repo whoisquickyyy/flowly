@@ -197,7 +197,7 @@ pub fn spawn_source_decoder(
                     let dc = clock.deck(deck);
                     dc.set_state(EngineState::Buffering);
                     dc.set_eof(false);
-                    dc.request_ring_clear();
+                    let clear_seq = dc.request_ring_clear();
                     buffering_target_state = if resume_playing {
                         EngineState::Playing
                     } else {
@@ -222,8 +222,15 @@ pub fn spawn_source_decoder(
                         dc.reset_position(frame_offset);
                         dc.bump_generation();
                     }
-                    // Allow realtime callback to drain old samples before pushing new seeked PCM.
-                    thread::sleep(Duration::from_millis(6));
+                    // Wait for the realtime callback to acknowledge draining stale PCM
+                    // before pushing new seeked samples (eliminates post-seek underrun).
+                    let ack_wait_start = std::time::Instant::now();
+                    while dc.clear_ack_seq() < clear_seq
+                        && !stop_clone.load(Ordering::Acquire)
+                        && ack_wait_start.elapsed() < Duration::from_millis(35)
+                    {
+                        thread::sleep(Duration::from_millis(1));
+                    }
                 }
 
                 if producer.vacant_len() < 4096 {

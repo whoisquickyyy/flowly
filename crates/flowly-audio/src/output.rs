@@ -249,12 +249,14 @@ impl DualDeckCallbackState {
             drain_consumer(&mut self.consumer_a);
             self.dsp.reset_deck_dsp(false);
             self.last_clear_a = clear_a;
+            self.clock.deck(DeckId::A).ack_ring_clear(clear_a);
         }
         let clear_b = self.clock.deck(DeckId::B).clear_ring_seq();
         if clear_b != self.last_clear_b {
             drain_consumer(&mut self.consumer_b);
             self.dsp.reset_deck_dsp(true);
             self.last_clear_b = clear_b;
+            self.clock.deck(DeckId::B).ack_ring_clear(clear_b);
         }
     }
 

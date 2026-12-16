@@ -481,6 +481,7 @@ export interface NativeAudioDiagnostics {
   deviceName: string | null;
   eof: boolean;
   processRssMb: number;
+  sourceKind: string;
   lastError: string | null;
 }
 

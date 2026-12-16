@@ -4941,7 +4941,7 @@ pub async fn native_audio_load_and_play(
 ) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
     let rt = tokio::runtime::Handle::current();
     let mut ctrl = state.native_audio.lock().await;
-    ctrl.load_and_play(&url, volume, start_playing, rt)?;
+    ctrl.load_and_play_async(&url, volume, start_playing, rt).await?;
     Ok(ctrl.diagnostics())
 }
 
