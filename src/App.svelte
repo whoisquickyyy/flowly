@@ -2230,6 +2230,18 @@
     silenceGapMs: 0,
   };
 
+  function isFreshSnapshot(next: PlayerState): boolean {
+    const curGen = player.queue_generation ?? 0;
+    const nextGen = next.queue_generation ?? 0;
+    if (nextGen < curGen) return false;
+    if (nextGen === curGen && (next.queue_revision ?? 0) < (player.queue_revision ?? 0)) {
+      return false;
+    }
+    return true;
+  }
+
+  let pendingSkipIntent = $state(false);
+
   async function handleNext(manual = false) {
     if (jamRoom.connected) {
       if (jamRoom.isHost && jamRoom.queue.length > 0) {
@@ -2254,21 +2266,18 @@
         recapSession.trackId === player.current_track.id
           ? Math.round(recapSession.listenedSec * 10) / 10
           : 0;
-      // Дожидаемся постановки skip/trackFinished в rotor_deferred (с коротким таймаутом),
-      // чтобы nextTrack/refill_wave_if_needed гарантированно унёс фидбек в /tracks.
-      await Promise.race([
-        api.reportWaveFeedback(
-          player.current_track,
-          positive,
-          actualListenedSec,
-          reason,
-        ),
-        new Promise<void>((resolve) => setTimeout(resolve, 120)),
-      ]);
+      // Не блокируем ручной или авто-скип ожиданием HTTP /plays
+      void api.reportWaveFeedback(
+        player.current_track,
+        positive,
+        actualListenedSec,
+        reason,
+      );
     }
     if (manual) {
       pendingManualSkipAt = performance.now();
       pendingDuckAt = 0;
+      pendingSkipIntent = true;
     }
     const token = ++switchToken;
     advanceInFlight = true;
@@ -2288,15 +2297,13 @@
         console.info(`[advance] результат ${token} отброшен — пришёл более новый запрос`);
         return;
       }
-      // Если очередь Волны исчерпалась прямо на переключении и плеер встал на паузу —
-      // пробуем принудительно дозапросить следующий батч и возобновить воспроизведение.
       let resolvedNext = next;
-      if (waveActive && !resolvedNext.is_playing) {
+      if (waveActive && !resolvedNext.is_playing && (!manual || pendingSkipIntent)) {
         try {
           const topped = await api.topUpWave();
           if (token !== switchToken) return;
           const curIdx = topped.queue.findIndex((t) => t.id === topped.current_track?.id);
-          if (curIdx >= 0 && curIdx + 1 < topped.queue.length) {
+          if (curIdx >= 0 && curIdx + 1 < topped.queue.length && (!manual || pendingSkipIntent)) {
             resolvedNext = await api.nextTrack(manual);
             if (token !== switchToken) return;
           }
@@ -2304,6 +2311,8 @@
           // ignore
         }
       }
+      pendingSkipIntent = false;
+      if (!isFreshSnapshot(resolvedNext)) return;
       console.info(
         `[advance] применён: "${resolvedNext.current_track?.title}" (manual=${manual}, pos=${resolvedNext.position_sec}s)`
       );
@@ -2328,9 +2337,10 @@
             .topUpWave()
             .then((st) => {
               if (
-                st.current_track?.id === next.current_track?.id &&
-                (st.queue.length !== next.queue.length ||
-                  st.queue[st.queue.length - 1]?.id !== next.queue[next.queue.length - 1]?.id)
+                isFreshSnapshot(st) &&
+                st.current_track?.id === resolvedNext.current_track?.id &&
+                (st.queue.length !== resolvedNext.queue.length ||
+                  st.queue[st.queue.length - 1]?.id !== resolvedNext.queue[resolvedNext.queue.length - 1]?.id)
               ) {
                 player = st;
                 waveTracks = st.queue;

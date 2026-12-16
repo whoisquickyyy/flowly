@@ -40,6 +40,18 @@ pub struct RotorDiagnostics {
     pub raw_batch_windows: Vec<WindowDiversityStats>,
     pub queue_windows: Vec<WindowDiversityStats>,
     pub last_feedback_error: Option<String>,
+    pub plays_accepted: u64,
+    pub plays_failed: u64,
+    pub rotor_feedback_queued: u64,
+    pub rotor_feedback_sent: u64,
+    pub rotor_feedback_accepted: u64,
+    pub rotor_feedback_failed: u64,
+    pub track_started_ok: u64,
+    pub track_started_err: u64,
+    pub skip_queued: u64,
+    pub track_finished_queued: u64,
+    pub dislike_queued: u64,
+    pub http_status_counts: std::collections::HashMap<String, u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +90,8 @@ pub struct AppState {
     pub sc_refresh_lock: tokio::sync::Mutex<()>,
     /// Сериализует подкачку батчей Моей волны (single-flight без дублирующих запросов)
     pub wave_refill_lock: tokio::sync::Mutex<()>,
+    pub queue_entry_seq: Arc<std::sync::atomic::AtomicU64>,
+    pub current_play_id: Arc<RwLock<Option<String>>>,
     /// Троттл сохранения сессии (позиция/playing в vault) — не чаще раза в 5 секунд
     pub session_save_at: std::sync::Mutex<Option<std::time::Instant>>,
     pub lyrics_token: Arc<RwLock<Option<String>>>,
@@ -256,6 +270,8 @@ impl AppState {
             sc_oauth: Arc::new(RwLock::new(sc_oauth)),
             sc_refresh_lock: tokio::sync::Mutex::new(()),
             wave_refill_lock: tokio::sync::Mutex::new(()),
+            queue_entry_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            current_play_id: Arc::new(RwLock::new(None)),
             lyrics_token,
             lyrics_engine,
             active_lyrics_fetch: Arc::new(tokio::sync::Mutex::new((0, None))),

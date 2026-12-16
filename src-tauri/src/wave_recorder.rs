@@ -87,6 +87,41 @@ pub struct WaveSessionSummary {
     pub storage_bytes: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueMutationEvent {
+    pub timestamp_ms: u64,
+    pub operation: String,
+    pub reason: String,
+    pub queue_revision_before: u64,
+    pub queue_revision_after: u64,
+    pub queue_generation: u64,
+    pub current_queue_entry_id: Option<String>,
+    pub affected_queue_entry_ids: Vec<String>,
+    pub queue_length_before: usize,
+    pub queue_length_after: usize,
+    pub remaining_tracks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WaveRefillEvent {
+    pub refill_requested_at_ms: u64,
+    pub refill_started_at_ms: u64,
+    pub refill_completed_at_ms: u64,
+    pub trigger_reason: String,
+    pub remaining_before: usize,
+    pub remaining_after: usize,
+    pub raw_count: usize,
+    pub accepted_count: usize,
+    pub enqueued_count: usize,
+    pub rejection_reasons: Vec<String>,
+    pub retry_count: u8,
+    pub session_recovery_reason: Option<String>,
+    pub final_outcome: String,
+    pub skip_reason: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecorderData {
@@ -95,6 +130,10 @@ struct RecorderData {
     batch_counter: u64,
     raw_batches: Vec<WaveRawBatchRecord>,
     events: Vec<WaveRecordedTrack>,
+    #[serde(default)]
+    queue_mutations: Vec<QueueMutationEvent>,
+    #[serde(default)]
+    refill_events: Vec<WaveRefillEvent>,
     #[serde(default)]
     track_origin: HashMap<String, (u64, usize, bool, bool)>,
     #[serde(default)]
@@ -180,6 +219,30 @@ impl WaveRecorder {
             recording_enabled: keep_enabled,
             ..Default::default()
         };
+        self.save();
+    }
+
+    pub fn record_queue_mutation(&mut self, ev: QueueMutationEvent) {
+        if !self.data.recording_enabled {
+            return;
+        }
+        self.data.queue_mutations.push(ev);
+        if self.data.queue_mutations.len() > 600 {
+            let drop_n = self.data.queue_mutations.len() - 500;
+            self.data.queue_mutations.drain(0..drop_n);
+        }
+        self.save();
+    }
+
+    pub fn record_refill_event(&mut self, ev: WaveRefillEvent) {
+        if !self.data.recording_enabled {
+            return;
+        }
+        self.data.refill_events.push(ev);
+        if self.data.refill_events.len() > 300 {
+            let drop_n = self.data.refill_events.len() - 250;
+            self.data.refill_events.drain(0..drop_n);
+        }
         self.save();
     }
 
@@ -359,7 +422,7 @@ impl WaveRecorder {
             previously_skipped_reappeared_count,
             feedback_accepted: diag.feedback_accepted,
             feedback_failed: diag.feedback_failed,
-            batch_refresh_count: diag.batch_refresh_count,
+            batch_refresh_count: self.data.raw_batches.len() as u64,
             avg_batch_fetch_ms: avg_fetch,
             max_batch_fetch_ms: max_fetch,
             batch_boundary_pauses_count: boundary_pauses,
@@ -379,6 +442,8 @@ impl WaveRecorder {
             "rotorDiagnostics": diag,
             "rawBatches": self.data.raw_batches,
             "playedEvents": self.data.events,
+            "queueMutations": self.data.queue_mutations,
+            "refillEvents": self.data.refill_events,
         });
         serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())
     }

@@ -398,6 +398,9 @@ export interface PlayerState {
   shuffle_order?: string[];
   playback_context?: PlaybackContext;
   queue_generation?: number;
+  queue_revision?: number;
+  current_queue_entry_id?: string | null;
+  queue_entry_ids?: string[];
 }
 
 export type ConfidenceTier = 'confirmed' | 'estimated' | 'unknown';
@@ -473,6 +476,19 @@ export interface RotorDiagnostics {
   batchRefreshCount: number;
   rawBatchWindows: WindowDiversityStats[];
   queueWindows: WindowDiversityStats[];
+  lastFeedbackError?: string | null;
+  playsAccepted?: number;
+  playsFailed?: number;
+  rotorFeedbackQueued?: number;
+  rotorFeedbackSent?: number;
+  rotorFeedbackAccepted?: number;
+  rotorFeedbackFailed?: number;
+  trackStartedOk?: number;
+  trackStartedErr?: number;
+  skipQueued?: number;
+  trackFinishedQueued?: number;
+  dislikeQueued?: number;
+  httpStatusCounts?: Record<string, number>;
 }
 
 export interface TopArtistStat {

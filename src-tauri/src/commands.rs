@@ -398,6 +398,40 @@ pub(crate) fn build_shuffle_bag(queue: &[Track], curr: Option<&Track>, history: 
     ordered
 }
 
+fn sync_queue_entries_and_bump_revision(
+    player: &mut PlayerState,
+    seq: &std::sync::atomic::AtomicU64,
+    rebuild_all: bool,
+) -> (u64, u64) {
+    let rev_before = player.queue_revision;
+    if rebuild_all {
+        player.queue_entry_ids = player
+            .queue
+            .iter()
+            .map(|t| {
+                let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                format!("qe:{n}:{}", t.id)
+            })
+            .collect();
+    } else if player.queue_entry_ids.len() < player.queue.len() {
+        for t in player.queue.iter().skip(player.queue_entry_ids.len()) {
+            let n = seq.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            player.queue_entry_ids.push(format!("qe:{n}:{}", t.id));
+        }
+    } else if player.queue_entry_ids.len() > player.queue.len() {
+        player.queue_entry_ids.truncate(player.queue.len());
+    }
+    if let Some(ref cur) = player.current_track {
+        if let Some(idx) = player.queue.iter().position(|t| t.id == cur.id) {
+            player.current_queue_entry_id = player.queue_entry_ids.get(idx).cloned();
+        }
+    } else {
+        player.current_queue_entry_id = None;
+    }
+    player.queue_revision = player.queue_revision.wrapping_add(1);
+    (rev_before, player.queue_revision)
+}
+
 async fn play_track_inner(
     state: &AppState,
     mut track: Track,
@@ -409,6 +443,7 @@ async fn play_track_inner(
     if clear_forward {
         state.forward_history.write().await.clear();
     }
+    *state.current_play_id.write().await = Some(flowly_core::providers::yandex::new_play_id());
     if track.source != SourceKind::Local {
         let registry = state.registry.read().await;
         if let Ok(Some(url)) = registry.resolve_playback_url(track.source, &track.id).await {
@@ -416,7 +451,11 @@ async fn play_track_inner(
         }
     }
 
+    let mut q_mut_op = "advance";
+    let mut len_before = 0usize;
+    let mut rev_before = 0u64;
     if let Some(q) = queue {
+        q_mut_op = "replace";
         let next_ctx = context.unwrap_or(crate::models::PlaybackContext::Neutral);
         let is_wave_ctx = next_ctx.is_wave();
         *state.wave_active.write().await = is_wave_ctx;
@@ -433,6 +472,8 @@ async fn play_track_inner(
         }
         let hist = state.play_history.read().await.clone();
         let mut player = state.player.write().await;
+        len_before = player.queue.len();
+        rev_before = player.queue_revision;
         player.queue_generation = player.queue_generation.wrapping_add(1);
         player.playback_context = next_ctx;
         player.queue = q;
@@ -445,8 +486,11 @@ async fn play_track_inner(
             player.shuffle_order.clear();
             state.shuffle_bag.write().await.clear();
         }
+        sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, true);
     } else {
         let mut player = state.player.write().await;
+        len_before = player.queue.len();
+        rev_before = player.queue_revision;
         if !player.queue.iter().any(|t| t.id == track.id) {
             player.queue.push(track.clone());
         }
@@ -456,6 +500,35 @@ async fn play_track_inner(
         player.current_track = Some(track.clone());
         player.is_playing = true;
         player.position_sec = 0;
+        sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
+        let cur_idx = player
+            .queue
+            .iter()
+            .position(|t| t.id == track.id)
+            .unwrap_or(0);
+        let remaining = player.queue.len().saturating_sub(cur_idx + 1);
+        if let Ok(mut rec) = state.wave_recorder.lock() {
+            rec.record_queue_mutation(crate::wave_recorder::QueueMutationEvent {
+                timestamp_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                operation: q_mut_op.to_string(),
+                reason: "play_track_inner".to_string(),
+                queue_revision_before: rev_before,
+                queue_revision_after: player.queue_revision,
+                queue_generation: player.queue_generation,
+                current_queue_entry_id: player.current_queue_entry_id.clone(),
+                affected_queue_entry_ids: player
+                    .current_queue_entry_id
+                    .iter()
+                    .cloned()
+                    .collect(),
+                queue_length_before: len_before,
+                queue_length_after: player.queue.len(),
+                remaining_tracks: remaining,
+            });
+        }
 
         {
             let mut vault = state.vault.write().await;
@@ -646,14 +719,40 @@ fn update_rotor_batch_diag(
     }
 }
 
-fn record_rotor_feedback_http(state: &AppState, res: Result<u16, String>) {
+fn record_rotor_feedback_http(state: &AppState, endpoint: &str, res: Result<u16, String>) {
     if let Ok(mut d) = state.rotor_diag.lock() {
         d.feedback_sent += 1;
+        let status_key = match &res {
+            Ok(code) => format!("{endpoint}:{code}"),
+            Err(err) => {
+                let short = err.split(':').next().unwrap_or(err.as_str()).trim();
+                format!("{endpoint}:{short}")
+            }
+        };
+        *d.http_status_counts.entry(status_key).or_insert(0) += 1;
         match res {
-            Ok(_) => d.feedback_accepted += 1,
+            Ok(_) => {
+                d.feedback_accepted += 1;
+                if endpoint == "plays" {
+                    d.plays_accepted += 1;
+                } else {
+                    d.rotor_feedback_accepted += 1;
+                    if endpoint == "trackStarted" {
+                        d.track_started_ok += 1;
+                    }
+                }
+            }
             Err(err) => {
                 d.feedback_failed += 1;
                 d.last_feedback_error = Some(err);
+                if endpoint == "plays" {
+                    d.plays_failed += 1;
+                } else {
+                    d.rotor_feedback_failed += 1;
+                    if endpoint == "trackStarted" {
+                        d.track_started_err += 1;
+                    }
+                }
             }
         }
     }
@@ -856,13 +955,27 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     {
         return Ok(false);
     }
+    let rev_before = player.queue_revision;
+    let len_before = player.queue.len();
+    let curr_idx_before = player
+        .current_track
+        .as_ref()
+        .and_then(|c| player.queue.iter().position(|t| t.id == c.id))
+        .unwrap_or(0);
+    let remaining_before = len_before.saturating_sub(curr_idx_before + 1);
+
     let mut dups = 0u64;
     let mut accepted_for_queue = Vec::new();
+    let mut rejection_reasons = Vec::new();
     let existing: std::collections::HashSet<String> =
         player.queue.iter().map(|t| t.id.clone()).collect();
     for t in &more {
-        if existing.contains(&t.id) || exclude_ids.contains(&t.id) {
+        if existing.contains(&t.id) {
             dups += 1;
+            rejection_reasons.push(format!("{}:in_queue", t.id));
+        } else if exclude_ids.contains(&t.id) {
+            dups += 1;
+            rejection_reasons.push(format!("{}:excluded", t.id));
         } else {
             player.queue.push(t.clone());
             accepted_for_queue.push(t.clone());
@@ -878,8 +991,72 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     if player.queue.len() > 120 {
         let drain_count = player.queue.len() - 90;
         player.queue.drain(0..drain_count);
+        let qe_drain = drain_count.min(player.queue_entry_ids.len());
+        player.queue_entry_ids.drain(0..qe_drain);
     }
+    sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
+    let rev_after = player.queue_revision;
+    let len_after = player.queue.len();
+    let remaining_after = len_after.saturating_sub(
+        player
+            .current_track
+            .as_ref()
+            .and_then(|c| player.queue.iter().position(|t| t.id == c.id))
+            .unwrap_or(0)
+            + 1,
+    );
+    let cur_qe = player.current_queue_entry_id.clone();
+    let new_qes: Vec<String> = player
+        .queue_entry_ids
+        .iter()
+        .skip(len_after.saturating_sub(accepted_for_queue.len()))
+        .cloned()
+        .collect();
     drop(player);
+
+    let now_ms_val = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    if let Ok(mut rec) = state.wave_recorder.lock() {
+        rec.record_queue_mutation(crate::wave_recorder::QueueMutationEvent {
+            timestamp_ms: now_ms_val,
+            operation: "append".to_string(),
+            reason: "refill_wave_if_needed".to_string(),
+            queue_revision_before: rev_before,
+            queue_revision_after: rev_after,
+            queue_generation: start_gen,
+            current_queue_entry_id: cur_qe,
+            affected_queue_entry_ids: new_qes,
+            queue_length_before: len_before,
+            queue_length_after: len_after,
+            remaining_tracks: remaining_after,
+        });
+        rec.record_refill_event(crate::wave_recorder::WaveRefillEvent {
+            refill_requested_at_ms: now_ms_val.saturating_sub(fetch_ms),
+            refill_started_at_ms: now_ms_val.saturating_sub(fetch_ms),
+            refill_completed_at_ms: now_ms_val,
+            trigger_reason: if at_boundary {
+                "boundary_exhausted".to_string()
+            } else {
+                "proactive_low_tail".to_string()
+            },
+            remaining_before,
+            remaining_after,
+            raw_count: raw_more.len(),
+            accepted_count: more.len(),
+            enqueued_count: accepted_for_queue.len(),
+            rejection_reasons,
+            retry_count: 0,
+            session_recovery_reason: None,
+            final_outcome: if accepted_for_queue.is_empty() {
+                "empty".to_string()
+            } else {
+                "appended".to_string()
+            },
+            skip_reason: None,
+        });
+    }
     let (wg, def_len, hist_len, exported_hist) = {
         let reg = state.registry.read().await;
         let (wg, def_len, hist_len) = reg.yandex.wave_diagnostics_snapshot();
@@ -1097,7 +1274,43 @@ pub async fn next_track(
         }
     }
 
-    // Подкачка очереди волны (общая логика с фоновым top_up_wave)
+    // Быстрый неблокирующий путь: если следующий трек уже есть в очереди,
+    // переключаемся мгновенно без ожидания сетевого refill_wave_if_needed.
+    let immediate_next = {
+        let mut player = state.player.write().await;
+        if player.queue.is_empty() {
+            return Ok(player.clone());
+        }
+        let curr_id = player.current_track.as_ref().map(|c| c.id.clone());
+        let curr_idx = curr_id
+            .as_ref()
+            .and_then(|id| player.queue.iter().position(|t| &t.id == id));
+        let wave_on = *state.wave_active.read().await;
+        if player.shuffle && !wave_on && player.queue.len() > 1 {
+            None
+        } else {
+            pick_next_index_no_shuffle(curr_idx, player.queue.len(), player.repeat, wave_on)
+                .map(|idx| player.queue[idx].clone())
+        }
+    };
+
+    if let Some(next_item) = immediate_next {
+        {
+            let player = state.player.read().await;
+            if let Some(curr) = player.current_track.clone() {
+                let mut hist = state.play_history.write().await;
+                if hist.last().map(|t| &t.id) != Some(&curr.id) {
+                    hist.push(curr);
+                    if hist.len() > 100 {
+                        hist.remove(0);
+                    }
+                }
+            }
+        }
+        return play_track_inner(&state, next_item, None, false, None).await;
+    }
+
+    // Если дошли до конца очереди Волны (или шафл), подкачиваем следующий батч и продолжаем
     refill_wave_if_needed(&state).await?;
     let next_item = {
         let mut player = state.player.write().await;
@@ -1989,9 +2202,41 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
 
     let (was_current, next_after_dislike, queue_pos) = {
         let mut player = state.player.write().await;
+        let rev_before = player.queue_revision;
+        let len_before = player.queue.len();
         let removed_idx = player.queue.iter().position(|t| t.id == tid);
+        let removed_qe = removed_idx
+            .and_then(|i| player.queue_entry_ids.get(i).cloned())
+            .into_iter()
+            .collect::<Vec<_>>();
         let is_cur = player.current_track.as_ref().is_some_and(|c| c.id == tid);
-        player.queue.retain(|t| t.id != tid);
+        if let Some(i) = removed_idx {
+            player.queue.remove(i);
+            if i < player.queue_entry_ids.len() {
+                player.queue_entry_ids.remove(i);
+            }
+        } else {
+            player.queue.retain(|t| t.id != tid);
+        }
+        sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
+        if let Ok(mut rec) = state.wave_recorder.lock() {
+            rec.record_queue_mutation(crate::wave_recorder::QueueMutationEvent {
+                timestamp_ms: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0),
+                operation: "remove".to_string(),
+                reason: "dislike_track".to_string(),
+                queue_revision_before: rev_before,
+                queue_revision_after: player.queue_revision,
+                queue_generation: player.queue_generation,
+                current_queue_entry_id: player.current_queue_entry_id.clone(),
+                affected_queue_entry_ids: removed_qe,
+                queue_length_before: len_before,
+                queue_length_after: player.queue.len(),
+                remaining_tracks: player.queue.len(),
+            });
+        }
         {
             let mut bag = state.shuffle_bag.write().await;
             bag.retain(|id| id != &tid);
@@ -3242,6 +3487,7 @@ pub async fn report_wave_feedback(
             }
         }
         let played = played_sec.unwrap_or(track.duration as f64).max(0.0);
+        let cur_play_id = state.current_play_id.read().await.clone();
         let (prepared, exported_hist, wg, def_len, hist_len, rotor_queued) = {
             let mut registry = state.registry.write().await;
             let queued = if is_wave {
@@ -3252,10 +3498,11 @@ pub async fn report_wave_feedback(
             } else {
                 false
             };
-            let prep = registry.yandex.prepare_play_report_request_with_duration(
+            let prep = registry.yandex.prepare_play_report_request_full(
                 &track.id,
                 played,
                 Some(track.duration as f64),
+                cur_play_id.as_deref(),
                 positive,
                 ctx_pair.0,
                 &ctx_pair.1,
@@ -3268,6 +3515,14 @@ pub async fn report_wave_feedback(
             d.wave_generation = wg;
             d.deferred_feedback_count = def_len;
             d.recent_history_size = hist_len;
+            if rotor_queued {
+                d.rotor_feedback_queued += 1;
+                if positive {
+                    d.track_finished_queued += 1;
+                } else {
+                    d.skip_queued += 1;
+                }
+            }
         }
         if is_wave {
             let mut vault = state.vault.write().await;
@@ -3279,7 +3534,7 @@ pub async fn report_wave_feedback(
                 client, url, token, dev_hdr, body,
             )
             .await;
-            record_rotor_feedback_http(&state, res.clone());
+            record_rotor_feedback_http(&state, "plays", res.clone());
             Some(res)
         } else {
             None
@@ -3327,7 +3582,7 @@ pub async fn rotor_track_started(state: State<'_, AppState>, track: Track) -> Re
                 client, url, token, dev_hdr, body,
             )
             .await;
-            record_rotor_feedback_http(&state, res);
+            record_rotor_feedback_http(&state, "trackStarted", res);
         }
     }
     Ok(())
@@ -4028,6 +4283,26 @@ mod wave_regression_tests {
             classify_feedback_result(false, Some(&Err("HTTP 400: bad".into()))),
             "failed (HTTP 400: bad)"
         );
+    }
+
+    #[test]
+    fn queue_append_preserves_current_entry_and_bumps_revision() {
+        let seq = std::sync::atomic::AtomicU64::new(1);
+        let mut p = PlayerState::default();
+        p.queue = vec![dummy_track("ym:1", "A"), dummy_track("ym:2", "B")];
+        p.current_track = Some(p.queue[0].clone());
+        let (r0, r1) = sync_queue_entries_and_bump_revision(&mut p, &seq, true);
+        assert_eq!(r0, 0);
+        assert_eq!(r1, 1);
+        let cur_qe = p.current_queue_entry_id.clone().unwrap();
+
+        // Append a new track: currentQueueEntryId must stay identical, revision bumps
+        p.queue.push(dummy_track("ym:3", "C"));
+        let (r1b, r2) = sync_queue_entries_and_bump_revision(&mut p, &seq, false);
+        assert_eq!(r1b, 1);
+        assert_eq!(r2, 2);
+        assert_eq!(p.current_queue_entry_id.as_deref(), Some(cur_qe.as_str()));
+        assert_eq!(p.queue_entry_ids.len(), 3);
     }
 
     #[test]
