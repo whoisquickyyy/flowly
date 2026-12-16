@@ -13,7 +13,9 @@ if (-not (Test-Path $LogsDir)) {
 
 $viteOut = Join-Path $LogsDir "vite-dev.out.log"
 $viteErr = Join-Path $LogsDir "vite-dev.err.log"
-$devUrl = "http://127.0.0.1:1420/"
+$devUrl = "http://localhost:1420/"
+$appOut = Join-Path $LogsDir "desktop-dev.out.log"
+$appErr = Join-Path $LogsDir "desktop-dev.err.log"
 
 function Test-ViteReady {
     try {
@@ -97,4 +99,7 @@ Write-Host "==> Launching Flowly Desktop (dev)" -ForegroundColor Cyan
 Write-Host "    WebView2 dev profile : $wvDev"
 Write-Host "    Vite dev URL         : $devUrl"
 Write-Host "    Vite logs            : $viteOut"
-Start-Process -FilePath $ExePath -WorkingDirectory $Root | Out-Null
+Start-Process -FilePath $ExePath `
+    -WorkingDirectory $Root `
+    -RedirectStandardOutput $appOut `
+    -RedirectStandardError $appErr | Out-Null
