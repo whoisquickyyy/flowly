@@ -13,6 +13,7 @@ import type {
   LibrarySection,
   LyricsResponse,
   NetworkLyricsSettings,
+  PlaybackContext,
   PlayerState,
   Playlist,
   ProxyConfig,
@@ -50,8 +51,16 @@ export async function getPlayerState(): Promise<PlayerState> {
   return invoke<PlayerState>('get_player_state');
 }
 
-export async function playTrack(track: Track, queue?: Track[]): Promise<PlayerState> {
-  return invoke<PlayerState>('play_track', { track, queue: queue ?? null });
+export async function playTrack(
+  track: Track,
+  queue?: Track[],
+  context?: PlaybackContext,
+): Promise<PlayerState> {
+  return invoke<PlayerState>('play_track', {
+    track,
+    queue: queue ?? null,
+    context: context ?? null,
+  });
 }
 
 export async function startMyWave(

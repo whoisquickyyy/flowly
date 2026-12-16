@@ -78,6 +78,9 @@ impl AppState {
         }
 
         let mut player = PlayerState::default();
+        if restored_wave_active {
+            player.playback_context = crate::models::PlaybackContext::WavePersonal;
+        }
         if let Some(v) = store.data.volume {
             player.volume = v.min(100);
         }

@@ -179,6 +179,7 @@ export function createJamStore(deps: JamStoreDeps) {
     const nextPlayer = await api.playTrack(
       targetTrack,
       queueTracks.length > 0 ? queueTracks : [targetTrack],
+      { kind: 'together', room_id: room.roomCode || 'room' },
     );
     deps.setPlayer(nextPlayer);
     if (!shouldPlay && nextPlayer.is_playing) {

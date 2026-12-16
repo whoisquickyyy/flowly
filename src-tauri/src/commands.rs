@@ -239,8 +239,9 @@ pub async fn play_track(
     state: State<'_, AppState>,
     track: Track,
     queue: Option<Vec<Track>>,
+    context: Option<crate::models::PlaybackContext>,
 ) -> Result<PlayerState, String> {
-    play_track_inner(&state, track, queue, true).await
+    play_track_inner(&state, track, queue, true, context).await
 }
 
 fn estimate_track_bpm(t: &Track) -> f32 {
@@ -402,6 +403,7 @@ async fn play_track_inner(
     mut track: Track,
     queue: Option<Vec<Track>>,
     clear_forward: bool,
+    context: Option<crate::models::PlaybackContext>,
 ) -> Result<PlayerState, String> {
     ensure_sc_token_fresh(state).await;
     if clear_forward {
@@ -415,20 +417,24 @@ async fn play_track_inner(
     }
 
     if let Some(q) = queue {
-        *state.wave_active.write().await = false;
+        let next_ctx = context.unwrap_or(crate::models::PlaybackContext::Neutral);
+        let is_wave_ctx = next_ctx.is_wave();
+        *state.wave_active.write().await = is_wave_ctx;
         {
             let mut vault = state.vault.write().await;
-            vault.data.wave_active = false;
+            vault.data.wave_active = is_wave_ctx;
         }
-        // Явный источник (плейлист/станция/медиатека) гасит rotor-сессию —
+        // Явный не-волновой источник (плейлист/станция/медиатека) гасит rotor-сессию —
         // иначе она протянула бы устаревший контекст до следующего запуска волны
-        {
+        if !is_wave_ctx {
             let mut registry = state.registry.write().await;
             registry.yandex.reset_rotor();
             registry.soundcloud.reset_wave_session();
         }
         let hist = state.play_history.read().await.clone();
         let mut player = state.player.write().await;
+        player.queue_generation = player.queue_generation.wrapping_add(1);
+        player.playback_context = next_ctx;
         player.queue = q;
         if player.shuffle && player.queue.len() > 1 {
             let fresh = build_shuffle_bag(&player.queue, Some(&track), &hist);
@@ -503,13 +509,12 @@ pub async fn toggle_playback(state: State<'_, AppState>) -> Result<PlayerState, 
 }
 
 /// Подкачка очереди «Моей волны»: вычисляет, пора ли (до конца очереди < 8 треков),
-/// и дозагружает порцию рекомендаций с ослаблением исключений при пустом ответе.
-/// Общая для next_track (блокирующий fallback) и top_up_wave (фоновый top-up заранее).
+/// и дозагружает порцию рекомендаций через lock-free Rotor 2.0 (без fallback на медиатеку).
 async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
-    let (should_refill_wave, ym_seed, mut exclude_ids) = {
+    let (should_refill_wave, start_gen, ym_seed, mut exclude_ids) = {
         let wave_on = *state.wave_active.read().await;
-        if wave_on {
-            let player = state.player.read().await;
+        let player = state.player.read().await;
+        if wave_on && player.playback_context.is_wave() {
             let curr_idx = player
                 .current_track
                 .as_ref()
@@ -527,9 +532,9 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
             for h in state.play_history.read().await.iter() {
                 ex.insert(h.id.clone());
             }
-            (need, seed, ex)
+            (need, player.queue_generation, seed, ex)
         } else {
-            (false, None, std::collections::HashSet::new())
+            (false, 0, None, std::collections::HashSet::new())
         }
     };
 
@@ -543,43 +548,29 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     }
     let wave_src = *state.wave_source.read().await;
     let weights_snap = state.wave_weights.read().await.clone();
-    let mut more = {
-        let mut registry = state.registry.write().await;
-        registry
-            .generate_wave_queue_excluding(wave_src, &exclude_ids, ym_seed.as_deref(), &weights_snap)
-            .await
+    let more = match crate::providers::ProviderRegistry::fetch_wave_batch_lockfree(
+        &state.registry,
+        wave_src,
+        &exclude_ids,
+        ym_seed.as_deref(),
+        &weights_snap,
+    )
+    .await
+    {
+        Ok(tracks) => tracks,
+        Err(e) => {
+            eprintln!("[wave] top-up failed (no library fallback): {e}");
+            return Ok(false);
+        }
     };
-    if more.is_empty() {
-        // Если строгий фильтр (вся очередь + вся история) отсеял все треки,
-        // ослабляем исключение до дизлайков, текущего трека и последних 5 треков истории,
-        // чтобы волна никогда не зацикливалась на 2 треках.
-        let mut relaxed = {
-            let vault = state.vault.read().await;
-            vault.data.disliked_ids.clone()
-        };
-        {
-            let player = state.player.read().await;
-            if let Some(curr) = player.current_track.as_ref() {
-                relaxed.insert(curr.id.clone());
-            }
-        }
-        for h in state.play_history.read().await.iter().rev().take(150) {
-            relaxed.insert(h.id.clone());
-        }
-        {
-            let player = state.player.read().await;
-            for t in &player.queue {
-                relaxed.insert(t.id.clone());
-            }
-        }
-        let mut registry = state.registry.write().await;
-        more = registry
-            .generate_wave_queue_excluding(wave_src, &relaxed, ym_seed.as_deref(), &weights_snap)
-            .await;
-        // Разрешаем добавлять такие треки в хвост очереди, если не совпадают с текущим/недавними
-        exclude_ids = relaxed;
-    }
+
     let mut player = state.player.write().await;
+    if player.queue_generation != start_gen
+        || !player.playback_context.is_wave()
+        || !*state.wave_active.read().await
+    {
+        return Ok(false);
+    }
     let existing: std::collections::HashSet<String> =
         player.queue.iter().map(|t| t.id.clone()).collect();
     for t in more {
@@ -742,7 +733,11 @@ pub async fn start_station(
         return Err("Для этой станции пока нет треков".into());
     }
     let first = tracks[0].clone();
-    play_track_inner(&state, first, Some(tracks), false).await
+    let station_ctx = crate::models::PlaybackContext::WaveStation {
+        tag: format!("{kind:?}").to_lowercase(),
+        title: "Станция".to_string(),
+    };
+    play_track_inner(&state, first, Some(tracks), false, Some(station_ctx)).await
 }
 
 /// Фоновый top-up очереди волны: зовётся фронтендом заранее (когда впереди ≤3
@@ -776,7 +771,7 @@ pub async fn next_track(
                     }
                 }
             }
-            return play_track_inner(&state, fwd, None, false).await;
+            return play_track_inner(&state, fwd, None, false, None).await;
         }
     }
 
@@ -822,11 +817,7 @@ pub async fn next_track(
                 .and_then(|pid| player.queue.iter().find(|t| t.id == pid).cloned())
                 .unwrap_or_else(|| player.queue[0].clone())
         } else {
-            let need_autopilot = match curr_idx {
-                // При включённом шафле автопилот волны отключён: следующий трек
-                // определяет шафл-цепочка, а не позиция в массиве очереди —
-                // иначе случайное попадание текущего трека на конец очереди
-                // «внезапно» перебрасывало воспроизведение в сгенерированную волну
+            let at_end = match curr_idx {
                 Some(i) => {
                     player.repeat == RepeatMode::Off
                         && !player.shuffle
@@ -835,68 +826,11 @@ pub async fn next_track(
                 None => false,
             };
 
-            if need_autopilot {
-                let ym_seed = player
-                    .current_track
-                    .as_ref()
-                    .filter(|t| t.source == SourceKind::Yandex)
-                    .map(|t| t.id.clone())
-                    .or_else(|| {
-                        player
-                            .queue
-                            .iter()
-                            .rev()
-                            .find(|t| t.source == SourceKind::Yandex)
-                            .map(|t| t.id.clone())
-                    });
-                let mut ex: std::collections::HashSet<String> =
-                    player.queue.iter().map(|t| t.id.clone()).collect();
-                for h in state.play_history.read().await.iter() {
-                    ex.insert(h.id.clone());
-                }
-                {
-                    let vault = state.vault.read().await;
-                    ex.extend(vault.data.disliked_ids.iter().cloned());
-                }
-                drop(player);
-                let wave_src = *state.wave_source.read().await;
-                let weights_snap = state.wave_weights.read().await.clone();
-                let mut more = {
-                    let mut registry = state.registry.write().await;
-                    registry
-                        .generate_wave_queue_excluding(wave_src, &ex, ym_seed.as_deref(), &weights_snap)
-                        .await
-                };
-                if more.is_empty() {
-                    let mut relaxed = {
-                        let vault = state.vault.read().await;
-                        vault.data.disliked_ids.clone()
-                    };
-                    if let Some(ref cid) = curr_id {
-                        relaxed.insert(cid.clone());
-                    }
-                    let mut registry = state.registry.write().await;
-                    more = registry
-                        .generate_wave_queue_excluding(wave_src, &relaxed, ym_seed.as_deref(), &weights_snap)
-                        .await;
-                }
-                // generate_wave_queue_excluding уже применил штрафы за скипы и разнёс одинаковых артистов
-                let mut player = state.player.write().await;
-                let mut added: Vec<Track> = Vec::new();
-                for t in more {
-                    if !ex.contains(&t.id) {
-                        ex.insert(t.id.clone());
-                        added.push(t.clone());
-                        player.queue.push(t);
-                    }
-                }
-                if let Some(first_new) = added.into_iter().next() {
-                    *state.wave_active.write().await = true;
-                    first_new
-                } else {
-                    player.is_playing = false;
-                    return Ok(player.clone());
-                }
+            if at_end {
+                // Обычная очередь не превращается автоматически в Мою волну после окончания;
+                // при исчерпании батча/ошибке сети в волне также останавливаемся без fallback на медиатеку.
+                player.is_playing = false;
+                return Ok(player.clone());
             } else {
                 let next_idx = match curr_idx {
                     Some(i) => (i + 1) % player.queue.len(),
@@ -906,7 +840,7 @@ pub async fn next_track(
             }
         }
     };
-    play_track_inner(&state, next_item, None, false).await
+    play_track_inner(&state, next_item, None, false, None).await
 }
 
 #[tauri::command]
@@ -922,7 +856,7 @@ pub async fn prev_track(state: State<'_, AppState>) -> Result<PlayerState, Strin
                 }
             }
         }
-        return play_track_inner(&state, prev, None, false).await;
+        return play_track_inner(&state, prev, None, false, None).await;
     }
 
     let prev_item = {
@@ -947,7 +881,7 @@ pub async fn prev_track(state: State<'_, AppState>) -> Result<PlayerState, Strin
         };
         player.queue[prev_idx].clone()
     };
-    play_track_inner(&state, prev_item, None, false).await
+    play_track_inner(&state, prev_item, None, false, None).await
 }
 
 #[tauri::command]
@@ -1492,6 +1426,13 @@ pub async fn disconnect_source(
         oauth.error = None;
     }
 
+    {
+        let mut player = state.player.write().await;
+        player.queue_generation = player.queue_generation.wrapping_add(1);
+        player.playback_context = crate::models::PlaybackContext::Neutral;
+    }
+    *state.wave_active.write().await = false;
+
     let mut registry = state.registry.write().await;
     match source {
         SourceKind::Yandex => registry.yandex.set_credentials(None, None, None),
@@ -1694,10 +1635,26 @@ pub async fn get_disliked_ids(state: State<'_, AppState>) -> Result<Vec<String>,
 
 #[tauri::command]
 pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<PlayerState, String> {
+    let is_wave = {
+        let player = state.player.read().await;
+        player.playback_context.is_wave() && *state.wave_active.read().await
+    };
     if track.source == SourceKind::Yandex {
-        let mut registry = state.registry.write().await;
-        if registry.yandex.auth_status().connected {
-            let _ = registry.yandex.set_track_dislike(&track.id).await;
+        let can_dislike = {
+            let registry = state.registry.read().await;
+            registry.yandex.auth_status().connected
+        };
+        if can_dislike {
+            let registry = state.registry.read().await;
+            let _ = registry
+                .yandex
+                .set_track_dislike_with_context(&track.id, is_wave)
+                .await;
+        }
+        if is_wave {
+            let raw = track.id.trim_start_matches("ym:");
+            let mut registry = state.registry.write().await;
+            registry.yandex.queue_rotor_feedback("dislike", Some(raw), None);
         }
     }
 
@@ -1753,10 +1710,11 @@ pub async fn start_my_wave(
         }
         ex
     };
+    let start_gen = state.player.read().await.queue_generation;
     let saved_seeds = seeds.clone().unwrap_or_default();
     let weights_snap = state.wave_weights.read().await.clone();
     let already_active = *state.wave_active.read().await;
-    let wave_tracks = {
+    let start_epoch = {
         let mut registry = state.registry.write().await;
         // Разделяем seeds для Яндекса (rotor) и SoundCloud (sc:*)
         if let Some(seeds) = seeds {
@@ -1777,10 +1735,24 @@ pub async fn start_my_wave(
             }
             registry.soundcloud.reset_wave_session();
         }
-        registry
-            .generate_wave_queue_excluding(source_filter, &exclude_ids, None, &weights_snap)
-            .await
+        registry.yandex.auth_epoch()
     };
+    let wave_tracks = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree(
+        &state.registry,
+        source_filter,
+        &exclude_ids,
+        None,
+        &weights_snap,
+    )
+    .await
+    .map_err(|e| format!("Не удалось подобрать треки для волны: {e}"))?;
+    {
+        let cur_gen = state.player.read().await.queue_generation;
+        let cur_epoch = state.registry.read().await.yandex.auth_epoch();
+        if cur_gen != start_gen || cur_epoch != start_epoch {
+            return Err("Запуск волны отменён из-за смены контекста или аккаунта".into());
+        }
+    }
     let Some(first) = wave_tracks.first().cloned() else {
         return Err("Не удалось подобрать треки для волны — подключите хотя бы один сервис".into());
     };
@@ -1791,7 +1763,14 @@ pub async fn start_my_wave(
         player.repeat = RepeatMode::Off;
     }
     state.shuffle_bag.write().await.clear();
-    let mut res = play_track_inner(&state, first, Some(wave_tracks), true).await?;
+    let mut res = play_track_inner(
+        &state,
+        first,
+        Some(wave_tracks),
+        true,
+        Some(crate::models::PlaybackContext::WavePersonal),
+    )
+    .await?;
     res.shuffle = false;
     res.shuffle_order.clear();
     res.repeat = RepeatMode::Off;
@@ -1913,7 +1892,14 @@ pub async fn reset_wave_to_library(
         lib_tracks.shuffle(&mut rng);
     }
     let first = lib_tracks[0].clone();
-    play_track_inner(&state, first, Some(lib_tracks), true).await
+    play_track_inner(
+        &state,
+        first,
+        Some(lib_tracks),
+        true,
+        Some(crate::models::PlaybackContext::LocalLibrary),
+    )
+    .await
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -2702,27 +2688,60 @@ pub async fn report_wave_feedback(
         }
     }
 
-    // Ротор: plays + trackFinished/skip в сессию — волна адаптируется под скипы
-    if track.source == SourceKind::Yandex && *state.wave_active.read().await {
-        let played = played_sec.unwrap_or(track.duration as f64);
-        let mut registry = state.registry.write().await;
-        registry
-            .yandex
-            .rotor_report_play(&track.id, played.max(0.0), positive)
+    // Ротор: plays + trackFinished/skip в сессию — только в волновом контексте, lock-free
+    let (is_wave, ctx_pair) = {
+        let player = state.player.read().await;
+        let w = *state.wave_active.read().await && player.playback_context.is_wave();
+        (w, player.playback_context.yandex_play_context())
+    };
+    if track.source == SourceKind::Yandex {
+        let played = played_sec.unwrap_or(track.duration as f64).max(0.0);
+        let prepared = {
+            let mut registry = state.registry.write().await;
+            if is_wave {
+                let kind = if positive { "trackFinished" } else { "skip" };
+                let raw = track.id.trim_start_matches("ym:");
+                registry
+                    .yandex
+                    .queue_rotor_feedback(kind, Some(raw), Some(played));
+            }
+            registry.yandex.prepare_play_report_request(
+                &track.id,
+                played,
+                positive,
+                ctx_pair.0,
+                &ctx_pair.1,
+                is_wave,
+            )
+        };
+        if let Some((client, url, token, dev_hdr, body)) = prepared {
+            crate::providers::yandex::YandexMusicProvider::send_prepared_post(
+                client, url, token, dev_hdr, body,
+            )
             .await;
+        }
     }
     Ok(())
 }
 
-/// trackStarted в rotor-сессию при старте волнового трека Яндекса
+/// trackStarted в rotor-сессию при старте волнового трека Яндекса (lock-free)
 #[tauri::command]
 pub async fn rotor_track_started(state: State<'_, AppState>, track: Track) -> Result<(), String> {
-    if track.source == SourceKind::Yandex && *state.wave_active.read().await {
-        let mut registry = state.registry.write().await;
-        registry
-            .yandex
-            .rotor_track_event("trackStarted", Some(&track.id), None)
+    let is_wave = {
+        let player = state.player.read().await;
+        *state.wave_active.read().await && player.playback_context.is_wave()
+    };
+    if track.source == SourceKind::Yandex && is_wave {
+        let prepared = {
+            let registry = state.registry.read().await;
+            registry.yandex.prepare_track_started_request(&track.id)
+        };
+        if let Some((client, url, token, dev_hdr, body)) = prepared {
+            crate::providers::yandex::YandexMusicProvider::send_prepared_post(
+                client, url, token, dev_hdr, body,
+            )
             .await;
+        }
     }
     Ok(())
 }
@@ -3066,7 +3085,16 @@ pub async fn sync_from_ynison(state: State<'_, AppState>) -> Result<PlayerState,
         .or_else(|| tracks.first())
         .cloned()
         .unwrap();
-    let mut res = play_track_inner(&state, target, Some(tracks), true).await?;
+    let mut res = play_track_inner(
+        &state,
+        target,
+        Some(tracks),
+        true,
+        Some(crate::models::PlaybackContext::Custom {
+            label: "ynison".to_string(),
+        }),
+    )
+    .await?;
     {
         let mut pl = state.player.write().await;
         pl.position_sec = yn.progress_sec.min(pl.current_track.as_ref().map(|t| t.duration).unwrap_or(0));

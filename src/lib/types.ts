@@ -359,6 +359,22 @@ export interface TrackSamplesResponse {
   whosampledUrl: string;
 }
 
+export type PlaybackContext =
+  | { kind: 'neutral' }
+  | { kind: 'wavePersonal' }
+  | { kind: 'waveArtist'; artist_id: string; artist_name: string }
+  | { kind: 'waveTrack'; track_id: string; title: string }
+  | { kind: 'waveStation'; tag: string; title: string }
+  | { kind: 'likedTracks' }
+  | { kind: 'playlist'; id: string; title: string }
+  | { kind: 'album'; id: string; title: string }
+  | { kind: 'artist'; id: string; name: string }
+  | { kind: 'search'; query: string }
+  | { kind: 'chart' }
+  | { kind: 'localLibrary' }
+  | { kind: 'together'; room_id: string }
+  | { kind: 'custom'; label: string };
+
 export interface PlayerState {
   current_track: Track | null;
   is_playing: boolean;
@@ -368,4 +384,6 @@ export interface PlayerState {
   repeat: RepeatMode;
   queue: Track[];
   shuffle_order?: string[];
+  playback_context?: PlaybackContext;
+  queue_generation?: number;
 }

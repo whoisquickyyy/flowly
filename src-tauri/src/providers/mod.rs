@@ -325,6 +325,102 @@ impl ProviderRegistry {
         }
     }
 
+    /// Lock-free Rotor 2.0 wave fetch: prepares snapshot under short read lock,
+    /// executes network request without holding any registry lock, then atomically commits
+    /// if `wave_generation` and `auth_epoch` still match. Never falls back to liked tracks.
+    pub async fn fetch_wave_batch_lockfree(
+        registry: &std::sync::Arc<tokio::sync::RwLock<Self>>,
+        source_filter: Option<SourceKind>,
+        exclude_ids: &std::collections::HashSet<String>,
+        ym_seed: Option<&str>,
+        sc_weights: &std::collections::HashMap<String, f32>,
+    ) -> Result<Vec<Track>, ProviderError> {
+        let (want_ym, want_sc, snapshot, start_epoch, start_wave_gen) = {
+            let r = registry.read().await;
+            let want_ym = (source_filter.is_none() || source_filter == Some(SourceKind::Yandex))
+                && r.yandex.auth_status().connected;
+            let want_sc = ENABLE_SOUNDCLOUD
+                && (source_filter.is_none() || source_filter == Some(SourceKind::SoundCloud))
+                && r.soundcloud.auth_status().connected;
+            let snap = if want_ym {
+                Some(r.yandex.prepare_rotor_fetch(None)?)
+            } else {
+                None
+            };
+            (
+                want_ym,
+                want_sc,
+                snap,
+                r.yandex.auth_epoch(),
+                r.yandex.wave_generation(),
+            )
+        };
+
+        if !want_ym && !want_sc {
+            return Err(ProviderError::Unauthorized);
+        }
+
+        let ym_res = if let Some(snap) = snapshot {
+            match yandex::YandexMusicProvider::execute_rotor_fetch(snap, exclude_ids, ym_seed).await
+            {
+                Ok(outcome) => {
+                    let mut r = registry.write().await;
+                    if r.yandex.auth_epoch() != start_epoch
+                        || r.yandex.wave_generation() != start_wave_gen
+                    {
+                        return Err(ProviderError::Api(
+                            "Устаревший ответ волны отброшен".to_string(),
+                        ));
+                    }
+                    let batch = r.yandex.commit_rotor_fetch(outcome)?;
+                    let mut seen = exclude_ids.clone();
+                    Ok(yandex::YandexMusicProvider::finalize_rotor_batch(
+                        &batch.tracks,
+                        &mut seen,
+                    )?)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            Ok(Vec::new())
+        };
+
+        let sc = if want_sc {
+            let mut r = registry.write().await;
+            let mut list = r
+                .soundcloud
+                .fetch_wave_tracks_with_options(exclude_ids, sc_weights)
+                .await
+                .unwrap_or_default();
+            list.retain(|t| !exclude_ids.contains(&t.id));
+            list
+        } else {
+            Vec::new()
+        };
+
+        let ym = match ym_res {
+            Ok(list) => list,
+            Err(e) if sc.is_empty() => return Err(e),
+            Err(_) => Vec::new(),
+        };
+
+        let mut mixed = Vec::new();
+        let mut seen = exclude_ids.clone();
+        let max_len = ym.len().max(sc.len());
+        for i in 0..max_len {
+            if i < ym.len() && seen.insert(ym[i].id.clone()) {
+                mixed.push(ym[i].clone());
+            }
+            if i < sc.len() && seen.insert(sc[i].id.clone()) {
+                mixed.push(sc[i].clone());
+            }
+        }
+
+        mixed.truncate(60);
+        let filtered = apply_skip_penalties(mixed, sc_weights);
+        Ok(spread_same_artist(filtered))
+    }
+
     pub async fn generate_wave_queue_excluding(
         &mut self,
         source_filter: Option<SourceKind>,
@@ -485,4 +581,101 @@ fn spread_same_artist(tracks: Vec<Track>) -> Vec<Track> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{PlaybackContext, PlayerState, RepeatMode};
+
+    #[test]
+    fn playback_context_isolation_and_title_independence() {
+        let p1 = PlaybackContext::Playlist {
+            id: "42".into(),
+            title: "Old Title".into(),
+        };
+        let p2 = PlaybackContext::Playlist {
+            id: "42".into(),
+            title: "Renamed Title".into(),
+        };
+        assert_eq!(p1.context_key(), p2.context_key());
+        assert!(!p1.is_wave());
+        assert!(!PlaybackContext::LikedTracks.is_wave());
+        assert!(!PlaybackContext::LocalLibrary.is_wave());
+        assert!(!PlaybackContext::Together {
+            room_id: "r1".into()
+        }
+        .is_wave());
+        assert!(PlaybackContext::WavePersonal.is_wave());
+        assert_eq!(
+            PlaybackContext::WavePersonal.yandex_play_context(),
+            ("radio", "user:onyourwave".to_string())
+        );
+
+        // Legacy PlayerState JSON without playback_context or queue_generation
+        let legacy_json = serde_json::json!({
+            "current_track": null,
+            "is_playing": false,
+            "position_sec": 0,
+            "volume": 80,
+            "shuffle": false,
+            "repeat": "off",
+            "queue": []
+        });
+        let restored: PlayerState = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(restored.playback_context, PlaybackContext::Neutral);
+        assert_eq!(restored.queue_generation, 0);
+        assert_eq!(restored.repeat, RepeatMode::Off);
+    }
+
+    #[tokio::test]
+    async fn lockfree_rotor_does_not_hold_write_lock_and_discards_stale_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                // Delay response so main task can mutate registry without deadlocking
+                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+                let body = r#"{"result":{"radioSessionId":"s1","batchId":"b1","sequence":[]}}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut reg = ProviderRegistry::from_secrets(&StoredSecrets::default());
+        reg.yandex
+            .set_credentials(Some("tok".into()), Some("u".into()), Some(1));
+        reg.yandex.set_rotor_base_url(format!("http://{addr}"));
+        let reg_arc = std::sync::Arc::new(tokio::sync::RwLock::new(reg));
+
+        let reg_clone = std::sync::Arc::clone(&reg_arc);
+        let fetch_task = tokio::spawn(async move {
+            let ex = std::collections::HashSet::new();
+            let w = std::collections::HashMap::new();
+            ProviderRegistry::fetch_wave_batch_lockfree(&reg_clone, None, &ex, None, &w).await
+        });
+
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        // Must acquire write lock immediately while HTTP is in-flight!
+        {
+            let mut guard = tokio::time::timeout(
+                std::time::Duration::from_millis(30),
+                reg_arc.write(),
+            )
+            .await
+            .expect("registry write lock must NOT be held during Rotor HTTP fetch");
+            guard.yandex.reset_rotor();
+        }
+
+        let res = fetch_task.await.unwrap();
+        assert!(res.is_err(), "stale Rotor response must be discarded after reset_rotor");
+    }
 }
