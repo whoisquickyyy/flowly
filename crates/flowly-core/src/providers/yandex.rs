@@ -43,6 +43,41 @@ pub struct RotorSessionInfo {
 }
 
 /// Типизированный пакет треков Rotor.
+fn iso8601_utc_now() -> String {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs() as i64;
+    let millis = dur.subsec_millis();
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    // Howard Hinnant civil_from_days
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
+}
+
+fn new_play_id() -> String {
+    let mut b: [u8; 16] = rand::random();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct RotorBatch {
     pub session: RotorSessionInfo,
@@ -1361,21 +1396,16 @@ impl YandexMusicProvider {
         let mut radio_started_sent = false;
         if created_new_session {
             if let Some(ref sid) = active_session {
-                let mut fb_event = serde_json::json!({
-                    "type": "radioStarted",
-                    "timestamp": std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs_f64(),
-                    "from": "desktop-wave_landing_screen-my_wave-radio-default"
-                });
-                if !batch_id.is_empty() {
-                    fb_event["batchId"] = serde_json::json!(batch_id);
-                }
-                let fb_body = serde_json::json!({
-                    "event": fb_event,
-                    "from": "desktop-wave_landing_screen-my_wave-radio-default"
-                });
+                let fb_body = Self::build_rotor_feedback_body(
+                    "radioStarted",
+                    None,
+                    None,
+                    if batch_id.is_empty() {
+                        None
+                    } else {
+                        Some(batch_id.as_str())
+                    },
+                );
                 radio_started_sent = Self::rotor_post_with_client(
                     &snapshot.client,
                     &snapshot.token,
@@ -1518,17 +1548,14 @@ impl YandexMusicProvider {
         })
     }
 
-    fn build_rotor_feedback_body(
+    pub fn build_rotor_feedback_body(
         kind: &str,
         track_id: Option<&str>,
         played_sec: Option<f64>,
         batch_id: Option<&str>,
     ) -> serde_json::Value {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64();
-        let mut event = serde_json::json!({ "type": kind, "timestamp": now });
+        let ts = iso8601_utc_now();
+        let mut event = serde_json::json!({ "type": kind, "timestamp": ts });
         if kind == "radioStarted" {
             event["from"] = serde_json::json!("desktop-wave_landing_screen-my_wave-radio-default");
         }
@@ -1544,10 +1571,14 @@ impl YandexMusicProvider {
         if let Some(bid) = batch_id.filter(|b| !b.is_empty()) {
             event["batchId"] = serde_json::json!(bid);
         }
-        serde_json::json!({
+        let mut body = serde_json::json!({
             "event": event,
             "from": "desktop-wave_landing_screen-my_wave-radio-default"
-        })
+        });
+        if let Some(bid) = batch_id.filter(|b| !b.is_empty()) {
+            body["batchId"] = serde_json::json!(bid);
+        }
+        body
     }
 
     /// Синхронно ставит deferred-фидбек (`trackFinished`/`skip`/`dislike`) в буфер текущей сессии
@@ -1657,22 +1688,51 @@ impl YandexMusicProvider {
         context_item: &str,
         is_wave: bool,
     ) -> Option<(Client, String, String, String, serde_json::Value)> {
+        self.prepare_play_report_request_with_duration(
+            track_id,
+            played_sec,
+            None,
+            finished,
+            context,
+            context_item,
+            is_wave,
+        )
+    }
+
+    pub fn prepare_play_report_request_with_duration(
+        &self,
+        track_id: &str,
+        played_sec: f64,
+        track_duration_sec: Option<f64>,
+        finished: bool,
+        context: &str,
+        context_item: &str,
+        is_wave: bool,
+    ) -> Option<(Client, String, String, String, serde_json::Value)> {
         let token = self.token.clone()?;
         let raw = track_id.trim_start_matches("ym:").to_string();
-        let now = std::time::SystemTime::now()
+        let now_secs = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_secs_f64();
+            .as_secs();
+        let ts_iso = iso8601_utc_now();
+        let played_clamped = (played_sec.max(0.0).min(3600.0) * 1000.0).round() / 1000.0;
+        let track_len = track_duration_sec
+            .unwrap_or(played_clamped)
+            .max(played_clamped)
+            .max(1.0);
         let mut play = serde_json::json!({
+            "playId": new_play_id(),
             "trackId": raw,
             "from": if is_wave {
                 "desktop-wave_landing_screen-my_wave-radio-default"
             } else {
                 "desktop-flowly-player"
             },
-            "totalPlayedSeconds": (played_sec.max(0.0).min(3600.0) * 1000.0).round() / 1000.0,
-            "endPositionSeconds": (played_sec.max(0.0).min(3600.0) * 1000.0).round() / 1000.0,
-            "timestamp": now,
+            "totalPlayedSeconds": played_clamped,
+            "endPositionSeconds": played_clamped,
+            "trackLengthSeconds": (track_len * 1000.0).round() / 1000.0,
+            "timestamp": ts_iso,
             "context": context,
             "contextItem": context_item,
             "audioOutputType": "Speaker",
@@ -1689,7 +1749,7 @@ impl YandexMusicProvider {
                 play["radioSessionId"] = serde_json::json!(sid);
             }
         }
-        let url = format!("{}/plays?clientNow={}", self.rotor_base_url, now as i64);
+        let url = format!("{}/plays?clientNow={}", self.rotor_base_url, now_secs);
         Some((
             self.client.clone(),
             url,
