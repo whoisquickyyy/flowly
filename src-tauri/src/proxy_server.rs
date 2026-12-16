@@ -357,13 +357,28 @@ pub async fn run_proxy_server(
                 // Плейлист не разобрался — падаем в обычную стриминговую ветку ниже.
             }
 
-            // Первичный GET: до 3 попыток (при ошибке DoH-клиента для Яндекса пробуем системный fallback_client)
+            let is_yandex_host = url::Url::parse(&fetch_url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+                .is_some_and(|h| {
+                    h.ends_with(".yandex.net")
+                        || h.ends_with(".yandex.ru")
+                        || h == "yandex.net"
+                        || h == "yandex.ru"
+                });
+            // Первичный GET: до 3 попыток (для сторонних URL подмены сначала системный клиент fb, затем client)
             let mut upstream = None;
             for attempt in 0..3u32 {
                 if attempt > 0 {
                     tokio::time::sleep(std::time::Duration::from_millis(300 * attempt as u64)).await;
                 }
-                let use_client = if attempt == 1 && source_str.as_deref() == Some("yandex") {
+                let use_client = if source_str.as_deref() == Some("yandex") && !is_yandex_host {
+                    if attempt == 1 {
+                        &client
+                    } else {
+                        &fb
+                    }
+                } else if attempt == 1 && source_str.as_deref() == Some("yandex") {
                     &fb
                 } else {
                     &client

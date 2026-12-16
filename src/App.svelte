@@ -462,7 +462,7 @@
           };
           syncHybridDiagWindow();
           void api
-            .analyzeTrackV2(curTr, 'current')
+            .analyzeTrackV2(withEffectiveAudio(curTr), 'current')
             .then((snap) => {
               if (snap) injectV2AnalysisSnapshot(snap);
             })
@@ -1979,7 +1979,7 @@
           audioEngine.applyDeckNormalizationGain(deck, trackKey, cached.gain_linear, atStart);
           return null;
         }
-        return api.analyzeTrackLoudness(tr, targetLufs);
+        return api.analyzeTrackLoudness(withEffectiveAudio(tr), targetLufs);
       })
       .then((analyzed) => {
         if (seq !== loudnessSeq || !analyzed) return;
@@ -2038,6 +2038,16 @@
     return censorUrl(tr.id);
   }
 
+  function withEffectiveAudio(tr: Track): Track {
+    const rep = censorSourceFor(tr);
+    if (!rep) return tr;
+    return {
+      ...tr,
+      source: rep.startsWith('local://') ? 'local' : tr.source,
+      playbackUrl: rep,
+    };
+  }
+
   // Горячая подмена звука играющей деки (цензура вкл/выкл на лету):
   // меняем src с сохранением позиции и продолжаем играть с того же места
   function hotSwapCensor(active: HTMLAudioElement, url: string, resume: boolean) {
@@ -2094,6 +2104,7 @@
           hotSwapCensor(activeNow, swapUrl, !activeNow.paused);
           lastLoadedUrl = swapUrl;
           censorSwapActive = true;
+          void api.analyzeTrackV2(withEffectiveAudio(tr), 'current').catch(() => {});
         }
         censorReplacedNow = censorSwapActive;
         return;
@@ -2105,6 +2116,7 @@
           hotSwapCensor(activeNow, swapUrl, !activeNow.paused);
           lastLoadedUrl = swapUrl;
           censorSwapActive = false;
+          void api.analyzeTrackV2(tr, 'current').catch(() => {});
         }
         censorReplacedNow = false;
         return;
@@ -2169,7 +2181,7 @@
         setTimeout(() => {
           if (switchToken !== analyzeGen || player.current_track?.id !== curTr.id) return;
           void api
-            .analyzeTrackV2(curTr, 'current')
+            .analyzeTrackV2(withEffectiveAudio(curTr), 'current')
             .then((snap) => {
               if (snap) {
                 injectV2AnalysisSnapshot(snap);
@@ -3503,13 +3515,13 @@
           hybridDiag = { ...hybridDiag, preloadReady: true };
           syncHybridDiagWindow();
           if (player.current_track && (mixConfig.enabled || player.order_mode === 'smartMix')) {
-            void api.analyzeTrackV2(player.current_track, 'current').catch(() => {});
+            void api.analyzeTrackV2(withEffectiveAudio(player.current_track), 'current').catch(() => {});
           }
           inactive.addEventListener(
             'canplaythrough',
             () => {
               if (automixPlannerMode === 'hybrid' && player.current_track?.id === trackId && hybridDiag.analysisReadinessB !== 'ready') {
-                void api.analyzeTrackV2(nextTr, 'next').then((snap) => {
+                void api.analyzeTrackV2(withEffectiveAudio(nextTr), 'next').then((snap) => {
                   if (snap) injectV2AnalysisSnapshot(snap);
                 }).catch(() => {});
               }
@@ -3532,7 +3544,7 @@
           } else {
             audioEngine.setDeckNormalization(inactiveDeck, nextKey, 1.0);
             api
-              .analyzeTrackLoudness(nextTr, targetLufs)
+              .analyzeTrackLoudness(withEffectiveAudio(nextTr), targetLufs)
               .then((res) => {
                 loudnessMemoryCache.set(nextKey, res.integrated_lufs);
                 audioEngine.applyDeckNormalizationGain(inactiveDeck, nextKey, res.gain_linear, true);

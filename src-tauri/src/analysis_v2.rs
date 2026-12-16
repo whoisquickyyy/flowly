@@ -445,6 +445,7 @@ pub struct AnalysisCoordinator {
     in_flight: Arc<Mutex<HashSet<String>>>,
     pending_cache: Arc<Mutex<HashMap<String, PendingCacheJob>>>,
     job_states: Arc<Mutex<HashMap<String, AnalysisJobState>>>,
+    analyzed_audio_keys: Arc<Mutex<HashMap<String, String>>>,
     last_duration_ms: AtomicU64,
     total_duration_ms: AtomicU64,
     analyzed_count: AtomicU64,
@@ -472,6 +473,7 @@ impl AnalysisCoordinator {
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             pending_cache: Arc::new(Mutex::new(HashMap::new())),
             job_states: Arc::new(Mutex::new(HashMap::new())),
+            analyzed_audio_keys: Arc::new(Mutex::new(HashMap::new())),
             last_duration_ms: AtomicU64::new(0),
             total_duration_ms: AtomicU64::new(0),
             analyzed_count: AtomicU64::new(0),
@@ -590,6 +592,30 @@ impl AnalysisCoordinator {
             .map(|(p, _)| p)
     }
 
+    fn effective_audio_version_key(
+        track: &Track,
+        account_scope: &str,
+        quality: u8,
+    ) -> Option<String> {
+        let url = track.playback_url.as_deref()?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        if track.source == SourceKind::Local || url.starts_with("local://") {
+            return Some(format!("local:{url}"));
+        }
+        if track.source == SourceKind::Yandex {
+            let is_ym = url.contains("yandex.net")
+                || url.contains("yandex.ru")
+                || url.contains("/get-mp3/");
+            if is_ym {
+                return Some(format!("yandex:{account_scope}:q{quality}"));
+            }
+            return Some(format!("ext:{url}"));
+        }
+        Some(format!("sc:{url}"))
+    }
+
     /// Schedules background analysis if not cached and local/cached file is ready.
     /// Returns cached `LegacyAnalysisSnapshot` immediately if already available.
     pub fn schedule_or_get(
@@ -603,10 +629,30 @@ impl AnalysisCoordinator {
     ) -> Option<LegacyAnalysisSnapshot> {
         self.cancel_stale_pending();
         self.requested_count.fetch_add(1, Ordering::Relaxed);
-        if let Some(cached) = self.engine.get_cached(&track.id) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            self.set_job_state(&track.id, AnalysisJobState::Ready);
-            return Some(to_legacy_snapshot(&cached));
+        let version_key = Self::effective_audio_version_key(&track, account_scope, quality);
+        let version_mismatch = version_key.as_ref().is_some_and(|vk| {
+            self.analyzed_audio_keys
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&track.id).cloned())
+                .is_some_and(|prev| &prev != vk)
+        });
+        if !version_mismatch {
+            if let Some(cached) = self.engine.get_cached(&track.id) {
+                if let Some(ref vk) = version_key {
+                    if let Ok(mut m) = self.analyzed_audio_keys.lock() {
+                        m.entry(track.id.clone()).or_insert_with(|| vk.clone());
+                    }
+                }
+                self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                self.set_job_state(&track.id, AnalysisJobState::Ready);
+                return Some(to_legacy_snapshot(&cached));
+            }
+        }
+        if let Some(ref vk) = version_key {
+            if let Ok(mut m) = self.analyzed_audio_keys.lock() {
+                m.insert(track.id.clone(), vk.clone());
+            }
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
 
@@ -1294,5 +1340,35 @@ mod tests {
         assert_eq!(q.front().unwrap().track.id, "next:1");
         drop(q);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_key_isolates_censored_original_vs_replacement_vs_local() {
+        let mut orig = dummy_local_track("ym:88057589", Path::new("unused"), 120);
+        orig.source = SourceKind::Yandex;
+        orig.playback_url = Some("https://s123sas.storage.yandex.net/get-mp3/abc/123".to_string());
+
+        let mut rotated = orig.clone();
+        rotated.playback_url = Some("https://s456vla.storage.yandex.net/get-mp3/def/456".to_string());
+
+        let mut censor_rep = orig.clone();
+        censor_rep.playback_url = Some(
+            "https://raw.githubusercontent.com/Hazzz895/FckCensorData/refs/heads/main/tracks/88057589"
+                .to_string(),
+        );
+
+        let mut local_rep = orig.clone();
+        local_rep.source = SourceKind::Local;
+        local_rep.playback_url = Some("local://C:/music/uncensored.mp3".to_string());
+
+        let k_orig = AnalysisCoordinator::effective_audio_version_key(&orig, "ym_uid_1", 0);
+        let k_rot = AnalysisCoordinator::effective_audio_version_key(&rotated, "ym_uid_1", 0);
+        let k_rep = AnalysisCoordinator::effective_audio_version_key(&censor_rep, "ym_uid_1", 0);
+        let k_loc = AnalysisCoordinator::effective_audio_version_key(&local_rep, "local", 0);
+
+        assert_eq!(k_orig, k_rot);
+        assert_ne!(k_orig, k_rep);
+        assert_ne!(k_rep, k_loc);
+        assert_ne!(k_orig, k_loc);
     }
 }

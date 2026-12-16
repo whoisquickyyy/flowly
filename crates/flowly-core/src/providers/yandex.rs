@@ -2740,7 +2740,8 @@ impl MusicProvider for YandexMusicProvider {
         }
 
         // Если качество = 0 (Превосходное), сначала пробуем получить FLAC через get-file-info
-        if quality == 0 {
+        // (UGC-треки с UUID не бывают lossless FLAC — пропускаем лишний запрос)
+        if quality == 0 && !raw_id.contains('-') {
             if let Ok(Some(flac_url)) = self
                 .fetch_file_info_url(raw_id, "lossless", "flac-mp4,flac")
                 .await
@@ -2786,6 +2787,16 @@ impl MusicProvider for YandexMusicProvider {
             .as_array()
             .and_then(|arr| Self::select_best_mp3_info(arr, quality))
             .ok_or_else(|| ProviderError::Api("Поток воспроизведения недоступен".into()))?;
+
+        if best["direct"].as_bool() == Some(true) {
+            if let Some(direct_url) = best["url"]
+                .as_str()
+                .or_else(|| best["downloadInfoUrl"].as_str())
+                .filter(|u| u.starts_with("http"))
+            {
+                return Ok(Some(direct_url.to_string()));
+            }
+        }
 
         let download_info_url = best["downloadInfoUrl"]
             .as_str()

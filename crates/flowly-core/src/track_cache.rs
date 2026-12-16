@@ -11,7 +11,7 @@ const DEFAULT_CACHE_LIMIT_MB: u64 = 1024; // 1 GB по умолчанию
 const MAX_AUDIO_FILE_BYTES: u64 = 200 * 1024 * 1024; // 200 MB safety cap per track
 const PROTECTED_RING_CAP: usize = 3; // active + preloaded + outgoing deck
 
-/// Detects audio container format from at least 12 header bytes.
+/// Detects audio container format from header bytes (scanning up to 4 KB for MP3 sync).
 pub fn detect_audio_ext(bytes: &[u8]) -> Option<&'static str> {
     if bytes.len() < 12 {
         return None;
@@ -22,16 +22,34 @@ pub fn detect_audio_ext(bytes: &[u8]) -> Option<&'static str> {
     if &bytes[4..8] == b"ftyp" {
         return Some("m4a");
     }
+    if bytes.starts_with(b"OggS") {
+        return Some("ogg");
+    }
+    if bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WAVE" {
+        return Some("wav");
+    }
     if bytes.starts_with(b"ID3") || (bytes[0] == 0xFF && (bytes[1] & 0xE0) == 0xE0) {
         return Some("mp3");
+    }
+    // Scan up to 4 KB for ID3 tag or MP3 frame sync (handles leading zero-padding in UGC MP3s)
+    let limit = bytes.len().min(4096);
+    if limit >= 3 {
+        if bytes[..limit].windows(3).any(|w| w == b"ID3") {
+            return Some("mp3");
+        }
+        for w in bytes[..limit].windows(2) {
+            if w[0] == 0xFF && (w[1] & 0xE0) == 0xE0 && (w[1] & 0x06) != 0x00 {
+                return Some("mp3");
+            }
+        }
     }
     None
 }
 
-/// Reads only the first 16 bytes of a file to validate its audio header without loading the whole file into RAM.
+/// Reads up to 4 KB of a file to validate its audio header without loading the whole file into RAM.
 pub fn read_audio_header_ext(path: &Path) -> Option<&'static str> {
     let mut file = std::fs::File::open(path).ok()?;
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; 4096];
     let n = file.read(&mut buf).ok()?;
     detect_audio_ext(&buf[..n])
 }
@@ -932,6 +950,20 @@ mod tests {
         assert!(!p.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detect_audio_ext_handles_padded_ugc_mp3_and_wav_ogg() {
+        let mut padded_mp3 = vec![0u8; 64];
+        padded_mp3.extend_from_slice(&[0xFF, 0xFB, 0x90, 0x00, 0x00, 0x00]);
+        assert_eq!(detect_audio_ext(&padded_mp3), Some("mp3"));
+
+        let mut id3_offset = vec![0u8; 32];
+        id3_offset.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x00");
+        assert_eq!(detect_audio_ext(&id3_offset), Some("mp3"));
+
+        assert_eq!(detect_audio_ext(b"OggS\x00\x02\x00\x00\x00\x00\x00\x00"), Some("ogg"));
+        assert_eq!(detect_audio_ext(b"RIFF\x24\x00\x00\x00WAVE"), Some("wav"));
     }
 }
 
