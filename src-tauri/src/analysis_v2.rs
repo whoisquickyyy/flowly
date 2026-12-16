@@ -104,6 +104,8 @@ pub struct AnalysisDiagnostics {
     pub failed_count: u64,
     #[serde(default)]
     pub last_failure_reason: Option<String>,
+    #[serde(default)]
+    pub audio_cache_hits: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +427,7 @@ pub struct AnalysisCoordinator {
     failed_count: AtomicU64,
     last_failure_reason: Mutex<Option<String>>,
     cache_hits: AtomicU64,
+    audio_cache_hits: AtomicU64,
     cache_misses: AtomicU64,
     cancelled_tasks: AtomicU64,
     active_workers: AtomicUsize,
@@ -450,6 +453,7 @@ impl AnalysisCoordinator {
             failed_count: AtomicU64::new(0),
             last_failure_reason: Mutex::new(None),
             cache_hits: AtomicU64::new(0),
+            audio_cache_hits: AtomicU64::new(0),
             cache_misses: AtomicU64::new(0),
             cancelled_tasks: AtomicU64::new(0),
             active_workers: AtomicUsize::new(0),
@@ -467,12 +471,7 @@ impl AnalysisCoordinator {
 
     #[allow(dead_code)]
     pub fn get_cached(&self, track_id: &str) -> Option<AudioAnalysisV2> {
-        if let Some(a) = self.engine.get_cached(track_id) {
-            self.cache_hits.fetch_add(1, Ordering::Relaxed);
-            return Some(a);
-        }
-        self.cache_misses.fetch_add(1, Ordering::Relaxed);
-        None
+        self.engine.get_cached(track_id)
     }
 
     #[cfg(test)]
@@ -539,6 +538,7 @@ impl AnalysisCoordinator {
         if let Some(audio_path) =
             Self::resolve_ready_audio_path(&track, track_cache, account_scope, quality, auth_epoch)
         {
+            self.audio_cache_hits.fetch_add(1, Ordering::Relaxed);
             self.enqueue_with_path(track, priority, audio_path);
             return None;
         }
@@ -731,6 +731,7 @@ impl AnalysisCoordinator {
                 pending_cache_count,
                 failed_count: self.failed_count.load(Ordering::Relaxed),
                 last_failure_reason,
+                audio_cache_hits: self.audio_cache_hits.load(Ordering::Relaxed),
             },
         }
     }

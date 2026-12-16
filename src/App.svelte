@@ -2182,6 +2182,20 @@
         }, 2000);
       }
 
+      if (
+        url &&
+        player.is_playing &&
+        automixPlannerMode === 'hybrid' &&
+        mixConfig.enabled &&
+        player.repeat !== 'one' &&
+        player.current_track
+      ) {
+        const upcomingTr = resolveUpcomingTrackForPlan();
+        if (upcomingTr && upcomingTr.id !== player.current_track.id) {
+          scheduleHybridPlanForPair(player.current_track, upcomingTr, false);
+        }
+      }
+
       if (url && player.is_playing && !ramSaverEnabled && !(jamRoom.connected && !jamRoom.isHost) && player.repeat !== 'one') {
         const preloadTrackId = player.current_track?.id ?? '';
         const preloadGen = switchToken;
@@ -3499,6 +3513,19 @@
       // Мульти-прогрев: собираем HLS следующих 2-3 треков цепочки в кэш,
       // чтобы переходы не ждали загрузки сегментов
       void api.warmUpNextTracks(3);
+    }
+
+    if (
+      automixPlannerMode === 'hybrid' &&
+      mixConfig.enabled &&
+      player.is_playing &&
+      player.current_track &&
+      (!pendingHybridPlan || pendingHybridPlan.fromTrackId !== player.current_track.id)
+    ) {
+      const upcomingTr = resolveUpcomingTrackForPlan();
+      if (upcomingTr && upcomingTr.id !== player.current_track.id) {
+        scheduleHybridPlanForPair(player.current_track, upcomingTr, false);
+      }
     }
 
     // Cancel stale scheduled trigger on pause or queue_revision change
