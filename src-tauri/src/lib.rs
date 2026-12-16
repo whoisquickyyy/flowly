@@ -443,6 +443,7 @@ pub fn run() {
             commands::analyze_track_v2,
             commands::get_music_index_stats,
             commands::shadow_compare_transition,
+            commands::plan_hybrid_transition,
             commands::get_artist_yandex_info,
             commands::get_artist_preview_track,
             commands::get_yandex_album_tracks,

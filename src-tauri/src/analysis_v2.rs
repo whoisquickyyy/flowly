@@ -98,6 +98,38 @@ pub struct AnalysisDiagnostics {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct HybridTransitionPlanDto {
+    pub from_track_id: String,
+    pub to_track_id: String,
+    pub strategy: String,
+    pub fallback_strategy: String,
+    pub fallback_reason: Option<String>,
+    pub out_start_source_sec: f64,
+    pub out_end_source_sec: f64,
+    pub in_start_source_sec: f64,
+    pub duration_sec: f64,
+    pub from_bpm: Option<f64>,
+    pub to_bpm: Option<f64>,
+    pub target_tempo_ratio: f64,
+    pub preserve_pitch: bool,
+    pub half_double_matched: bool,
+    pub key_compatibility: String,
+    pub from_camelot: Option<String>,
+    pub to_camelot: Option<String>,
+    pub energy_delta: Option<f64>,
+    pub volume_profile: String,
+    pub eq_mode: String,
+    pub filter_mode: String,
+    pub bass_swap_midpoint_ratio: f64,
+    pub confidence: f64,
+    pub from_bpm_confidence: Option<f64>,
+    pub to_bpm_confidence: Option<f64>,
+    pub reasons: Vec<String>,
+    pub planning_time_us: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ShadowComparisonReport {
     pub from_track_id: String,
     pub to_track_id: String,
@@ -620,6 +652,70 @@ impl AnalysisCoordinator {
             fallback_reason: plan.fallback_reason,
         }
     }
+
+    /// Hybrid-mode transition planning via Core `TransitionPlannerEngine` (`flowly_core::transition_planner`).
+    pub fn plan_hybrid(
+        &self,
+        from_track: &Track,
+        to_track: &Track,
+        preferred_crossfade_sec: f64,
+        from_position_sec: f64,
+        target_lufs: f64,
+        account_epoch: u64,
+        queue_generation: u64,
+    ) -> HybridTransitionPlanDto {
+        let from_analysis = self.engine.get_cached(&from_track.id);
+        let to_analysis = self.engine.get_cached(&to_track.id);
+        let plan: TransitionPlan = self.planner.plan(&TransitionPlanRequest {
+            from_track_id: from_track.id.clone(),
+            to_track_id: to_track.id.clone(),
+            from_analysis,
+            to_analysis,
+            from_duration_sec: from_track.duration as f64,
+            from_position_sec,
+            to_duration_sec: to_track.duration as f64,
+            settings: AutoMixSettingsInput {
+                enabled: true,
+                smart_automix_enabled: true,
+                preferred_crossfade_sec,
+                target_lufs,
+                preserve_pitch_tempo_sync: true,
+                max_tempo_shift_ratio: 0.06,
+            },
+            manual_override: None,
+            account_epoch,
+            queue_generation,
+        });
+        HybridTransitionPlanDto {
+            from_track_id: plan.from_track_id,
+            to_track_id: plan.to_track_id,
+            strategy: format!("{:?}", plan.strategy),
+            fallback_strategy: format!("{:?}", plan.fallback_strategy),
+            fallback_reason: plan.fallback_reason,
+            out_start_source_sec: plan.out_start_source_sec,
+            out_end_source_sec: plan.out_end_source_sec,
+            in_start_source_sec: plan.in_start_source_sec,
+            duration_sec: plan.duration_sec,
+            from_bpm: plan.from_bpm,
+            to_bpm: plan.to_bpm,
+            target_tempo_ratio: plan.target_tempo_ratio,
+            preserve_pitch: plan.preserve_pitch,
+            half_double_matched: plan.half_double_matched,
+            key_compatibility: format!("{:?}", plan.key_compatibility),
+            from_camelot: plan.from_camelot,
+            to_camelot: plan.to_camelot,
+            energy_delta: plan.energy_delta,
+            volume_profile: format!("{:?}", plan.volume_profile),
+            eq_mode: format!("{:?}", plan.eq_mode),
+            filter_mode: format!("{:?}", plan.filter_mode),
+            bass_swap_midpoint_ratio: plan.bass_swap_midpoint_ratio,
+            confidence: plan.confidence,
+            from_bpm_confidence: plan.from_bpm_confidence,
+            to_bpm_confidence: plan.to_bpm_confidence,
+            reasons: plan.reasons,
+            planning_time_us: plan.planning_time_us,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -742,6 +838,104 @@ mod tests {
         let report = coord.shadow_plan(&t1, &t2, 4.0, -14.0, 1, 1);
         assert_eq!(report.from_track_id, "local:1");
         assert_eq!(report.to_track_id, "local:2");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_hybrid_analysis(id: &str, bpm: f64, camelot: &str) -> AudioAnalysisV2 {
+        use flowly_core::audio_analyzer::{TrackPhraseSegment, AUDIO_ANALYSIS_SCHEMA_VERSION};
+        let dur = 180.0;
+        let step = 60.0 / bpm;
+        let beats: Vec<f64> = (0..((dur / step) as usize))
+            .map(|i| (i as f64 * step * 1000.0).round() / 1000.0)
+            .collect();
+        let downbeats: Vec<f64> = beats.iter().step_by(4).copied().collect();
+        AudioAnalysisV2 {
+            schema_version: AUDIO_ANALYSIS_SCHEMA_VERSION,
+            track_id: id.to_string(),
+            duration_sec: dur,
+            sample_rate_hz: 44100,
+            channels: 2,
+            bpm: Some(bpm),
+            bpm_confidence: 0.92,
+            bpm_reliability: AnalysisReliability::Reliable,
+            tempo_stability: 0.94,
+            head_tempo_stability: 0.94,
+            tail_tempo_stability: 0.94,
+            half_double_ambiguous: false,
+            beat_grid_sec: beats,
+            downbeats_sec: downbeats.clone(),
+            first_downbeat_sec: downbeats.first().copied(),
+            beat_grid_confidence: 0.90,
+            downbeat_confidence: 0.90,
+            beat_grid_reliability: AnalysisReliability::Reliable,
+            key_name: Some(format!("Key {camelot}")),
+            camelot_key: Some(camelot.to_string()),
+            key_confidence: 0.88,
+            key_reliability: AnalysisReliability::Reliable,
+            integrated_lufs: Some(-14.0),
+            loudness_range_lu: Some(6.0),
+            sample_peak_db: Some(-1.0),
+            loudness_reliability: AnalysisReliability::Reliable,
+            waveform_overview: vec![0.5; 64],
+            waveform_detail: vec![0.5; 256],
+            head_peaks: vec![0.5; 80],
+            tail_peaks: vec![0.5; 80],
+            energy_curve: vec![0.65; 16],
+            average_energy: 0.65,
+            head_vocal: 0.15,
+            tail_vocal: 0.15,
+            phrases: vec![
+                TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.35, label: "intro".into() },
+                TrackPhraseSegment { start_sec: 16.0, end_sec: 160.0, energy: 0.72, label: "chorus".into() },
+                TrackPhraseSegment { start_sec: 160.0, end_sec: dur, energy: 0.30, label: "outro".into() },
+            ],
+            head_cue_sec: 2.0,
+            tail_cue_sec: 164.0,
+            cue_reliability: AnalysisReliability::Reliable,
+            limitations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn hybrid_plan_handles_compatible_incompatible_half_double_and_missing_analysis() {
+        let dir = std::env::temp_dir().join(format!(
+            "flowly_pc7_hybrid_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        let coord = AnalysisCoordinator::new(&dir);
+        let t_a = dummy_local_track("ym:h1", Path::new("a.mp3"), 180);
+        let t_b_compat = dummy_local_track("ym:h2", Path::new("b.mp3"), 180);
+        let t_c_incompat = dummy_local_track("ym:h3", Path::new("c.mp3"), 180);
+        let t_d_half = dummy_local_track("ym:h4", Path::new("d.mp3"), 180);
+        let t_e_missing = dummy_local_track("ym:h5", Path::new("e.mp3"), 180);
+
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:h1", 124.0, "8A"));
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:h2", 126.0, "8A"));
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:h3", 82.0, "2B"));
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:h4", 62.0, "9A"));
+
+        // 1. Compatible BPM + Camelot -> musical beat/phrase/bass strategy, non-zero confidence
+        let compat = coord.plan_hybrid(&t_a, &t_b_compat, 5.0, 150.0, -14.0, 1, 1);
+        assert_ne!(compat.strategy, "Gapless");
+        assert!(compat.confidence > 0.4);
+        assert!(compat.from_bpm.is_some() && compat.to_bpm.is_some());
+
+        // 2. Incompatible BPM -> no forced beatmatching (tempo ratio ~ 1.0)
+        let incompat = coord.plan_hybrid(&t_a, &t_c_incompat, 5.0, 150.0, -14.0, 1, 1);
+        assert!((incompat.target_tempo_ratio - 1.0).abs() < 0.001);
+
+        // 3. Half/double-time (124 vs 62) -> half_double_matched == true
+        let half_double = coord.plan_hybrid(&t_a, &t_d_half, 5.0, 150.0, -14.0, 1, 1);
+        assert!(half_double.half_double_matched);
+
+        // 4. Missing analysis -> safe fallback with explicit fallback_reason, zero fabricated BPM
+        let missing = coord.plan_hybrid(&t_a, &t_e_missing, 5.0, 150.0, -14.0, 1, 1);
+        assert!(missing.fallback_reason.is_some());
+        assert!(missing.to_bpm.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

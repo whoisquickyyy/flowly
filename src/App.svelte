@@ -84,6 +84,8 @@
   import { extractCoverPalette, normalizeAccentHex, getOnAccentColor, getAccentTextColor, type CoverPalette } from './lib/colorExtract';
   import { refreshActiveAutoEqForDevice } from './lib/autoeq';
   import { planAutoTransition } from './lib/transitionPlanner';
+  import { computeTimingErrorMs, mapHybridPlanToExecution } from './lib/hybridTransitionAdapter';
+  import type { AutoMixHybridDiagnostics, AutoMixPlannerMode, HybridTransitionPlan } from './lib/types';
   import { analyzeTrackAudio, injectV2AnalysisSnapshot } from './lib/trackAnalyzer';
   import * as api from './lib/api';
   import type {
@@ -187,6 +189,55 @@
   let censorReplacedNow = $state(false);
   let censorAvailableNow = $state(false);
   let crossfadeTriggeredForId = $state<string | null>(null);
+  let automixPlannerMode = $state<AutoMixPlannerMode>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_automix_planner_mode') === 'hybrid'
+      ? 'hybrid'
+      : 'legacy'
+  );
+  let pendingHybridPlan = $state<HybridTransitionPlan | null>(null);
+  let hybridDiag = $state<AutoMixHybridDiagnostics>({
+    plannerMode:
+      typeof localStorage !== 'undefined' && localStorage.getItem('flowly_automix_planner_mode') === 'hybrid'
+        ? 'hybrid'
+        : 'legacy',
+    strategy: '—',
+    fromBpm: null,
+    toBpm: null,
+    fromCamelot: null,
+    toCamelot: null,
+    confidence: null,
+    plannedStartSec: null,
+    actualStartSec: null,
+    timingErrorMs: null,
+    inStartSec: null,
+    outStartSec: null,
+    tempoStretchRatio: null,
+    fallbackReason: null,
+    preloadReady: false,
+    completedTransitions: 0,
+    cancelledTransitions: 0,
+  });
+
+  function syncHybridDiagWindow() {
+    if (typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).__flowlyHybridDiag = { ...hybridDiag };
+      window.dispatchEvent(new CustomEvent('flowly:hybrid-diag-updated', { detail: { ...hybridDiag } }));
+    }
+  }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onModeChange = (ev: Event) => {
+      const nextMode = (ev as CustomEvent<AutoMixPlannerMode>).detail === 'hybrid' ? 'hybrid' : 'legacy';
+      automixPlannerMode = nextMode;
+      pendingHybridPlan = null;
+      hybridDiag = { ...hybridDiag, plannerMode: nextMode };
+      syncHybridDiagWindow();
+    };
+    window.addEventListener('flowly:automix-mode-changed', onModeChange);
+    syncHybridDiagWindow();
+    return () => window.removeEventListener('flowly:automix-mode-changed', onModeChange);
+  });
   let isNaturalEndTransition = false;
   let switchToken = 0;
   // Переход в процессе (запущен handleNext, результат ещё не применён к декам).
@@ -1843,9 +1894,37 @@
                   'canplay',
                   () => {
                     skipTelemetry.deckReadyMs = Math.round(performance.now() - preloadStartMs);
+                    hybridDiag = { ...hybridDiag, preloadReady: true };
+                    syncHybridDiagWindow();
                   },
                   { once: true },
                 );
+              }
+              if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track?.id === preloadTrackId) {
+                const curForPlan = player.current_track;
+                const posNow = getActiveAudio()?.currentTime ?? player.position_sec;
+                void api
+                  .planHybridTransition(curForPlan, nextTr, Math.max(1, Math.min(12, mixConfig.durationSec)), posNow)
+                  .then((hp) => {
+                    if (hp && player.current_track?.id === curForPlan.id && automixPlannerMode === 'hybrid') {
+                      pendingHybridPlan = hp;
+                      hybridDiag = {
+                        ...hybridDiag,
+                        strategy: hp.strategy,
+                        fromBpm: hp.fromBpm,
+                        toBpm: hp.toBpm,
+                        fromCamelot: hp.fromCamelot,
+                        toCamelot: hp.toCamelot,
+                        confidence: hp.confidence,
+                        inStartSec: hp.inStartSourceSec,
+                        outStartSec: hp.outStartSourceSec,
+                        tempoStretchRatio: hp.targetTempoRatio,
+                        fallbackReason: hp.fallbackReason,
+                      };
+                      syncHybridDiagWindow();
+                    }
+                  })
+                  .catch(() => {});
               }
             }).catch(() => {});
           }, 1500);
@@ -1946,40 +2025,111 @@
           let beatDelaySec = 0;
 
           if (isAuto && outgoingTrackForMix && player.current_track) {
-            // Умный планировщик (Inzx / BitChord): учёт spoken/live, BPM, вокала и Camelot
-            const plan = planAutoTransition(outgoingTrackForMix, player.current_track, baseXf);
-            void api
-              .shadowCompareTransition(outgoingTrackForMix, player.current_track, baseXf)
-              .catch(() => {});
-            chosenPreset = plan.preset;
-            chosenCurve = plan.curve;
-            xfTargetSec = plan.sec;
-            cleanupSec = plan.sec;
-            if (plan.incomingCueSec > 0.4) {
-              const seekCue = () => {
-                try {
-                  if (incoming.currentTime < plan.incomingCueSec) {
-                    incoming.currentTime = plan.incomingCueSec;
+            const hp =
+              automixPlannerMode === 'hybrid' &&
+              pendingHybridPlan &&
+              pendingHybridPlan.fromTrackId === outgoingTrackForMix.id &&
+              pendingHybridPlan.toTrackId === player.current_track.id
+                ? pendingHybridPlan
+                : null;
+            pendingHybridPlan = null;
+
+            if (hp) {
+              const exec = mapHybridPlanToExecution(hp, baseXf, player.current_track.duration || 180);
+              chosenPreset = exec.preset;
+              chosenCurve = exec.curve;
+              xfTargetSec = exec.sec;
+              cleanupSec = exec.sec;
+              if (exec.incomingCueSec > 0.4) {
+                const seekCue = () => {
+                  try {
+                    if (incoming.currentTime < exec.incomingCueSec) {
+                      incoming.currentTime = exec.incomingCueSec;
+                    }
+                  } catch {
+                    // ignore
                   }
-                } catch {
-                  // ignore
-                }
+                };
+                if (incoming.readyState >= 1) seekCue();
+                else incoming.addEventListener('loadedmetadata', seekCue, { once: true });
+              }
+              if (exec.beatmatch) {
+                const beatSec = 60 / Math.max(60, exec.bpmOut);
+                const pos = prevDeck ? prevDeck.currentTime : 0;
+                beatDelaySec = Math.max(0, Math.min(beatSec, beatSec - (pos % beatSec)));
+                xfTargetSec += beatDelaySec;
+                cleanupSec = xfTargetSec;
+                const stretch = Math.max(1, xfTargetSec - beatDelaySec);
+                const applyBeat = () =>
+                  audioEngine.beatmatchTransition(incoming, exec.bpmOut, exec.bpmIn, stretch);
+                if (beatDelaySec > 0) setTimeout(applyBeat, beatDelaySec * 1000);
+                else applyBeat();
+              } else {
+                audioEngine.cancelBeatmatch(incoming);
+              }
+              hybridDiag = {
+                ...hybridDiag,
+                plannerMode: 'hybrid',
+                strategy: hp.strategy,
+                fromBpm: hp.fromBpm,
+                toBpm: hp.toBpm,
+                fromCamelot: hp.fromCamelot,
+                toCamelot: hp.toCamelot,
+                confidence: hp.confidence,
+                inStartSec: exec.incomingCueSec,
+                outStartSec: hp.outStartSourceSec,
+                tempoStretchRatio: exec.targetTempoRatio,
+                fallbackReason: exec.fallbackReason,
+                completedTransitions: hybridDiag.completedTransitions + 1,
               };
-              if (incoming.readyState >= 1) seekCue();
-              else incoming.addEventListener('loadedmetadata', seekCue, { once: true });
-            }
-            if (plan.beatmatch) {
-              const beatSec = 60 / Math.max(60, plan.bpmOut);
-              const pos = prevDeck ? prevDeck.currentTime : 0;
-              beatDelaySec = Math.max(0, Math.min(beatSec, beatSec - (pos % beatSec)));
-              xfTargetSec += beatDelaySec;
-              cleanupSec = xfTargetSec;
-              const stretch = Math.max(1, xfTargetSec - beatDelaySec);
-              const applyBeat = () => audioEngine.beatmatchTransition(incoming, plan.bpmOut, plan.bpmIn, stretch);
-              if (beatDelaySec > 0) setTimeout(applyBeat, beatDelaySec * 1000);
-              else applyBeat();
+              syncHybridDiagWindow();
             } else {
-              audioEngine.cancelBeatmatch(incoming);
+              // Legacy AutoMix (по умолчанию): учёт spoken/live, BPM, вокала и Camelot
+              const plan = planAutoTransition(outgoingTrackForMix, player.current_track, baseXf);
+              void api
+                .shadowCompareTransition(outgoingTrackForMix, player.current_track, baseXf)
+                .catch(() => {});
+              chosenPreset = plan.preset;
+              chosenCurve = plan.curve;
+              xfTargetSec = plan.sec;
+              cleanupSec = plan.sec;
+              if (plan.incomingCueSec > 0.4) {
+                const seekCue = () => {
+                  try {
+                    if (incoming.currentTime < plan.incomingCueSec) {
+                      incoming.currentTime = plan.incomingCueSec;
+                    }
+                  } catch {
+                    // ignore
+                  }
+                };
+                if (incoming.readyState >= 1) seekCue();
+                else incoming.addEventListener('loadedmetadata', seekCue, { once: true });
+              }
+              if (plan.beatmatch) {
+                const beatSec = 60 / Math.max(60, plan.bpmOut);
+                const pos = prevDeck ? prevDeck.currentTime : 0;
+                beatDelaySec = Math.max(0, Math.min(beatSec, beatSec - (pos % beatSec)));
+                xfTargetSec += beatDelaySec;
+                cleanupSec = xfTargetSec;
+                const stretch = Math.max(1, xfTargetSec - beatDelaySec);
+                const applyBeat = () => audioEngine.beatmatchTransition(incoming, plan.bpmOut, plan.bpmIn, stretch);
+                if (beatDelaySec > 0) setTimeout(applyBeat, beatDelaySec * 1000);
+                else applyBeat();
+              } else {
+                audioEngine.cancelBeatmatch(incoming);
+              }
+              hybridDiag = {
+                ...hybridDiag,
+                plannerMode: 'legacy',
+                strategy: `Legacy(${plan.preset})`,
+                fromBpm: plan.bpmOut || null,
+                toBpm: plan.bpmIn || null,
+                inStartSec: plan.incomingCueSec,
+                fallbackReason: automixPlannerMode === 'hybrid' ? 'Hybrid plan unavailable, used Legacy fallback' : null,
+                completedTransitions: hybridDiag.completedTransitions + 1,
+              };
+              syncHybridDiagWindow();
             }
           } else {
             audioEngine.cancelBeatmatch(incoming);
@@ -1988,6 +2138,14 @@
           activeDjPreset = chosenPreset;
           audioEngine.crossfadeTo(targetDeck, xfTargetSec, chosenPreset, chosenCurve, beatDelaySec);
         } else if (isManualSkipHandoff) {
+          if (pendingHybridPlan) {
+            pendingHybridPlan = null;
+            hybridDiag = {
+              ...hybridDiag,
+              cancelledTransitions: hybridDiag.cancelledTransitions + 1,
+            };
+            syncHybridDiagWindow();
+          }
           activeDjPreset = mixConfig.preset;
           audioEngine.cancelBeatmatch(incoming);
           audioEngine.holdManualSkipIncoming(targetDeck);
@@ -2748,9 +2906,26 @@
       void api.warmUpNextTracks(3);
     }
 
-    // Auto-Mix / Crossfade за N секунд до конца трека
+    // Auto-Mix / Crossfade за N секунд до конца трека (или по Hybrid outStartSourceSec)
     const xf = effectiveCrossfadeSec() + (mixConfig.preset === 'auto' ? 2.5 : 0);
     const expectedDur = player.current_track?.duration ?? 0;
+    const hybridTriggerAt =
+      automixPlannerMode === 'hybrid' &&
+      pendingHybridPlan &&
+      pendingHybridPlan.fromTrackId === trackId &&
+      Number.isFinite(el.duration) &&
+      pendingHybridPlan.outStartSourceSec > 0
+        ? Math.max(
+            Math.max(4, el.duration - 22),
+            Math.min(Math.max(4, el.duration - 1.5), pendingHybridPlan.outStartSourceSec),
+          )
+        : null;
+    const plannedStartAt = hybridTriggerAt ?? (Number.isFinite(el.duration) ? Math.max(0, el.duration - xf) : 0);
+    const shouldTriggerAutoMix =
+      hybridTriggerAt !== null
+        ? el.currentTime >= hybridTriggerAt
+        : el.duration - el.currentTime <= xf;
+
     if (
       xf > 0 &&
       !(jamRoom.connected && !jamRoom.isHost) &&
@@ -2760,12 +2935,19 @@
       crossfadeTriggeredForId !== trackId &&
       Number.isFinite(el.duration) &&
       el.duration >= Math.max(xf + 4, expectedDur * 0.5) &&
-      el.duration - el.currentTime <= xf
+      shouldTriggerAutoMix
     ) {
       crossfadeTriggeredForId = trackId;
       isNaturalEndTransition = true;
+      hybridDiag = {
+        ...hybridDiag,
+        plannedStartSec: Math.round(plannedStartAt * 1000) / 1000,
+        actualStartSec: Math.round(el.currentTime * 1000) / 1000,
+        timingErrorMs: computeTimingErrorMs(plannedStartAt, el.currentTime),
+      };
+      syncHybridDiagWindow();
       console.info(
-        `[advance] кроссфейд-триггер → next: "${player.current_track?.title}" pos=${Math.round(el.currentTime)}/${Math.round(el.duration)}s (осталось ${(el.duration - el.currentTime).toFixed(1)}s, xf=${xf})`
+        `[advance] кроссфейд-триггер (${automixPlannerMode}) → next: "${player.current_track?.title}" pos=${Math.round(el.currentTime)}/${Math.round(el.duration)}s (осталось ${(el.duration - el.currentTime).toFixed(1)}s, xf=${xf})`
       );
       handleNext();
     }
@@ -2774,6 +2956,14 @@
   let seekSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function handleSeekVal(val: number) {
+    if (pendingHybridPlan) {
+      pendingHybridPlan = null;
+      hybridDiag = {
+        ...hybridDiag,
+        cancelledTransitions: hybridDiag.cancelledTransitions + 1,
+      };
+      syncHybridDiagWindow();
+    }
     const cur = getActiveAudio();
     if (cur && player.current_track?.playbackUrl) {
       cur.currentTime = val;

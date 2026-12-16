@@ -463,6 +463,58 @@ export interface MusicIndexStats {
   diagnostics: AnalysisDiagnostics;
 }
 
+export type AutoMixPlannerMode = 'legacy' | 'hybrid';
+
+export interface HybridTransitionPlan {
+  fromTrackId: string;
+  toTrackId: string;
+  strategy: string;
+  fallbackStrategy: string;
+  fallbackReason: string | null;
+  outStartSourceSec: number;
+  outEndSourceSec: number;
+  inStartSourceSec: number;
+  durationSec: number;
+  fromBpm: number | null;
+  toBpm: number | null;
+  targetTempoRatio: number;
+  preservePitch: boolean;
+  halfDoubleMatched: boolean;
+  keyCompatibility: string;
+  fromCamelot: string | null;
+  toCamelot: string | null;
+  energyDelta: number | null;
+  volumeProfile: string;
+  eqMode: string;
+  filterMode: string;
+  bassSwapMidpointRatio: number;
+  confidence: number;
+  fromBpmConfidence: number | null;
+  toBpmConfidence: number | null;
+  reasons: string[];
+  planningTimeUs: number;
+}
+
+export interface AutoMixHybridDiagnostics {
+  plannerMode: AutoMixPlannerMode;
+  strategy: string;
+  fromBpm: number | null;
+  toBpm: number | null;
+  fromCamelot: string | null;
+  toCamelot: string | null;
+  confidence: number | null;
+  plannedStartSec: number | null;
+  actualStartSec: number | null;
+  timingErrorMs: number | null;
+  inStartSec: number | null;
+  outStartSec: number | null;
+  tempoStretchRatio: number | null;
+  fallbackReason: string | null;
+  preloadReady: boolean;
+  completedTransitions: number;
+  cancelledTransitions: number;
+}
+
 export interface ShadowComparisonReport {
   fromTrackId: string;
   toTrackId: string;

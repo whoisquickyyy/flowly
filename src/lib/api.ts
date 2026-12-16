@@ -5,6 +5,7 @@ import type {
   LoudnessResult,
   ArtistYandexInfo,
   GroupedSearchResult,
+  HybridTransitionPlan,
   LandingBlock,
   LandingSkeleton,
   LegacyAnalysisSnapshot,
@@ -446,6 +447,21 @@ export async function shadowCompareTransition(
     fromTrack,
     toTrack,
     preferredCrossfadeSec,
+  });
+}
+
+export async function planHybridTransition(
+  fromTrack: Track,
+  toTrack: Track,
+  preferredCrossfadeSec: number,
+  fromPositionSec?: number,
+): Promise<HybridTransitionPlan | null> {
+  if (!isTauri()) return null;
+  return invoke<HybridTransitionPlan>('plan_hybrid_transition', {
+    fromTrack,
+    toTrack,
+    preferredCrossfadeSec,
+    fromPositionSec,
   });
 }
 

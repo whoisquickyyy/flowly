@@ -12,10 +12,14 @@
   import * as api from '../api';
   import { audioEngine } from '../audioEngine';
   import { fetchHallOfFame, type FlowlyProfile, type HallOfFameEntry, type SupabaseSession } from '../supabase';
+  import { planAutoTransition } from '../transitionPlanner';
   import type {
     ActivityConfig,
     AudioEffectsConfig,
+    AutoMixHybridDiagnostics,
+    AutoMixPlannerMode,
     CustomBgConfig,
+    HybridTransitionPlan,
     MixConfig,
     NetworkLyricsSettings,
     Playlist,
@@ -181,8 +185,78 @@
 
   let waveSummary = $state<WaveSessionSummary | null>(null);
   let smartQueueDiag = $state<SmartQueueDiagnostics | null>(null);
+  let automixPlannerMode = $state<AutoMixPlannerMode>(
+    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_automix_planner_mode') === 'hybrid'
+      ? 'hybrid'
+      : 'legacy'
+  );
+  let hybridDiag = $state<AutoMixHybridDiagnostics | null>(
+    typeof window !== 'undefined'
+      ? ((window as unknown as Record<string, unknown>).__flowlyHybridDiag as AutoMixHybridDiagnostics | null) ?? null
+      : null
+  );
+  let abBusy = $state(false);
+  let abResult = $state<{
+    pairLabel: string;
+    legacySummary: string;
+    hybridSummary: string;
+    hybridPlan: HybridTransitionPlan;
+  } | null>(null);
+  let abError = $state('');
   let waveRecBusy = $state(false);
   let waveRecStatus = $state('');
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onDiag = (ev: Event) => {
+      hybridDiag = (ev as CustomEvent<AutoMixHybridDiagnostics>).detail;
+    };
+    window.addEventListener('flowly:hybrid-diag-updated', onDiag);
+    return () => window.removeEventListener('flowly:hybrid-diag-updated', onDiag);
+  });
+
+  function setAutomixPlannerMode(mode: AutoMixPlannerMode) {
+    automixPlannerMode = mode;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_automix_planner_mode', mode);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('flowly:automix-mode-changed', { detail: mode }));
+    }
+  }
+
+  async function runAutomixAbCompare() {
+    if (abBusy) return;
+    abBusy = true;
+    abError = '';
+    try {
+      const ps = await api.getPlayerState();
+      const cur = ps.current_track;
+      const idx = cur ? ps.queue.findIndex((t) => t.id === cur.id) : -1;
+      const next = idx >= 0 && idx + 1 < ps.queue.length ? ps.queue[idx + 1] : ps.queue[0] ?? null;
+      if (!cur || !next || cur.id === next.id) {
+        abError = 'Нужны минимум 2 трека в очереди (текущий и следующий)';
+        return;
+      }
+      const baseXf = Math.max(1, Math.min(12, mix.durationSec));
+      const leg = planAutoTransition(cur, next, baseXf);
+      const hyb = await api.planHybridTransition(cur, next, baseXf, ps.position_sec);
+      if (!hyb) {
+        abError = 'Hybrid planner недоступен вне Tauri';
+        return;
+      }
+      abResult = {
+        pairLabel: `${cur.artist} — ${cur.title} → ${next.artist} — ${next.title}`,
+        legacySummary: `${leg.preset}/${leg.curve}, ${leg.sec.toFixed(1)}с, cue=${leg.incomingCueSec.toFixed(1)}с, beatmatch=${leg.beatmatch} (${Math.round(leg.bpmOut)}→${Math.round(leg.bpmIn)})`,
+        hybridSummary: `${hyb.strategy} (conf ${Math.round(hyb.confidence * 100)}%), ${hyb.durationSec.toFixed(1)}с, cue=${hyb.inStartSourceSec.toFixed(1)}с, stretch=${hyb.targetTempoRatio.toFixed(3)}, BPM=${hyb.fromBpm?.toFixed(1) ?? '—'}→${hyb.toBpm?.toFixed(1) ?? '—'}`,
+        hybridPlan: hyb,
+      };
+    } catch (e) {
+      abError = String(e);
+    } finally {
+      abBusy = false;
+    }
+  }
 
   async function refreshWaveRecorder() {
     waveSummary = await api.getWaveRecorderStatus();
@@ -1724,6 +1798,68 @@
         {/if}
       </div>
     {/if}
+
+    <div class="cache-breakdown" style="margin-top: 10px;">
+      <div class="cache-row">
+        <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
+        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+          <button
+            type="button"
+            class="btn-sm"
+            style={automixPlannerMode === 'legacy' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => setAutomixPlannerMode('legacy')}
+          >
+            Legacy
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            style={automixPlannerMode === 'hybrid' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => setAutomixPlannerMode('hybrid')}
+          >
+            Hybrid
+          </button>
+          <button type="button" class="btn-sm" disabled={abBusy} onclick={runAutomixAbCompare}>
+            <span>{abBusy ? '...' : 'A/B тест'}</span>
+          </button>
+        </div>
+      </div>
+      {#if hybridDiag}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Режим · Стратегия · Confidence</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerMode} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>BPM · Camelot · Stretch</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.fromBpm?.toFixed(1) ?? '—'}→{hybridDiag.toBpm?.toFixed(1) ?? '—'} · {hybridDiag.fromCamelot ?? '—'}→{hybridDiag.toCamelot ?? '—'} · {hybridDiag.tempoStretchRatio?.toFixed(3) ?? '1.000'}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Старт (plan/act) · Error · Entry/Exit</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannedStartSec?.toFixed(2) ?? '—'}/{hybridDiag.actualStartSec?.toFixed(2) ?? '—'}s · {hybridDiag.timingErrorMs ?? '—'} ms · in={hybridDiag.inStartSec?.toFixed(1) ?? '—'}s out={hybridDiag.outStartSec?.toFixed(1) ?? '—'}s</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Preload · Done/Cancel · Fallback</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.preloadReady ? 'ready' : 'idle'} · {hybridDiag.completedTransitions}/{hybridDiag.cancelledTransitions} · {hybridDiag.fallbackReason ?? '—'}</span></div>
+        </div>
+      {/if}
+      {#if abError}
+        <div class="feedback err" style="margin-top:6px;">{abError}</div>
+      {/if}
+      {#if abResult}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Пара A/B</span></div>
+          <div class="cache-row-right"><span class="cache-size">{abResult.pairLabel}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Legacy</span></div>
+          <div class="cache-row-right"><span class="cache-size">{abResult.legacySummary}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Hybrid (Core)</span></div>
+          <div class="cache-row-right"><span class="cache-size">{abResult.hybridSummary}</span></div>
+        </div>
+      {/if}
+    </div>
   </div>
   {/if}
 
@@ -2220,6 +2356,68 @@
         {/if}
       </div>
     {/if}
+
+    <div class="cache-breakdown" style="margin-top: 10px;">
+      <div class="cache-row">
+        <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
+        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+          <button
+            type="button"
+            class="btn-sm"
+            style={automixPlannerMode === 'legacy' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => setAutomixPlannerMode('legacy')}
+          >
+            Legacy
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            style={automixPlannerMode === 'hybrid' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={() => setAutomixPlannerMode('hybrid')}
+          >
+            Hybrid
+          </button>
+          <button type="button" class="btn-sm" disabled={abBusy} onclick={runAutomixAbCompare}>
+            <span>{abBusy ? '...' : 'A/B тест'}</span>
+          </button>
+        </div>
+      </div>
+      {#if hybridDiag}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Режим · Стратегия · Confidence</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerMode} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>BPM · Camelot · Stretch</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.fromBpm?.toFixed(1) ?? '—'}→{hybridDiag.toBpm?.toFixed(1) ?? '—'} · {hybridDiag.fromCamelot ?? '—'}→{hybridDiag.toCamelot ?? '—'} · {hybridDiag.tempoStretchRatio?.toFixed(3) ?? '1.000'}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Старт (plan/act) · Error · Entry/Exit</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannedStartSec?.toFixed(2) ?? '—'}/{hybridDiag.actualStartSec?.toFixed(2) ?? '—'}s · {hybridDiag.timingErrorMs ?? '—'} ms · in={hybridDiag.inStartSec?.toFixed(1) ?? '—'}s out={hybridDiag.outStartSec?.toFixed(1) ?? '—'}s</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Preload · Done/Cancel · Fallback</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.preloadReady ? 'ready' : 'idle'} · {hybridDiag.completedTransitions}/{hybridDiag.cancelledTransitions} · {hybridDiag.fallbackReason ?? '—'}</span></div>
+        </div>
+      {/if}
+      {#if abError}
+        <div class="feedback err" style="margin-top:6px;">{abError}</div>
+      {/if}
+      {#if abResult}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Пара A/B</span></div>
+          <div class="cache-row-right"><span class="cache-size">{abResult.pairLabel}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Legacy</span></div>
+          <div class="cache-row-right"><span class="cache-size">{abResult.legacySummary}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Hybrid (Core)</span></div>
+          <div class="cache-row-right"><span class="cache-size">{abResult.hybridSummary}</span></div>
+        </div>
+      {/if}
+    </div>
   </div>
   {/if}
 

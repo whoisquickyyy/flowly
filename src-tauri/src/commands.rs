@@ -3427,6 +3427,31 @@ pub async fn shadow_compare_transition(
 }
 
 #[tauri::command]
+pub async fn plan_hybrid_transition(
+    state: State<'_, AppState>,
+    from_track: Track,
+    to_track: Track,
+    preferred_crossfade_sec: f64,
+    from_position_sec: Option<f64>,
+) -> Result<crate::analysis_v2::HybridTransitionPlanDto, String> {
+    let target_lufs = state.effects.read().await.loudness_target_lufs;
+    let auth_epoch = state.registry.read().await.yandex.auth_epoch();
+    let (queue_gen, cur_pos) = {
+        let p = state.player.read().await;
+        (p.queue_generation, p.position_sec as f64)
+    };
+    Ok(state.analysis_v2.plan_hybrid(
+        &from_track,
+        &to_track,
+        preferred_crossfade_sec,
+        from_position_sec.unwrap_or(cur_pos),
+        target_lufs,
+        auth_epoch,
+        queue_gen,
+    ))
+}
+
+#[tauri::command]
 pub fn get_audio_proxy_port(state: State<'_, AppState>) -> u16 {
     state.audio_proxy_port
 }
