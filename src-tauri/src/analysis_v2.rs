@@ -8,7 +8,8 @@ use flowly_core::audio_analyzer::{
     AnalysisReliability, AudioAnalysisV2, AudioAnalyzerEngine, AUDIO_ANALYSIS_SCHEMA_VERSION,
 };
 use flowly_core::transition_planner::{
-    AutoMixSettingsInput, TransitionPlan, TransitionPlanRequest, TransitionPlannerEngine,
+    build_fx_plan_from_transition, AutoMixSettingsInput, TransitionFxPlan, TransitionPlan,
+    TransitionPlanRequest, TransitionPlannerEngine,
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::audio::SampleBuffer;
@@ -140,6 +141,7 @@ pub struct HybridTransitionPlanDto {
     pub to_analysis_ready: bool,
     pub reasons: Vec<String>,
     pub planning_time_us: u64,
+    pub fx_plan: TransitionFxPlan,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1009,6 +1011,7 @@ impl AnalysisCoordinator {
             account_epoch,
             queue_generation,
         });
+        let fx_plan = build_fx_plan_from_transition(&plan, 0, 0.0);
         HybridTransitionPlanDto {
             from_track_id: plan.from_track_id,
             to_track_id: plan.to_track_id,
@@ -1039,6 +1042,7 @@ impl AnalysisCoordinator {
             to_analysis_ready,
             reasons: plan.reasons,
             planning_time_us: plan.planning_time_us,
+            fx_plan,
         }
     }
 }

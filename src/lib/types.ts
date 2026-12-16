@@ -465,6 +465,62 @@ export interface MusicIndexStats {
 
 export type AutoMixPlannerMode = 'legacy' | 'hybrid';
 
+export type LegacyFxPreset = 'fade' | 'rise' | 'muffle' | 'bass-swap' | 'bass-cut';
+export type FxVolumeCurve = 'equal-power' | 's-curve' | 'linear';
+export type FxFilterType = 'allpass' | 'lowpass' | 'highpass';
+export type FxRampKind = 'set' | 'exponential' | 'linear';
+export type FxExecutionPhase = 'planned' | 'armed' | 'executing' | 'completed' | 'cancelled';
+
+export interface FxFilterKeyframe {
+  atNow: boolean;
+  offsetRatio: number;
+  freqHz: number;
+  ramp: FxRampKind;
+}
+
+export interface FxFilterLane {
+  filterType: FxFilterType;
+  q: number | null;
+  initialFreqHz: number;
+  keyframes: FxFilterKeyframe[];
+}
+
+export interface FxGainAutomation {
+  curve: FxVolumeCurve;
+  steps: number;
+  inCurve: number[];
+  outCurve: number[];
+  holdDuringDelay: boolean;
+}
+
+export interface FxTransitionLifecycle {
+  transitionId: number;
+  phase: FxExecutionPhase;
+  preStartResetToAllpass: boolean;
+  cancelPreviousAutomation: boolean;
+  requiresAudioClock: boolean;
+  cancellableOnSeek: boolean;
+  cancellableOnSkip: boolean;
+  cancellableOnQueueChange: boolean;
+  preserveOnPause: boolean;
+}
+
+export interface TransitionFxPlan {
+  schemaVersion: number;
+  preset: LegacyFxPreset;
+  volumeCurve: FxVolumeCurve;
+  durationSec: number;
+  delaySec: number;
+  isInstantCut: boolean;
+  gain: FxGainAutomation;
+  incomingFilter: FxFilterLane;
+  outgoingFilter: FxFilterLane;
+  lifecycle: FxTransitionLifecycle;
+  incomingGainLinear: number;
+  outgoingGainLinear: number;
+  headroomDb: number;
+}
+
 export interface HybridTransitionPlan {
   fromTrackId: string;
   toTrackId: string;
@@ -495,6 +551,7 @@ export interface HybridTransitionPlan {
   toAnalysisReady: boolean;
   reasons: string[];
   planningTimeUs: number;
+  fxPlan?: TransitionFxPlan;
 }
 
 export type HybridExecutedPlanner = 'legacy' | 'hybrid' | 'smooth_fade_fallback';

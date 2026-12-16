@@ -1,5 +1,12 @@
 import { getActiveAutoEq } from './autoeq';
-import type { AudioEffectsConfig, CrossfadeCurve, MixPreset } from './types';
+import { buildLocalTransitionFxPlan } from './transitionFxPlan';
+import type {
+  AudioEffectsConfig,
+  CrossfadeCurve,
+  FxFilterLane,
+  MixPreset,
+  TransitionFxPlan,
+} from './types';
 
 const EQ_FREQS = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
 
@@ -570,38 +577,67 @@ class AudioEngine {
     return this.ctx ? this.ctx.currentTime : performance.now() / 1000;
   }
 
-  crossfadeTo(
-    target: 'A' | 'B',
+  private applyFilterLane(
+    filter: BiquadFilterNode,
+    lane: FxFilterLane,
+    now: number,
+    start: number,
     durationSec: number,
-    preset: MixPreset = 'fade',
-    curve: CrossfadeCurve = 'equal-power',
-    delaySec = 0
-  ) {
-    if (!this.ctx || !this.deckGainA || !this.deckGainB || !this.deckFilterA || !this.deckFilterB) return;
+  ): number {
+    if (lane.filterType === 'allpass') {
+      this.resetFilterToAllpass(filter, now);
+      return lane.initialFreqHz || 18000;
+    }
+    filter.type = lane.filterType;
+    if (lane.q !== null && Number.isFinite(lane.q)) {
+      filter.Q.setValueAtTime(lane.q, now);
+    }
+    for (const kf of lane.keyframes) {
+      const time = kf.atNow ? now : start + kf.offsetRatio * durationSec;
+      if (kf.ramp === 'set') {
+        filter.frequency.setValueAtTime(kf.freqHz, time);
+      } else if (kf.ramp === 'exponential') {
+        filter.frequency.exponentialRampToValueAtTime(kf.freqHz, time);
+      } else {
+        filter.frequency.linearRampToValueAtTime(kf.freqHz, time);
+      }
+    }
+    return lane.initialFreqHz;
+  }
+
+  executeFxPlan(target: 'A' | 'B', fxPlan: TransitionFxPlan): number {
+    if (!this.ctx || !this.deckGainA || !this.deckGainB || !this.deckFilterA || !this.deckFilterB) return 0;
     const now = this.ctx.currentTime;
+    const delaySec = fxPlan.isInstantCut ? 0 : Math.max(0, fxPlan.delaySec);
+    const durationSec = fxPlan.isInstantCut ? 0 : Math.max(0, fxPlan.durationSec);
     // Старт автоматизации: now или отложенный старт (бит-снап перехода)
     const start = now + delaySec;
-    const transitionId = ++this.transitionSeq;
+    const transitionId =
+      fxPlan.lifecycle.transitionId > 0 ? fxPlan.lifecycle.transitionId : ++this.transitionSeq;
     const inGain = target === 'A' ? this.deckGainA.gain : this.deckGainB.gain;
     const outGain = target === 'A' ? this.deckGainB.gain : this.deckGainA.gain;
     const inFilter = target === 'A' ? this.deckFilterA : this.deckFilterB;
     const outFilter = target === 'A' ? this.deckFilterB : this.deckFilterA;
 
-    this.cancelDeckAutomation(inGain, inFilter, now);
-    this.cancelDeckAutomation(outGain, outFilter, now);
-    // Сбрасываем фильтры на 18 кГц в точке now, чтобы при delaySec > 0
-    // уходящая дека не оставалась со старым срезом (эффект «под водой»).
-    this.resetFilterToAllpass(inFilter, now);
-    this.resetFilterToAllpass(outFilter, now);
+    if (fxPlan.lifecycle.cancelPreviousAutomation) {
+      this.cancelDeckAutomation(inGain, inFilter, now);
+      this.cancelDeckAutomation(outGain, outFilter, now);
+    }
+    if (fxPlan.lifecycle.preStartResetToAllpass) {
+      // Сбрасываем фильтры на 18 кГц в точке now, чтобы при delaySec > 0
+      // уходящая дека не оставалась со старым срезом (эффект «под водой»).
+      this.resetFilterToAllpass(inFilter, now);
+      this.resetFilterToAllpass(outFilter, now);
+    }
 
-    if (durationSec <= 0.1) {
+    if (fxPlan.isInstantCut || durationSec <= 0.1) {
       inGain.setValueAtTime(1, now);
       outGain.setValueAtTime(0, now);
       this.recordTransitionDiag({
         transitionId,
         kind: 'crossfade',
         targetDeck: target,
-        preset,
+        preset: fxPlan.preset,
         ctxTime: now,
         startTime: now,
         delaySec: 0,
@@ -614,28 +650,13 @@ class AudioEngine {
         outGainStart: 0,
         resetAt: now,
       });
-      return;
+      return transitionId;
     }
 
-    const steps = 32;
-    const inCurve = new Float32Array(steps);
-    const outCurve = new Float32Array(steps);
-    for (let i = 0; i < steps; i++) {
-      const t = i / (steps - 1);
-      if (curve === 'linear') {
-        inCurve[i] = t;
-        outCurve[i] = 1 - t;
-      } else if (curve === 's-curve') {
-        const s = t * t * (3 - 2 * t);
-        inCurve[i] = Math.pow(Math.sin(s * Math.PI * 0.5), 1.15);
-        outCurve[i] = Math.pow(Math.cos(s * Math.PI * 0.5), 1.15);
-      } else {
-        inCurve[i] = Math.pow(Math.sin(t * Math.PI * 0.5), 1.15);
-        outCurve[i] = Math.pow(Math.cos(t * Math.PI * 0.5), 1.15);
-      }
-    }
+    const inCurve = new Float32Array(fxPlan.gain.inCurve);
+    const outCurve = new Float32Array(fxPlan.gain.outCurve);
     try {
-      if (delaySec > 0) {
+      if (fxPlan.gain.holdDuringDelay && delaySec > 0) {
         inGain.setValueAtTime(0, now);
         outGain.setValueAtTime(1, now);
       }
@@ -650,68 +671,14 @@ class AudioEngine {
       outGain.linearRampToValueAtTime(0, now + durationSec);
     }
 
-    let inFreqStart = 18000;
-    let outFreqStart = 18000;
-
-    if (preset === 'rise') {
-      inFilter.type = 'lowpass';
-      inFilter.Q.setValueAtTime(1.1, now);
-      inFilter.frequency.setValueAtTime(350, start);
-      inFilter.frequency.exponentialRampToValueAtTime(18000, start + durationSec);
-      outFilter.type = 'highpass';
-      outFilter.frequency.setValueAtTime(60, now);
-      outFilter.frequency.setValueAtTime(60, start);
-      outFilter.frequency.exponentialRampToValueAtTime(1400, start + durationSec);
-      inFreqStart = 350;
-      outFreqStart = 60;
-    } else if (preset === 'muffle') {
-      // Срез ВЧ уходящего (Low-pass Filter Out из Spotify Mix): уходящий
-      // постепенно уходит под lowpass, входящий заезжает чисто
-      outFilter.type = 'lowpass';
-      outFilter.Q.setValueAtTime(0.9, now);
-      outFilter.frequency.setValueAtTime(18000, now);
-      outFilter.frequency.setValueAtTime(18000, start);
-      outFilter.frequency.exponentialRampToValueAtTime(250, start + durationSec);
-      this.resetFilterToAllpass(inFilter, now);
-    } else if (preset === 'bass-swap') {
-      // Center Bass Swap: до середины у уходящего полный спектр, у входящего
-      // только бас (lowpass 120 Гц); после середины бас переезжает
-      outFilter.type = 'lowpass';
-      outFilter.Q.setValueAtTime(0.9, now);
-      outFilter.frequency.setValueAtTime(18000, now);
-      outFilter.frequency.setValueAtTime(18000, start + durationSec / 2);
-      outFilter.frequency.exponentialRampToValueAtTime(120, start + durationSec);
-      inFilter.type = 'lowpass';
-      inFilter.Q.setValueAtTime(0.9, now);
-      inFilter.frequency.setValueAtTime(120, now);
-      inFilter.frequency.setValueAtTime(120, start + durationSec / 2);
-      inFilter.frequency.exponentialRampToValueAtTime(18000, start + durationSec);
-      inFreqStart = 120;
-    } else if (preset === 'bass-cut') {
-      // Quick Bass Cut: у уходящего бас умирает рано (25% перехода), входящий
-      // открывается во второй половине — короткая басовая пауза перед сбросом
-      outFilter.type = 'lowpass';
-      outFilter.Q.setValueAtTime(0.9, now);
-      outFilter.frequency.setValueAtTime(18000, now);
-      outFilter.frequency.setValueAtTime(18000, start);
-      outFilter.frequency.exponentialRampToValueAtTime(120, start + durationSec * 0.25);
-      outFilter.frequency.setValueAtTime(120, start + durationSec * 0.6);
-      inFilter.type = 'lowpass';
-      inFilter.Q.setValueAtTime(0.9, now);
-      inFilter.frequency.setValueAtTime(120, now);
-      inFilter.frequency.setValueAtTime(120, start + durationSec * 0.5);
-      inFilter.frequency.exponentialRampToValueAtTime(18000, start + durationSec);
-      inFreqStart = 120;
-    } else {
-      this.resetFilterToAllpass(inFilter, now);
-      this.resetFilterToAllpass(outFilter, now);
-    }
+    const inFreqStart = this.applyFilterLane(inFilter, fxPlan.incomingFilter, now, start, durationSec);
+    const outFreqStart = this.applyFilterLane(outFilter, fxPlan.outgoingFilter, now, start, durationSec);
 
     this.recordTransitionDiag({
       transitionId,
       kind: 'crossfade',
       targetDeck: target,
-      preset,
+      preset: fxPlan.preset,
       ctxTime: now,
       startTime: start,
       delaySec,
@@ -720,10 +687,28 @@ class AudioEngine {
       inFreqStart,
       outFilterType: outFilter.type,
       outFreqStart,
-      inGainStart: delaySec > 0 ? 0 : inCurve[0],
-      outGainStart: delaySec > 0 ? 1 : outCurve[0],
+      inGainStart: fxPlan.gain.holdDuringDelay && delaySec > 0 ? 0 : (inCurve[0] ?? 0),
+      outGainStart: fxPlan.gain.holdDuringDelay && delaySec > 0 ? 1 : (outCurve[0] ?? 1),
       resetAt: now,
     });
+    return transitionId;
+  }
+
+  crossfadeTo(
+    target: 'A' | 'B',
+    durationSec: number,
+    preset: MixPreset = 'fade',
+    curve: CrossfadeCurve = 'equal-power',
+    delaySec = 0
+  ) {
+    const fxPlan = buildLocalTransitionFxPlan(
+      preset,
+      curve,
+      durationSec,
+      delaySec,
+      ++this.transitionSeq,
+    );
+    this.executeFxPlan(target, fxPlan);
   }
 
   /**

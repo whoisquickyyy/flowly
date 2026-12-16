@@ -1,9 +1,19 @@
+pub mod fx_plan;
 pub mod models;
 pub mod offline_render;
 pub mod planner;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
+
+pub use fx_plan::{
+    build_filter_lanes_for_preset, build_fx_plan_for_preset, build_fx_plan_from_transition,
+    build_gain_automation, map_transition_plan_to_fx_style, sample_volume_curve,
+    FxCancelReason, FxExecutionPhase, FxFilterKeyframe, FxFilterLane, FxFilterType,
+    FxGainAutomation, FxRampKind, FxTransitionLifecycle, FxVolumeCurve, LegacyFxPreset,
+    TransitionFxPlan, ALLPASS_NEUTRAL_FREQ_HZ, DEFAULT_FX_CURVE_STEPS, INSTANT_CUT_THRESHOLD_SEC,
+    TRANSITION_FX_PLAN_SCHEMA_VERSION,
+};
 
 pub use models::{
     AutoMixSettingsInput, KeyCompatibilityLevel, ManualTransitionInput, TransitionEqPlanMode,

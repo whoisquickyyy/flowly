@@ -96,7 +96,8 @@
     resolveSafeHybridStartSec,
     setPendingHybridPlan,
   } from './lib/hybridTransitionAdapter';
-  import type { AutoMixHybridDiagnostics, AutoMixPlannerMode, HybridTransitionPlan } from './lib/types';
+  import { withFxPlanTiming } from './lib/transitionFxPlan';
+  import type { AutoMixHybridDiagnostics, AutoMixPlannerMode, HybridTransitionPlan, TransitionFxPlan } from './lib/types';
   import { analyzeTrackAudio, injectV2AnalysisSnapshot } from './lib/trackAnalyzer';
   import * as api from './lib/api';
   import type {
@@ -2374,6 +2375,8 @@
           let chosenPreset: MixPreset = mixConfig.preset;
           let chosenCurve: CrossfadeCurve = mixConfig.curve;
           let beatDelaySec = 0;
+          let activeFxPlan: TransitionFxPlan | null = null;
+          let activeTransitionId = 0;
 
           if (isAuto && outgoingTrackForMix && player.current_track) {
             const consumedExec = consumeExecutingTransition(
@@ -2399,6 +2402,8 @@
                 chosenCurve = exec.curve;
                 xfTargetSec = exec.sec;
                 cleanupSec = exec.sec;
+                activeFxPlan = exec.fxPlan;
+                activeTransitionId = resolvedTransitionId;
                 if (exec.incomingCueSec > 0.4) {
                   const seekCue = () => {
                     try {
@@ -2686,7 +2691,17 @@
           }
 
           activeDjPreset = chosenPreset;
-          audioEngine.crossfadeTo(targetDeck, xfTargetSec, chosenPreset, chosenCurve, beatDelaySec);
+          if (activeFxPlan) {
+            const timedFxPlan = withFxPlanTiming(
+              activeFxPlan,
+              xfTargetSec,
+              beatDelaySec,
+              activeTransitionId,
+            );
+            audioEngine.executeFxPlan(targetDeck, timedFxPlan);
+          } else {
+            audioEngine.crossfadeTo(targetDeck, xfTargetSec, chosenPreset, chosenCurve, beatDelaySec);
+          }
         } else if (isManualSkipHandoff) {
           const wasArmed = activeScheduledTransitionId > 0 || hybridTriggerTimer !== null;
           if (hybridPlanSlots.pendingPlan || hybridPlanSlots.executingPlan) {

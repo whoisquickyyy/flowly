@@ -1,4 +1,4 @@
-import type { CrossfadeCurve, HybridTransitionPlan, MixPreset } from './types';
+import type { CrossfadeCurve, HybridTransitionPlan, MixPreset, TransitionFxPlan } from './types';
 
 export interface HybridExecutionParams {
   sec: number;
@@ -11,6 +11,7 @@ export interface HybridExecutionParams {
   targetTempoRatio: number;
   reason: string;
   fallbackReason: string | null;
+  fxPlan: TransitionFxPlan | null;
 }
 
 export function mapHybridPlanToExecution(
@@ -27,29 +28,34 @@ export function mapHybridPlanToExecution(
   let preset: MixPreset = 'fade';
   let curve: CrossfadeCurve = plan.volumeProfile === 'Smooth' ? 's-curve' : 'equal-power';
 
-  switch (plan.strategy) {
-    case 'BeatBlend':
-      preset = plan.eqMode !== 'None' ? 'bass-swap' : 'muffle';
-      curve = 'equal-power';
-      break;
-    case 'BassSwap':
-      preset = 'bass-swap';
-      curve = 'equal-power';
-      break;
-    case 'PhraseMix':
-      preset = 'rise';
-      curve = 'equal-power';
-      break;
-    case 'EnergyMatch':
-      preset = 'muffle';
-      curve = 's-curve';
-      break;
-    case 'SmoothFade':
-    case 'Gapless':
-    default:
-      preset = 'fade';
-      curve = plan.volumeProfile === 'Smooth' ? 's-curve' : 'equal-power';
-      break;
+  if (plan.fxPlan) {
+    preset = plan.fxPlan.preset;
+    curve = plan.fxPlan.volumeCurve;
+  } else {
+    switch (plan.strategy) {
+      case 'BeatBlend':
+        preset = plan.eqMode !== 'None' ? 'bass-swap' : 'muffle';
+        curve = 'equal-power';
+        break;
+      case 'BassSwap':
+        preset = 'bass-swap';
+        curve = 'equal-power';
+        break;
+      case 'PhraseMix':
+        preset = 'rise';
+        curve = 'equal-power';
+        break;
+      case 'EnergyMatch':
+        preset = 'muffle';
+        curve = 's-curve';
+        break;
+      case 'SmoothFade':
+      case 'Gapless':
+      default:
+        preset = 'fade';
+        curve = plan.volumeProfile === 'Smooth' ? 's-curve' : 'equal-power';
+        break;
+    }
   }
 
   const fromBpm = plan.fromBpm ?? 0;
@@ -79,6 +85,7 @@ export function mapHybridPlanToExecution(
     targetTempoRatio: beatmatchAllowed ? plan.targetTempoRatio : 1.0,
     reason: plan.reasons[0] ?? `${plan.strategy} (conf ${Math.round(plan.confidence * 100)}%)`,
     fallbackReason: plan.fallbackReason,
+    fxPlan: plan.fxPlan ?? null,
   };
 }
 
