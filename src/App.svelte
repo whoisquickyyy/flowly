@@ -2400,9 +2400,11 @@
       applyStatePreservingPosition(await api.cycleRepeat());
     } else if (!player.shuffle && player.repeat === 'one') {
       await api.cycleRepeat();
-      applyStatePreservingPosition(await api.toggleShuffle());
+      applyStatePreservingPosition(await api.setPlaybackOrderMode('shuffle'));
+    } else if (player.order_mode === 'shuffle' || (player.shuffle && player.order_mode !== 'smartMix')) {
+      applyStatePreservingPosition(await api.setPlaybackOrderMode('smartMix'));
     } else {
-      let st = await api.toggleShuffle();
+      let st = await api.setPlaybackOrderMode('original');
       while (st.repeat !== 'off') {
         st = await api.cycleRepeat();
       }
@@ -2411,10 +2413,15 @@
   }
 
   const playbackModeInfo = $derived.by(() => {
-    if (player.shuffle) return { icon: 'shuffle-bold', label: 'Шафл', active: true };
-    if (player.repeat === 'one') return { icon: 'repeat-one-bold', label: 'Повтор 1', active: true };
-    if (player.repeat === 'all') return { icon: 'repeat-bold', label: 'Повтор', active: true };
-    return { icon: 'repeat-linear', label: 'Порядок', active: false };
+    if (player.order_mode === 'smartMix') {
+      return { icon: 'smart-mix', label: 'Smart Mix (умный порядок)', active: true };
+    }
+    if (player.shuffle || player.order_mode === 'shuffle') {
+      return { icon: 'shuffle-bold', label: 'Шафл (Shuffle)', active: true };
+    }
+    if (player.repeat === 'one') return { icon: 'repeat-one-bold', label: 'Повтор 1 (Repeat One)', active: true };
+    if (player.repeat === 'all') return { icon: 'repeat-bold', label: 'Повтор (Repeat All)', active: true };
+    return { icon: 'repeat-linear', label: 'По порядку (Sequential)', active: false };
   });
 
   async function handlePrev() {
@@ -3649,6 +3656,7 @@
           positionSec={player.position_sec}
           volume={player.volume}
           shuffle={player.shuffle}
+          orderMode={player.order_mode ?? (player.shuffle ? 'shuffle' : 'original')}
           repeat={player.repeat}
           {effects}
           vibeMode={vibeMode}
@@ -4065,7 +4073,9 @@
             title="Режим: {playbackModeInfo.label}"
             aria-label="Режим воспроизведения"
           >
-            {#if player.shuffle}
+            {#if player.order_mode === 'smartMix'}
+              <Sparkles size={14} />
+            {:else if player.shuffle || player.order_mode === 'shuffle'}
               <Shuffle size={14} />
             {:else if player.repeat === 'one'}
               <Repeat1 size={14} />

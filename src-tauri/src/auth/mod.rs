@@ -46,6 +46,10 @@ pub struct StoredSecrets {
     #[serde(default)]
     pub shuffle: Option<bool>,
     #[serde(default)]
+    pub order_mode: Option<crate::models::PlaybackOrderMode>,
+    #[serde(default)]
+    pub timeline_state: Option<flowly_core::smart_queue::timeline::PlaybackTimeline>,
+    #[serde(default)]
     pub repeat: Option<RepeatMode>,
     #[serde(default)]
     pub doh_enabled: Option<bool>,

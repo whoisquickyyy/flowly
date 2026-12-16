@@ -61,6 +61,27 @@ pub struct WaveDiagSample {
     pub cross_session_repeat: bool,
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SmartQueueDiagnostics {
+    pub order_mode: String,
+    pub context_key: String,
+    pub collection_size: usize,
+    pub queue_size: usize,
+    pub music_index_coverage_pct: f32,
+    pub analyzed_tracks_in_queue: usize,
+    pub candidate_count: u32,
+    pub analyzed_candidate_count: u32,
+    pub selected_track_id: Option<String>,
+    pub selection_reason: String,
+    pub bpm_compat_score: Option<f64>,
+    pub harmonic_compat_score: Option<f64>,
+    pub predicted_strategy: Option<String>,
+    pub fallback_reason: Option<String>,
+    pub planning_time_us: u64,
+    pub queue_revision: u64,
+}
+
 #[derive(Debug, Default)]
 pub struct WaveDiversityTracker {
     pub raw_samples: std::collections::VecDeque<WaveDiagSample>,
@@ -101,6 +122,8 @@ pub struct AppState {
     pub rotor_diag: Arc<std::sync::Mutex<RotorDiagnostics>>,
     pub wave_diversity: Arc<std::sync::Mutex<WaveDiversityTracker>>,
     pub wave_recorder: Arc<std::sync::Mutex<crate::wave_recorder::WaveRecorder>>,
+    pub timeline: RwLock<Option<flowly_core::smart_queue::timeline::PlaybackTimeline>>,
+    pub smart_queue_diag: Arc<std::sync::Mutex<Option<SmartQueueDiagnostics>>>,
 }
 
 impl AppState {
@@ -178,8 +201,16 @@ impl AppState {
         if let Some(v) = store.data.volume {
             player.volume = v.min(100);
         }
-        if let Some(sh) = store.data.shuffle {
+        if let Some(mode) = store.data.order_mode {
+            player.order_mode = mode;
+            player.shuffle = mode != crate::models::PlaybackOrderMode::Original;
+        } else if let Some(sh) = store.data.shuffle {
             player.shuffle = sh;
+            player.order_mode = if sh {
+                crate::models::PlaybackOrderMode::Shuffle
+            } else {
+                crate::models::PlaybackOrderMode::Original
+            };
         }
         if let Some(rp) = store.data.repeat {
             player.repeat = rp;
@@ -249,6 +280,52 @@ impl AppState {
             crate::wave_recorder::WaveRecorder::load(&app_data_dir),
         ));
 
+        let account_key = registry.yandex.account_scope();
+        let restored_timeline = if !restored_wave_active && !player.queue.is_empty() {
+            store
+                .data
+                .timeline_state
+                .as_ref()
+                .and_then(|tl| tl.restore_for_account(&account_key))
+                .or_else(|| {
+                    let ids: Vec<String> = player.queue.iter().map(|t| t.id.clone()).collect();
+                    let t_mode = match player.order_mode {
+                        crate::models::PlaybackOrderMode::Original => {
+                            flowly_core::smart_queue::timeline::TimelineOrderMode::Original
+                        }
+                        crate::models::PlaybackOrderMode::Shuffle => {
+                            flowly_core::smart_queue::timeline::TimelineOrderMode::Shuffle
+                        }
+                        crate::models::PlaybackOrderMode::SmartMix => {
+                            flowly_core::smart_queue::timeline::TimelineOrderMode::SmartMix
+                        }
+                    };
+                    let mut tl = flowly_core::smart_queue::timeline::PlaybackTimeline::new(
+                        account_key.clone(),
+                        &ids,
+                        t_mode,
+                        0x5EED_6000,
+                    );
+                    tl.repeat_mode = match player.repeat {
+                        crate::models::RepeatMode::Off => {
+                            flowly_core::smart_queue::timeline::TimelineRepeatMode::Off
+                        }
+                        crate::models::RepeatMode::All => {
+                            flowly_core::smart_queue::timeline::TimelineRepeatMode::All
+                        }
+                        crate::models::RepeatMode::One => {
+                            flowly_core::smart_queue::timeline::TimelineRepeatMode::One
+                        }
+                    };
+                    if let Some(ref cur) = player.current_track {
+                        let _ = tl.jump_to_track_id(&cur.id);
+                    }
+                    Some(tl)
+                })
+        } else {
+            None
+        };
+
         Self {
             player: Arc::new(RwLock::new(player)),
             registry: Arc::new(RwLock::new(registry)),
@@ -279,6 +356,8 @@ impl AppState {
             rotor_diag,
             wave_diversity: Arc::new(std::sync::Mutex::new(WaveDiversityTracker::default())),
             wave_recorder,
+            timeline: RwLock::new(restored_timeline),
+            smart_queue_diag: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 }

@@ -1,6 +1,6 @@
 # FLOWLY DESKTOP MIGRATION PLAN
 
-> Текущий статус: **PC 0 – PC 5.4.3 завершены и приняты пользователем** (ветка `main`). Следующий этап: **PC 6 — Smart Mix & Timeline Engine** (ожидает подтверждения).
+> Текущий статус: **PC 0 – PC 5.4.3 приняты (baseline `v0.1.21`), PC 6 реализован (ожидает ручной приёмки)** на ветке `main`. Следующий этап: **PC 7 — AutoMix Hybrid** (ожидает подтверждения после приёмки PC 6).
 > Репозиторий: `whoisquickyyy/flowly` (`c:\Projects\music-zcode`).
 
 ## Статус этапов миграции
@@ -14,7 +14,7 @@
 | **PC 4** | Lyrics Engine V2 | Принят | [FLOWLY_PC_4_REPORT.md](file:///c:/Projects/music-zcode/docs/reports/desktop/FLOWLY_PC_4_REPORT.md) |
 | **PC 5** | AudioAnalysis V2 & Music Index | Завершён | [FLOWLY_PC_5_REPORT.md](file:///c:/Projects/music-zcode/docs/reports/desktop/FLOWLY_PC_5_REPORT.md) |
 | **PC 5.1 – 5.4.3** | AutoMix DSP fix, Dev Launch, Wave Session Recorder, Rotor `/plays` & Queue Continuation | Принят (104 трека) | `28dd704`, `5d8fdff`, `84cc28e`, `c5839a6`, `e965bb2`, `9c10d80`, [FLOWLY_PC_5_4_3_REPORT.md](file:///c:/Projects/music-zcode/docs/reports/desktop/FLOWLY_PC_5_4_3_REPORT.md) |
-| **PC 6** | Smart Mix & Timeline Engine | Ожидает старта | — |
+| **PC 6** | Smart Mix & Timeline Engine | Реализован (ожидает приёмки) | [FLOWLY_PC_6_REPORT.md](file:///c:/Projects/music-zcode/docs/reports/desktop/FLOWLY_PC_6_REPORT.md) |
 | **PC 7** | AutoMix Hybrid (TransitionPlan + Web Audio DSP) | Ожидает | [FLOWLY_DESKTOP_AUTOMIX_AUDIT.md](file:///c:/Projects/music-zcode/docs/audits/FLOWLY_DESKTOP_AUTOMIX_AUDIT.md) |
 | **PC 8** | UI Polish: UNCUT 4-State, Atmosphere Transition & Performance Lab | Ожидает | — |
 
@@ -261,4 +261,4 @@ flowly/
 
 ## Готовность к следующему шагу
 
-Этапы **PC 0 – PC 5.4.3** завершены и подтверждены пользовательской приёмкой (Wave Regression Baseline: 104 трека, 103 уникальных, 102 исполнителя, 47 батчей, 201 feedback, 0 ошибок). Ожидается подтверждение пользователя для старта **Phase PC 6 (Smart Mix & Timeline Engine)**.
+Этапы **PC 0 – PC 5.4.3** завершены и подтверждены пользовательской приёмкой (`v0.1.21`, Wave Regression Baseline: 104 трека, 103 уникальных, 102 исполнителя, 47 батчей, 201 feedback, 0 ошибок). Этап **PC 6 (Smart Mix & PlaybackTimeline)** реализован и ожидает ручной приёмки пользователя перед стартом **PC 7**.

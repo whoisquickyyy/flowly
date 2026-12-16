@@ -387,12 +387,34 @@ export type PlaybackContext =
   | { kind: 'together'; room_id: string }
   | { kind: 'custom'; label: string };
 
+export type PlaybackOrderMode = 'original' | 'shuffle' | 'smartMix';
+
+export interface SmartQueueDiagnostics {
+  orderMode: string;
+  contextKey: string;
+  collectionSize: number;
+  queueSize: number;
+  musicIndexCoveragePct: number;
+  analyzedTracksInQueue: number;
+  candidateCount: number;
+  analyzedCandidateCount: number;
+  selectedTrackId: string | null;
+  selectionReason: string;
+  bpmCompatScore: number | null;
+  harmonicCompatScore: number | null;
+  predictedStrategy: string | null;
+  fallbackReason: string | null;
+  planningTimeUs: number;
+  queueRevision: number;
+}
+
 export interface PlayerState {
   current_track: Track | null;
   is_playing: boolean;
   position_sec: number;
   volume: number;
   shuffle: boolean;
+  order_mode?: PlaybackOrderMode;
   repeat: RepeatMode;
   queue: Track[];
   shuffle_order?: string[];

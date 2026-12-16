@@ -19,9 +19,11 @@ import type {
   LyricsResponse,
   NetworkLyricsSettings,
   PlaybackContext,
+  PlaybackOrderMode,
   PlayerState,
   Playlist,
   ProxyConfig,
+  SmartQueueDiagnostics,
   SourceKind,
   SourceStatus,
   Track,
@@ -169,6 +171,18 @@ export async function setVolume(volume: number): Promise<PlayerState> {
 
 export async function toggleShuffle(): Promise<PlayerState> {
   return invoke<PlayerState>('toggle_shuffle');
+}
+
+export async function setPlaybackOrderMode(mode: PlaybackOrderMode): Promise<PlayerState> {
+  return invoke<PlayerState>('set_playback_order_mode', { mode });
+}
+
+export async function appendQueueTracks(tracks: Track[]): Promise<PlayerState> {
+  return invoke<PlayerState>('append_queue_tracks', { tracks });
+}
+
+export async function getSmartQueueDiagnostics(): Promise<SmartQueueDiagnostics | null> {
+  return invoke<SmartQueueDiagnostics | null>('get_smart_queue_diagnostics');
 }
 
 export async function cycleRepeat(): Promise<PlayerState> {

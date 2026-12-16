@@ -98,6 +98,7 @@
     positionSec: number;
     volume: number;
     shuffle: boolean;
+    orderMode?: 'original' | 'shuffle' | 'smartMix';
     repeat: RepeatMode;
     effects: AudioEffectsConfig;
     vibeMode?: VibePreset;
@@ -161,6 +162,7 @@
     positionSec,
     volume,
     shuffle,
+    orderMode = 'original',
     repeat,
     effects,
     vibeMode = 'off',
@@ -921,10 +923,11 @@
   };
 
   const playbackModeInfo = $derived.by(() => {
-    if (shuffle) return { icon: 'shuffle-bold', label: 'Шафл', active: true };
-    if (repeat === 'one') return { icon: 'repeat-one-bold', label: 'Повтор 1', active: true };
-    if (repeat === 'all') return { icon: 'repeat-bold', label: 'Повтор', active: true };
-    return { icon: 'repeat-linear', label: 'Порядок', active: false };
+    if (orderMode === 'smartMix') return { icon: 'smart-mix', label: 'Smart Mix (умный порядок)', active: true };
+    if (shuffle || orderMode === 'shuffle') return { icon: 'shuffle-bold', label: 'Шафл (Shuffle)', active: true };
+    if (repeat === 'one') return { icon: 'repeat-one-bold', label: 'Повтор 1 (Repeat One)', active: true };
+    if (repeat === 'all') return { icon: 'repeat-bold', label: 'Повтор (Repeat All)', active: true };
+    return { icon: 'repeat-linear', label: 'По порядку (Sequential)', active: false };
   });
 
   const isLiked = $derived(track ? likedIds.has(track.id) : false);
@@ -2061,7 +2064,9 @@
               title="Режим воспроизведения: {playbackModeInfo.label} (нажмите для смены)"
               aria-label="Режим воспроизведения"
             >
-              {#if shuffle}
+              {#if orderMode === 'smartMix'}
+                <Sparkles size={15} />
+              {:else if shuffle || orderMode === 'shuffle'}
                 <Shuffle size={15} />
               {:else if repeat === 'one'}
                 <Repeat1 size={15} />

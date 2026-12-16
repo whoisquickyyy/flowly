@@ -471,28 +471,86 @@ async fn play_track_inner(
             registry.soundcloud.reset_wave_session();
         }
         let hist = state.play_history.read().await.clone();
+        let (account_key, account_epoch) = if !is_wave_ctx {
+            let reg = state.registry.read().await;
+            (reg.yandex.account_scope(), reg.yandex.auth_epoch())
+        } else {
+            (String::new(), 0)
+        };
+        let effects_cfg = if !is_wave_ctx {
+            Some(state.effects.read().await.clone())
+        } else {
+            None
+        };
         let mut player = state.player.write().await;
         len_before = player.queue.len();
         rev_before = player.queue_revision;
         player.queue_generation = player.queue_generation.wrapping_add(1);
         player.playback_context = next_ctx;
         player.queue = q;
-        if player.shuffle && player.queue.len() > 1 {
-            let fresh = build_shuffle_bag(&player.queue, Some(&track), &hist);
-            player.shuffle_order = fresh.iter().rev().cloned().collect();
-            sync_queue_to_shuffle_chain(&mut player.queue, &fresh, Some(&track.id));
-            *state.shuffle_bag.write().await = fresh;
-        } else {
+        if is_wave_ctx {
+            *state.timeline.write().await = None;
             player.shuffle_order.clear();
             state.shuffle_bag.write().await.clear();
+            sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, true);
+        } else {
+            let ids: Vec<String> = player.queue.iter().map(|t| t.id.clone()).collect();
+            let mut tl = flowly_core::smart_queue::timeline::PlaybackTimeline::new(
+                account_key,
+                &ids,
+                crate::smart_timeline::to_timeline_order(player.order_mode),
+                crate::smart_timeline::make_seed(player.queue_revision),
+            );
+            tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
+            let _ = tl.jump_to_track_id(&track.id);
+            if player.order_mode != crate::models::PlaybackOrderMode::Original && tl.current_index > 0 {
+                let cur_entry = tl.entries.remove(tl.current_index);
+                tl.entries.insert(0, cur_entry);
+                tl.current_index = 0;
+                tl.committed_frontier = 0;
+            }
+            if let Some(ref eff) = effects_cfg {
+                let diag = crate::smart_timeline::apply_smart_mix_on_timeline(
+                    &mut tl,
+                    &player,
+                    &hist,
+                    &state.analysis_v2,
+                    eff,
+                    account_epoch,
+                );
+                crate::smart_timeline::sync_player_from_timeline(&mut player, &tl, &state.queue_entry_seq);
+                if let Some(mut d) = diag {
+                    d.queue_revision = player.queue_revision;
+                    if let Ok(mut slot) = state.smart_queue_diag.lock() {
+                        *slot = Some(d);
+                    }
+                }
+            } else {
+                crate::smart_timeline::sync_player_from_timeline(&mut player, &tl, &state.queue_entry_seq);
+            }
+            *state.timeline.write().await = Some(tl);
         }
-        sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, true);
     } else {
+        let wave_on = *state.wave_active.read().await;
         let mut player = state.player.write().await;
         len_before = player.queue.len();
         rev_before = player.queue_revision;
         if !player.queue.iter().any(|t| t.id == track.id) {
             player.queue.push(track.clone());
+            if !wave_on {
+                if let Some(ref mut tl) = *state.timeline.write().await {
+                    let _ = tl.append_paginated_tracks(
+                        &[track.id.clone()],
+                        crate::smart_timeline::make_seed(player.queue_revision),
+                    );
+                }
+            }
+        }
+        if !wave_on {
+            if let Some(ref mut tl) = *state.timeline.write().await {
+                let _ = tl.jump_to_track_id(&track.id);
+                crate::smart_timeline::sync_player_from_timeline(&mut player, tl, &state.queue_entry_seq);
+            }
         }
     }
     let snapshot = {
@@ -536,6 +594,11 @@ async fn play_track_inner(
             vault.data.last_queue = player.queue.iter().take(2500).cloned().collect();
             vault.data.last_position_sec = Some(0);
             vault.data.last_is_playing = Some(true);
+            vault.data.order_mode = Some(player.order_mode);
+            vault.data.shuffle = Some(player.shuffle);
+            if !player.playback_context.is_wave() {
+                vault.data.timeline_state = state.timeline.read().await.clone();
+            }
             let _ = vault.save();
         }
         player.clone()
@@ -1302,6 +1365,73 @@ pub async fn next_track(
 
     // Быстрый неблокирующий путь: если следующий трек уже есть в очереди,
     // переключаемся мгновенно без ожидания сетевого refill_wave_if_needed.
+    let wave_on = *state.wave_active.read().await;
+    if !wave_on {
+        let account_epoch = {
+            let reg = state.registry.read().await;
+            reg.yandex.auth_epoch()
+        };
+        let hist = state.play_history.read().await.clone();
+        let effects_cfg = state.effects.read().await.clone();
+        let mut maybe_next_track: Option<Track> = None;
+        let mut ended_queue = false;
+        {
+            let mut player = state.player.write().await;
+            if player.queue.is_empty() {
+                return Ok(player.clone());
+            }
+            let mut tl_guard = state.timeline.write().await;
+            if let Some(ref mut tl) = *tl_guard {
+                tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
+                let finished = !manual.unwrap_or(false);
+                if let Some(next_entry) = tl.next(finished).cloned() {
+                    if let Some(cur) = player.current_track.clone() {
+                        let mut h = state.play_history.write().await;
+                        if h.last().map(|t| &t.id) != Some(&cur.id) {
+                            h.push(cur);
+                            if h.len() > 100 {
+                                h.remove(0);
+                            }
+                        }
+                    }
+                    let diag = crate::smart_timeline::apply_smart_mix_on_timeline(
+                        tl,
+                        &player,
+                        &hist,
+                        &state.analysis_v2,
+                        &effects_cfg,
+                        account_epoch,
+                    );
+                    crate::smart_timeline::sync_player_from_timeline(
+                        &mut player,
+                        tl,
+                        &state.queue_entry_seq,
+                    );
+                    if let Some(mut d) = diag {
+                        d.queue_revision = player.queue_revision;
+                        if let Ok(mut slot) = state.smart_queue_diag.lock() {
+                            *slot = Some(d);
+                        }
+                    }
+                    maybe_next_track = player
+                        .queue
+                        .iter()
+                        .find(|t| t.id == next_entry.track_id)
+                        .cloned();
+                } else {
+                    player.is_playing = false;
+                    ended_queue = true;
+                }
+            }
+        }
+        if ended_queue {
+            return Ok(state.player.read().await.clone());
+        }
+        if let Some(next_item) = maybe_next_track {
+            return play_track_inner(&state, next_item, None, false, None).await;
+        }
+    }
+
     let immediate_next = {
         let mut player = state.player.write().await;
         if player.queue.is_empty() {
@@ -1311,7 +1441,6 @@ pub async fn next_track(
         let curr_idx = curr_id
             .as_ref()
             .and_then(|id| player.queue.iter().position(|t| &t.id == id));
-        let wave_on = *state.wave_active.read().await;
         if player.shuffle && !wave_on && player.queue.len() > 1 {
             None
         } else {
@@ -1397,6 +1526,32 @@ pub async fn next_track(
 
 #[tauri::command]
 pub async fn prev_track(state: State<'_, AppState>) -> Result<PlayerState, String> {
+    let wave_on = *state.wave_active.read().await;
+    if !wave_on {
+        let mut prev_from_tl: Option<Track> = None;
+        {
+            let mut player = state.player.write().await;
+            let mut tl_guard = state.timeline.write().await;
+            if let Some(ref mut tl) = *tl_guard {
+                if let Some(prev_entry) = tl.previous().cloned() {
+                    crate::smart_timeline::sync_player_from_timeline(
+                        &mut player,
+                        tl,
+                        &state.queue_entry_seq,
+                    );
+                    prev_from_tl = player
+                        .queue
+                        .iter()
+                        .find(|t| t.id == prev_entry.track_id)
+                        .cloned();
+                }
+            }
+        }
+        if let Some(prev) = prev_from_tl {
+            return play_track_inner(&state, prev, None, false, None).await;
+        }
+    }
+
     let prev_from_hist = { state.play_history.write().await.pop() };
     if let Some(prev) = prev_from_hist {
         if let Some(curr) = state.player.read().await.current_track.clone() {
@@ -1470,37 +1625,42 @@ pub async fn set_volume(state: State<'_, AppState>, volume: u8) -> Result<Player
 
 #[tauri::command]
 pub async fn toggle_shuffle(state: State<'_, AppState>) -> Result<PlayerState, String> {
-    let wave_on = *state.wave_active.read().await;
-    if wave_on {
-        // В режиме «Моя волна» перемешивание отключено
-        let mut player = state.player.write().await;
-        player.shuffle = false;
-        player.shuffle_order.clear();
-        state.shuffle_bag.write().await.clear();
-        return Ok(player.clone());
-    }
-    let snapshot = {
-        let mut player = state.player.write().await;
-        player.shuffle = !player.shuffle;
-        if player.shuffle && player.queue.len() > 1 {
-            let hist = state.play_history.read().await.clone();
-            let fresh = build_shuffle_bag(&player.queue, player.current_track.as_ref(), &hist);
-            player.shuffle_order = fresh.iter().rev().cloned().collect();
-            let curr_id = player.current_track.as_ref().map(|t| t.id.clone());
-            sync_queue_to_shuffle_chain(&mut player.queue, &fresh, curr_id.as_deref());
-            *state.shuffle_bag.write().await = fresh;
+    let next_mode = {
+        let player = state.player.read().await;
+        if player.order_mode == crate::models::PlaybackOrderMode::Original {
+            crate::models::PlaybackOrderMode::Shuffle
         } else {
-            player.shuffle_order.clear();
-            state.shuffle_bag.write().await.clear();
+            crate::models::PlaybackOrderMode::Original
         }
-        player.clone()
     };
-    {
-        let mut vault = state.vault.write().await;
-        vault.data.shuffle = Some(snapshot.shuffle);
-        let _ = vault.save();
-    }
-    Ok(snapshot)
+    crate::smart_timeline::apply_order_mode(&state, next_mode).await
+}
+
+#[tauri::command]
+pub async fn set_playback_order_mode(
+    state: State<'_, AppState>,
+    mode: crate::models::PlaybackOrderMode,
+) -> Result<PlayerState, String> {
+    crate::smart_timeline::apply_order_mode(&state, mode).await
+}
+
+#[tauri::command]
+pub async fn append_queue_tracks(
+    state: State<'_, AppState>,
+    tracks: Vec<Track>,
+) -> Result<PlayerState, String> {
+    crate::smart_timeline::append_partial_collection_tracks(&state, tracks).await
+}
+
+#[tauri::command]
+pub async fn get_smart_queue_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<Option<crate::player::SmartQueueDiagnostics>, String> {
+    Ok(state
+        .smart_queue_diag
+        .lock()
+        .ok()
+        .and_then(|g| g.clone()))
 }
 
 #[tauri::command]
@@ -1508,26 +1668,56 @@ pub async fn update_queue(
     state: State<'_, AppState>,
     queue: Vec<Track>,
 ) -> Result<PlayerState, String> {
-    let snapshot = {
+    let wave_on = *state.wave_active.read().await;
+    let (account_key, account_epoch) = {
+        let reg = state.registry.read().await;
+        (reg.yandex.account_scope(), reg.yandex.auth_epoch())
+    };
+    let hist = state.play_history.read().await.clone();
+    let effects_cfg = state.effects.read().await.clone();
+
+    let (snapshot, tl_to_save) = {
         let mut player = state.player.write().await;
         player.queue = queue;
-        if player.shuffle && player.queue.len() > 1 {
-            let curr_id = player.current_track.as_ref().map(|t| t.id.as_str());
-            let mut order: Vec<String> = player
-                .queue
-                .iter()
-                .filter(|t| Some(t.id.as_str()) != curr_id)
-                .map(|t| t.id.clone())
-                .collect();
-            player.shuffle_order = order.clone();
-            order.reverse();
-            *state.shuffle_bag.write().await = order;
+        if !wave_on {
+            let ids: Vec<String> = player.queue.iter().map(|t| t.id.clone()).collect();
+            let mut tl = flowly_core::smart_queue::timeline::PlaybackTimeline::new(
+                account_key,
+                &ids,
+                crate::smart_timeline::to_timeline_order(player.order_mode),
+                crate::smart_timeline::make_seed(player.queue_revision),
+            );
+            tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
+            if let Some(ref cur) = player.current_track {
+                let _ = tl.jump_to_track_id(&cur.id);
+            }
+            let diag = crate::smart_timeline::apply_smart_mix_on_timeline(
+                &mut tl,
+                &player,
+                &hist,
+                &state.analysis_v2,
+                &effects_cfg,
+                account_epoch,
+            );
+            crate::smart_timeline::sync_player_from_timeline(&mut player, &tl, &state.queue_entry_seq);
+            if let Some(mut d) = diag {
+                d.queue_revision = player.queue_revision;
+                if let Ok(mut slot) = state.smart_queue_diag.lock() {
+                    *slot = Some(d);
+                }
+            }
+            *state.timeline.write().await = Some(tl);
+        } else {
+            sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
         }
-        player.clone()
+        (player.clone(), state.timeline.read().await.clone())
     };
     {
         let mut vault = state.vault.write().await;
         vault.data.last_queue = snapshot.queue.iter().take(2500).cloned().collect();
+        if !wave_on {
+            vault.data.timeline_state = tl_to_save;
+        }
         let _ = vault.save();
     }
     Ok(snapshot)
@@ -1542,6 +1732,9 @@ pub async fn cycle_repeat(state: State<'_, AppState>) -> Result<PlayerState, Str
             RepeatMode::All => RepeatMode::One,
             RepeatMode::One => RepeatMode::Off,
         };
+        if let Some(ref mut tl) = *state.timeline.write().await {
+            tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
+        }
         player.clone()
     };
     {
@@ -2271,6 +2464,16 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
             let mut bag = state.shuffle_bag.write().await;
             bag.retain(|id| id != &tid);
             player.shuffle_order = bag.iter().rev().cloned().collect();
+        }
+        if !is_wave {
+            if let Some(ref mut tl) = *state.timeline.write().await {
+                let _ = tl.remove_track_id(&tid);
+                crate::smart_timeline::sync_player_from_timeline(
+                    &mut player,
+                    tl,
+                    &state.queue_entry_seq,
+                );
+            }
         }
         let next_item = if is_cur {
             let next_idx = match removed_idx {

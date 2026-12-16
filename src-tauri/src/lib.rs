@@ -21,6 +21,7 @@ mod providers;
 mod proxy_server;
 mod recap;
 mod samples;
+mod smart_timeline;
 mod taskbar_controls;
 mod track_cache;
 mod web_remote;
@@ -411,6 +412,9 @@ pub fn run() {
             commands::seek_to,
             commands::set_volume,
             commands::toggle_shuffle,
+            commands::set_playback_order_mode,
+            commands::append_queue_tracks,
+            commands::get_smart_queue_diagnostics,
             commands::update_queue,
             commands::cycle_repeat,
             commands::get_sources_status,

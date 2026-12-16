@@ -21,6 +21,7 @@
     Playlist,
     ProxyConfig,
     ProxyMode,
+    SmartQueueDiagnostics,
     SourceKind,
     SourceStatus,
     Track,
@@ -179,11 +180,13 @@
   }
 
   let waveSummary = $state<WaveSessionSummary | null>(null);
+  let smartQueueDiag = $state<SmartQueueDiagnostics | null>(null);
   let waveRecBusy = $state(false);
   let waveRecStatus = $state('');
 
   async function refreshWaveRecorder() {
     waveSummary = await api.getWaveRecorderStatus();
+    smartQueueDiag = await api.getSmartQueueDiagnostics();
   }
 
   async function handleToggleWaveRecording() {
@@ -1688,6 +1691,27 @@
         {/if}
       </div>
     {/if}
+
+    {#if smartQueueDiag}
+      <div class="cache-breakdown" style="margin-top: 10px;">
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Smart Mix / Timeline ({smartQueueDiag.orderMode})</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.contextKey} · rev {smartQueueDiag.queueRevision}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Коллекция / Очередь / Покрытие</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.collectionSize} / {smartQueueDiag.queueSize} · {smartQueueDiag.musicIndexCoveragePct}% ({smartQueueDiag.analyzedTracksInQueue})</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Кандидаты · Время · Прогноз перехода</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.analyzedCandidateCount}/{smartQueueDiag.candidateCount} · {smartQueueDiag.planningTimeUs} µs · {smartQueueDiag.predictedStrategy ?? smartQueueDiag.fallbackReason ?? '—'}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Выбор · BPM/Camelot</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
+        </div>
+      </div>
+    {/if}
   </div>
   {/if}
 
@@ -2149,6 +2173,27 @@
             </div>
           </div>
         {/if}
+      </div>
+    {/if}
+
+    {#if smartQueueDiag}
+      <div class="cache-breakdown" style="margin-top: 10px;">
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Smart Mix / Timeline ({smartQueueDiag.orderMode})</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.contextKey} · rev {smartQueueDiag.queueRevision}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Коллекция / Очередь / Покрытие</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.collectionSize} / {smartQueueDiag.queueSize} · {smartQueueDiag.musicIndexCoveragePct}% ({smartQueueDiag.analyzedTracksInQueue})</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Кандидаты · Время · Прогноз перехода</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.analyzedCandidateCount}/{smartQueueDiag.candidateCount} · {smartQueueDiag.planningTimeUs} µs · {smartQueueDiag.predictedStrategy ?? smartQueueDiag.fallbackReason ?? '—'}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Выбор · BPM/Camelot</span></div>
+          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
+        </div>
       </div>
     {/if}
   </div>
