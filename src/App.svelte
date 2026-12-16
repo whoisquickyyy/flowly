@@ -2214,16 +2214,9 @@
       const positive = isNaturalEndTransition || share >= 0.7;
       api.reportWaveFeedback(player.current_track, positive, Math.round(cur?.currentTime ?? 0));
     }
-    const inactive = activeDeck === 'A' ? audioB : audioA;
-    const inactiveReady = Boolean(inactive && inactive.src && inactive.readyState >= 2);
     if (manual) {
       pendingManualSkipAt = performance.now();
       pendingDuckAt = 0;
-      // Не приглушаем уходящую деку до тишины, пока входящая не готова к воспроизведению
-      if (mixConfig.enabled && inactiveReady) {
-        pendingDuckAt = performance.now();
-        audioEngine.prepareManualSkipDuck(activeDeck, mixConfig.preset);
-      }
     }
     const token = ++switchToken;
     advanceInFlight = true;
@@ -2352,16 +2345,22 @@
       jamRoom.statusText = 'В Jam-комнате переключением управляет хост';
       return;
     }
-    // Ручное «Назад»: тот же мягкий дак уходящей деки
-    if (mixConfig.enabled) {
-      audioEngine.prepareManualSkipDuck(activeDeck, mixConfig.preset);
-    }
+    // Ручное «Назад»: синхронизированный handoff при готовности входящей деки без преждевременного приглушения
+    pendingManualSkipAt = performance.now();
+    pendingDuckAt = 0;
     const token = ++switchToken;
     try {
       const next = await api.prevTrack();
-      if (token !== switchToken) return;
+      if (token !== switchToken) {
+        pendingManualSkipAt = 0;
+        pendingDuckAt = 0;
+        audioEngine.restoreDeck(activeDeck);
+        return;
+      }
       player = next;
     } catch (e) {
+      pendingManualSkipAt = 0;
+      pendingDuckAt = 0;
       audioEngine.restoreDeck(activeDeck);
       console.error('Ошибка переключения назад:', e);
     }

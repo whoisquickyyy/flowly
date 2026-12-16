@@ -44,6 +44,57 @@ class AudioEngine {
   private beatmatchRaf = new WeakMap<HTMLAudioElement, number>();
   private extraAttached = new WeakSet<HTMLAudioElement>();
   private extraEls = new Set<HTMLAudioElement>();
+  private transitionSeq = 0;
+  private transitionDiag: Array<{
+    transitionId: number;
+    kind: 'crossfade' | 'manual-handoff' | 'restore';
+    targetDeck: 'A' | 'B';
+    preset: string;
+    ctxTime: number;
+    startTime: number;
+    delaySec: number;
+    durationSec: number;
+    inFilterType: BiquadFilterType;
+    inFreqStart: number;
+    outFilterType: BiquadFilterType;
+    outFreqStart: number;
+    inGainStart: number;
+    outGainStart: number;
+    resetAt: number;
+  }> = [];
+
+  getTransitionDiagnostics() {
+    return this.transitionDiag.slice();
+  }
+
+  private recordTransitionDiag(entry: (typeof this.transitionDiag)[number]) {
+    this.transitionDiag.push(entry);
+    if (this.transitionDiag.length > 25) {
+      this.transitionDiag.shift();
+    }
+    if (typeof window !== 'undefined') {
+      (window as unknown as Record<string, unknown>).__flowlyDspTransitions = this.transitionDiag.slice();
+    }
+  }
+
+  private cancelDeckAutomation(gain: AudioParam, filter: BiquadFilterNode, now: number) {
+    try {
+      gain.cancelAndHoldAtTime?.(now);
+    } catch {
+      // ignore if unsupported
+    }
+    gain.cancelScheduledValues(0);
+    filter.frequency.cancelScheduledValues(0);
+    filter.Q.cancelScheduledValues(0);
+    filter.gain.cancelScheduledValues(0);
+  }
+
+  private resetFilterToAllpass(filter: BiquadFilterNode, now: number) {
+    filter.type = 'allpass';
+    filter.Q.setValueAtTime(0.707, now);
+    filter.frequency.setValueAtTime(18000, now);
+    filter.gain.setValueAtTime(0, now);
+  }
 
   hasActiveExtraAudio(): boolean {
     for (const el of this.extraEls) {
@@ -517,29 +568,39 @@ class AudioEngine {
     const now = this.ctx.currentTime;
     // Старт автоматизации: now или отложенный старт (бит-снап перехода)
     const start = now + delaySec;
+    const transitionId = ++this.transitionSeq;
     const inGain = target === 'A' ? this.deckGainA.gain : this.deckGainB.gain;
     const outGain = target === 'A' ? this.deckGainB.gain : this.deckGainA.gain;
     const inFilter = target === 'A' ? this.deckFilterA : this.deckFilterB;
     const outFilter = target === 'A' ? this.deckFilterB : this.deckFilterA;
 
-    try {
-      inGain.cancelAndHoldAtTime?.(now);
-      outGain.cancelAndHoldAtTime?.(now);
-    } catch {
-      // ignore if unsupported
-    }
-    inGain.cancelScheduledValues(0);
-    outGain.cancelScheduledValues(0);
-    inFilter.frequency.cancelScheduledValues(0);
-    inFilter.gain.cancelScheduledValues(0);
-    outFilter.frequency.cancelScheduledValues(0);
-    outFilter.gain.cancelScheduledValues(0);
+    this.cancelDeckAutomation(inGain, inFilter, now);
+    this.cancelDeckAutomation(outGain, outFilter, now);
+    // Сбрасываем фильтры на 18 кГц в точке now, чтобы при delaySec > 0
+    // уходящая дека не оставалась со старым срезом (эффект «под водой»).
+    this.resetFilterToAllpass(inFilter, now);
+    this.resetFilterToAllpass(outFilter, now);
 
     if (durationSec <= 0.1) {
       inGain.setValueAtTime(1, now);
       outGain.setValueAtTime(0, now);
-      inFilter.type = 'allpass';
-      outFilter.type = 'allpass';
+      this.recordTransitionDiag({
+        transitionId,
+        kind: 'crossfade',
+        targetDeck: target,
+        preset,
+        ctxTime: now,
+        startTime: now,
+        delaySec: 0,
+        durationSec: 0,
+        inFilterType: inFilter.type,
+        inFreqStart: 18000,
+        outFilterType: outFilter.type,
+        outFreqStart: 18000,
+        inGainStart: 1,
+        outGainStart: 0,
+        resetAt: now,
+      });
       return;
     }
 
@@ -563,6 +624,7 @@ class AudioEngine {
     try {
       if (delaySec > 0) {
         inGain.setValueAtTime(0, now);
+        outGain.setValueAtTime(1, now);
       }
       inGain.setValueCurveAtTime(inCurve, start, durationSec);
       outGain.setValueCurveAtTime(outCurve, start, durationSec);
@@ -575,52 +637,80 @@ class AudioEngine {
       outGain.linearRampToValueAtTime(0, now + durationSec);
     }
 
+    let inFreqStart = 18000;
+    let outFreqStart = 18000;
+
     if (preset === 'rise') {
       inFilter.type = 'lowpass';
-      inFilter.Q.value = 1.1;
-      inFilter.frequency.setValueAtTime(350, now);
-      inFilter.frequency.exponentialRampToValueAtTime(18000, now + durationSec);
+      inFilter.Q.setValueAtTime(1.1, now);
+      inFilter.frequency.setValueAtTime(350, start);
+      inFilter.frequency.exponentialRampToValueAtTime(18000, start + durationSec);
       outFilter.type = 'highpass';
       outFilter.frequency.setValueAtTime(60, now);
-      outFilter.frequency.exponentialRampToValueAtTime(1400, now + durationSec);
+      outFilter.frequency.setValueAtTime(60, start);
+      outFilter.frequency.exponentialRampToValueAtTime(1400, start + durationSec);
+      inFreqStart = 350;
+      outFreqStart = 60;
     } else if (preset === 'muffle') {
       // Срез ВЧ уходящего (Low-pass Filter Out из Spotify Mix): уходящий
       // постепенно уходит под lowpass, входящий заезжает чисто
       outFilter.type = 'lowpass';
-      outFilter.Q.value = 0.9;
+      outFilter.Q.setValueAtTime(0.9, now);
+      outFilter.frequency.setValueAtTime(18000, now);
       outFilter.frequency.setValueAtTime(18000, start);
       outFilter.frequency.exponentialRampToValueAtTime(250, start + durationSec);
-      inFilter.type = 'allpass';
+      this.resetFilterToAllpass(inFilter, now);
     } else if (preset === 'bass-swap') {
       // Center Bass Swap: до середины у уходящего полный спектр, у входящего
       // только бас (lowpass 120 Гц); после середины бас переезжает
       outFilter.type = 'lowpass';
-      outFilter.Q.value = 0.9;
-      outFilter.frequency.setValueAtTime(18000, start);
+      outFilter.Q.setValueAtTime(0.9, now);
+      outFilter.frequency.setValueAtTime(18000, now);
       outFilter.frequency.setValueAtTime(18000, start + durationSec / 2);
       outFilter.frequency.exponentialRampToValueAtTime(120, start + durationSec);
       inFilter.type = 'lowpass';
-      inFilter.Q.value = 0.9;
-      inFilter.frequency.setValueAtTime(120, start);
+      inFilter.Q.setValueAtTime(0.9, now);
+      inFilter.frequency.setValueAtTime(120, now);
       inFilter.frequency.setValueAtTime(120, start + durationSec / 2);
       inFilter.frequency.exponentialRampToValueAtTime(18000, start + durationSec);
+      inFreqStart = 120;
     } else if (preset === 'bass-cut') {
       // Quick Bass Cut: у уходящего бас умирает рано (25% перехода), входящий
       // открывается во второй половине — короткая басовая пауза перед сбросом
       outFilter.type = 'lowpass';
-      outFilter.Q.value = 0.9;
+      outFilter.Q.setValueAtTime(0.9, now);
+      outFilter.frequency.setValueAtTime(18000, now);
       outFilter.frequency.setValueAtTime(18000, start);
       outFilter.frequency.exponentialRampToValueAtTime(120, start + durationSec * 0.25);
       outFilter.frequency.setValueAtTime(120, start + durationSec * 0.6);
       inFilter.type = 'lowpass';
-      inFilter.Q.value = 0.9;
-      inFilter.frequency.setValueAtTime(120, start);
+      inFilter.Q.setValueAtTime(0.9, now);
+      inFilter.frequency.setValueAtTime(120, now);
       inFilter.frequency.setValueAtTime(120, start + durationSec * 0.5);
       inFilter.frequency.exponentialRampToValueAtTime(18000, start + durationSec);
+      inFreqStart = 120;
     } else {
-      inFilter.type = 'allpass';
-      outFilter.type = 'allpass';
+      this.resetFilterToAllpass(inFilter, now);
+      this.resetFilterToAllpass(outFilter, now);
     }
+
+    this.recordTransitionDiag({
+      transitionId,
+      kind: 'crossfade',
+      targetDeck: target,
+      preset,
+      ctxTime: now,
+      startTime: start,
+      delaySec,
+      durationSec,
+      inFilterType: inFilter.type,
+      inFreqStart,
+      outFilterType: outFilter.type,
+      outFreqStart,
+      inGainStart: delaySec > 0 ? 0 : inCurve[0],
+      outGainStart: delaySec > 0 ? 1 : outCurve[0],
+      resetAt: now,
+    });
   }
 
   /**
@@ -635,8 +725,8 @@ class AudioEngine {
     const outGain = (outgoingDeck === 'A' ? this.deckGainA : this.deckGainB).gain;
     const outFilter = outgoingDeck === 'A' ? this.deckFilterA : this.deckFilterB;
 
-    outGain.cancelScheduledValues(now);
-    outFilter.frequency.cancelScheduledValues(now);
+    const outWasAllpass = outFilter.type === 'allpass';
+    this.cancelDeckAutomation(outGain, outFilter, now);
 
     if (style === 'clean-whip') {
       outGain.setValueAtTime(Math.max(outGain.value, 0.001), now);
@@ -644,9 +734,12 @@ class AudioEngine {
       return;
     }
 
+    const startFreq = outWasAllpass
+      ? 16000
+      : Math.min(16000, Math.max(400, outFilter.frequency.value || 16000));
     outFilter.type = 'lowpass';
-    outFilter.Q.value = 0.75;
-    outFilter.frequency.setValueAtTime(Math.min(16000, Math.max(400, outFilter.frequency.value || 16000)), now);
+    outFilter.Q.setValueAtTime(0.75, now);
+    outFilter.frequency.setValueAtTime(startFreq, now);
     outFilter.frequency.exponentialRampToValueAtTime(2600, now + 0.12);
 
     outGain.setValueAtTime(Math.max(outGain.value, 0.001), now);
@@ -658,10 +751,26 @@ class AudioEngine {
     const now = this.ctx.currentTime;
     const g = (deck === 'A' ? this.deckGainA : this.deckGainB).gain;
     const f = deck === 'A' ? this.deckFilterA : this.deckFilterB;
-    g.cancelScheduledValues(now);
-    f.frequency.cancelScheduledValues(now);
-    f.type = 'allpass';
+    this.cancelDeckAutomation(g, f, now);
+    this.resetFilterToAllpass(f, now);
     g.setTargetAtTime(1, now, 0.06);
+    this.recordTransitionDiag({
+      transitionId: ++this.transitionSeq,
+      kind: 'restore',
+      targetDeck: deck,
+      preset: 'restore',
+      ctxTime: now,
+      startTime: now,
+      delaySec: 0,
+      durationSec: 0.06,
+      inFilterType: f.type,
+      inFreqStart: 18000,
+      outFilterType: f.type,
+      outFreqStart: 18000,
+      inGainStart: g.value,
+      outGainStart: g.value,
+      resetAt: now,
+    });
   }
 
   holdManualSkipIncoming(incomingDeck: 'A' | 'B') {
@@ -669,9 +778,8 @@ class AudioEngine {
     const now = this.ctx.currentTime;
     const inGain = (incomingDeck === 'A' ? this.deckGainA : this.deckGainB).gain;
     const inFilter = incomingDeck === 'A' ? this.deckFilterA : this.deckFilterB;
-    inGain.cancelScheduledValues(now);
-    inFilter.frequency.cancelScheduledValues(now);
-    inFilter.type = 'allpass';
+    this.cancelDeckAutomation(inGain, inFilter, now);
+    this.resetFilterToAllpass(inFilter, now);
     inGain.setValueAtTime(0, now);
   }
 
@@ -753,17 +861,40 @@ class AudioEngine {
     }
 
     const now = this.ctx.currentTime;
+    const transitionId = ++this.transitionSeq;
     const inGain = (incomingDeck === 'A' ? this.deckGainA : this.deckGainB).gain;
     const outGain = (incomingDeck === 'A' ? this.deckGainB : this.deckGainA).gain;
     const inFilter = incomingDeck === 'A' ? this.deckFilterA : this.deckFilterB;
     const outFilter = incomingDeck === 'A' ? this.deckFilterB : this.deckFilterA;
+    const outWasAllpass = outFilter.type === 'allpass';
 
-    inGain.cancelScheduledValues(now);
-    outGain.cancelScheduledValues(now);
-    inFilter.frequency.cancelScheduledValues(now);
-    inFilter.gain.cancelScheduledValues(now);
-    outFilter.frequency.cancelScheduledValues(now);
-    outFilter.gain.cancelScheduledValues(now);
+    this.cancelDeckAutomation(inGain, inFilter, now);
+    this.cancelDeckAutomation(outGain, outFilter, now);
+    this.resetFilterToAllpass(inFilter, now);
+    if (outWasAllpass) {
+      this.resetFilterToAllpass(outFilter, now);
+    }
+
+    const outStartFreq = outWasAllpass
+      ? 16000
+      : Math.min(16000, Math.max(400, outFilter.frequency.value || 16000));
+    this.recordTransitionDiag({
+      transitionId,
+      kind: 'manual-handoff',
+      targetDeck: incomingDeck,
+      preset: style,
+      ctxTime: now,
+      startTime: now,
+      delaySec: 0,
+      durationSec: 0.35,
+      inFilterType: inFilter.type,
+      inFreqStart: 18000,
+      outFilterType: outFilter.type,
+      outFreqStart: outStartFreq,
+      inGainStart: inGain.value,
+      outGainStart: outGain.value,
+      resetAt: now,
+    });
 
     if (style === 'vinyl-brake') {
       inFilter.type = 'allpass';
