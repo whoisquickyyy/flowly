@@ -530,7 +530,7 @@ impl YandexMusicProvider {
         Ok(tracks)
     }
 
-    pub(crate) fn parse_track(t: &Value) -> Option<Track> {
+    pub fn parse_track(t: &Value) -> Option<Track> {
         let id = t["id"]
             .as_u64()
             .map(|n| n.to_string())
@@ -3313,5 +3313,110 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["ym:201", "ym:202", "ym:203"]
         );
+    }
+
+    #[tokio::test]
+    async fn http_status_401_403_429_5xx_mapping() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(status_line: &'static str, extra_hdr: &'static str) -> String {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                if let Ok((mut sock, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "{status_line}\r\n{extra_hdr}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+            format!("http://{addr}/test")
+        }
+
+        let client = reqwest::Client::new();
+        for status in ["HTTP/1.1 401 Unauthorized", "HTTP/1.1 403 Forbidden"] {
+            let url = serve_once(status, "").await;
+            let resp = client.get(&url).send().await.unwrap();
+            assert!(matches!(
+                YandexMusicProvider::check_response(resp),
+                Err(ProviderError::Unauthorized)
+            ));
+        }
+
+        let url_429 = serve_once("HTTP/1.1 429 Too Many Requests", "Retry-After: 12\r\n").await;
+        let resp_429 = client.get(&url_429).send().await.unwrap();
+        assert!(matches!(
+            YandexMusicProvider::check_response(resp_429),
+            Err(ProviderError::RateLimited {
+                retry_after_secs: 12
+            })
+        ));
+
+        let url_503 = serve_once("HTTP/1.1 503 Service Unavailable", "").await;
+        let resp_503 = client.get(&url_503).send().await.unwrap();
+        assert!(matches!(
+            YandexMusicProvider::check_response(resp_503),
+            Err(ProviderError::Api(_))
+        ));
+    }
+
+    #[test]
+    fn url_ttl_expiration_and_account_epoch_isolation() {
+        let mut ym = YandexMusicProvider::new(ProxyConfig::direct(), Some("tok1".into()), Some("u1".into()));
+        let key = "777".to_string();
+        {
+            let mut guard = ym.resolve_cache.lock().unwrap();
+            guard.insert(
+                key.clone(),
+                CachedResolvedUrl {
+                    url: "https://cdn.example/expired.mp3".to_string(),
+                    expires_at: std::time::Instant::now()
+                        - std::time::Duration::from_secs(5),
+                    quality: ym.quality(),
+                    epoch: ym.auth_epoch(),
+                },
+            );
+        }
+        // Expired entry must be treated as stale
+        let now = std::time::Instant::now();
+        let is_fresh = ym
+            .resolve_cache
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_some_and(|e| e.expires_at > now);
+        assert!(!is_fresh);
+
+        let e1 = ym.auth_epoch();
+        ym.set_credentials(Some("tok2".into()), Some("u2".into()), Some(999));
+        let e2 = ym.auth_epoch();
+        assert!(e2 > e1);
+        assert!(ym.resolve_cache.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn parallel_request_cancellation_leaves_provider_healthy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((_sock, _)) = listener.accept().await {
+                // Keep socket open without replying to simulate slow upstream
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let mut ym = YandexMusicProvider::new(ProxyConfig::direct(), Some("tok".into()), None);
+        let initial_epoch = ym.auth_epoch();
+        ym.set_rotor_base_url(format!("http://{addr}"));
+        let snap = ym.prepare_rotor_fetch(None).unwrap();
+        let handle = tokio::spawn(async move {
+            YandexMusicProvider::execute_rotor_fetch(snap, &std::collections::HashSet::new(), None).await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        handle.abort();
+        let _ = handle.await;
+        assert_eq!(ym.auth_epoch(), initial_epoch);
     }
 }

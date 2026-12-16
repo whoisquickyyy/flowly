@@ -150,7 +150,90 @@ impl AudioCacheV2 {
         }
         None
     }
+}
 
+/// Incremental streaming writer for `AudioCacheV2` that writes to a `.tmp` file
+/// and atomically commits on completion, or cleans up `.tmp` on abort/drop.
+pub struct StreamCacheWriter<'a> {
+    cache: &'a AudioCacheV2,
+    cache_key: String,
+    tmp_path: PathBuf,
+    file: Option<tokio::fs::File>,
+    header_buf: Vec<u8>,
+    detected_ext: Option<&'static str>,
+    total_bytes: u64,
+    committed: bool,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl<'a> StreamCacheWriter<'a> {
+    pub async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
+        if self.total_bytes > MAX_AUDIO_FILE_BYTES {
+            return Err("Audio payload exceeds maximum cache size".to_string());
+        }
+        if self.header_buf.len() < 16 {
+            let need = (16 - self.header_buf.len()).min(chunk.len());
+            self.header_buf.extend_from_slice(&chunk[..need]);
+            if self.header_buf.len() >= 12 && self.detected_ext.is_none() {
+                self.detected_ext = detect_audio_ext(&self.header_buf);
+                if self.detected_ext.is_none() {
+                    return Err("Payload is not a supported audio format".to_string());
+                }
+            }
+        }
+        if let Some(ref mut file) = self.file {
+            file.write_all(chunk)
+                .await
+                .map_err(|e| format!("Failed writing temp audio file: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub async fn commit(mut self) -> Result<PathBuf, String> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()
+                .await
+                .map_err(|e| format!("Failed flushing temp audio file: {e}"))?;
+        }
+        let ext = self
+            .detected_ext
+            .or_else(|| detect_audio_ext(&self.header_buf))
+            .ok_or_else(|| "Payload is not a supported audio format".to_string())?;
+        if self.total_bytes < 16 * 1024 {
+            return Err("Payload too small to cache".to_string());
+        }
+        let out_path = self.cache.dir.join(format!("{}.{ext}", self.cache_key));
+        tokio::fs::rename(&self.tmp_path, &out_path)
+            .await
+            .map_err(|e| format!("Failed to commit cached audio: {e}"))?;
+        self.committed = true;
+        self.cache.mark_active_path(&out_path);
+        self.cache.cleanup_abandoned_tmp(Duration::from_secs(300));
+        self.cache.enforce_limit();
+        Ok(out_path)
+    }
+
+    pub async fn abort(mut self) {
+        self.file.take();
+        let _ = tokio::fs::remove_file(&self.tmp_path).await;
+        self.committed = true;
+    }
+}
+
+impl Drop for StreamCacheWriter<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.file.take();
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+impl AudioCacheV2 {
     /// Streams an HTTP audio response into a temporary file, validates its magic header,
     /// atomically renames it into place, and enforces the LRU budget.
     pub async fn stream_response_to_cache(
@@ -256,6 +339,51 @@ impl AudioCacheV2 {
         self.mark_active_path(&out_path);
         self.enforce_limit();
         Ok(out_path)
+    }
+
+    /// Starts a streaming tee write to a temporary file while chunks are forwarded to a caller/client.
+    pub async fn begin_stream_write(
+        &self,
+        cache_key: &str,
+    ) -> Result<StreamCacheWriter<'_>, String> {
+        let _ = tokio::fs::create_dir_all(&self.dir).await;
+        let lock = self.key_lock(cache_key).await;
+        let guard = lock.lock_owned().await;
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .dir
+            .join(format!("{cache_key}.tmp.{}.{seq}", std::process::id()));
+        let file = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| format!("Failed to create temp audio file: {e}"))?;
+        Ok(StreamCacheWriter {
+            cache: self,
+            cache_key: cache_key.to_string(),
+            tmp_path,
+            file: Some(file),
+            header_buf: Vec::with_capacity(16),
+            detected_ext: None,
+            total_bytes: 0,
+            committed: false,
+            _guard: guard,
+        })
+    }
+
+    /// Counts valid cached audio files in `dir`.
+    pub fn total_audio_files(&self) -> usize {
+        let mut count = 0usize;
+        if let Ok(entries) = std::fs::read_dir(&self.dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("mp3" | "m4a" | "flac")
+                ) {
+                    count += 1;
+                }
+            }
+        }
+        count
     }
 
     pub fn total_bytes(&self) -> u64 {
@@ -704,6 +832,65 @@ mod tests {
         let lock_b = cache.key_lock("ym_uid_1_ym_q1_55").await;
         assert!(Arc::ptr_eq(&lock_a, &lock_b));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_cache_writer_commits_and_aborts_cleanly() {
+        let dir = std::env::temp_dir().join(format!("flowly_stream_writer_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = AudioCacheV2::new(dir.clone(), 50);
+
+        // 1. Commit valid MP3 stream
+        let mut w = cache.begin_stream_write("ym_u1_q0_100").await.unwrap();
+        let mut payload = b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        payload.resize(20 * 1024, 0xAB);
+        w.write_chunk(&payload[..4096]).await.unwrap();
+        w.write_chunk(&payload[4096..]).await.unwrap();
+        let committed = w.commit().await.unwrap();
+        assert!(committed.exists());
+        assert_eq!(cache.lookup("ym_u1_q0_100"), Some(committed.clone()));
+
+        // 2. Abort leaves no .tmp and no entry
+        let mut w2 = cache.begin_stream_write("ym_u1_q0_200").await.unwrap();
+        w2.write_chunk(&payload[..4096]).await.unwrap();
+        w2.abort().await;
+        assert!(cache.lookup("ym_u1_q0_200").is_none());
+        let has_tmp = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
+        assert!(!has_tmp);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn stream_cache_writer_concurrent_read_and_write() {
+        let dir = std::env::temp_dir().join(format!("flowly_stream_rw_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = Arc::new(AudioCacheV2::new(dir.clone(), 50));
+
+        let mut payload = b"ID3\x03\x00\x00\x00\x00\x00\x00\x00\x00".to_vec();
+        payload.resize(20 * 1024, 0xCD);
+        let existing = cache.store_bytes_atomic("ym_u1_q0_rw", &payload).unwrap();
+
+        // Open existing file for reading (simulating Windows active playback lock)
+        let _reader = std::fs::File::open(&existing).unwrap();
+
+        let cache_w = Arc::clone(&cache);
+        let writer_task = tokio::spawn(async move {
+            let mut w = cache_w.begin_stream_write("ym_u1_q0_other").await.unwrap();
+            let mut p2 = b"fLaC\x00\x00\x00\x22\x00\x00\x00\x00".to_vec();
+            p2.resize(20 * 1024, 0x11);
+            w.write_chunk(&p2).await.unwrap();
+            w.commit().await.unwrap()
+        });
+        let other = writer_task.await.unwrap();
+        assert!(other.exists());
+        assert!(cache.lookup("ym_u1_q0_rw").is_some());
+
+        drop(_reader);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
