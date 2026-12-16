@@ -31,11 +31,19 @@ export async function getLibrarySection(
   return invoke<Track[]>('get_library_section', { section, sourceFilter });
 }
 
+export async function searchGroupedPage(
+  query: string,
+  page: number,
+  sourceFilter: SourceKind | null
+): Promise<GroupedSearchResult[]> {
+  return invoke<GroupedSearchResult[]>('search_grouped_page', { query, page, sourceFilter });
+}
+
 export async function searchGrouped(
   query: string,
   sourceFilter: SourceKind | null
 ): Promise<GroupedSearchResult[]> {
-  return invoke<GroupedSearchResult[]>('search_grouped', { query, sourceFilter });
+  return searchGroupedPage(query, 0, sourceFilter);
 }
 
 export async function getPlayerState(): Promise<PlayerState> {
@@ -218,8 +226,21 @@ export async function disconnectSource(source: SourceKind): Promise<SourceStatus
   return invoke<SourceStatus[]>('disconnect_source', { source });
 }
 
+export interface PlaylistCollectionStatus {
+  playlists: Playlist[];
+  isPartial: boolean;
+  loadedCount: number;
+  expectedTotal: number | null;
+  failedBatches: number;
+}
+
+export async function getAllPlaylistsStatus(): Promise<PlaylistCollectionStatus> {
+  return invoke<PlaylistCollectionStatus>('get_all_playlists_status');
+}
+
 export async function getAllPlaylists(): Promise<Playlist[]> {
-  return invoke<Playlist[]>('get_all_playlists');
+  const status = await getAllPlaylistsStatus();
+  return status.playlists;
 }
 
 export async function createLocalPlaylist(

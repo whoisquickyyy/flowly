@@ -60,7 +60,12 @@ impl ProviderRegistry {
             secrets.yandex_token.clone(),
             secrets.yandex_account.clone(),
         );
-        yandex.set_device_os(std::env::consts::OS);
+        let yandex_os = if cfg!(target_os = "windows") {
+            "win32"
+        } else {
+            std::env::consts::OS
+        };
+        yandex.set_device_os(yandex_os);
         if let Some(ref did) = secrets.yandex_device_id {
             yandex.set_device_id(did.clone());
         }
@@ -179,6 +184,15 @@ impl ProviderRegistry {
         query: &str,
         source_filter: Option<SourceKind>,
     ) -> Vec<GroupedSearchResult> {
+        self.search_grouped_page(query, 0, source_filter).await
+    }
+
+    pub async fn search_grouped_page(
+        &self,
+        query: &str,
+        page: u32,
+        source_filter: Option<SourceKind>,
+    ) -> Vec<GroupedSearchResult> {
         let q = query.trim();
         let mut out = Vec::new();
 
@@ -189,8 +203,14 @@ impl ProviderRegistry {
 
         for src in targets {
             let res = match src {
-                SourceKind::Yandex => self.yandex.search(q).await,
-                SourceKind::SoundCloud => self.soundcloud.search(q).await,
+                SourceKind::Yandex => self.yandex.search_page(q, page).await,
+                SourceKind::SoundCloud => {
+                    if page == 0 {
+                        self.soundcloud.search(q).await
+                    } else {
+                        Ok(Vec::new())
+                    }
+                }
                 SourceKind::Local => Ok(Vec::new()),
             };
 
@@ -258,11 +278,27 @@ impl ProviderRegistry {
         tracks
     }
 
-    pub async fn fetch_remote_playlists(&mut self) -> Vec<Playlist> {
+    pub async fn fetch_remote_playlists_with_status(
+        &mut self,
+    ) -> (Vec<Playlist>, bool, usize, Option<usize>, usize) {
         let mut all = Vec::new();
+        let mut is_partial = false;
+        let mut loaded_count = 0usize;
+        let mut expected_total = None;
+        let mut failed_batches = 0usize;
+
         if self.yandex.auth_status().connected {
-            if let Ok(mut ym) = self.yandex.fetch_playlists().await {
-                all.append(&mut ym);
+            if let Ok(mut res) = self.yandex.fetch_playlists_with_completeness().await {
+                is_partial = res.is_partial;
+                loaded_count = res.items.len();
+                expected_total = res.total_expected;
+                if res.is_partial {
+                    eprintln!(
+                        "[yandex] partial playlists load: {}/{:?}",
+                        loaded_count, res.total_expected
+                    );
+                }
+                all.append(&mut res.items);
             }
         }
         if ENABLE_SOUNDCLOUD && self.soundcloud.auth_status().connected {
@@ -270,7 +306,11 @@ impl ProviderRegistry {
                 all.append(&mut sc);
             }
         }
-        all
+        (all, is_partial, loaded_count, expected_total, failed_batches)
+    }
+
+    pub async fn fetch_remote_playlists(&mut self) -> Vec<Playlist> {
+        self.fetch_remote_playlists_with_status().await.0
     }
 
     pub async fn resolve_playback_url(

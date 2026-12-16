@@ -217,6 +217,18 @@ pub async fn search_grouped(
 }
 
 #[tauri::command]
+pub async fn search_grouped_page(
+    state: State<'_, AppState>,
+    query: String,
+    page: u32,
+    source_filter: Option<SourceKind>,
+) -> Result<Vec<GroupedSearchResult>, String> {
+    ensure_sc_token_fresh(&state).await;
+    let registry = state.registry.read().await;
+    Ok(registry.search_grouped_page(&query, page, source_filter).await)
+}
+
+#[tauri::command]
 pub async fn get_player_state(state: State<'_, AppState>) -> Result<PlayerState, String> {
     let player = state.player.read().await;
     Ok(player.clone())
@@ -1490,20 +1502,43 @@ pub async fn disconnect_source(
     Ok(registry.all_statuses())
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistCollectionStatus {
+    pub playlists: Vec<Playlist>,
+    pub is_partial: bool,
+    pub loaded_count: usize,
+    pub expected_total: Option<usize>,
+    pub failed_batches: usize,
+}
+
 #[tauri::command]
-pub async fn get_all_playlists(state: State<'_, AppState>) -> Result<Vec<Playlist>, String> {
+pub async fn get_all_playlists_status(
+    state: State<'_, AppState>,
+) -> Result<PlaylistCollectionStatus, String> {
     ensure_sc_token_fresh(&state).await;
     let local = {
         let vault = state.vault.read().await;
         vault.data.local_playlists.clone()
     };
-    let mut remote = {
+    let (mut remote, is_partial, loaded_count, expected_total, failed_batches) = {
         let mut registry = state.registry.write().await;
-        registry.fetch_remote_playlists().await
+        registry.fetch_remote_playlists_with_status().await
     };
-    let mut all = local;
-    all.append(&mut remote);
-    Ok(all)
+    let mut playlists = local;
+    playlists.append(&mut remote);
+    Ok(PlaylistCollectionStatus {
+        playlists,
+        is_partial,
+        loaded_count,
+        expected_total,
+        failed_batches,
+    })
+}
+
+#[tauri::command]
+pub async fn get_all_playlists(state: State<'_, AppState>) -> Result<Vec<Playlist>, String> {
+    Ok(get_all_playlists_status(state).await?.playlists)
 }
 
 #[tauri::command]

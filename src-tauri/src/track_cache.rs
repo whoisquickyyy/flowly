@@ -168,12 +168,22 @@ impl TrackCache {
         self.v2.unprotect_path(path);
     }
 
-    /// Looks up a cached file in AudioCacheV2 first (by `scoped_key`), then falls back
-    /// to legacy `.bin`/`.mime` format (by `legacy_key`) to preserve existing Desktop caches.
+    pub fn protect_guard(&self, path: PathBuf) -> ProtectedPathGuard {
+        self.v2.protect_path(path.clone());
+        ProtectedPathGuard {
+            v2: Arc::clone(&self.v2),
+            path,
+        }
+    }
+
+    /// Looks up a cached file in AudioCacheV2 first (by `scoped_key`), and only falls back
+    /// to legacy `.bin`/`.mime` format (by `legacy_key`) when `allow_legacy` is true
+    /// (i.e. default quality 0 and initial account epoch), keeping accounts/qualities isolated.
     pub fn get_cached_scoped(
         &self,
         scoped_key: &str,
         legacy_key: &str,
+        allow_legacy: bool,
     ) -> Option<(PathBuf, String)> {
         if !self.is_enabled() {
             return None;
@@ -182,18 +192,13 @@ impl TrackCache {
             let mime = mime_from_path(&path);
             return Some((path, mime));
         }
-        self.get_cached(legacy_key)
-    }
-
-    pub fn get_cached(&self, cache_key: &str) -> Option<(PathBuf, String)> {
-        if !self.is_enabled() {
+        if !allow_legacy {
             return None;
         }
-        let v2_key = format!("v2_pub_{}", Self::key_hash(cache_key));
-        if let Some(path) = self.v2.lookup(&v2_key) {
-            let mime = mime_from_path(&path);
-            return Some((path, mime));
-        }
+        self.get_legacy_cached(legacy_key)
+    }
+
+    fn get_legacy_cached(&self, cache_key: &str) -> Option<(PathBuf, String)> {
         let (bin, mime_file) = self.entry_paths(cache_key);
         if !bin.exists() {
             return None;
@@ -208,6 +213,18 @@ impl TrackCache {
             .to_string();
         self.v2.mark_active_path(&bin);
         Some((bin, mime))
+    }
+
+    pub fn get_cached(&self, cache_key: &str) -> Option<(PathBuf, String)> {
+        if !self.is_enabled() {
+            return None;
+        }
+        let v2_key = format!("v2_pub_{}", Self::key_hash(cache_key));
+        if let Some(path) = self.v2.lookup(&v2_key) {
+            let mime = mime_from_path(&path);
+            return Some((path, mime));
+        }
+        self.get_legacy_cached(cache_key)
     }
 
     /// Attempts to start a non-blocking streaming tee write for `scoped_key`.
@@ -311,13 +328,32 @@ mod tests {
         std::fs::write(&bin, &payload).unwrap();
         std::fs::write(&mime_file, b"audio/mp4").unwrap();
 
-        let hit = cache.get_cached_scoped("v2_yandex_u1_q0_abc", legacy_url);
+        let hit = cache.get_cached_scoped("v2_yandex_u1_q0_abc", legacy_url, true);
         assert!(hit.is_some());
         let (found_path, found_mime) = hit.unwrap();
         assert_eq!(found_path, bin);
         assert_eq!(found_mime, "audio/mp4");
         assert!(cache.stats().audio_files >= 1);
 
+        // Must NOT leak legacy cache when quality > 0 or account was switched (allow_legacy = false)
+        assert!(cache
+            .get_cached_scoped("v2_yandex_u1_q2_abc", legacy_url, false)
+            .is_none());
+        assert!(cache
+            .get_cached_scoped("v2_yandex_u2_q0_abc", legacy_url, false)
+            .is_none());
+
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+pub struct ProtectedPathGuard {
+    v2: Arc<AudioCacheV2>,
+    path: PathBuf,
+}
+
+impl Drop for ProtectedPathGuard {
+    fn drop(&mut self) {
+        self.v2.unprotect_path(&self.path);
     }
 }

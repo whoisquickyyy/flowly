@@ -243,7 +243,7 @@ pub async fn run_proxy_server(
                         .await;
                     return;
                 }
-                serve_local_file(&file_path, range_header.as_deref(), &cors_line, &mut writer).await;
+                serve_local_file(&file_path, None, range_header.as_deref(), &cors_line, &mut writer).await;
                 return;
             }
 
@@ -288,32 +288,43 @@ pub async fn run_proxy_server(
                 url.clone()
             };
 
-            let (client, account_scope, quality) = {
+            let (client, account_scope, quality, auth_epoch) = {
                 let r = reg.read().await;
                 match source_str.as_deref() {
                     Some("yandex") => (
                         r.yandex.client().clone(),
                         r.yandex.account_scope(),
                         r.yandex.quality(),
+                        r.yandex.auth_epoch(),
                     ),
                     Some("soundcloud") => (
                         r.soundcloud.client().clone(),
                         "sc".to_string(),
                         0u8,
+                        0u64,
                     ),
                     // Обложки SoundCloud приходят с source=image на URL sndcdn.com
-                    _ if is_sc_host => (r.soundcloud.client().clone(), "sc".to_string(), 0u8),
-                    _ => (fb.clone(), "public".to_string(), 0u8),
+                    _ if is_sc_host => (r.soundcloud.client().clone(), "sc".to_string(), 0u8, 0u64),
+                    _ => (fb.clone(), "public".to_string(), 0u8, 0u64),
                 }
             };
             let source_tag = source_str.as_deref().unwrap_or("public");
             let scoped_key =
                 crate::track_cache::TrackCache::scoped_key(source_tag, &account_scope, quality, &url);
+            let allow_legacy = quality == 0 && auth_epoch <= 1;
 
-            if let Some((cached_path, _mime)) = cache.get_cached_scoped(&scoped_key, &url) {
-                cache.protect_path(cached_path.clone());
-                serve_local_file(&cached_path.to_string_lossy(), range_header.as_deref(), &cors_line, &mut writer).await;
-                cache.unprotect_path(&cached_path);
+            if let Some((cached_path, cached_mime)) =
+                cache.get_cached_scoped(&scoped_key, &url, allow_legacy)
+            {
+                let _protect_guard = cache.protect_guard(cached_path.clone());
+                serve_local_file(
+                    &cached_path.to_string_lossy(),
+                    Some(&cached_mime),
+                    range_header.as_deref(),
+                    &cors_line,
+                    &mut writer,
+                )
+                .await;
                 return;
             }
 
@@ -690,6 +701,7 @@ async fn serve_bytes(
 
 async fn serve_local_file(
     file_path: &str,
+    mime_override: Option<&str>,
     range_header: Option<&str>,
     cors_line: &str,
     writer: &mut tokio::net::tcp::WriteHalf<'_>,
@@ -730,7 +742,7 @@ async fn serve_local_file(
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
         "gif" => "image/gif",
-        _ => "application/octet-stream",
+        _ => mime_override.unwrap_or("application/octet-stream"),
     };
 
     let (start, end, is_partial) = parse_range(range_header, total_len);
@@ -907,5 +919,51 @@ mod tests {
         assert_eq!(parse_content_range("bytes 500-999/1000"), Some((500, 999, 1000)));
         assert_eq!(parse_content_range("bytes 0-1000/1000"), None);
         assert_eq!(parse_content_range("bytes */1000"), None);
+    }
+
+    #[tokio::test]
+    async fn serve_local_file_flac_and_mp3_with_http_range() {
+        use tokio::io::AsyncReadExt;
+
+        let dir = std::env::temp_dir().join(format!("flowly_proxy_range_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let flac_path = dir.join("track.flac");
+        let mut flac_data = b"fLaC\x00\x00\x00\x22".to_vec();
+        flac_data.resize(4096, 0x7A);
+        std::fs::write(&flac_path, &flac_data).unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_clone = flac_path.to_string_lossy().to_string();
+        tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let (_, mut writer) = sock.split();
+                serve_local_file(
+                    &p_clone,
+                    None,
+                    Some("bytes=100-199"),
+                    "Access-Control-Allow-Origin: *\r\n",
+                    &mut writer,
+                )
+                .await;
+            }
+        });
+
+        let mut client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut resp = Vec::new();
+        client.read_to_end(&mut resp).await.unwrap();
+        let split = resp.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let hdrs = String::from_utf8_lossy(&resp[..split]);
+        let body = &resp[split + 4..];
+        assert!(hdrs.starts_with("HTTP/1.1 206 Partial Content"));
+        assert!(hdrs.contains("Content-Type: audio/flac"));
+        assert!(hdrs.contains("Content-Range: bytes 100-199/4096"));
+        assert!(hdrs.contains("Accept-Ranges: bytes"));
+        assert_eq!(body.len(), 100);
+        assert_eq!(body, &flac_data[100..200]);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

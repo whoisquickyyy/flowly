@@ -285,6 +285,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_library_section,
             commands::search_grouped,
+            commands::search_grouped_page,
             ai::ai_check_tracks,
             ai::censor_fetch_list,
             commands::wave_setting_groups,
@@ -323,6 +324,7 @@ pub fn run() {
             commands::cancel_soundcloud_oauth,
             commands::disconnect_source,
             commands::get_all_playlists,
+            commands::get_all_playlists_status,
             commands::create_local_playlist,
             commands::add_track_to_playlist,
             commands::remove_track_from_playlist,
