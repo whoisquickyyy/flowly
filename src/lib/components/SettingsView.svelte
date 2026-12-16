@@ -1826,8 +1826,12 @@
       </div>
       {#if hybridDiag}
         <div class="cache-row">
-          <div class="cache-row-left"><span>Режим · Стратегия · Confidence</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerMode} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
+          <div class="cache-row-left"><span>Requested / Executed · Status</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.requestedPlanner} → {hybridDiag.executedPlanner} · {hybridDiag.planStatus} ({hybridDiag.planningTimeUs ?? '—'} µs)</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Readiness A / B · Strategy · Conf</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.analysisReadinessA}/{hybridDiag.analysisReadinessB} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
         </div>
         <div class="cache-row">
           <div class="cache-row-left"><span>BPM · Camelot · Stretch</span></div>
@@ -2384,8 +2388,12 @@
       </div>
       {#if hybridDiag}
         <div class="cache-row">
-          <div class="cache-row-left"><span>Режим · Стратегия · Confidence</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerMode} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
+          <div class="cache-row-left"><span>Requested / Executed · Status</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.requestedPlanner} → {hybridDiag.executedPlanner} · {hybridDiag.planStatus} ({hybridDiag.planningTimeUs ?? '—'} µs)</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Readiness A / B · Strategy · Conf</span></div>
+          <div class="cache-row-right"><span class="cache-size">{hybridDiag.analysisReadinessA}/{hybridDiag.analysisReadinessB} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
         </div>
         <div class="cache-row">
           <div class="cache-row-left"><span>BPM · Camelot · Stretch</span></div>

@@ -491,12 +491,24 @@ export interface HybridTransitionPlan {
   confidence: number;
   fromBpmConfidence: number | null;
   toBpmConfidence: number | null;
+  fromAnalysisReady: boolean;
+  toAnalysisReady: boolean;
   reasons: string[];
   planningTimeUs: number;
 }
 
+export type HybridExecutedPlanner = 'legacy' | 'hybrid' | 'smooth_fade_fallback';
+export type AnalysisReadiness = 'ready' | 'missing' | 'analyzing';
+export type HybridPlanStatus = 'idle' | 'planning' | 'ready' | 'fallback' | 'error';
+
 export interface AutoMixHybridDiagnostics {
   plannerMode: AutoMixPlannerMode;
+  requestedPlanner: AutoMixPlannerMode;
+  executedPlanner: HybridExecutedPlanner;
+  analysisReadinessA: AnalysisReadiness;
+  analysisReadinessB: AnalysisReadiness;
+  planStatus: HybridPlanStatus;
+  planningTimeUs: number | null;
   strategy: string;
   fromBpm: number | null;
   toBpm: number | null;

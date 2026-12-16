@@ -124,6 +124,8 @@ pub struct HybridTransitionPlanDto {
     pub confidence: f64,
     pub from_bpm_confidence: Option<f64>,
     pub to_bpm_confidence: Option<f64>,
+    pub from_analysis_ready: bool,
+    pub to_analysis_ready: bool,
     pub reasons: Vec<String>,
     pub planning_time_us: u64,
 }
@@ -620,6 +622,8 @@ impl AnalysisCoordinator {
     ) -> ShadowComparisonReport {
         let from_analysis = self.engine.get_cached(&from_track.id);
         let to_analysis = self.engine.get_cached(&to_track.id);
+        let from_analysis_ready = from_analysis.is_some();
+        let to_analysis_ready = to_analysis.is_some();
         let plan: TransitionPlan = self.planner.plan(&TransitionPlanRequest {
             from_track_id: from_track.id.clone(),
             to_track_id: to_track.id.clone(),
@@ -666,6 +670,8 @@ impl AnalysisCoordinator {
     ) -> HybridTransitionPlanDto {
         let from_analysis = self.engine.get_cached(&from_track.id);
         let to_analysis = self.engine.get_cached(&to_track.id);
+        let from_analysis_ready = from_analysis.is_some();
+        let to_analysis_ready = to_analysis.is_some();
         let plan: TransitionPlan = self.planner.plan(&TransitionPlanRequest {
             from_track_id: from_track.id.clone(),
             to_track_id: to_track.id.clone(),
@@ -712,6 +718,8 @@ impl AnalysisCoordinator {
             confidence: plan.confidence,
             from_bpm_confidence: plan.from_bpm_confidence,
             to_bpm_confidence: plan.to_bpm_confidence,
+            from_analysis_ready,
+            to_analysis_ready,
             reasons: plan.reasons,
             planning_time_us: plan.planning_time_us,
         }
@@ -920,8 +928,13 @@ mod tests {
 
         // 1. Compatible BPM + Camelot -> musical beat/phrase/bass strategy, non-zero confidence
         let compat = coord.plan_hybrid(&t_a, &t_b_compat, 5.0, 150.0, -14.0, 1, 1);
+        assert!(compat.from_analysis_ready && compat.to_analysis_ready);
+        assert!(compat.fallback_reason.is_none());
         assert_ne!(compat.strategy, "Gapless");
-        assert!(compat.confidence > 0.4);
+        assert_ne!(compat.strategy, "SmoothFade");
+        assert!(compat.confidence > 0.5);
+        assert_eq!(compat.from_camelot.as_deref(), Some("8A"));
+        assert_eq!(compat.to_camelot.as_deref(), Some("8A"));
         assert!(compat.from_bpm.is_some() && compat.to_bpm.is_some());
 
         // 2. Incompatible BPM -> no forced beatmatching (tempo ratio ~ 1.0)
