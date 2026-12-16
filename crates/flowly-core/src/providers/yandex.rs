@@ -332,6 +332,24 @@ impl YandexMusicProvider {
         (self.rotor_session.clone(), self.rotor_prev.clone())
     }
 
+    pub fn export_wave_history(&self) -> Vec<String> {
+        self.wave_recent_history.iter().cloned().collect()
+    }
+
+    pub fn restore_wave_history(&mut self, ids: &[String]) {
+        for id in ids {
+            self.record_wave_history(id);
+        }
+    }
+
+    pub fn wave_diagnostics_snapshot(&self) -> (u64, usize, usize) {
+        (
+            self.wave_generation,
+            self.rotor_deferred.len(),
+            self.wave_recent_history.len(),
+        )
+    }
+
     fn device_header(&self) -> String {
         let id = if self.device_id.len() >= 32 {
             &self.device_id[..32]
@@ -1677,15 +1695,15 @@ impl YandexMusicProvider {
         ))
     }
 
-    /// Executes a prepared `/plays` or `/feedback/` POST request lock-free.
+    /// Executes a prepared `/plays` or `/feedback/` POST request lock-free and returns HTTP status.
     pub async fn send_prepared_post(
         client: Client,
         url: String,
         token: String,
         device_header: String,
         body: serde_json::Value,
-    ) {
-        let _ = client
+    ) -> Result<u16, String> {
+        let resp = client
             .post(&url)
             .header("Authorization", format!("OAuth {}", token))
             .header("User-Agent", "Yandex-Music-API")
@@ -1694,7 +1712,14 @@ impl YandexMusicProvider {
             .header("X-Yandex-Music-Without-Invocation-Info", "1")
             .json(&body)
             .send()
-            .await;
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if status.is_success() {
+            Ok(status.as_u16())
+        } else {
+            Err(format!("HTTP {}", status.as_u16()))
+        }
     }
 
     /// Отправка `/plays` с реальным контекстом воспроизведения.
