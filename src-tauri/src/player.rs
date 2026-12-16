@@ -126,6 +126,7 @@ pub struct AppState {
     pub rotor_diag: Arc<std::sync::Mutex<RotorDiagnostics>>,
     pub wave_diversity: Arc<std::sync::Mutex<WaveDiversityTracker>>,
     pub wave_recorder: Arc<std::sync::Mutex<crate::wave_recorder::WaveRecorder>>,
+    pub diagnostics_recorders: Arc<std::sync::Mutex<crate::diagnostics_recorders::DiagnosticsRecorders>>,
     pub timeline: RwLock<Option<flowly_core::smart_queue::timeline::PlaybackTimeline>>,
     pub smart_queue_diag: Arc<std::sync::Mutex<Option<SmartQueueDiagnostics>>>,
 }
@@ -283,6 +284,9 @@ impl AppState {
         let wave_recorder = Arc::new(std::sync::Mutex::new(
             crate::wave_recorder::WaveRecorder::load(&app_data_dir),
         ));
+        let diagnostics_recorders = Arc::new(std::sync::Mutex::new(
+            crate::diagnostics_recorders::DiagnosticsRecorders::load(&app_data_dir),
+        ));
 
         let account_key = registry.yandex.account_scope();
         let restored_timeline = if !restored_wave_active && !player.queue.is_empty() {
@@ -360,6 +364,7 @@ impl AppState {
             rotor_diag,
             wave_diversity: Arc::new(std::sync::Mutex::new(WaveDiversityTracker::default())),
             wave_recorder,
+            diagnostics_recorders,
             timeline: RwLock::new(restored_timeline),
             smart_queue_diag: Arc::new(std::sync::Mutex::new(None)),
         }

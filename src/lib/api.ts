@@ -877,3 +877,36 @@ export async function clearWaveRecorder(): Promise<WaveSessionSummary | null> {
   return invoke<WaveSessionSummary>('clear_wave_recorder').catch(() => null);
 }
 
+export async function getDiagnosticsOverview(): Promise<import('./types').DiagnosticsOverview | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').DiagnosticsOverview>('get_diagnostics_overview').catch(() => null);
+}
+
+export async function setDiagnosticsEnabled(
+  automixEnabled?: boolean,
+  queueEnabled?: boolean,
+): Promise<import('./types').DiagnosticsOverview | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').DiagnosticsOverview>('set_diagnostics_enabled', {
+    automixEnabled: automixEnabled ?? null,
+    queueEnabled: queueEnabled ?? null,
+  }).catch(() => null);
+}
+
+export async function recordAutomixDiagnosticEvent(
+  event: Record<string, unknown>,
+): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('record_automix_diagnostic_event', { event }).catch(() => {});
+}
+
+export async function clearDiagnosticsLogs(): Promise<import('./types').DiagnosticsOverview | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').DiagnosticsOverview>('clear_diagnostics_logs').catch(() => null);
+}
+
+export async function openDiagnosticsFolder(): Promise<string | null> {
+  if (!isTauri()) return null;
+  return invoke<string>('open_diagnostics_folder').catch(() => null);
+}
+

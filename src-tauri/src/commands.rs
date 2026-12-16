@@ -632,6 +632,138 @@ async fn play_track_inner_with_order(
                 remaining_tracks: remaining,
             });
         }
+        if !player.playback_context.is_wave() {
+            let now_ms_q = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            let cur_analyzed = state.analysis_v2.get_cached(&track.id).is_some();
+            let analyzed_in_q = player
+                .queue
+                .iter()
+                .filter(|t| state.analysis_v2.get_cached(&t.id).is_some())
+                .count();
+            let cov_pct = if player.queue.is_empty() {
+                0.0
+            } else {
+                ((analyzed_in_q as f32 / player.queue.len() as f32) * 1000.0).round() / 10.0
+            };
+            let prev_id = state
+                .play_history
+                .read()
+                .await
+                .last()
+                .map(|t| t.id.clone());
+            let prev_analyzed = prev_id
+                .as_deref()
+                .and_then(|pid| state.analysis_v2.get_cached(pid));
+            let cur_a_opt = state.analysis_v2.get_cached(&track.id);
+            let (compat_bucket, compat_score) = match (prev_analyzed.as_ref(), cur_a_opt.as_ref()) {
+                (Some(pa), Some(ca)) => {
+                    let cand = flowly_core::smart_queue::models::MixCandidateInput {
+                        track_id: track.id.clone(),
+                        artist: track.artist.clone(),
+                        original_index: cur_idx as u32,
+                        analysis: Some(ca.clone()),
+                        duration_sec: track.duration as f64,
+                        is_manual_pinned: false,
+                        deferred_count: 0,
+                    };
+                    let sc = flowly_core::smart_queue::compatibility::score_candidate_pair(
+                        prev_id.as_deref().unwrap_or(""),
+                        "",
+                        Some(pa),
+                        180.0,
+                        &cand,
+                        &[],
+                        &flowly_core::transition_planner::AutoMixSettingsInput {
+                            enabled: true,
+                            smart_automix_enabled: true,
+                            preferred_crossfade_sec: 5.0,
+                            target_lufs: -14.0,
+                            preserve_pitch_tempo_sync: true,
+                            max_tempo_shift_ratio: 0.06,
+                        },
+                        &Default::default(),
+                        0,
+                        player.queue_generation,
+                    )
+                    .total_score;
+                    let bucket = if sc >= 70.0 {
+                        "analyzed_compatible"
+                    } else {
+                        "analyzed_incompatible"
+                    };
+                    (bucket.to_string(), Some(sc))
+                }
+                _ => ("unknown".to_string(), None),
+            };
+            let is_repeat = state
+                .play_history
+                .read()
+                .await
+                .iter()
+                .any(|t| t.id == track.id);
+            let ctx_key = player.playback_context.context_key();
+            let mode_lbl = crate::smart_timeline::order_mode_label(player.order_mode).to_string();
+            if let Ok(mut drec) = state.diagnostics_recorders.lock() {
+                if q_mut_op == "replace" {
+                    drec.start_new_queue_session();
+                    drec.record_queue_event(crate::diagnostics_recorders::QueueEvent {
+                        timestamp_ms: now_ms_q,
+                        event_kind: "session_start".to_string(),
+                        collection_id: ctx_key.clone(),
+                        collection_size: player.queue.len(),
+                        loaded_count: player.queue.len(),
+                        order_mode: mode_lbl.clone(),
+                        seed: Some(crate::smart_timeline::make_seed(player.queue_generation)),
+                        queue_revision: player.queue_revision,
+                        queue_generation: player.queue_generation,
+                        selected_track_id: Some(track.id.clone()),
+                        selected_title: Some(track.title.clone()),
+                        selected_artist: Some(track.artist.clone()),
+                        selection_reason: Some("Collection playback started".to_string()),
+                        analyzed_pool_size: Some(analyzed_in_q),
+                        unexplored_pool_size: Some(player.queue.len().saturating_sub(analyzed_in_q)),
+                        compatibility_score: compat_score,
+                        history_penalty: None,
+                        near_tie_count: None,
+                        near_tie_selected: None,
+                        music_index_coverage_pct: Some(cov_pct),
+                        unexplored_ratio_pct: Some(100.0 - cov_pct),
+                        is_repeat,
+                        is_unexplored: !cur_analyzed,
+                        compatibility_bucket: compat_bucket.clone(),
+                    });
+                }
+                drec.record_queue_event(crate::diagnostics_recorders::QueueEvent {
+                    timestamp_ms: now_ms_q,
+                    event_kind: "track_played".to_string(),
+                    collection_id: ctx_key,
+                    collection_size: player.queue.len(),
+                    loaded_count: player.queue.len(),
+                    order_mode: mode_lbl,
+                    seed: None,
+                    queue_revision: player.queue_revision,
+                    queue_generation: player.queue_generation,
+                    selected_track_id: Some(track.id.clone()),
+                    selected_title: Some(track.title.clone()),
+                    selected_artist: Some(track.artist.clone()),
+                    selection_reason: Some(q_mut_op.to_string()),
+                    analyzed_pool_size: Some(analyzed_in_q),
+                    unexplored_pool_size: Some(player.queue.len().saturating_sub(analyzed_in_q)),
+                    compatibility_score: compat_score,
+                    history_penalty: None,
+                    near_tie_count: None,
+                    near_tie_selected: None,
+                    music_index_coverage_pct: Some(cov_pct),
+                    unexplored_ratio_pct: Some(100.0 - cov_pct),
+                    is_repeat,
+                    is_unexplored: !cur_analyzed,
+                    compatibility_bucket: compat_bucket,
+                });
+            }
+        }
 
         {
             let now_sec = std::time::SystemTime::now()
@@ -4008,6 +4140,90 @@ pub async fn clear_wave_recorder(
         .map_err(|_| "wave_recorder lock poisoned".to_string())?;
     rec.clear();
     Ok(rec.summary(&diag))
+}
+
+#[tauri::command]
+pub fn get_diagnostics_overview(
+    state: State<'_, AppState>,
+) -> Result<crate::diagnostics_recorders::DiagnosticsOverview, String> {
+    let mut rec = state
+        .diagnostics_recorders
+        .lock()
+        .map_err(|_| "diagnostics_recorders lock poisoned".to_string())?;
+    rec.flush_dirty();
+    Ok(rec.overview())
+}
+
+#[tauri::command]
+pub fn set_diagnostics_enabled(
+    state: State<'_, AppState>,
+    automix_enabled: Option<bool>,
+    queue_enabled: Option<bool>,
+) -> Result<crate::diagnostics_recorders::DiagnosticsOverview, String> {
+    let mut rec = state
+        .diagnostics_recorders
+        .lock()
+        .map_err(|_| "diagnostics_recorders lock poisoned".to_string())?;
+    rec.set_enabled(automix_enabled, queue_enabled);
+    Ok(rec.overview())
+}
+
+#[tauri::command]
+pub fn record_automix_diagnostic_event(
+    state: State<'_, AppState>,
+    event: crate::diagnostics_recorders::AutoMixEvent,
+) -> Result<(), String> {
+    if let Ok(mut rec) = state.diagnostics_recorders.lock() {
+        rec.record_automix_event(event);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn clear_diagnostics_logs(
+    state: State<'_, AppState>,
+) -> Result<crate::diagnostics_recorders::DiagnosticsOverview, String> {
+    let mut rec = state
+        .diagnostics_recorders
+        .lock()
+        .map_err(|_| "diagnostics_recorders lock poisoned".to_string())?;
+    rec.clear_all();
+    Ok(rec.overview())
+}
+
+#[tauri::command]
+pub fn open_diagnostics_folder(state: State<'_, AppState>) -> Result<String, String> {
+    let dir = {
+        let mut rec = state
+            .diagnostics_recorders
+            .lock()
+            .map_err(|_| "diagnostics_recorders lock poisoned".to_string())?;
+        rec.flush_dirty();
+        rec.logs_dir().to_path_buf()
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder: {e}"))?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder: {e}"))?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|e| format!("Failed to open folder: {e}"))?;
+    }
+    Ok(dir.to_string_lossy().to_string())
 }
 
 #[tauri::command]

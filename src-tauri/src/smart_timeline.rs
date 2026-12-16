@@ -588,6 +588,40 @@ pub async fn apply_order_mode(
                 account_epoch,
             );
             sync_player_from_timeline(&mut player, tl, &state.queue_entry_seq);
+            if let Ok(mut drec) = state.diagnostics_recorders.lock() {
+                let now_ms_q = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                drec.record_queue_event(crate::diagnostics_recorders::QueueEvent {
+                    timestamp_ms: now_ms_q,
+                    event_kind: "mode_change".to_string(),
+                    collection_id: player.playback_context.context_key(),
+                    collection_size: tl.unshuffled_entries.len(),
+                    loaded_count: player.queue.len(),
+                    order_mode: order_mode_label(mode).to_string(),
+                    seed: Some(seed),
+                    queue_revision: player.queue_revision,
+                    queue_generation: player.queue_generation,
+                    selected_track_id: diag.as_ref().and_then(|d| d.selected_track_id.clone()),
+                    selected_title: None,
+                    selected_artist: None,
+                    selection_reason: diag.as_ref().map(|d| d.selection_reason.clone()),
+                    analyzed_pool_size: diag.as_ref().map(|d| d.analyzed_candidate_count as usize),
+                    unexplored_pool_size: diag
+                        .as_ref()
+                        .map(|d| (d.candidate_count as usize).saturating_sub(d.analyzed_candidate_count as usize)),
+                    compatibility_score: None,
+                    history_penalty: None,
+                    near_tie_count: None,
+                    near_tie_selected: None,
+                    music_index_coverage_pct: diag.as_ref().map(|d| d.music_index_coverage_pct),
+                    unexplored_ratio_pct: diag.as_ref().map(|d| 100.0 - d.music_index_coverage_pct),
+                    is_repeat: false,
+                    is_unexplored: false,
+                    compatibility_bucket: "unknown".to_string(),
+                });
+            }
             if let Some(mut d) = diag {
                 d.queue_revision = player.queue_revision;
                 if let Ok(mut slot) = state.smart_queue_diag.lock() {
@@ -669,6 +703,40 @@ pub async fn append_partial_collection_tracks(
                     account_epoch,
                 );
                 sync_player_from_timeline(&mut player, tl, &state.queue_entry_seq);
+                if let Ok(mut drec) = state.diagnostics_recorders.lock() {
+                    let now_ms_q = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    drec.record_queue_event(crate::diagnostics_recorders::QueueEvent {
+                        timestamp_ms: now_ms_q,
+                        event_kind: "pagination_append".to_string(),
+                        collection_id: player.playback_context.context_key(),
+                        collection_size: tl.unshuffled_entries.len(),
+                        loaded_count: player.queue.len(),
+                        order_mode: order_mode_label(player.order_mode).to_string(),
+                        seed: None,
+                        queue_revision: player.queue_revision,
+                        queue_generation: player.queue_generation,
+                        selected_track_id: None,
+                        selected_title: None,
+                        selected_artist: None,
+                        selection_reason: Some(format!("Appended {} paginated tracks", added_ids.len())),
+                        analyzed_pool_size: diag.as_ref().map(|d| d.analyzed_candidate_count as usize),
+                        unexplored_pool_size: diag
+                            .as_ref()
+                            .map(|d| (d.candidate_count as usize).saturating_sub(d.analyzed_candidate_count as usize)),
+                        compatibility_score: None,
+                        history_penalty: None,
+                        near_tie_count: None,
+                        near_tie_selected: None,
+                        music_index_coverage_pct: diag.as_ref().map(|d| d.music_index_coverage_pct),
+                        unexplored_ratio_pct: diag.as_ref().map(|d| 100.0 - d.music_index_coverage_pct),
+                        is_repeat: false,
+                        is_unexplored: false,
+                        compatibility_bucket: "unknown".to_string(),
+                    });
+                }
                 if let Some(mut d) = diag {
                     d.queue_revision = player.queue_revision;
                     if let Ok(mut slot) = state.smart_queue_diag.lock() {

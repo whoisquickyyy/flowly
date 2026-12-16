@@ -185,6 +185,7 @@
 
   let waveSummary = $state<WaveSessionSummary | null>(null);
   let smartQueueDiag = $state<SmartQueueDiagnostics | null>(null);
+  let diagOverview = $state<import('../types').DiagnosticsOverview | null>(null);
   const isDevBuild = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
   let automixIndicatorEnabled = $state<boolean>(
     typeof localStorage !== 'undefined'
@@ -278,6 +279,7 @@
   async function refreshWaveRecorder() {
     waveSummary = await api.getWaveRecorderStatus();
     smartQueueDiag = await api.getSmartQueueDiagnostics();
+    diagOverview = await api.getDiagnosticsOverview();
   }
 
   async function handleToggleWaveRecording() {
@@ -1903,6 +1905,63 @@
           <div class="cache-row-right"><span class="cache-size">{abResult.hybridSummary}</span></div>
         </div>
       {/if}
+      <div class="cache-row" style="margin-top:8px;">
+        <div class="cache-row-left">
+          <span>Логи AutoMix / Queue (JSON, до 30 МБ)</span>
+        </div>
+        <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={async () => {
+              diagOverview = await api.setDiagnosticsEnabled(
+                !(diagOverview?.automix.enabled ?? true),
+                undefined,
+              );
+            }}
+          >
+            <span>AutoMix: {diagOverview?.automix.enabled ?? true ? 'ВКЛ' : 'ВЫКЛ'}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={async () => {
+              diagOverview = await api.setDiagnosticsEnabled(
+                undefined,
+                !(diagOverview?.queue.enabled ?? true),
+              );
+            }}
+          >
+            <span>Queue: {diagOverview?.queue.enabled ?? true ? 'ВКЛ' : 'ВЫКЛ'}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={() => void api.openDiagnosticsFolder()}
+          >
+            <span>Открыть папку логов</span>
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={async () => {
+              diagOverview = await api.clearDiagnosticsLogs();
+            }}
+          >
+            <span>Очистить логи</span>
+          </button>
+        </div>
+      </div>
+      {#if diagOverview}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>AutoMix Recorder</span></div>
+          <div class="cache-row-right"><span class="cache-size">Событий: {diagOverview.automix.totalEvents} · Переходы: {diagOverview.automix.completedTransitions}/{diagOverview.automix.cancelledTransitions} · Replans: {diagOverview.automix.replanCount} · Preload: {diagOverview.automix.preloadDoneCount}/{diagOverview.automix.preloadCancelCount} · AvgErr: {diagOverview.automix.avgTimingErrorMs ?? '—'} ms</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Queue Recorder</span></div>
+          <div class="cache-row-right"><span class="cache-size">Треков: {diagOverview.queue.totalPlayed} (уник. {diagOverview.queue.uniqueTracks}) · Покрытие: {diagOverview.queue.musicIndexCoveragePct}% · Unexplored: {diagOverview.queue.unexploredRatioPct}% · Overlap: {diagOverview.queue.sessionOverlapWithPreviousPct}% · Compat: {diagOverview.queue.analyzedCompatibilityPct}% (ok={diagOverview.queue.analyzedCompatibleCount}/bad={diagOverview.queue.analyzedIncompatibleCount}/unk={diagOverview.queue.unknownCompatCount})</span></div>
+        </div>
+      {/if}
     </div>
   </div>
   {/if}
@@ -2486,6 +2545,63 @@
         <div class="cache-row">
           <div class="cache-row-left"><span>Hybrid (Core)</span></div>
           <div class="cache-row-right"><span class="cache-size">{abResult.hybridSummary}</span></div>
+        </div>
+      {/if}
+      <div class="cache-row" style="margin-top:8px;">
+        <div class="cache-row-left">
+          <span>Логи AutoMix / Queue (JSON, до 30 МБ)</span>
+        </div>
+        <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={async () => {
+              diagOverview = await api.setDiagnosticsEnabled(
+                !(diagOverview?.automix.enabled ?? true),
+                undefined,
+              );
+            }}
+          >
+            <span>AutoMix: {diagOverview?.automix.enabled ?? true ? 'ВКЛ' : 'ВЫКЛ'}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={async () => {
+              diagOverview = await api.setDiagnosticsEnabled(
+                undefined,
+                !(diagOverview?.queue.enabled ?? true),
+              );
+            }}
+          >
+            <span>Queue: {diagOverview?.queue.enabled ?? true ? 'ВКЛ' : 'ВЫКЛ'}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={() => void api.openDiagnosticsFolder()}
+          >
+            <span>Открыть папку логов</span>
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={async () => {
+              diagOverview = await api.clearDiagnosticsLogs();
+            }}
+          >
+            <span>Очистить логи</span>
+          </button>
+        </div>
+      </div>
+      {#if diagOverview}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>AutoMix Recorder</span></div>
+          <div class="cache-row-right"><span class="cache-size">Событий: {diagOverview.automix.totalEvents} · Переходы: {diagOverview.automix.completedTransitions}/{diagOverview.automix.cancelledTransitions} · Replans: {diagOverview.automix.replanCount} · Preload: {diagOverview.automix.preloadDoneCount}/{diagOverview.automix.preloadCancelCount} · AvgErr: {diagOverview.automix.avgTimingErrorMs ?? '—'} ms</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Queue Recorder</span></div>
+          <div class="cache-row-right"><span class="cache-size">Треков: {diagOverview.queue.totalPlayed} (уник. {diagOverview.queue.uniqueTracks}) · Покрытие: {diagOverview.queue.musicIndexCoveragePct}% · Unexplored: {diagOverview.queue.unexploredRatioPct}% · Overlap: {diagOverview.queue.sessionOverlapWithPreviousPct}% · Compat: {diagOverview.queue.analyzedCompatibilityPct}% (ok={diagOverview.queue.analyzedCompatibleCount}/bad={diagOverview.queue.analyzedIncompatibleCount}/unk={diagOverview.queue.unknownCompatCount})</span></div>
         </div>
       {/if}
     </div>

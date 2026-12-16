@@ -635,3 +635,62 @@ export interface WaveSessionSummary {
   filteredOutCount: number;
   storageBytes: number;
 }
+
+export interface AutoMixSessionSummary {
+  enabled: boolean;
+  sessionId: string;
+  startedAtMs: number;
+  totalEvents: number;
+  completedTransitions: number;
+  cancelledTransitions: number;
+  replanCount: number;
+  plannerCalls: number;
+  dedupHits: number;
+  analysisRequests: number;
+  cacheHits: number;
+  cacheMisses: number;
+  preloadDoneCount: number;
+  preloadCancelCount: number;
+  avgTimingErrorMs: number | null;
+  maxTimingErrorMs: number | null;
+  strategyCounts: Record<string, number>;
+  dspPresetCounts: Record<string, number>;
+  fallbackCounts: Record<string, number>;
+  storageBytes: number;
+  sessionFile: string;
+}
+
+export interface QueueSessionSummary {
+  enabled: boolean;
+  sessionId: string;
+  startedAtMs: number;
+  collectionId: string;
+  collectionSize: number;
+  loadedCount: number;
+  totalPlayed: number;
+  uniqueTracks: number;
+  uniqueArtists: number;
+  repeatsCount: number;
+  queueRebuildsCount: number;
+  paginationAppendsCount: number;
+  modeChangesCount: number;
+  musicIndexCoveragePct: number;
+  unexploredPlayedCount: number;
+  unexploredRatioPct: number;
+  analyzedCompatibleCount: number;
+  analyzedIncompatibleCount: number;
+  unknownCompatCount: number;
+  analyzedCompatibilityPct: number;
+  sessionOverlapWithPreviousPct: number;
+  avgHistoryPenalty: number;
+  nearTieSelectionsCount: number;
+  storageBytes: number;
+  sessionFile: string;
+}
+
+export interface DiagnosticsOverview {
+  automix: AutoMixSessionSummary;
+  queue: QueueSessionSummary;
+  logsDir: string;
+  totalStorageBytes: number;
+}

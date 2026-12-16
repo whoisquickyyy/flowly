@@ -6,6 +6,7 @@ mod ai;
 mod analysis_v2;
 mod auth;
 mod wave_recorder;
+mod diagnostics_recorders;
 mod landing;
 pub mod together;
 mod commands;
@@ -250,6 +251,7 @@ pub fn run() {
             let (listener, proxy_port) = proxy_server::bind_proxy_listener()
                 .expect("failed to bind local audio proxy");
             let state = AppState::new(data_dir, proxy_port);
+            diagnostics_recorders::spawn_diagnostics_flusher(state.diagnostics_recorders.clone());
             state.analysis_v2.set_app_handle(app.handle().clone());
             let registry = Arc::clone(&state.registry);
             let track_cache = state.track_cache.clone();
@@ -468,6 +470,11 @@ pub fn run() {
             commands::set_wave_recording,
             commands::export_wave_report,
             commands::clear_wave_recorder,
+            commands::get_diagnostics_overview,
+            commands::set_diagnostics_enabled,
+            commands::record_automix_diagnostic_event,
+            commands::clear_diagnostics_logs,
+            commands::open_diagnostics_folder,
             commands::get_active_window_info,
             commands::get_audio_proxy_port,
             commands::get_local_folders,
