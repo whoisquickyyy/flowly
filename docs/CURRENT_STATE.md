@@ -1,0 +1,29 @@
+# Flowly Desktop — Current State
+
+Updated: 2026-12-16
+
+## Active Checkpoints (branch `main`)
+- **`c763f86`**: Desktop `v0.1.21` release (Wave & Stability).
+- **`26f96c1`**: Removed 8s/10s total `reqwest` timeout in `proxy_server.rs` and preserved `AudioCacheV2` stream writes on client disconnect.
+- **`0079efc`**: Hybrid AutoMix lifecycle (`pendingPlan` vs immutable `executingPlan`, post-handoff `B->C` scheduling, bounded background proxy cache).
+- **`f4a4ae9`**: `queue_revision` guard preserving `pendingPlan` when next track is unchanged (`Hybrid + Shuffle` and `Hybrid + Smart Mix` verified).
+- **`095ad55`**: Unified effective audio version (`withEffectiveAudio`), `AnalysisV2` version isolation (`analyzed_audio_keys`), UGC MP3 header scan + `direct: true`, and `FckCensorData` proxy fallback order (**PC 6.6.5 accepted**).
+
+## Completed Phases
+- **PC 0 – PC 5.4.3**: Shared `flowly-core`, Yandex reliability, `AudioCacheV2`, Rotor Session 2.0, `PlaybackContext`, Lyrics V2, `AudioAnalysisV2` + `MusicIndex`.
+- **PC 6 / 6.1 – 6.6.5**: `PlaybackTimeline`, Smart Mix Diversity 2.0, AutoMix/Queue Recorders, UGC MP3 & censored replacement unification.
+- **PC 7 / 7.1 – 7.3**: Hybrid Transition Planner integration, AudioContext clock sync, analysis priority & readiness.
+
+## Verified Checks
+- `cargo test --manifest-path src-tauri/Cargo.toml -p flowly-core -- --quiet`: **105 passed, 0 failed**.
+- `node --test --experimental-strip-types src/lib/hybridTransitionAdapter.test.mjs`: **2 passed, 0 failed**.
+- `npm run check` (`svelte-check`): **0 errors**.
+
+## Known Notes
+- `cargo test --manifest-path src-tauri/Cargo.toml --lib` exits with `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND` for `WebView2Loader.dll` in test output dir); use `cargo check --tests` + `cargo test -p flowly-core` + `cargo build` + live runtime.
+- `scripts/dev-desktop.ps1` manages Vite (`localhost:1420`) and `src-tauri/target/debug/aura-music.exe` without touching release binaries.
+
+## Roadmap Next
+- **PC 7.5**: Shared `TransitionFxPlan` (keeping Legacy FX parity).
+- **PC 7.5.1 – 7.5.5**: Native Audio Engine (`docs/roadmap/FLOWLY_NATIVE_AUDIO_ENGINE_PLAN.md`) — not started.
+- **PC 7.6 – 7.9, PC 8 – 9**: Intelligent AutoMix FX & Mix Studio (`docs/roadmap/FLOWLY_INTELLIGENT_AUTOMIX_PLAN.md`).
