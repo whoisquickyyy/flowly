@@ -47,6 +47,7 @@ pub struct RotorSessionInfo {
 pub struct RotorBatch {
     pub session: RotorSessionInfo,
     pub tracks: Vec<Track>,
+    pub raw_tracks: Vec<Track>,
     pub diagnostics: RotorBatchDiagnostics,
 }
 
@@ -138,6 +139,7 @@ pub struct RotorFetchOutcome {
     pub deferred_consumed: usize,
     pub new_settings: Option<Vec<String>>,
     pub tracks: Vec<Track>,
+    pub raw_tracks: Vec<Track>,
     pub diagnostics: RotorBatchDiagnostics,
     pub snapshot_wave_gen: u64,
     pub snapshot_auth_epoch: u64,
@@ -1462,6 +1464,7 @@ impl YandexMusicProvider {
             deferred_consumed,
             new_settings,
             tracks: collected,
+            raw_tracks,
             diagnostics,
             snapshot_wave_gen: snapshot.wave_generation,
             snapshot_auth_epoch: snapshot.auth_epoch,
@@ -1510,6 +1513,7 @@ impl YandexMusicProvider {
                 pumpkin: false,
             },
             tracks: outcome.tracks,
+            raw_tracks: outcome.raw_tracks,
             diagnostics: outcome.diagnostics,
         })
     }
@@ -1588,7 +1592,7 @@ impl YandexMusicProvider {
             None,
             self.rotor_batch_id.as_deref(),
         );
-        Some((self.client.clone(), token, self.device_header(), url, body))
+        Some((self.client.clone(), url, token, self.device_header(), body))
     }
 
     /// Фидбек события сессии ротора (radioStarted/trackStarted/trackFinished/skip):
@@ -1695,7 +1699,7 @@ impl YandexMusicProvider {
         ))
     }
 
-    /// Executes a prepared `/plays` or `/feedback/` POST request lock-free and returns HTTP status.
+    /// Executes a prepared `/plays` or `/feedback/` POST request lock-free and returns HTTP status or sanitized error.
     pub async fn send_prepared_post(
         client: Client,
         url: String,
@@ -1713,12 +1717,24 @@ impl YandexMusicProvider {
             .json(&body)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                if e.is_timeout() {
+                    "timeout".to_string()
+                } else {
+                    format!("network: {}", e)
+                }
+            })?;
         let status = resp.status();
         if status.is_success() {
             Ok(status.as_u16())
         } else {
-            Err(format!("HTTP {}", status.as_u16()))
+            let body_txt = resp.text().await.unwrap_or_default();
+            let clean: String = body_txt
+                .chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .take(160)
+                .collect();
+            Err(format!("HTTP {}: {}", status.as_u16(), clean.trim()))
         }
     }
 
@@ -3229,6 +3245,7 @@ mod tests {
             deferred_consumed: 0,
             new_settings: None,
             tracks: vec![],
+            raw_tracks: vec![],
             diagnostics: RotorBatchDiagnostics::default(),
             snapshot_wave_gen: g1,
             snapshot_auth_epoch: ym.auth_epoch(),
