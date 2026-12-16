@@ -1,5 +1,21 @@
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DeckId {
+    A = 0,
+    B = 1,
+}
+
+impl DeckId {
+    pub fn other(self) -> Self {
+        match self {
+            Self::A => Self::B,
+            Self::B => Self::A,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -7,6 +23,8 @@ pub enum EngineState {
     Stopped = 0,
     Playing = 1,
     Paused = 2,
+    Buffering = 3,
+    Ready = 4,
 }
 
 impl EngineState {
@@ -14,13 +32,100 @@ impl EngineState {
         match v {
             1 => Self::Playing,
             2 => Self::Paused,
+            3 => Self::Buffering,
+            4 => Self::Ready,
             _ => Self::Stopped,
         }
     }
 }
 
-/// Lock-free realtime audio clock shared between the CPAL audio callback,
-/// the Symphonia decoder thread, and UI/control callers.
+#[derive(Debug)]
+pub struct DeckClock {
+    state: AtomicU8,
+    played_frames: AtomicU64,
+    seek_base_frames: AtomicU64,
+    generation: AtomicU64,
+    clear_ring_seq: AtomicU64,
+    eof_flag: AtomicBool,
+    underrun_count: AtomicU64,
+}
+
+impl DeckClock {
+    fn new() -> Self {
+        Self {
+            state: AtomicU8::new(EngineState::Stopped as u8),
+            played_frames: AtomicU64::new(0),
+            seek_base_frames: AtomicU64::new(0),
+            generation: AtomicU64::new(1),
+            clear_ring_seq: AtomicU64::new(0),
+            eof_flag: AtomicBool::new(false),
+            underrun_count: AtomicU64::new(0),
+        }
+    }
+
+    pub fn state(&self) -> EngineState {
+        EngineState::from_u8(self.state.load(Ordering::Acquire))
+    }
+
+    pub fn set_state(&self, state: EngineState) {
+        self.state.store(state as u8, Ordering::Release);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    pub fn bump_generation(&self) -> u64 {
+        self.generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn request_ring_clear(&self) -> u64 {
+        self.clear_ring_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn clear_ring_seq(&self) -> u64 {
+        self.clear_ring_seq.load(Ordering::Acquire)
+    }
+
+    pub fn reset_position(&self, frame_offset: u64) {
+        self.played_frames.store(0, Ordering::Release);
+        self.seek_base_frames.store(frame_offset, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn record_frames_consumed(&self, frames: u64) {
+        self.played_frames.fetch_add(frames, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_underrun(&self) {
+        self.underrun_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.underrun_count.load(Ordering::Acquire)
+    }
+
+    pub fn reset_underruns(&self) {
+        self.underrun_count.store(0, Ordering::Release);
+    }
+
+    pub fn total_frames(&self) -> u64 {
+        self.seek_base_frames.load(Ordering::Acquire)
+            + self.played_frames.load(Ordering::Acquire)
+    }
+
+    pub fn set_eof(&self, eof: bool) {
+        self.eof_flag.store(eof, Ordering::Release);
+    }
+
+    pub fn is_eof(&self) -> bool {
+        self.eof_flag.load(Ordering::Acquire)
+    }
+}
+
+/// Lock-free sample-based audio clock shared across both decks, the CPAL
+/// realtime callback, decoder threads, and the control plane.
 #[derive(Debug)]
 pub struct AudioClock {
     inner: Arc<AudioClockInner>,
@@ -28,14 +133,15 @@ pub struct AudioClock {
 
 #[derive(Debug)]
 struct AudioClockInner {
-    state: AtomicU8,
     sample_rate: AtomicU64,
-    played_frames: AtomicU64,
-    seek_base_frames: AtomicU64,
-    underrun_count: AtomicU64,
+    active_deck: AtomicU8,
+    output_frames: AtomicU64,
     callback_count: AtomicU64,
-    generation: AtomicU64,
-    clear_ring_seq: AtomicU64,
+    crossfade_active: AtomicBool,
+    last_transition_planned_frame: AtomicU64,
+    last_transition_actual_frame: AtomicU64,
+    deck_a: DeckClock,
+    deck_b: DeckClock,
 }
 
 impl Clone for AudioClock {
@@ -50,24 +156,35 @@ impl AudioClock {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             inner: Arc::new(AudioClockInner {
-                state: AtomicU8::new(EngineState::Stopped as u8),
                 sample_rate: AtomicU64::new(sample_rate.max(1) as u64),
-                played_frames: AtomicU64::new(0),
-                seek_base_frames: AtomicU64::new(0),
-                underrun_count: AtomicU64::new(0),
+                active_deck: AtomicU8::new(DeckId::A as u8),
+                output_frames: AtomicU64::new(0),
                 callback_count: AtomicU64::new(0),
-                generation: AtomicU64::new(1),
-                clear_ring_seq: AtomicU64::new(0),
+                crossfade_active: AtomicBool::new(false),
+                last_transition_planned_frame: AtomicU64::new(0),
+                last_transition_actual_frame: AtomicU64::new(0),
+                deck_a: DeckClock::new(),
+                deck_b: DeckClock::new(),
             }),
         }
     }
 
-    pub fn state(&self) -> EngineState {
-        EngineState::from_u8(self.inner.state.load(Ordering::Acquire))
+    pub fn deck(&self, deck: DeckId) -> &DeckClock {
+        match deck {
+            DeckId::A => &self.inner.deck_a,
+            DeckId::B => &self.inner.deck_b,
+        }
     }
 
-    pub fn set_state(&self, state: EngineState) {
-        self.inner.state.store(state as u8, Ordering::Release);
+    pub fn active_deck(&self) -> DeckId {
+        match self.inner.active_deck.load(Ordering::Acquire) {
+            1 => DeckId::B,
+            _ => DeckId::A,
+        }
+    }
+
+    pub fn set_active_deck(&self, deck: DeckId) {
+        self.inner.active_deck.store(deck as u8, Ordering::Release);
     }
 
     pub fn sample_rate(&self) -> u32 {
@@ -80,37 +197,14 @@ impl AudioClock {
             .store(sample_rate.max(1) as u64, Ordering::Release);
     }
 
-    pub fn generation(&self) -> u64 {
-        self.inner.generation.load(Ordering::Acquire)
-    }
-
-    pub fn bump_generation(&self) -> u64 {
-        self.inner.generation.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    pub fn request_ring_clear(&self) -> u64 {
-        self.inner.clear_ring_seq.fetch_add(1, Ordering::AcqRel) + 1
-    }
-
-    pub fn clear_ring_seq(&self) -> u64 {
-        self.inner.clear_ring_seq.load(Ordering::Acquire)
-    }
-
-    pub fn reset_position(&self, frame_offset: u64) {
-        self.inner.played_frames.store(0, Ordering::Release);
-        self.inner
-            .seek_base_frames
-            .store(frame_offset, Ordering::Release);
+    #[inline]
+    pub fn output_frames(&self) -> u64 {
+        self.inner.output_frames.load(Ordering::Acquire)
     }
 
     #[inline]
-    pub fn record_frames_consumed(&self, frames: u64) {
-        self.inner.played_frames.fetch_add(frames, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn record_underrun(&self) {
-        self.inner.underrun_count.fetch_add(1, Ordering::Relaxed);
+    pub fn advance_output_frames(&self, frames: u64) {
+        self.inner.output_frames.fetch_add(frames, Ordering::Relaxed);
     }
 
     #[inline]
@@ -118,26 +212,68 @@ impl AudioClock {
         self.inner.callback_count.fetch_add(1, Ordering::Relaxed);
     }
 
-    pub fn total_frames(&self) -> u64 {
-        self.inner.seek_base_frames.load(Ordering::Acquire)
-            + self.inner.played_frames.load(Ordering::Acquire)
-    }
-
-    pub fn position_sec(&self) -> f64 {
-        let sr = self.sample_rate().max(1) as f64;
-        self.total_frames() as f64 / sr
-    }
-
-    pub fn underruns(&self) -> u64 {
-        self.inner.underrun_count.load(Ordering::Acquire)
-    }
-
     pub fn callbacks(&self) -> u64 {
         self.inner.callback_count.load(Ordering::Acquire)
     }
 
+    pub fn set_crossfade_active(&self, active: bool) {
+        self.inner.crossfade_active.store(active, Ordering::Release);
+    }
+
+    pub fn is_crossfade_active(&self) -> bool {
+        self.inner.crossfade_active.load(Ordering::Acquire)
+    }
+
+    pub fn record_transition_timing(&self, planned_frame: u64, actual_frame: u64) {
+        self.inner
+            .last_transition_planned_frame
+            .store(planned_frame, Ordering::Release);
+        self.inner
+            .last_transition_actual_frame
+            .store(actual_frame, Ordering::Release);
+    }
+
+    pub fn transition_timing_error_ms(&self) -> f64 {
+        let planned = self
+            .inner
+            .last_transition_planned_frame
+            .load(Ordering::Acquire);
+        let actual = self
+            .inner
+            .last_transition_actual_frame
+            .load(Ordering::Acquire);
+        let diff = actual.abs_diff(planned) as f64;
+        (diff / self.sample_rate().max(1) as f64) * 1000.0
+    }
+
+    pub fn deck_position_sec(&self, deck: DeckId) -> f64 {
+        let sr = self.sample_rate().max(1) as f64;
+        self.deck(deck).total_frames() as f64 / sr
+    }
+
+    pub fn position_sec(&self) -> f64 {
+        self.deck_position_sec(self.active_deck())
+    }
+
+    pub fn state(&self) -> EngineState {
+        self.deck(self.active_deck()).state()
+    }
+
+    pub fn set_state(&self, state: EngineState) {
+        self.deck(self.active_deck()).set_state(state);
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.deck(self.active_deck()).generation()
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.inner.deck_a.underruns() + self.inner.deck_b.underruns()
+    }
+
     pub fn reset_counters(&self) {
-        self.inner.underrun_count.store(0, Ordering::Release);
         self.inner.callback_count.store(0, Ordering::Release);
+        self.inner.deck_a.reset_underruns();
+        self.inner.deck_b.reset_underruns();
     }
 }

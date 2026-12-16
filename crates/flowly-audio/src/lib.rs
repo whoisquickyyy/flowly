@@ -3,13 +3,20 @@ pub mod decoder;
 pub mod engine;
 pub mod fx_hook;
 pub mod output;
+pub mod resample;
 pub mod ring;
+pub mod source;
+pub mod supervisor;
 
-pub use clock::{AudioClock, EngineState};
+pub use clock::{AudioClock, DeckClock, DeckId, EngineState};
 pub use decoder::TrackMediaInfo;
-pub use engine::{NativeAudioEngine, PlaybackSnapshot, DEFAULT_RING_CAPACITY_FRAMES};
+pub use engine::{
+    DeckSnapshot, NativeAudioEngine, PlaybackSnapshot, DEFAULT_RING_CAPACITY_FRAMES,
+};
 pub use fx_hook::{NoopTransitionFxStage, TransitionFxStage};
-pub use output::AudioDeviceInfo;
+pub use resample::AudioResampler;
+pub use source::{AudioSourceKind, ProgressiveReadinessHandle, StreamReadiness, StreamingMediaSource};
+pub use supervisor::{AudioDeviceInfo, DeviceSupervisor};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EngineError {
@@ -77,41 +84,67 @@ mod tests {
     }
 
     #[test]
-    fn audio_clock_tracks_position_seek_and_generation() {
+    fn audio_clock_tracks_independent_decks_and_timing_error() {
         let clock = AudioClock::new(48_000);
-        assert_eq!(clock.state(), EngineState::Stopped);
-        clock.set_state(EngineState::Playing);
-        clock.record_frames_consumed(24_000);
-        assert!((clock.position_sec() - 0.5).abs() < 1e-6);
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::A).record_frames_consumed(24_000);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.deck(DeckId::B).reset_position(48_000 * 3);
 
-        let g1 = clock.generation();
-        let g2 = clock.bump_generation();
-        assert_eq!(g2, g1 + 1);
-        clock.reset_position(48_000 * 10);
-        assert!((clock.position_sec() - 10.0).abs() < 1e-6);
+        assert!((clock.deck_position_sec(DeckId::A) - 0.5).abs() < 1e-6);
+        assert!((clock.deck_position_sec(DeckId::B) - 3.0).abs() < 1e-6);
+
+        clock.record_transition_timing(96_000, 96_000);
+        assert_eq!(clock.transition_timing_error_ms(), 0.0);
     }
 
     #[test]
-    fn decoder_streams_and_seeks_local_wav() {
-        let tmp = std::env::temp_dir().join("flowly_audio_test_sine.wav");
+    fn rubato_resampler_converts_44100_to_48000_and_bypasses_unity() {
+        let bypass = AudioResampler::new(48_000, 48_000);
+        assert!(bypass.is_bypass());
+
+        let mut resampler = AudioResampler::new(44_100, 48_000);
+        assert!(!resampler.is_bypass());
+        let mut input = Vec::with_capacity(2048 * 2);
+        for i in 0..2048 {
+            let v = (i as f32 * 0.05).sin();
+            input.push(v);
+            input.push(v);
+        }
+        let mut output = Vec::new();
+        resampler.process(&input, &mut output);
+        assert!(output.len() > input.len());
+    }
+
+    #[test]
+    fn decoder_streams_and_seeks_without_losing_generation_guard() {
+        let tmp = std::env::temp_dir().join("flowly_audio_pc752_test.wav");
         write_test_wav(&tmp, 44_100, 1.5);
 
         let (prod, mut cons) = create_pcm_ring(48_000 * 2, 2);
         let clock = AudioClock::new(48_000);
-        let (info, mut dec) =
-            crate::decoder::spawn_file_decoder(&tmp, 48_000, prod, clock.clone()).unwrap();
+        let (info, mut dec) = crate::decoder::spawn_source_decoder(
+            DeckId::A,
+            AudioSourceKind::LocalFile(tmp.clone()),
+            48_000,
+            prod,
+            clock.clone(),
+            true,
+        )
+        .unwrap();
         assert_eq!(info.sample_rate, 44_100);
         assert_eq!(info.channels, 2);
         assert!((info.duration_sec - 1.5).abs() < 0.05);
 
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        std::thread::sleep(std::time::Duration::from_millis(80));
         let mut out = [0.0f32; 512];
         let (read, _) = pop_interleaved_or_silence(&mut cons, &mut out);
         assert!(read > 0);
 
-        dec.request_seek(0.75);
-        std::thread::sleep(std::time::Duration::from_millis(60));
-        assert!(clock.generation() >= 2);
+        dec.request_seek(0.75, true);
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(clock.deck(DeckId::A).generation() >= 2);
+        assert_eq!(clock.deck(DeckId::A).state(), EngineState::Playing);
 
         dec.stop();
         let _ = std::fs::remove_file(&tmp);

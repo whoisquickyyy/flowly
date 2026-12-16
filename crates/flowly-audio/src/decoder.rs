@@ -1,6 +1,4 @@
-use std::fs::File;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -15,11 +13,14 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
-use crate::clock::AudioClock;
+use crate::clock::{AudioClock, DeckId, EngineState};
+use crate::resample::AudioResampler;
 use crate::ring::{push_interleaved, PcmProducer};
+use crate::source::{open_media_source, AudioSourceKind};
 use crate::EngineError;
 
 const NO_PENDING_SEEK: u64 = u64::MAX;
+const PREBUFFER_FRAMES: usize = 2048;
 
 #[derive(Debug, Clone)]
 pub struct TrackMediaInfo {
@@ -31,19 +32,22 @@ pub struct TrackMediaInfo {
 pub struct DecoderHandle {
     stop_flag: Arc<AtomicBool>,
     seek_ms: Arc<AtomicU64>,
-    eof_flag: Arc<AtomicBool>,
+    seek_resume_playing: Arc<AtomicBool>,
+    target_sample_rate: Arc<AtomicU32>,
     join: Option<JoinHandle<()>>,
 }
 
 impl DecoderHandle {
-    pub fn request_seek(&self, position_sec: f64) {
+    pub fn request_seek(&self, position_sec: f64, resume_playing: bool) {
         let ms = (position_sec.max(0.0) * 1000.0).round() as u64;
-        self.eof_flag.store(false, Ordering::Release);
+        self.seek_resume_playing
+            .store(resume_playing, Ordering::Release);
         self.seek_ms.store(ms, Ordering::Release);
     }
 
-    pub fn is_eof(&self) -> bool {
-        self.eof_flag.load(Ordering::Acquire)
+    pub fn set_target_sample_rate(&self, sample_rate: u32) {
+        self.target_sample_rate
+            .store(sample_rate.max(1), Ordering::Release);
     }
 
     pub fn stop(&mut self) {
@@ -57,80 +61,6 @@ impl DecoderHandle {
 impl Drop for DecoderHandle {
     fn drop(&mut self) {
         self.stop();
-    }
-}
-
-struct LinearStereoResampler {
-    src_rate: u32,
-    dst_rate: u32,
-    phase: f64,
-    prev_l: f32,
-    prev_r: f32,
-    has_prev: bool,
-}
-
-impl LinearStereoResampler {
-    fn new(src_rate: u32, dst_rate: u32) -> Self {
-        Self {
-            src_rate: src_rate.max(1),
-            dst_rate: dst_rate.max(1),
-            phase: 0.0,
-            prev_l: 0.0,
-            prev_r: 0.0,
-            has_prev: false,
-        }
-    }
-
-    fn reset(&mut self) {
-        self.phase = 0.0;
-        self.prev_l = 0.0;
-        self.prev_r = 0.0;
-        self.has_prev = false;
-    }
-
-    fn process(&mut self, input_stereo: &[f32], out_stereo: &mut Vec<f32>) {
-        out_stereo.clear();
-        if input_stereo.len() < 2 {
-            return;
-        }
-        if self.src_rate == self.dst_rate {
-            out_stereo.extend_from_slice(input_stereo);
-            return;
-        }
-
-        let in_frames = input_stereo.len() / 2;
-        let step = self.src_rate as f64 / self.dst_rate as f64;
-
-        if !self.has_prev {
-            self.prev_l = input_stereo[0];
-            self.prev_r = input_stereo[1];
-            self.has_prev = true;
-        }
-
-        while self.phase < in_frames as f64 {
-            let idx = self.phase.floor() as isize;
-            let frac = (self.phase - idx as f64) as f32;
-            let (l0, r0, l1, r1) = if idx <= 0 {
-                (self.prev_l, self.prev_r, input_stereo[0], input_stereo[1])
-            } else {
-                let i0 = ((idx as usize) - 1).min(in_frames - 1) * 2;
-                let i1 = (idx as usize).min(in_frames - 1) * 2;
-                (
-                    input_stereo[i0],
-                    input_stereo[i0 + 1],
-                    input_stereo[i1],
-                    input_stereo[i1 + 1],
-                )
-            };
-            out_stereo.push(l0 + (l1 - l0) * frac);
-            out_stereo.push(r0 + (r1 - r0) * frac);
-            self.phase += step;
-        }
-
-        self.phase -= in_frames as f64;
-        let last = (in_frames - 1) * 2;
-        self.prev_l = input_stereo[last];
-        self.prev_r = input_stereo[last + 1];
     }
 }
 
@@ -160,19 +90,21 @@ fn to_interleaved_stereo(raw: &[f32], src_channels: usize, stereo_buf: &mut Vec<
     }
 }
 
-pub fn spawn_file_decoder(
-    path: &Path,
+pub fn spawn_source_decoder(
+    deck: DeckId,
+    source_kind: AudioSourceKind,
     device_sample_rate: u32,
     mut producer: PcmProducer,
     clock: AudioClock,
+    start_playing: bool,
 ) -> Result<(TrackMediaInfo, DecoderHandle), EngineError> {
-    let file = File::open(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    let (media_source, ext_hint) = open_media_source(source_kind)?;
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if let Some(ext) = ext_hint.as_deref() {
         hint.with_extension(ext);
     }
 
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = MediaSourceStream::new(media_source, Default::default());
     let probed = symphonia::default::get_probe()
         .format(
             &hint,
@@ -221,30 +153,59 @@ pub fn spawn_file_decoder(
 
     let stop_flag = Arc::new(AtomicBool::new(false));
     let seek_ms = Arc::new(AtomicU64::new(NO_PENDING_SEEK));
-    let eof_flag = Arc::new(AtomicBool::new(false));
+    let seek_resume_playing = Arc::new(AtomicBool::new(start_playing));
+    let target_sample_rate = Arc::new(AtomicU32::new(device_sample_rate.max(1)));
 
     let stop_clone = Arc::clone(&stop_flag);
     let seek_clone = Arc::clone(&seek_ms);
-    let eof_clone = Arc::clone(&eof_flag);
+    let seek_resume_clone = Arc::clone(&seek_resume_playing);
+    let target_rate_clone = Arc::clone(&target_sample_rate);
+
+    {
+        let dc = clock.deck(deck);
+        dc.set_eof(false);
+        dc.set_state(EngineState::Buffering);
+    }
 
     let join = thread::Builder::new()
-        .name("flowly-audio-decoder".to_string())
+        .name(format!("flowly-decoder-{deck:?}"))
         .spawn(move || {
             let mut format = format;
             let mut decoder = decoder;
             let mut sample_buf: Option<SampleBuffer<f32>> = None;
             let mut stereo_buf = Vec::with_capacity(8192);
             let mut resampled_buf = Vec::with_capacity(8192);
-            let mut resampler = LinearStereoResampler::new(src_sample_rate, device_sample_rate);
+            let mut current_dst_rate = target_rate_clone.load(Ordering::Acquire);
+            let mut resampler = AudioResampler::new(src_sample_rate, current_dst_rate);
+            let mut buffering_target_state = if start_playing {
+                EngineState::Playing
+            } else {
+                EngineState::Ready
+            };
 
             while !stop_clone.load(Ordering::Acquire) {
+                let latest_dst_rate = target_rate_clone.load(Ordering::Acquire);
+                if latest_dst_rate != current_dst_rate {
+                    current_dst_rate = latest_dst_rate;
+                    resampler = AudioResampler::new(src_sample_rate, current_dst_rate);
+                }
+
                 let pending_seek = seek_clone.swap(NO_PENDING_SEEK, Ordering::AcqRel);
                 if pending_seek != NO_PENDING_SEEK {
                     let seek_sec = pending_seek as f64 / 1000.0;
-                    let target_time = Time::new(
-                        seek_sec.floor() as u64,
-                        seek_sec - seek_sec.floor(),
-                    );
+                    let resume_playing = seek_resume_clone.load(Ordering::Acquire);
+                    let dc = clock.deck(deck);
+                    dc.set_state(EngineState::Buffering);
+                    dc.set_eof(false);
+                    dc.request_ring_clear();
+                    buffering_target_state = if resume_playing {
+                        EngineState::Playing
+                    } else {
+                        EngineState::Ready
+                    };
+
+                    let target_time =
+                        Time::new(seek_sec.floor() as u64, seek_sec - seek_sec.floor());
                     if format
                         .seek(
                             SeekMode::Accurate,
@@ -257,17 +218,19 @@ pub fn spawn_file_decoder(
                     {
                         decoder.reset();
                         resampler.reset();
-                        clock.request_ring_clear();
-                        let frame_offset = (seek_sec * device_sample_rate as f64).round() as u64;
-                        clock.reset_position(frame_offset);
-                        clock.bump_generation();
+                        let frame_offset = (seek_sec * current_dst_rate as f64).round() as u64;
+                        dc.reset_position(frame_offset);
+                        dc.bump_generation();
                     }
-                    eof_clone.store(false, Ordering::Release);
-                    // Brief pause so the audio callback processes `clear_ring_seq` before new samples arrive.
-                    thread::sleep(Duration::from_millis(5));
+                    // Allow realtime callback to drain old samples before pushing new seeked PCM.
+                    thread::sleep(Duration::from_millis(6));
                 }
 
                 if producer.vacant_len() < 4096 {
+                    let dc = clock.deck(deck);
+                    if dc.state() == EngineState::Buffering {
+                        dc.set_state(buffering_target_state);
+                    }
                     thread::sleep(Duration::from_millis(2));
                     continue;
                 }
@@ -279,15 +242,12 @@ pub fn spawn_file_decoder(
                         resampler.reset();
                         continue;
                     }
-                    Err(SymphoniaError::IoError(ref err))
-                        if err.kind() == std::io::ErrorKind::UnexpectedEof =>
-                    {
-                        eof_clone.store(true, Ordering::Release);
-                        thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
                     Err(_) => {
-                        eof_clone.store(true, Ordering::Release);
+                        let dc = clock.deck(deck);
+                        dc.set_eof(true);
+                        if dc.state() == EngineState::Buffering {
+                            dc.set_state(buffering_target_state);
+                        }
                         thread::sleep(Duration::from_millis(10));
                         continue;
                     }
@@ -334,6 +294,14 @@ pub fn spawn_file_decoder(
                         }
                         let pushed = push_interleaved(&mut producer, &resampled_buf[offset..]);
                         offset += pushed;
+
+                        let dc = clock.deck(deck);
+                        if dc.state() == EngineState::Buffering
+                            && producer.occupied_len() >= PREBUFFER_FRAMES * 2
+                        {
+                            dc.set_state(buffering_target_state);
+                        }
+
                         if offset < resampled_buf.len() {
                             thread::sleep(Duration::from_millis(2));
                         }
@@ -348,7 +316,8 @@ pub fn spawn_file_decoder(
         DecoderHandle {
             stop_flag,
             seek_ms,
-            eof_flag,
+            seek_resume_playing,
+            target_sample_rate,
             join: Some(join),
         },
     ))

@@ -1,50 +1,104 @@
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 
-use crate::clock::{AudioClock, EngineState};
-use crate::decoder::{spawn_file_decoder, DecoderHandle, TrackMediaInfo};
+use ringbuf::traits::Producer;
+
+use crate::clock::{AudioClock, DeckId, EngineState};
+use crate::decoder::{spawn_source_decoder, DecoderHandle, TrackMediaInfo};
 use crate::fx_hook::{NoopTransitionFxStage, TransitionFxStage};
 use crate::output::{
-    default_output_sample_rate, list_output_devices, open_output_stream, AudioDeviceInfo,
+    create_mixer_command_ring, open_dual_deck_stream, MixerCmdProducer, MixerCommand,
     OutputStreamHandle,
 };
-use crate::ring::create_pcm_ring;
+use crate::ring::{create_pcm_ring, PcmProducer};
+use crate::source::AudioSourceKind;
+use crate::supervisor::{list_output_devices, AudioDeviceInfo, DeviceSupervisor};
 use crate::EngineError;
 
-/// Default bounded ring capacity: 4 seconds of stereo audio @ 48 kHz (~1.5 MB).
+/// Default bounded ring capacity per deck: 4 seconds of stereo audio @ 48 kHz (~1.5 MB).
 pub const DEFAULT_RING_CAPACITY_FRAMES: usize = 48_000 * 4;
 
 #[derive(Debug, Clone)]
+pub struct DeckSnapshot {
+    pub deck: DeckId,
+    pub state: EngineState,
+    pub position_sec: f64,
+    pub duration_sec: f64,
+    pub generation: u64,
+    pub underrun_count: u64,
+    pub eof: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct PlaybackSnapshot {
+    pub active_deck: DeckId,
     pub state: EngineState,
     pub position_sec: f64,
     pub duration_sec: f64,
     pub sample_rate: u32,
+    pub output_frames: u64,
     pub underrun_count: u64,
     pub callback_count: u64,
     pub generation: u64,
+    pub crossfade_active: bool,
+    pub transition_timing_error_ms: f64,
+    pub reconnect_count: u64,
     pub eof: bool,
+    pub deck_a: DeckSnapshot,
+    pub deck_b: DeckSnapshot,
+}
+
+struct DeckSlot {
+    decoder: Option<DecoderHandle>,
+    media_info: Option<TrackMediaInfo>,
+    ring_producer: Option<PcmProducer>,
+    local_path: Option<PathBuf>,
+}
+
+impl DeckSlot {
+    fn new() -> Self {
+        Self {
+            decoder: None,
+            media_info: None,
+            ring_producer: None,
+            local_path: None,
+        }
+    }
 }
 
 pub struct NativeAudioEngine {
     clock: AudioClock,
+    supervisor: DeviceSupervisor,
     output: Option<OutputStreamHandle>,
-    decoder: Option<DecoderHandle>,
-    media_info: Option<TrackMediaInfo>,
+    cmd_producer: Option<MixerCmdProducer>,
+    deck_a: DeckSlot,
+    deck_b: DeckSlot,
     ring_capacity_frames: usize,
-    eof_flag: Arc<AtomicBool>,
 }
 
 impl NativeAudioEngine {
     pub fn new() -> Self {
         Self {
             clock: AudioClock::new(48_000),
+            supervisor: DeviceSupervisor::new(),
             output: None,
-            decoder: None,
-            media_info: None,
+            cmd_producer: None,
+            deck_a: DeckSlot::new(),
+            deck_b: DeckSlot::new(),
             ring_capacity_frames: DEFAULT_RING_CAPACITY_FRAMES,
-            eof_flag: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn slot_mut(&mut self, deck: DeckId) -> &mut DeckSlot {
+        match deck {
+            DeckId::A => &mut self.deck_a,
+            DeckId::B => &mut self.deck_b,
+        }
+    }
+
+    fn slot(&self, deck: DeckId) -> &DeckSlot {
+        match deck {
+            DeckId::A => &self.deck_a,
+            DeckId::B => &self.deck_b,
         }
     }
 
@@ -56,99 +110,378 @@ impl NativeAudioEngine {
         &self.clock
     }
 
-    pub fn play_file(&mut self, path: &Path) -> Result<TrackMediaInfo, EngineError> {
-        self.play_file_with_fx(path, Box::new(NoopTransitionFxStage))
+    fn ensure_output_open(&mut self) -> Result<u32, EngineError> {
+        if let Some(out) = &self.output {
+            return Ok(out.sample_rate);
+        }
+        self.open_or_reopen_output(Box::new(NoopTransitionFxStage))
     }
 
-    pub fn play_file_with_fx(
+    fn open_or_reopen_output(
         &mut self,
-        path: &Path,
         fx_stage: Box<dyn TransitionFxStage>,
-    ) -> Result<TrackMediaInfo, EngineError> {
-        self.stop();
+    ) -> Result<u32, EngineError> {
+        let (device, sample_rate) = self.supervisor.resolve_device()?;
+        let (prod_a, cons_a) = create_pcm_ring(self.ring_capacity_frames, 2);
+        let (prod_b, cons_b) = create_pcm_ring(self.ring_capacity_frames, 2);
+        let (cmd_prod, cmd_cons) = create_mixer_command_ring();
 
-        let device_rate = default_output_sample_rate().unwrap_or(48_000);
-        let (producer, consumer) = create_pcm_ring(self.ring_capacity_frames, 2);
-
-        self.clock.reset_position(0);
-        self.clock.reset_counters();
-        self.clock.bump_generation();
-        self.eof_flag.store(false, Ordering::Release);
-
-        let (info, decoder) = spawn_file_decoder(path, device_rate, producer, self.clock.clone())?;
-        // Pre-buffer briefly so initial CPAL callback doesn't see an empty ring.
-        std::thread::sleep(std::time::Duration::from_millis(25));
-
-        let output = open_output_stream(
-            consumer,
+        self.output.take();
+        let stream = open_dual_deck_stream(
+            &device,
+            cons_a,
+            cons_b,
+            cmd_cons,
             self.clock.clone(),
             fx_stage,
-            Arc::clone(&self.eof_flag),
+            self.supervisor.device_lost_flag(),
         )?;
 
-        self.clock.set_state(EngineState::Playing);
-        self.media_info = Some(info.clone());
-        self.decoder = Some(decoder);
-        self.output = Some(output);
+        self.supervisor.mark_device_recovered(stream.sample_rate);
+        self.deck_a.ring_producer = Some(prod_a);
+        self.deck_b.ring_producer = Some(prod_b);
+        self.cmd_producer = Some(cmd_prod);
+        self.output = Some(stream);
+        Ok(sample_rate)
+    }
+
+    /// Load (or preload) a file into a specific deck (`DeckId::A` or `DeckId::B`).
+    /// When `start_playing` is false, the deck pre-buffers and transitions to `EngineState::Ready`.
+    pub fn load_deck_file(
+        &mut self,
+        deck: DeckId,
+        path: &Path,
+        start_playing: bool,
+    ) -> Result<TrackMediaInfo, EngineError> {
+        let device_rate = self.ensure_output_open()?;
+        self.stop_deck(deck);
+
+        // Recreate ring pair if producer was consumed by previous decoder.
+        if self.slot(deck).ring_producer.is_none() {
+            self.reopen_output_preserving_other(deck)?;
+        }
+        let producer = self
+            .slot_mut(deck)
+            .ring_producer
+            .take()
+            .ok_or_else(|| EngineError::Output("Missing ring producer".to_string()))?;
+
+        let dc = self.clock.deck(deck);
+        dc.reset_position(0);
+        dc.reset_underruns();
+        let gen = dc.bump_generation();
+
+        let (info, decoder) = spawn_source_decoder(
+            deck,
+            AudioSourceKind::LocalFile(path.to_path_buf()),
+            device_rate,
+            producer,
+            self.clock.clone(),
+            start_playing,
+        )?;
+
+        {
+            let slot = self.slot_mut(deck);
+            slot.decoder = Some(decoder);
+            slot.media_info = Some(info.clone());
+            slot.local_path = Some(path.to_path_buf());
+        }
+
+        if start_playing {
+            self.clock.set_active_deck(deck);
+            self.send_cmd(MixerCommand::SetActiveDeck {
+                deck,
+                generation: gen,
+            });
+            self.wait_until_deck_not_buffering(deck, 300);
+        } else {
+            self.wait_until_deck_not_buffering(deck, 300);
+        }
 
         Ok(info)
     }
 
+    fn reopen_output_preserving_other(&mut self, _reloading_deck: DeckId) -> Result<(), EngineError> {
+        let pos_a = self.clock.deck_position_sec(DeckId::A);
+        let state_a = self.clock.deck(DeckId::A).state();
+        let path_a = self.deck_a.local_path.clone();
+
+        let pos_b = self.clock.deck_position_sec(DeckId::B);
+        let state_b = self.clock.deck(DeckId::B).state();
+        let path_b = self.deck_b.local_path.clone();
+
+        if let Some(mut d) = self.deck_a.decoder.take() {
+            d.stop();
+        }
+        if let Some(mut d) = self.deck_b.decoder.take() {
+            d.stop();
+        }
+
+        let rate = self.open_or_reopen_output(Box::new(NoopTransitionFxStage))?;
+
+        for (deck, path, pos, st) in [
+            (DeckId::A, path_a, pos_a, state_a),
+            (DeckId::B, path_b, pos_b, state_b),
+        ] {
+            if let Some(p) = path {
+                if matches!(
+                    st,
+                    EngineState::Playing | EngineState::Paused | EngineState::Ready
+                ) {
+                    if let Some(prod) = self.slot_mut(deck).ring_producer.take() {
+                        let want_play = st == EngineState::Playing;
+                        if let Ok((info, dec)) = spawn_source_decoder(
+                            deck,
+                            AudioSourceKind::LocalFile(p),
+                            rate,
+                            prod,
+                            self.clock.clone(),
+                            want_play,
+                        ) {
+                            if pos > 0.05 {
+                                dec.request_seek(pos, want_play);
+                            }
+                            self.slot_mut(deck).decoder = Some(dec);
+                            self.slot_mut(deck).media_info = Some(info);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_until_deck_not_buffering(&self, deck: DeckId, timeout_ms: u64) {
+        let start = std::time::Instant::now();
+        while self.clock.deck(deck).state() == EngineState::Buffering
+            && start.elapsed().as_millis() < timeout_ms as u128
+        {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn send_cmd(&mut self, cmd: MixerCommand) {
+        if let Some(prod) = self.cmd_producer.as_mut() {
+            let _ = prod.try_push(cmd);
+        }
+    }
+
+    pub fn is_deck_ready(&self, deck: DeckId) -> bool {
+        matches!(
+            self.clock.deck(deck).state(),
+            EngineState::Ready | EngineState::Playing | EngineState::Paused
+        )
+    }
+
+    /// Convenience single-deck API (plays on `DeckId::A`).
+    pub fn play_file(&mut self, path: &Path) -> Result<TrackMediaInfo, EngineError> {
+        self.clock.reset_counters();
+        self.load_deck_file(DeckId::A, path, true)
+    }
+
     pub fn pause(&self) {
-        if self.clock.state() == EngineState::Playing {
-            self.clock.set_state(EngineState::Paused);
+        self.pause_deck(self.clock.active_deck());
+    }
+
+    pub fn pause_deck(&self, deck: DeckId) {
+        let dc = self.clock.deck(deck);
+        if dc.state() == EngineState::Playing {
+            dc.set_state(EngineState::Paused);
         }
     }
 
     pub fn resume(&self) {
-        if self.clock.state() == EngineState::Paused {
-            self.clock.set_state(EngineState::Playing);
+        self.resume_deck(self.clock.active_deck());
+    }
+
+    pub fn resume_deck(&self, deck: DeckId) {
+        let dc = self.clock.deck(deck);
+        if matches!(dc.state(), EngineState::Paused | EngineState::Ready) {
+            dc.set_state(EngineState::Playing);
         }
     }
 
     pub fn seek(&mut self, position_sec: f64) -> Result<(), EngineError> {
-        let Some(decoder) = self.decoder.as_ref() else {
+        self.seek_deck(self.clock.active_deck(), position_sec)
+    }
+
+    pub fn seek_deck(&mut self, deck: DeckId, position_sec: f64) -> Result<(), EngineError> {
+        let was_playing = self.clock.deck(deck).state() == EngineState::Playing;
+        let duration = self
+            .slot(deck)
+            .media_info
+            .as_ref()
+            .map(|m| m.duration_sec)
+            .unwrap_or(0.0);
+        let Some(decoder) = self.slot(deck).decoder.as_ref() else {
             return Err(EngineError::NotPlaying);
         };
-        let clamped = if let Some(info) = &self.media_info {
-            if info.duration_sec > 0.0 {
-                position_sec.clamp(0.0, info.duration_sec)
-            } else {
-                position_sec.max(0.0)
-            }
+        let clamped = if duration > 0.0 {
+            position_sec.clamp(0.0, duration)
         } else {
             position_sec.max(0.0)
         };
-        decoder.request_seek(clamped);
+        self.clock.deck(deck).set_state(EngineState::Buffering);
+        self.clock.deck(deck).request_ring_clear();
+        decoder.request_seek(clamped, was_playing);
+        self.wait_until_deck_not_buffering(deck, 250);
         Ok(())
     }
 
-    pub fn stop(&mut self) {
-        self.clock.set_state(EngineState::Stopped);
-        self.clock.request_ring_clear();
-        self.output.take();
-        if let Some(mut dec) = self.decoder.take() {
+    /// Schedule a sample-accurate equal-power crossfade from `from` deck to `to` deck.
+    /// Returns the planned `start_output_frame`.
+    pub fn schedule_crossfade(
+        &mut self,
+        from: DeckId,
+        to: DeckId,
+        delay_sec: f64,
+        duration_sec: f64,
+    ) -> Result<u64, EngineError> {
+        if !self.is_deck_ready(to) {
+            return Err(EngineError::NotPlaying);
+        }
+        let sr = self.clock.sample_rate().max(1) as f64;
+        let delay_frames = (delay_sec.max(0.0) * sr).round() as u64;
+        let duration_frames = ((duration_sec.max(0.05)) * sr).round() as u64;
+        let start_output_frame = self.clock.output_frames() + delay_frames;
+        let from_gen = self.clock.deck(from).generation();
+        let to_gen = self.clock.deck(to).generation();
+
+        self.send_cmd(MixerCommand::ScheduleCrossfade {
+            from,
+            to,
+            start_output_frame,
+            duration_frames,
+            from_gen,
+            to_gen,
+        });
+        Ok(start_output_frame)
+    }
+
+    /// Schedule a sample-accurate gapless handoff from `from` deck to `to` deck.
+    /// Returns the planned `at_output_frame`.
+    pub fn schedule_gapless(
+        &mut self,
+        from: DeckId,
+        to: DeckId,
+        delay_sec: f64,
+    ) -> Result<u64, EngineError> {
+        if !self.is_deck_ready(to) {
+            return Err(EngineError::NotPlaying);
+        }
+        let sr = self.clock.sample_rate().max(1) as f64;
+        let delay_frames = (delay_sec.max(0.0) * sr).round() as u64;
+        let at_output_frame = self.clock.output_frames() + delay_frames;
+        let to_gen = self.clock.deck(to).generation();
+
+        self.send_cmd(MixerCommand::ScheduleGapless {
+            from,
+            to,
+            at_output_frame,
+            to_gen,
+        });
+        Ok(at_output_frame)
+    }
+
+    /// Instant skip/handoff to an already preloaded deck.
+    pub fn handoff_to_deck(&mut self, to: DeckId) -> Result<(), EngineError> {
+        if !self.is_deck_ready(to) {
+            return Err(EngineError::NotPlaying);
+        }
+        let from = to.other();
+        self.clock.deck(from).set_state(EngineState::Stopped);
+        self.clock.deck(to).set_state(EngineState::Playing);
+        let to_gen = self.clock.deck(to).generation();
+        self.send_cmd(MixerCommand::SetActiveDeck {
+            deck: to,
+            generation: to_gen,
+        });
+        Ok(())
+    }
+
+    pub fn cancel_transition(&mut self) {
+        self.send_cmd(MixerCommand::CancelTransition);
+    }
+
+    pub fn select_device(&mut self, name: Option<String>) -> Result<u32, EngineError> {
+        self.supervisor.set_selected_device(name);
+        self.supervisor.record_reconnect();
+        self.reopen_output_preserving_other(self.clock.active_deck())?;
+        Ok(self.supervisor.active_sample_rate())
+    }
+
+    pub fn check_device_health(&mut self) -> Result<bool, EngineError> {
+        if self.supervisor.is_device_lost() || self.supervisor.sample_rate_changed() {
+            self.supervisor.record_reconnect();
+            self.reopen_output_preserving_other(self.clock.active_deck())?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn stop_deck(&mut self, deck: DeckId) {
+        let dc = self.clock.deck(deck);
+        dc.set_state(EngineState::Stopped);
+        dc.request_ring_clear();
+        dc.bump_generation();
+        dc.reset_position(0);
+        if let Some(mut dec) = self.slot_mut(deck).decoder.take() {
             dec.stop();
         }
-        self.media_info = None;
-        self.clock.reset_position(0);
+        self.slot_mut(deck).media_info = None;
+        self.slot_mut(deck).local_path = None;
+    }
+
+    pub fn stop(&mut self) {
+        self.send_cmd(MixerCommand::CancelTransition);
+        self.stop_deck(DeckId::A);
+        self.stop_deck(DeckId::B);
+        self.output.take();
+        self.cmd_producer.take();
+    }
+
+    fn deck_snapshot(&self, deck: DeckId) -> DeckSnapshot {
+        let dc = self.clock.deck(deck);
+        DeckSnapshot {
+            deck,
+            state: dc.state(),
+            position_sec: self.clock.deck_position_sec(deck),
+            duration_sec: self
+                .slot(deck)
+                .media_info
+                .as_ref()
+                .map(|m| m.duration_sec)
+                .unwrap_or(0.0),
+            generation: dc.generation(),
+            underrun_count: dc.underruns(),
+            eof: dc.is_eof(),
+        }
     }
 
     pub fn snapshot(&self) -> PlaybackSnapshot {
-        let eof = self
-            .decoder
-            .as_ref()
-            .map(|d| d.is_eof())
-            .unwrap_or(false);
+        let active = self.clock.active_deck();
+        let deck_a = self.deck_snapshot(DeckId::A);
+        let deck_b = self.deck_snapshot(DeckId::B);
+        let active_snap = match active {
+            DeckId::A => &deck_a,
+            DeckId::B => &deck_b,
+        };
         PlaybackSnapshot {
-            state: self.clock.state(),
-            position_sec: self.clock.position_sec(),
-            duration_sec: self.media_info.as_ref().map(|m| m.duration_sec).unwrap_or(0.0),
+            active_deck: active,
+            state: active_snap.state,
+            position_sec: active_snap.position_sec,
+            duration_sec: active_snap.duration_sec,
             sample_rate: self.clock.sample_rate(),
+            output_frames: self.clock.output_frames(),
             underrun_count: self.clock.underruns(),
             callback_count: self.clock.callbacks(),
-            generation: self.clock.generation(),
-            eof,
+            generation: active_snap.generation,
+            crossfade_active: self.clock.is_crossfade_active(),
+            transition_timing_error_ms: self.clock.transition_timing_error_ms(),
+            reconnect_count: self.supervisor.reconnect_count(),
+            eof: active_snap.eof,
+            deck_a,
+            deck_b,
         }
     }
 }
