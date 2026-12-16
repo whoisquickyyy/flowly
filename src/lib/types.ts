@@ -445,3 +445,17 @@ export interface ShadowComparisonReport {
   coreConfidence: number;
   fallbackReason: string | null;
 }
+
+export interface RotorDiagnostics {
+  waveGeneration: number;
+  feedbackSent: number;
+  feedbackAccepted: number;
+  feedbackFailed: number;
+  deferredFeedbackCount: number;
+  recentHistorySize: number;
+  duplicateTracksCount: number;
+  crossSessionRepeats: number;
+  uniqueArtistsCount: number;
+  maxArtistConcentration: number;
+  batchRefreshCount: number;
+}

@@ -2123,6 +2123,12 @@
       waveActive = true;
       playSource = null;
       waveTracks = nextState.queue.filter((t) => enabledSources.includes(t.source));
+      if (nextState.current_track?.source === 'yandex') {
+        void api.rotorTrackStarted(nextState.current_track);
+      }
+      void api.getRotorDiagnostics().then((d) => {
+        if (d) (window as unknown as Record<string, unknown>).__flowlyRotorDiagnostics = d;
+      });
     } catch (e) {
       console.error('Ошибка запуска волны:', e);
     }
@@ -2212,7 +2218,12 @@
       const cur = getActiveAudio();
       const share = cur && cur.duration > 0 ? cur.currentTime / cur.duration : 0;
       const positive = isNaturalEndTransition || share >= 0.7;
-      api.reportWaveFeedback(player.current_track, positive, Math.round(cur?.currentTime ?? 0));
+      // Дожидаемся постановки skip/trackFinished в rotor_deferred (с коротким таймаутом),
+      // чтобы nextTrack/refill_wave_if_needed гарантированно унёс фидбек в /tracks.
+      await Promise.race([
+        api.reportWaveFeedback(player.current_track, positive, Math.round(cur?.currentTime ?? 0)),
+        new Promise<void>((resolve) => setTimeout(resolve, 120)),
+      ]);
     }
     if (manual) {
       pendingManualSkipAt = performance.now();

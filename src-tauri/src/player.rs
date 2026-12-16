@@ -8,6 +8,22 @@ use crate::models::{AudioEffectsConfig, PlayerState, SourceKind, Track};
 use crate::providers::ProviderRegistry;
 use crate::recap::RecapStore;
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RotorDiagnostics {
+    pub wave_generation: u64,
+    pub feedback_sent: u64,
+    pub feedback_accepted: u64,
+    pub feedback_failed: u64,
+    pub deferred_feedback_count: usize,
+    pub recent_history_size: usize,
+    pub duplicate_tracks_count: u64,
+    pub cross_session_repeats: u64,
+    pub unique_artists_count: usize,
+    pub max_artist_concentration: f32,
+    pub batch_refresh_count: u64,
+}
+
 pub struct AppState {
     pub player: Arc<RwLock<PlayerState>>,
     pub registry: Arc<RwLock<ProviderRegistry>>,
@@ -34,6 +50,7 @@ pub struct AppState {
     pub lyrics_engine: Arc<flowly_core::lyrics_v2::LyricsEngine>,
     pub active_lyrics_fetch: Arc<tokio::sync::Mutex<(u64, Option<flowly_core::lyrics_v2::LyricsFetchToken>)>>,
     pub analysis_v2: Arc<crate::analysis_v2::AnalysisCoordinator>,
+    pub rotor_diag: Arc<std::sync::Mutex<RotorDiagnostics>>,
 }
 
 impl AppState {
@@ -56,8 +73,31 @@ impl AppState {
             store.data.doh_provider.as_deref().unwrap_or("cloudflare"),
         );
         let mut registry = ProviderRegistry::from_secrets(&store.data);
+        if !store.data.wave_recent_history.is_empty() {
+            registry
+                .yandex
+                .restore_wave_history(&store.data.wave_recent_history);
+        }
         let restored_wave_active = store.data.wave_active && store.data.last_track.is_some();
         let restored_wave_source = store.data.wave_source;
+        if restored_wave_active {
+            if let Some(ref sid) = store.data.wave_session_id {
+                let now_sec = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let fresh = store
+                    .data
+                    .wave_saved_at
+                    .map(|t| now_sec.saturating_sub(t) < 24 * 3600)
+                    .unwrap_or(false);
+                if fresh && !sid.is_empty() {
+                    registry
+                        .yandex
+                        .restore_wave_session(sid.clone(), store.data.wave_last_track_id.clone());
+                }
+            }
+        }
         if restored_wave_active && !store.data.wave_seeds.is_empty() {
             let ym_seeds: Vec<String> = store
                 .data
@@ -147,6 +187,13 @@ impl AppState {
         let lyrics_token = Arc::new(RwLock::new(store.data.yandex_token.clone()));
         let lyrics_engine = crate::lyrics::build_desktop_lyrics_engine(&app_data_dir, Arc::clone(&lyrics_token));
         let analysis_v2 = Arc::new(crate::analysis_v2::AnalysisCoordinator::new(&app_data_dir));
+        let (wg, def_len, hist_len) = registry.yandex.wave_diagnostics_snapshot();
+        let rotor_diag = Arc::new(std::sync::Mutex::new(RotorDiagnostics {
+            wave_generation: wg,
+            deferred_feedback_count: def_len,
+            recent_history_size: hist_len,
+            ..Default::default()
+        }));
 
         Self {
             player: Arc::new(RwLock::new(player)),
@@ -172,6 +219,7 @@ impl AppState {
             lyrics_engine,
             active_lyrics_fetch: Arc::new(tokio::sync::Mutex::new((0, None))),
             analysis_v2,
+            rotor_diag,
         }
     }
 }

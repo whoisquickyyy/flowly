@@ -441,6 +441,7 @@ pub fn run() {
             commands::top_up_wave,
             commands::start_station,
             commands::rotor_track_started,
+            commands::get_rotor_diagnostics,
             commands::get_active_window_info,
             commands::get_audio_proxy_port,
             commands::get_local_folders,

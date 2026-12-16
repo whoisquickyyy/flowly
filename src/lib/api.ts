@@ -10,6 +10,7 @@ import type {
   LegacyAnalysisSnapshot,
   ListeningRecap,
   MusicIndexStats,
+  RotorDiagnostics,
   ShadowComparisonReport,
   RecapPeriod,
   TrackSamplesResponse,
@@ -800,5 +801,10 @@ export async function findTrackClip(
     durationSec,
     force,
   });
+}
+
+export async function getRotorDiagnostics(): Promise<RotorDiagnostics | null> {
+  if (!isTauri()) return null;
+  return invoke<RotorDiagnostics>('get_rotor_diagnostics').catch(() => null);
 }
 

@@ -89,6 +89,8 @@ pub struct StoredSecrets {
     #[serde(default)]
     pub wave_saved_at: Option<u64>,
     #[serde(default)]
+    pub wave_recent_history: Vec<String>,
+    #[serde(default)]
     pub audio_cache_limit_mb: Option<u64>,
     #[serde(default)]
     pub custom_cache_dir: Option<String>,

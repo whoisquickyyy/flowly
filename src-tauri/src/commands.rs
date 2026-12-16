@@ -510,6 +510,60 @@ pub async fn toggle_playback(state: State<'_, AppState>) -> Result<PlayerState, 
 
 /// Подкачка очереди «Моей волны»: вычисляет, пора ли (до конца очереди < 8 треков),
 /// и дозагружает порцию рекомендаций через lock-free Rotor 2.0 (без fallback на медиатеку).
+fn primary_artist_key(artist: &str) -> String {
+    artist
+        .split(&[',', '&'][..])
+        .next()
+        .unwrap_or(artist)
+        .trim()
+        .to_lowercase()
+}
+
+fn update_rotor_batch_diag(
+    state: &AppState,
+    tracks: &[Track],
+    dups: u64,
+    cross_repeats: u64,
+    wave_gen: u64,
+    deferred_len: usize,
+    history_len: usize,
+) {
+    let mut artist_counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for t in tracks {
+        let k = primary_artist_key(&t.artist);
+        if !k.is_empty() {
+            *artist_counts.entry(k).or_insert(0) += 1;
+        }
+    }
+    let unique_artists = artist_counts.len();
+    let max_count = artist_counts.values().copied().max().unwrap_or(0);
+    let max_conc = if tracks.is_empty() {
+        0.0
+    } else {
+        (max_count as f32) / (tracks.len() as f32)
+    };
+    if let Ok(mut d) = state.rotor_diag.lock() {
+        d.wave_generation = wave_gen;
+        d.deferred_feedback_count = deferred_len;
+        d.recent_history_size = history_len;
+        d.duplicate_tracks_count += dups;
+        d.cross_session_repeats += cross_repeats;
+        d.unique_artists_count = unique_artists;
+        d.max_artist_concentration = max_conc;
+        d.batch_refresh_count += 1;
+    }
+}
+
+fn record_rotor_feedback_http(state: &AppState, res: Result<u16, String>) {
+    if let Ok(mut d) = state.rotor_diag.lock() {
+        d.feedback_sent += 1;
+        match res {
+            Ok(_) => d.feedback_accepted += 1,
+            Err(_) => d.feedback_failed += 1,
+        }
+    }
+}
+
 async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     let (should_refill_wave, start_gen, ym_seed, mut exclude_ids) = {
         let wave_on = *state.wave_active.read().await;
@@ -521,11 +575,11 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
                 .and_then(|curr| player.queue.iter().position(|t| t.id == curr.id))
                 .unwrap_or(0);
             let need = curr_idx + 8 >= player.queue.len();
+            // В качестве context-трека передаём текущий проигрываемый трек, а не будущий хвост очереди
             let seed = player
-                .queue
-                .iter()
-                .rev()
-                .find(|t| t.source == SourceKind::Yandex)
+                .current_track
+                .as_ref()
+                .filter(|t| t.source == SourceKind::Yandex)
                 .map(|t| t.id.clone());
             let mut ex: std::collections::HashSet<String> =
                 player.queue.iter().map(|t| t.id.clone()).collect();
@@ -571,11 +625,14 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     {
         return Ok(false);
     }
+    let mut dups = 0u64;
     let existing: std::collections::HashSet<String> =
         player.queue.iter().map(|t| t.id.clone()).collect();
-    for t in more {
-        if !existing.contains(&t.id) && !exclude_ids.contains(&t.id) {
-            player.queue.push(t);
+    for t in &more {
+        if existing.contains(&t.id) || exclude_ids.contains(&t.id) {
+            dups += 1;
+        } else {
+            player.queue.push(t.clone());
         }
     }
     // В режиме «Моя волна» шафл отключён — треки идут строго в порядке потока
@@ -588,6 +645,18 @@ async fn refill_wave_if_needed(state: &AppState) -> Result<bool, String> {
     if player.queue.len() > 120 {
         let drain_count = player.queue.len() - 90;
         player.queue.drain(0..drain_count);
+    }
+    drop(player);
+    let (wg, def_len, hist_len, exported_hist) = {
+        let reg = state.registry.read().await;
+        let (wg, def_len, hist_len) = reg.yandex.wave_diagnostics_snapshot();
+        (wg, def_len, hist_len, reg.yandex.export_wave_history())
+    };
+    update_rotor_batch_diag(state, &more, dups, 0, wg, def_len, hist_len);
+    {
+        let mut vault = state.vault.write().await;
+        vault.data.wave_recent_history = exported_hist;
+        let _ = vault.save();
     }
     Ok(true)
 }
@@ -1741,6 +1810,10 @@ pub async fn start_my_wave(
         }
         registry.yandex.auth_epoch()
     };
+    let prev_hist_set: std::collections::HashSet<String> = {
+        let reg = state.registry.read().await;
+        reg.yandex.export_wave_history().into_iter().collect()
+    };
     let wave_tracks = crate::providers::ProviderRegistry::fetch_wave_batch_lockfree(
         &state.registry,
         source_filter,
@@ -1750,6 +1823,10 @@ pub async fn start_my_wave(
     )
     .await
     .map_err(|e| format!("Не удалось подобрать треки для волны: {e}"))?;
+    let cross_repeats = wave_tracks
+        .iter()
+        .filter(|t| prev_hist_set.contains(t.id.trim_start_matches("ym:")))
+        .count() as u64;
     {
         let cur_gen = state.player.read().await.queue_generation;
         let cur_epoch = state.registry.read().await.yandex.auth_epoch();
@@ -1787,16 +1864,20 @@ pub async fn start_my_wave(
         *ws = source_filter;
     }
     {
-        let (sid, last) = {
+        let (sid, last, wg, def_len, hist_len, exported_hist) = {
             let reg = state.registry.read().await;
-            reg.yandex.wave_session_snapshot()
+            let (sid, last) = reg.yandex.wave_session_snapshot();
+            let (wg, def_len, hist_len) = reg.yandex.wave_diagnostics_snapshot();
+            (sid, last, wg, def_len, hist_len, reg.yandex.export_wave_history())
         };
+        update_rotor_batch_diag(&state, &res.queue, 0, cross_repeats, wg, def_len, hist_len);
         let mut vault = state.vault.write().await;
         vault.data.wave_active = true;
         vault.data.wave_source = source_filter;
         vault.data.wave_seeds = saved_seeds;
         vault.data.wave_session_id = sid;
         vault.data.wave_last_track_id = last;
+        vault.data.wave_recent_history = exported_hist;
         vault.data.wave_saved_at = Some(
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2792,7 +2873,7 @@ pub async fn report_wave_feedback(
             }
         } else if !positive {
             // Если пользователь скипнул трек в Роторе — убираем из ближайшего хвоста очереди другие треки того же артиста
-            let skipped_artist = track.artist.trim().to_lowercase();
+            let skipped_artist = primary_artist_key(&track.artist);
             let mut player = state.player.write().await;
             if let Some(curr_id) = player.current_track.as_ref().map(|c| c.id.clone()) {
                 if let Some(pos) = player.queue.iter().position(|t| t.id == curr_id) {
@@ -2800,10 +2881,10 @@ pub async fn report_wave_feedback(
                         let tail = player.queue.split_off(pos + 1);
                         let (other, same): (Vec<_>, Vec<_>) = tail
                             .into_iter()
-                            .partition(|t| t.artist.trim().to_lowercase() != skipped_artist);
+                            .partition(|t| primary_artist_key(&t.artist) != skipped_artist);
                         player.queue.extend(other);
-                        // Если других мало, оставляем в самом конце; иначе не ставим подряд
-                        if player.queue.len() < pos + 6 {
+                        // Если других треков вообще нет, оставляем в конце; иначе не возвращаем сразу
+                        if player.queue.len() <= pos + 1 {
                             player.queue.extend(same);
                         }
                     }
@@ -2820,7 +2901,7 @@ pub async fn report_wave_feedback(
     };
     if track.source == SourceKind::Yandex {
         let played = played_sec.unwrap_or(track.duration as f64).max(0.0);
-        let prepared = {
+        let (prepared, exported_hist, wg, def_len, hist_len) = {
             let mut registry = state.registry.write().await;
             if is_wave {
                 let kind = if positive { "trackFinished" } else { "skip" };
@@ -2829,20 +2910,33 @@ pub async fn report_wave_feedback(
                     .yandex
                     .queue_rotor_feedback(kind, Some(raw), Some(played));
             }
-            registry.yandex.prepare_play_report_request(
+            let prep = registry.yandex.prepare_play_report_request(
                 &track.id,
                 played,
                 positive,
                 ctx_pair.0,
                 &ctx_pair.1,
                 is_wave,
-            )
+            );
+            let (wg, def_len, hist_len) = registry.yandex.wave_diagnostics_snapshot();
+            (prep, registry.yandex.export_wave_history(), wg, def_len, hist_len)
         };
+        if let Ok(mut d) = state.rotor_diag.lock() {
+            d.wave_generation = wg;
+            d.deferred_feedback_count = def_len;
+            d.recent_history_size = hist_len;
+        }
+        if is_wave {
+            let mut vault = state.vault.write().await;
+            vault.data.wave_recent_history = exported_hist;
+            let _ = vault.save();
+        }
         if let Some((client, url, token, dev_hdr, body)) = prepared {
-            crate::providers::yandex::YandexMusicProvider::send_prepared_post(
+            let res = crate::providers::yandex::YandexMusicProvider::send_prepared_post(
                 client, url, token, dev_hdr, body,
             )
             .await;
+            record_rotor_feedback_http(&state, res);
         }
     }
     Ok(())
@@ -2861,13 +2955,33 @@ pub async fn rotor_track_started(state: State<'_, AppState>, track: Track) -> Re
             registry.yandex.prepare_track_started_request(&track.id)
         };
         if let Some((client, url, token, dev_hdr, body)) = prepared {
-            crate::providers::yandex::YandexMusicProvider::send_prepared_post(
+            let res = crate::providers::yandex::YandexMusicProvider::send_prepared_post(
                 client, url, token, dev_hdr, body,
             )
             .await;
+            record_rotor_feedback_http(&state, res);
         }
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn get_rotor_diagnostics(
+    state: State<'_, AppState>,
+) -> Result<crate::player::RotorDiagnostics, String> {
+    let (wg, def_len, hist_len) = {
+        let reg = state.registry.read().await;
+        reg.yandex.wave_diagnostics_snapshot()
+    };
+    let mut diag = state
+        .rotor_diag
+        .lock()
+        .map_err(|_| "rotor_diag lock poisoned".to_string())?
+        .clone();
+    diag.wave_generation = wg;
+    diag.deferred_feedback_count = def_len;
+    diag.recent_history_size = hist_len;
+    Ok(diag)
 }
 
 #[tauri::command]
