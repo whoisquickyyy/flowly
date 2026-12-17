@@ -147,6 +147,9 @@ final class PlayerStore {
     var smartAutoMixEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_smart_automix") as? Bool ?? true {
         didSet { UserDefaults.standard.set(smartAutoMixEnabled, forKey: "flowly_smart_automix") }
     }
+    var progressiveStreamingEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_progressive_streaming") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(progressiveStreamingEnabled, forKey: "flowly_progressive_streaming") }
+    }
     var loudnessNormalizationEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_loudness_norm_enabled") as? Bool ?? true {
         didSet { UserDefaults.standard.set(loudnessNormalizationEnabled, forKey: "flowly_loudness_norm_enabled") }
     }
@@ -529,6 +532,7 @@ final class PlayerStore {
     private var artworkTask: Task<Void, Never>?
     private var videoshotTask: Task<Void, Never>?
     private var analysisTask: Task<Void, Never>?
+    private var progressiveObserverTask: Task<Void, Never>?
     var useAutoMixV2Execution: Bool = true
     private var autoMixPrepTask: Task<Void, Never>?
     private var activePreloadTasks: [String: Task<String?, Never>] = [:]
@@ -567,6 +571,17 @@ final class PlayerStore {
         }
         audioEngine.crossfadeLeadSec = crossfadeSec
         audioEngine.onTrackFinished = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.playNext(finished: true, useCrossfade: false)
+            }
+        }
+        audioEngine.onReleaseProgressiveStream = { [weak self] streamId in
+            let coreRef = self?.core
+            Task.detached(priority: .utility) {
+                coreRef?.releaseProgressiveStream(streamId: streamId)
+            }
+        }
+        audioEngine.onProgressiveStreamEnded = { [weak self] in
             Task { @MainActor [weak self] in
                 await self?.playNext(finished: true, useCrossfade: false)
             }
@@ -1856,6 +1871,8 @@ final class PlayerStore {
                     pTask.cancel()
                 }
                 await TrackAnalyzer.shared.cancelBackgroundAnalysis(except: track.id)
+                progressiveObserverTask?.cancel()
+                progressiveObserverTask = nil
 
                 let uncutT0 = CFAbsoluteTimeGetCurrent()
                 let cleanId = await Task.detached(priority: .userInitiated) {
@@ -1864,7 +1881,179 @@ final class PlayerStore {
                 uncutMs = (CFAbsoluteTimeGetCurrent() - uncutT0) * 1000.0
                 guard trackLoadGeneration == myGen else { return }
 
-                if let cleanId {
+                if progressiveStreamingEnabled && !useCrossfade {
+                    var streamInfo: FfiProgressiveStreamInfo?
+                    var streamIsClean = false
+                    if let cleanId {
+                        if censorBypassEnabled {
+                            if let info = try? await Task.detached(priority: .userInitiated, operation: {
+                                try core.startProgressiveStream(trackId: cleanId)
+                            }).value {
+                                streamInfo = info
+                                streamIsClean = true
+                                uncutStatus = .confirmedUncut
+                            } else {
+                                uncutStatus = .uncutUnavailable
+                            }
+                        } else {
+                            uncutStatus = .censoredBySetting
+                        }
+                    }
+                    guard trackLoadGeneration == myGen else {
+                        if let sid = streamInfo?.streamId, sid > 0 {
+                            Task.detached(priority: .utility) { core.releaseProgressiveStream(streamId: sid) }
+                        }
+                        return
+                    }
+                    if streamInfo == nil {
+                        streamInfo = try? await Task.detached(priority: .userInitiated) {
+                            try core.startProgressiveStream(trackId: track.id)
+                        }.value
+                    }
+                    guard trackLoadGeneration == myGen else {
+                        if let sid = streamInfo?.streamId, sid > 0 {
+                            Task.detached(priority: .utility) { core.releaseProgressiveStream(streamId: sid) }
+                        }
+                        return
+                    }
+                    if let info = streamInfo {
+                        if let hitPath = info.cachedPath, info.rawPtr == 0 {
+                            localPath = hitPath
+                            netMode = streamIsClean ? "cached_uncut" : "cached"
+                            netHost = info.endpointHost
+                            netCacheHit = true
+                            cacheResolvedPath(hitPath, isClean: streamIsClean, for: track.id)
+                        } else if info.rawPtr != 0, currentTrack?.id == track.id {
+                            let prepStartTs = CFAbsoluteTimeGetCurrent()
+                            let sid = info.streamId
+                            do {
+                                try audioEngine.playProgressiveStream(
+                                    streamId: sid,
+                                    rawPtr: info.rawPtr,
+                                    generation: info.generation,
+                                    sampleRate: info.sampleRate,
+                                    channels: UInt16(info.channels),
+                                    durationSec: Double(track.durationSec),
+                                    normalizationGain: 1.0
+                                )
+                            } catch {
+                                Task.detached(priority: .utility) { core.releaseProgressiveStream(streamId: sid) }
+                                throw error
+                            }
+                            let audioPrepElapsedMs = (CFAbsoluteTimeGetCurrent() - prepStartTs) * 1000.0
+                            let skipToAudioElapsedMs = (CFAbsoluteTimeGetCurrent() - resolveStartTs) * 1000.0
+                            PerformanceCoordinator.shared.smartPreloadDiagnostics.preparedDeckMissCount += 1
+                            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
+                            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastSkipToAudioMs = skipToAudioElapsedMs
+                            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastDownloadMs = 0.0
+                            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastWaitReason = "progressive_stream"
+
+                            var nd = PerformanceCoordinator.shared.networkDiagnostics
+                            nd.lastEndpointHost = info.endpointHost
+                            nd.lastTrackMode = streamIsClean ? "progressive_uncut" : "progressive_stream"
+                            nd.lastTapToRustMs = tapToRustMs
+                            nd.lastUncutResolveMs = uncutMs
+                            nd.lastUrlResolveMs = info.urlResolveMs
+                            nd.lastHttpTtfbMs = info.httpTtfbMs
+                            nd.lastDownloadMs = 0
+                            nd.lastAudioPrepMs = audioPrepElapsedMs
+                            nd.lastTimeToFirstAudioMs = skipToAudioElapsedMs
+                            nd.cacheMisses += 1
+                            PerformanceCoordinator.shared.networkDiagnostics = nd
+
+                            var ps = ProgressiveStreamDiagnosticsSnapshot()
+                            ps.playbackPath = "AVAudioSourceNode (live)"
+                            ps.initialBufferMs = info.initialBufferMs
+                            ps.actualTtfaMs = skipToAudioElapsedMs
+                            ps.bufferFillMs = info.initialBufferMs
+                            ps.underrunCount = 0
+                            ps.renderedFrames = 0
+                            ps.cacheCompleted = false
+                            PerformanceCoordinator.shared.progressiveStreamDiagnostics = ps
+
+                            if playbackContext.isWave {
+                                PerformanceCoordinator.shared.waveDiagnostics.lastUrlResolveMs = info.urlResolveMs + info.httpTtfbMs
+                                PerformanceCoordinator.shared.waveDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
+                            }
+                            if playbackContext.isWave, isWaveConfirmedActive, queueContext == nil {
+                                sendWaveTrackStartedFeedback(core: core, track: track)
+                            }
+                            isLoadingTrack = false
+                            activeAudioBadge = "Standard"
+                            nowPlaying.update(
+                                title: track.title,
+                                artist: track.artist,
+                                album: track.album,
+                                duration: audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(track.durationSec),
+                                elapsed: 0,
+                                isPlaying: true,
+                                playbackRate: audioEngine.basePlaybackRate,
+                                artwork: currentArtwork,
+                                clearArtwork: currentArtwork == nil,
+                                isLiked: isLiked(track.id)
+                            )
+                            if videoshotsEnabled, let videoshotURL = currentVideoshotURL {
+                                nowPlaying.updateAnimatedArtwork(
+                                    trackId: track.id,
+                                    generation: myArtGen,
+                                    videoshotURL: videoshotURL,
+                                    coverImage: currentArtwork
+                                )
+                            }
+                            preloadNextTrack()
+                            saveState()
+
+                            let tid = track.id
+                            let sr = max(Double(info.sampleRate), 1.0)
+                            let curEffKey = effectiveAnalysisKey(for: tid, isClean: streamIsClean)
+                            progressiveObserverTask = Task { [weak self] in
+                                while !Task.isCancelled {
+                                    try? await Task.sleep(nanoseconds: 250_000_000)
+                                    guard !Task.isCancelled else { break }
+                                    let metrics = await Task.detached(priority: .utility) {
+                                        core.progressiveStreamMetrics(streamId: sid)
+                                    }.value
+                                    guard let self, !Task.isCancelled, self.trackLoadGeneration == myGen, self.currentTrack?.id == tid else { break }
+                                    guard let m = metrics else { break }
+
+                                    var snap = PerformanceCoordinator.shared.progressiveStreamDiagnostics
+                                    snap.bufferFillMs = Double(m.availableFrames) / sr * 1000.0
+                                    snap.underrunCount = Int(m.underrunCount)
+                                    snap.renderedFrames = self.audioEngine.activeProgressiveRenderedFrames
+                                    snap.cacheCompleted = m.cacheCommitted
+                                    PerformanceCoordinator.shared.progressiveStreamDiagnostics = snap
+
+                                    if m.cacheCommitted, let committedPath = m.cachedPath {
+                                        let committedURL = URL(fileURLWithPath: committedPath)
+                                        self.audioEngine.setProgressiveStreamCachedURL(committedURL, streamId: sid)
+                                        self.cacheResolvedPath(committedPath, isClean: streamIsClean, for: tid)
+                                        if let file = try? AVAudioFile(forReading: committedURL) {
+                                            let fSr = file.processingFormat.sampleRate
+                                            let fDur = fSr > 0 ? Double(file.length) / fSr : Double(track.durationSec)
+                                            let details = AudioStreamDetails.inspect(url: committedURL, file: file, durationSec: fDur)
+                                            self.audioEngine.updateActiveAudioDetails(details)
+                                            self.activeAudioBadge = details.categoryLabel
+                                        }
+                                        if !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
+                                            let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, effectiveKey: curEffKey, fileURL: committedURL, priorityTrack: true)
+                                            if !Task.isCancelled && self.currentTrack?.id == tid {
+                                                self.currentBpm = analysis?.detectedBpm
+                                                self.scheduleShadowTransitionPlanIfPossible()
+                                            }
+                                        }
+                                        break
+                                    }
+                                    if m.stateCode >= 4 {
+                                        break
+                                    }
+                                }
+                            }
+                            return
+                        }
+                    }
+                }
+
+                if localPath == nil, let cleanId {
                     if censorBypassEnabled {
                         if let res = try? await Task.detached(priority: .userInitiated, operation: {
                             try core.resolveAndCacheTrackDetailed(trackId: cleanId)
@@ -2010,6 +2199,15 @@ final class PlayerStore {
             nd.retriesCount += netRetries
             if netCacheHit { nd.cacheHits += 1 } else { nd.cacheMisses += 1 }
             PerformanceCoordinator.shared.networkDiagnostics = nd
+            var ps = PerformanceCoordinator.shared.progressiveStreamDiagnostics
+            ps.playbackPath = "AVAudioFile (\(waitReason))"
+            ps.initialBufferMs = 0
+            ps.actualTtfaMs = skipToAudioElapsedMs
+            ps.bufferFillMs = 0
+            ps.underrunCount = 0
+            ps.renderedFrames = 0
+            ps.cacheCompleted = true
+            PerformanceCoordinator.shared.progressiveStreamDiagnostics = ps
             if playbackContext.isWave {
                 PerformanceCoordinator.shared.waveDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
             }

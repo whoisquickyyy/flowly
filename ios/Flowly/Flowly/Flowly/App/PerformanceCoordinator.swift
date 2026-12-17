@@ -186,6 +186,16 @@ struct NetworkDiagnosticsSnapshot: Codable {
     var cacheMisses: Int = 0
 }
 
+struct ProgressiveStreamDiagnosticsSnapshot: Codable {
+    var playbackPath: String = "—"
+    var initialBufferMs: Double = 0
+    var actualTtfaMs: Double = 0
+    var bufferFillMs: Double = 0
+    var underrunCount: Int = 0
+    var renderedFrames: UInt64 = 0
+    var cacheCompleted: Bool = false
+}
+
 struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var transitionId: UUID?
     var plannedStrategy: String = "—"
@@ -404,6 +414,7 @@ final class PerformanceCoordinator {
     var analysisV2Diagnostics = AnalysisV2DiagnosticsSnapshot()
     var playbackStallDiagnostics = PlaybackStallDiagnosticsSnapshot()
     var networkDiagnostics = NetworkDiagnosticsSnapshot()
+    var progressiveStreamDiagnostics = ProgressiveStreamDiagnosticsSnapshot()
     var shuffleDiagnostics = ShuffleDiagnosticsSnapshot()
     private(set) var transitionHistory: [TransitionHistoryEntry] = []
 

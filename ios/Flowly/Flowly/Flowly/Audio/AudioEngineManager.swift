@@ -4,6 +4,17 @@ import AudioToolbox
 import Observation
 import os
 
+@_silgen_name("flowly_stream_pull_pcm")
+private func flowly_stream_pull_pcm(
+    _ handlePtr: UInt64,
+    _ expectedGen: UInt64,
+    _ outLeft: UnsafeMutablePointer<Float>,
+    _ outRight: UnsafeMutablePointer<Float>,
+    _ frameCount: UInt32,
+    _ outFramesWritten: UnsafeMutablePointer<UInt32>,
+    _ outState: UnsafeMutablePointer<UInt8>
+) -> Bool
+
 @Observable
 final class PlaybackProgress {
     var currentTimeSec: Double = 0
@@ -133,6 +144,8 @@ final class AudioEngineManager {
     private let engine = AVAudioEngine()
     private let deckA = AVAudioPlayerNode()
     private let deckB = AVAudioPlayerNode()
+    private let deckInputMixerA = AVAudioMixerNode()
+    private let deckInputMixerB = AVAudioMixerNode()
     private let deckEqA = AVAudioUnitEQ(numberOfBands: 2)
     private let deckEqB = AVAudioUnitEQ(numberOfBands: 2)
     private let mixerA = AVAudioMixerNode()
@@ -160,6 +173,47 @@ final class AudioEngineManager {
     private var fileB: AVAudioFile?
     private var startFrameA: AVAudioFramePosition = 0
     private var startFrameB: AVAudioFramePosition = 0
+
+    private final class ProgressiveDeckStream {
+        let streamId: UInt64
+        let rawPtr: UInt64
+        let generation: UInt64
+        let sampleRate: Double
+        let channels: UInt16
+        let sourceNode: AVAudioSourceNode
+        let renderedFramesPtr: UnsafeMutablePointer<UInt64>
+        let pausedPtr: UnsafeMutablePointer<UInt8>
+        let stateCodePtr: UnsafeMutablePointer<UInt8>
+        var eofHandled: Bool = false
+        var cachedURL: URL?
+
+        init(
+            streamId: UInt64,
+            rawPtr: UInt64,
+            generation: UInt64,
+            sampleRate: Double,
+            channels: UInt16,
+            sourceNode: AVAudioSourceNode,
+            renderedFramesPtr: UnsafeMutablePointer<UInt64>,
+            pausedPtr: UnsafeMutablePointer<UInt8>,
+            stateCodePtr: UnsafeMutablePointer<UInt8>
+        ) {
+            self.streamId = streamId
+            self.rawPtr = rawPtr
+            self.generation = generation
+            self.sampleRate = sampleRate
+            self.channels = channels
+            self.sourceNode = sourceNode
+            self.renderedFramesPtr = renderedFramesPtr
+            self.pausedPtr = pausedPtr
+            self.stateCodePtr = stateCodePtr
+        }
+    }
+
+    private var streamA: ProgressiveDeckStream?
+    private var streamB: ProgressiveDeckStream?
+    var onReleaseProgressiveStream: ((UInt64) -> Void)?
+    var onProgressiveStreamEnded: (() -> Void)?
     private var preparedDeckURL: URL?
     private var preparedDeckFile: AVAudioFile?
     private var preparedDeckDetails: AudioStreamDetails?
@@ -189,17 +243,22 @@ final class AudioEngineManager {
     private(set) var currentOutputDeviceIcon: String = "speaker.wave.2.fill"
     private(set) var activeAudioDetails: AudioStreamDetails?
     var hasLoadedAudio: Bool {
-        (activeDeck == .a ? fileA : fileB) != nil
+        activeDeck == .a ? (fileA != nil || streamA != nil) : (fileB != nil || streamB != nil)
     }
     var activeDeckLabel: String { activeDeck == .a ? "Deck A" : "Deck B" }
     var hasInactiveDeckFile: Bool {
-        (activeDeck == .a ? fileB : fileA) != nil
+        activeDeck == .a ? (fileB != nil || streamB != nil) : (fileA != nil || streamA != nil)
     }
     var activeAudioFormatSummary: String {
-        guard let file = (activeDeck == .a ? fileA : fileB) else { return "Idle" }
-        let sr = Int(file.processingFormat.sampleRate)
-        let ch = file.processingFormat.channelCount
-        return "\(sr) Hz • \(ch)ch"
+        if let file = (activeDeck == .a ? fileA : fileB) {
+            let sr = Int(file.processingFormat.sampleRate)
+            let ch = file.processingFormat.channelCount
+            return "\(sr) Hz • \(ch)ch"
+        }
+        if let stream = (activeDeck == .a ? streamA : streamB) {
+            return "\(Int(stream.sampleRate)) Hz • \(stream.channels)ch (Stream)"
+        }
+        return "Idle"
     }
 
     func restoreDisplayPosition(currentSec: Double, durationSec: Double) {
@@ -252,7 +311,7 @@ final class AudioEngineManager {
     }
 
     private func setupGraph() {
-        [deckA, deckB, deckEqA, deckEqB, varispeedA, varispeedB, pitchA, pitchB, mixerA, mixerB, preamp, eq, reverb, limiter].forEach {
+        [deckA, deckB, deckInputMixerA, deckInputMixerB, deckEqA, deckEqB, varispeedA, varispeedB, pitchA, pitchB, mixerA, mixerB, preamp, eq, reverb, limiter].forEach {
             engine.attach($0)
         }
 
@@ -299,11 +358,13 @@ final class AudioEngineManager {
         AudioUnitSetParameter(limiter.audioUnit, kDynamicsProcessorParam_AttackTime, kAudioUnitScope_Global, 0, 0.002, 0)
         AudioUnitSetParameter(limiter.audioUnit, kDynamicsProcessorParam_ReleaseTime, kAudioUnitScope_Global, 0, 0.08, 0)
 
-        engine.connect(deckA, to: deckEqA, format: nil)
+        engine.connect(deckA, to: deckInputMixerA, format: nil)
+        engine.connect(deckInputMixerA, to: deckEqA, format: nil)
         engine.connect(deckEqA, to: varispeedA, format: nil)
         engine.connect(varispeedA, to: pitchA, format: nil)
         engine.connect(pitchA, to: mixerA, format: nil)
-        engine.connect(deckB, to: deckEqB, format: nil)
+        engine.connect(deckB, to: deckInputMixerB, format: nil)
+        engine.connect(deckInputMixerB, to: deckEqB, format: nil)
         engine.connect(deckEqB, to: varispeedB, format: nil)
         engine.connect(varispeedB, to: pitchB, format: nil)
         engine.connect(pitchB, to: mixerB, format: nil)
@@ -346,6 +407,181 @@ final class AudioEngineManager {
         preparedDeckFile = nil
         preparedDeckDetails = nil
         PerformanceCoordinator.shared.autoMixReadiness.deckReady = false
+    }
+
+    private func detachProgressiveDeck(_ deck: Deck) {
+        let stream: ProgressiveDeckStream?
+        if deck == .a {
+            stream = streamA
+            streamA = nil
+        } else {
+            stream = streamB
+            streamB = nil
+        }
+        guard let stream else { return }
+        engine.disconnectNodeOutput(stream.sourceNode)
+        engine.detach(stream.sourceNode)
+        stream.renderedFramesPtr.deallocate()
+        stream.pausedPtr.deallocate()
+        stream.stateCodePtr.deallocate()
+        onReleaseProgressiveStream?(stream.streamId)
+    }
+
+    func setProgressiveStreamCachedURL(_ url: URL, streamId: UInt64) {
+        if streamA?.streamId == streamId {
+            streamA?.cachedURL = url
+        } else if streamB?.streamId == streamId {
+            streamB?.cachedURL = url
+        }
+    }
+
+    func updateActiveAudioDetails(_ details: AudioStreamDetails) {
+        activeAudioDetails = details
+    }
+
+    var activeProgressiveRenderedFrames: UInt64 {
+        if let s = (activeDeck == .a ? streamA : streamB) {
+            return s.renderedFramesPtr.pointee
+        }
+        return 0
+    }
+
+    func playProgressiveStream(
+        streamId: UInt64,
+        rawPtr: UInt64,
+        generation: UInt64,
+        sampleRate: UInt32,
+        channels: UInt16,
+        durationSec: Double,
+        normalizationGain: Float = 1.0
+    ) throws {
+        ensureGraphConfigured()
+        try? AVAudioSession.sharedInstance().setActive(true)
+        if !engine.isRunning {
+            try engine.start()
+        }
+
+        clearPreparedDeck()
+        crossfadeTimer?.invalidate()
+        crossfadeTimer = nil
+        scheduledTransitionTimer?.cancel()
+        scheduledTransitionTimer = nil
+        scheduledDeck = nil
+        isCrossfading = false
+        transitionState = .idle
+        transitionGeneration += 1
+        playbackGeneration += 1
+
+        deckA.stop()
+        deckB.stop()
+        detachProgressiveDeck(.a)
+        detachProgressiveDeck(.b)
+        fileA = nil
+        fileB = nil
+        mixerA.outputVolume = 0.0
+        mixerB.outputVolume = 0.0
+
+        activeDeck = .a
+        let safeSR = Double(max(sampleRate, 8_000))
+        guard let streamFormat = AVAudioFormat(
+            commonFormat: .pcmFormatFloat32,
+            sampleRate: safeSR,
+            channels: 2,
+            interleaved: false
+        ) else {
+            throw NSError(domain: "AudioEngineManager", code: -1, userInfo: [NSLocalizedDescriptionKey: "Invalid stream audio format"])
+        }
+
+        let renderedFramesPtr = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+        renderedFramesPtr.initialize(to: 0)
+        let pausedPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        pausedPtr.initialize(to: 0)
+        let stateCodePtr = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
+        stateCodePtr.initialize(to: 0)
+
+        let sourceNode = AVAudioSourceNode(format: streamFormat) { _, _, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard abl.count >= 2,
+                  let leftBuf = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let rightBuf = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                return noErr
+            }
+            let count = Int(frameCount)
+            if pausedPtr.pointee != 0 {
+                for i in 0..<count {
+                    leftBuf[i] = 0
+                    rightBuf[i] = 0
+                }
+                return noErr
+            }
+            var written: UInt32 = 0
+            var stateCode: UInt8 = 0
+            let ok = flowly_stream_pull_pcm(
+                rawPtr,
+                generation,
+                leftBuf,
+                rightBuf,
+                frameCount,
+                &written,
+                &stateCode
+            )
+            stateCodePtr.pointee = stateCode
+            if ok && written > 0 {
+                renderedFramesPtr.pointee &+= UInt64(written)
+            }
+            let w = Int(written)
+            if w < count {
+                for i in w..<count {
+                    leftBuf[i] = 0
+                    rightBuf[i] = 0
+                }
+            }
+            return noErr
+        }
+
+        let stream = ProgressiveDeckStream(
+            streamId: streamId,
+            rawPtr: rawPtr,
+            generation: generation,
+            sampleRate: safeSR,
+            channels: channels,
+            sourceNode: sourceNode,
+            renderedFramesPtr: renderedFramesPtr,
+            pausedPtr: pausedPtr,
+            stateCodePtr: stateCodePtr
+        )
+        streamA = stream
+
+        self.durationSec = max(durationSec, 0)
+        self.activeAudioDetails = AudioStreamDetails(
+            codec: "Stream",
+            sampleRateHz: Int(safeSR),
+            channelCount: Int(channels),
+            bitDepth: nil,
+            bitrateKbps: nil,
+            isLossless: false
+        )
+        self.currentTimeSec = 0
+        self.approachingEndFired = false
+        self.prepTransitionFired = false
+        self.wasPlayingBeforeInterruption = false
+
+        let safeNormGain = min(max(normalizationGain, 0.25), 2.0)
+        self.activeTrackNormalizationGain = safeNormGain
+        mixerA.outputVolume = safeNormGain
+        deckEqA.bands[0].gain = 0.0
+        deckEqA.bands[1].bypass = true
+        varispeedA.rate = basePlaybackRate
+        varispeedA.bypass = abs(basePlaybackRate - 1.0) <= 0.004
+        let usePitchForCents = abs(pitchA.pitch) > 1.0
+        pitchA.rate = 1.0
+        pitchA.bypass = !usePitchForCents
+
+        engine.attach(sourceNode)
+        engine.connect(sourceNode, to: deckInputMixerA, format: streamFormat)
+        lastPlayWasPreparedDeckHit = false
+        isPlaying = true
+        startPositionTimer()
     }
 
     func playLocalFile(
@@ -414,6 +650,7 @@ final class AudioEngineManager {
         } else {
             // Ensure any prior outgoing deck from an interrupted crossfade is stopped & silenced
             outgoingNode.stop()
+            detachProgressiveDeck(outgoingDeck)
             outgoingMixer.outputVolume = 0.0
             outgoingEq.bands[0].gain = 0.0
             outgoingEq.bands[1].bypass = true
@@ -425,6 +662,7 @@ final class AudioEngineManager {
         let mixer = activeDeck == .a ? mixerA : mixerB
 
         node.stop()
+        detachProgressiveDeck(activeDeck)
         playbackGeneration += 1
         let gen = playbackGeneration
 
@@ -758,12 +996,27 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.failedConditionDetail = plan.failedConditionDetail
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.rejectedStrategies = plan.rejectedStrategies
 
-        guard isPlaying,
-              let outgoingFile = (activeDeck == .a ? fileA : fileB),
-              let outgoingRenderTime = (activeDeck == .a ? deckA : deckB).lastRenderTime,
-              let outgoingPlayerTime = (activeDeck == .a ? deckA : deckB).playerTime(forNodeTime: outgoingRenderTime),
-              outgoingFile.processingFormat.sampleRate > 0,
-              outgoingPlayerTime.sampleRate > 0 else {
+        guard isPlaying else {
+            transitionState = .fallback
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Outgoing render clock unavailable"
+            commitCurrentTransitionHistory(state: AutoMixTransitionState.fallback.rawValue)
+            return false
+        }
+        let outgoingFile = (activeDeck == .a ? fileA : fileB)
+        let outgoingStream = (activeDeck == .a ? streamA : streamB)
+        var outCurrentSecForClock: Double?
+        if let outgoingFile,
+           let outgoingRenderTime = (activeDeck == .a ? deckA : deckB).lastRenderTime,
+           let outgoingPlayerTime = (activeDeck == .a ? deckA : deckB).playerTime(forNodeTime: outgoingRenderTime),
+           outgoingFile.processingFormat.sampleRate > 0,
+           outgoingPlayerTime.sampleRate > 0 {
+            let outStartFrameRef = activeDeck == .a ? startFrameA : startFrameB
+            outCurrentSecForClock = Double(outStartFrameRef + outgoingPlayerTime.sampleTime) / outgoingFile.processingFormat.sampleRate
+        } else if let outgoingStream, outgoingStream.sampleRate > 0 {
+            outCurrentSecForClock = Double(outgoingStream.renderedFramesPtr.pointee) / outgoingStream.sampleRate
+        }
+        guard let outCurrentSec = outCurrentSecForClock else {
             transitionState = .fallback
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Outgoing render clock unavailable"
@@ -815,9 +1068,6 @@ final class AudioEngineManager {
             return false
         }
 
-        let outSR = outgoingFile.processingFormat.sampleRate
-        let outStartFrameRef = outgoingDeck == .a ? startFrameA : startFrameB
-        let outCurrentSec = Double(outStartFrameRef + outgoingPlayerTime.sampleTime) / outSR
         let rawDeltaSec = plan.outStartSourceSec - outCurrentSec
         if rawDeltaSec < 0.03 {
             transitionState = .fallback
@@ -852,7 +1102,8 @@ final class AudioEngineManager {
         let dspLatencySec = usePitchLock ? min(max(incomingPitch.latency, 0.0), 0.15) : 0.0
         let compensatedDeltaSec = max(0.02, rawDeltaSec - dspLatencySec)
         let hostNow = mach_absolute_time()
-        let rawTargetHostTime = outgoingRenderTime.hostTime + AVAudioTime.hostTime(forSeconds: compensatedDeltaSec)
+        let baseHostTime = outgoingNode.lastRenderTime?.hostTime ?? hostNow
+        let rawTargetHostTime = baseHostTime + AVAudioTime.hostTime(forSeconds: compensatedDeltaSec)
         let minSafeHostTime = hostNow + AVAudioTime.hostTime(forSeconds: 0.08)
         let targetHostTime = max(rawTargetHostTime, minSafeHostTime)
         // If lead time is tight (<= 100ms), schedule at: nil so AVAudioPlayerNode never drops the segment on a missed hostTime.
@@ -984,10 +1235,17 @@ final class AudioEngineManager {
 
                 // Measure actual source position at transition handoff
                 let actualSourceSec: Double? = {
-                    guard let rt = outgoingNode.lastRenderTime,
-                          let pt = outgoingNode.playerTime(forNodeTime: rt),
-                          outSR > 0 else { return nil }
-                    return Double(outStartFrameRef + pt.sampleTime) / outSR
+                    if let outFile = outgoingFile,
+                       let rt = outgoingNode.lastRenderTime,
+                       let pt = outgoingNode.playerTime(forNodeTime: rt),
+                       outFile.processingFormat.sampleRate > 0 {
+                        let outStartFrameRef = outgoingDeck == .a ? self.startFrameA : self.startFrameB
+                        return Double(outStartFrameRef + pt.sampleTime) / outFile.processingFormat.sampleRate
+                    }
+                    if let outStream = outgoingStream, outStream.sampleRate > 0 {
+                        return Double(outStream.renderedFramesPtr.pointee) / outStream.sampleRate
+                    }
+                    return nil
                 }()
                 if let actualSourceSec {
                     PerformanceCoordinator.shared.autoMixExecutionDiagnostics.actualStartSourceSec = actualSourceSec
@@ -1079,6 +1337,7 @@ final class AudioEngineManager {
                 if plan.durationSec <= 0.15 {
                     if incomingNode.isPlaying && self.engine.isRunning {
                         outgoingNode.stop()
+                        self.detachProgressiveDeck(outgoingDeck)
                         outgoingMixer.outputVolume = 0.0
                     }
                     incomingMixer.outputVolume = inGain
@@ -1207,6 +1466,7 @@ final class AudioEngineManager {
                             }
                             if incomingNode.isPlaying && self.engine.isRunning {
                                 outgoingNode.stop()
+                                self.detachProgressiveDeck(outgoingDeck)
                                 outgoingMixer.outputVolume = 0.0
                             } else {
                                 PerformanceCoordinator.shared.playbackStallDiagnostics.stallCount += 1
@@ -1304,6 +1564,10 @@ final class AudioEngineManager {
         wasPlayingBeforeInterruption = false
         deckA.stop()
         deckB.stop()
+        detachProgressiveDeck(.a)
+        detachProgressiveDeck(.b)
+        fileA = nil
+        fileB = nil
         mixerA.outputVolume = 0.0
         mixerB.outputVolume = 0.0
         deckEqA.bands[0].gain = 0.0
@@ -1326,6 +1590,30 @@ final class AudioEngineManager {
     }
 
     func togglePlayPause() {
+        if let stream = (activeDeck == .a ? streamA : streamB) {
+            ensureGraphConfigured()
+            if isPlaying {
+                cancelScheduledTransition(reason: "Paused during transition")
+                stream.pausedPtr.pointee = 1
+                isPlaying = false
+                wasPlayingBeforeInterruption = false
+                stopPositionTimer()
+            } else {
+                do {
+                    try AVAudioSession.sharedInstance().setActive(true)
+                    if !engine.isRunning {
+                        try engine.start()
+                    }
+                    stream.pausedPtr.pointee = 0
+                    isPlaying = true
+                    wasPlayingBeforeInterruption = false
+                    startPositionTimer()
+                } catch {
+                    isPlaying = false
+                }
+            }
+            return
+        }
         let hasFile = (activeDeck == .a ? fileA != nil : fileB != nil)
         guard hasFile else { return }
         ensureGraphConfigured()
@@ -1353,6 +1641,15 @@ final class AudioEngineManager {
     }
 
     func seek(to seconds: Double) {
+        if activeDeck == .a ? fileA == nil : fileB == nil {
+            if let stream = (activeDeck == .a ? streamA : streamB),
+               let cachedURL = stream.cachedURL {
+                let clamped = min(max(seconds, 0), durationSec)
+                let norm = activeTrackNormalizationGain
+                try? playLocalFile(url: cachedURL, startAtSec: clamped, normalizationGain: norm)
+            }
+            return
+        }
         let file = activeDeck == .a ? fileA : fileB
         guard let file else { return }
         let sampleRate = file.processingFormat.sampleRate
@@ -1472,6 +1769,13 @@ final class AudioEngineManager {
 
     func liveCurrentTimeSec() -> Double {
         guard isPlaying else { return currentTimeSec }
+        if let stream = (activeDeck == .a ? streamA : streamB), stream.sampleRate > 0 {
+            let renderedSec = Double(stream.renderedFramesPtr.pointee) / stream.sampleRate
+            if durationSec > 0 {
+                return min(max(renderedSec, 0), durationSec)
+            }
+            return max(renderedSec, 0)
+        }
         let node = activeDeck == .a ? deckA : deckB
         let file = activeDeck == .a ? fileA : fileB
         let startFrame = activeDeck == .a ? startFrameA : startFrameB
@@ -1489,20 +1793,36 @@ final class AudioEngineManager {
     }
 
     func updatePlaybackPosition() {
-        let node = activeDeck == .a ? deckA : deckB
-        let file = activeDeck == .a ? fileA : fileB
-        let startFrame = activeDeck == .a ? startFrameA : startFrameB
+        if let stream = (activeDeck == .a ? streamA : streamB), stream.sampleRate > 0 {
+            let renderedSec = Double(stream.renderedFramesPtr.pointee) / stream.sampleRate
+            currentTimeSec = durationSec > 0 ? min(max(renderedSec, 0), durationSec) : max(renderedSec, 0)
+            if stream.stateCodePtr.pointee == 3 && !stream.eofHandled {
+                stream.eofHandled = true
+                isPlaying = false
+                stopPositionTimer()
+                if let cb = onProgressiveStreamEnded {
+                    cb()
+                } else {
+                    onTrackFinished?()
+                }
+                return
+            }
+        } else {
+            let node = activeDeck == .a ? deckA : deckB
+            let file = activeDeck == .a ? fileA : fileB
+            let startFrame = activeDeck == .a ? startFrameA : startFrameB
 
-        guard let file,
-              let nodeTime = node.lastRenderTime,
-              let playerTime = node.playerTime(forNodeTime: nodeTime),
-              file.processingFormat.sampleRate > 0,
-              playerTime.sampleRate > 0 else {
-            return
+            guard let file,
+                  let nodeTime = node.lastRenderTime,
+                  let playerTime = node.playerTime(forNodeTime: nodeTime),
+                  file.processingFormat.sampleRate > 0,
+                  playerTime.sampleRate > 0 else {
+                return
+            }
+            let startSec = Double(startFrame) / file.processingFormat.sampleRate
+            let renderedSec = Double(playerTime.sampleTime) / playerTime.sampleRate
+            currentTimeSec = min(max(startSec + renderedSec, 0), durationSec)
         }
-        let startSec = Double(startFrame) / file.processingFormat.sampleRate
-        let renderedSec = Double(playerTime.sampleTime) / playerTime.sampleRate
-        currentTimeSec = min(max(startSec + renderedSec, 0), durationSec)
 
         if visualizerTapInstalled {
             let sample = visualizerTapLock.withLock { s -> VisualizerTapSample? in

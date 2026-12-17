@@ -6,6 +6,8 @@ pub mod models;
 pub mod network;
 pub mod progressive_stream;
 pub mod providers;
+
+pub use progressive_stream::flowly_stream_pull_pcm;
 pub mod smart_queue;
 pub mod track_cache;
 pub mod transition_planner;
@@ -439,6 +441,32 @@ pub struct FfiTrackResolveResult {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiProgressiveStreamInfo {
+    pub stream_id: u64,
+    pub raw_ptr: u64,
+    pub generation: u64,
+    pub cache_key: String,
+    pub cached_path: Option<String>,
+    pub sample_rate: u32,
+    pub channels: u32,
+    pub endpoint_host: String,
+    pub url_resolve_ms: f64,
+    pub http_ttfb_ms: f64,
+    pub initial_buffer_ms: f64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiProgressiveStreamMetrics {
+    pub state_code: u8,
+    pub available_frames: u64,
+    pub frames_decoded: u64,
+    pub frames_consumed: u64,
+    pub underrun_count: u64,
+    pub cache_committed: bool,
+    pub cached_path: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiPostReportResult {
     pub plays_ok: bool,
     pub plays_status: u16,
@@ -465,6 +493,10 @@ pub struct FlowlyCore {
     audio_analyzer: Arc<AudioAnalyzerEngine>,
     transition_planner: Arc<TransitionPlannerEngine>,
     wave_recorder: Arc<WaveSessionRecorder>,
+    progressive_streams: std::sync::Mutex<
+        HashMap<u64, (String, Arc<progressive_stream::ProgressiveStreamSession>)>,
+    >,
+    progressive_gen: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[uniffi::export]
@@ -494,6 +526,8 @@ impl FlowlyCore {
         let audio_analyzer = Arc::new(AudioAnalyzerEngine::new(&cache_path));
         let transition_planner = Arc::new(TransitionPlannerEngine::new());
         let wave_recorder = Arc::new(WaveSessionRecorder::default());
+        let progressive_streams = std::sync::Mutex::new(HashMap::new());
+        let progressive_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
         let lyrics_v2 = Arc::new(LyricsEngine::new(
             &data_path,
             &cache_path,
@@ -524,6 +558,8 @@ impl FlowlyCore {
             audio_analyzer,
             transition_planner,
             wave_recorder,
+            progressive_streams,
+            progressive_gen,
         }))
     }
 
@@ -1436,6 +1472,253 @@ impl FlowlyCore {
                 retries,
             })
         })
+    }
+
+    /// Starts progressive HTTP + Symphonia streaming for a cold track (or returns `cached_path` on cache hit).
+    pub fn start_progressive_stream(
+        &self,
+        track_id: String,
+    ) -> Result<FfiProgressiveStreamInfo, FlowlyError> {
+        use std::sync::atomic::Ordering;
+        self.rt.block_on(async {
+            let is_direct_url =
+                track_id.starts_with("http://") || track_id.starts_with("https://");
+            let (start_epoch, account_scope, quality) = {
+                let ym = self.yandex.read().await;
+                (ym.auth_epoch(), ym.account_scope(), ym.quality())
+            };
+
+            let cache_key: String = if is_direct_url {
+                use md5::{Digest, Md5};
+                let mut h = Md5::new();
+                h.update(track_id.as_bytes());
+                format!("public_direct_{:x}", h.finalize())
+            } else {
+                let safe_id: String = track_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("{account_scope}_ym_q{quality}_{safe_id}")
+            };
+
+            if let Some(hit) = self.ios_audio_cache.lookup(&cache_key) {
+                return Ok(FfiProgressiveStreamInfo {
+                    stream_id: 0,
+                    raw_ptr: 0,
+                    generation: 0,
+                    cache_key,
+                    cached_path: Some(hit.to_string_lossy().to_string()),
+                    sample_rate: 0,
+                    channels: 0,
+                    endpoint_host: "cache://AudioCacheV2".to_string(),
+                    url_resolve_ms: 0.0,
+                    http_ttfb_ms: 0.0,
+                    initial_buffer_ms: 0.0,
+                });
+            }
+
+            let mut retried_expired = false;
+            let mut total_url_ms: f64 = 0.0;
+            let mut last_host = String::new();
+            let (resp, ttfb_ms) = loop {
+                let url_t0 = std::time::Instant::now();
+                let (url, client) = if is_direct_url {
+                    (track_id.clone(), network::proxy::shared_direct_client())
+                } else {
+                    let ym = self.yandex.read().await;
+                    if ym.auth_epoch() != start_epoch {
+                        return Err(FlowlyError::Auth {
+                            msg: "Account changed during progressive stream resolution".to_string(),
+                        });
+                    }
+                    let url = ym.resolve_playback_url(&track_id).await?.ok_or_else(|| {
+                        FlowlyError::NotFound {
+                            msg: format!("No playback URL for track {track_id}"),
+                        }
+                    })?;
+                    (url, ym.client().clone())
+                };
+                total_url_ms += url_t0.elapsed().as_secs_f64() * 1000.0;
+                if let Ok(parsed) = url::Url::parse(&url) {
+                    last_host = parsed.host_str().unwrap_or("cdn").to_string();
+                }
+
+                let ttfb_t0 = std::time::Instant::now();
+                let resp = client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
+                let ttfb_ms = ttfb_t0.elapsed().as_secs_f64() * 1000.0;
+
+                let status = resp.status();
+                if !is_direct_url
+                    && !retried_expired
+                    && (status == reqwest::StatusCode::FORBIDDEN
+                        || status == reqwest::StatusCode::GONE)
+                {
+                    retried_expired = true;
+                    let ym = self.yandex.read().await;
+                    ym.invalidate_resolved_url(&track_id);
+                    continue;
+                }
+                if !status.is_success() {
+                    return Err(FlowlyError::Network {
+                        msg: format!("HTTP {} starting progressive stream", status),
+                    });
+                }
+                break (resp, ttfb_ms);
+            };
+
+            let ext_hint = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|ct| {
+                    let c = ct.to_lowercase();
+                    if c.contains("flac") {
+                        Some("flac".to_string())
+                    } else if c.contains("mpeg") || c.contains("mp3") {
+                        Some("mp3".to_string())
+                    } else if c.contains("mp4") || c.contains("aac") {
+                        Some("m4a".to_string())
+                    } else if c.contains("ogg") {
+                        Some("ogg".to_string())
+                    } else if c.contains("wav") {
+                        Some("wav".to_string())
+                    } else {
+                        None
+                    }
+                });
+
+            let stream_id = self.progressive_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let cfg = progressive_stream::StreamConfig {
+                generation: stream_id,
+                ..Default::default()
+            };
+
+            let buf_t0 = std::time::Instant::now();
+            let session = progressive_stream::ProgressiveStreamSession::start_from_response(
+                resp,
+                Some(Arc::clone(&self.ios_audio_cache)),
+                Some(cache_key.clone()),
+                ext_hint,
+                cfg,
+                Arc::clone(&self.progressive_gen),
+            );
+
+            // Wait for initial prebuffer (target ~150-350ms, bounded at 3s)
+            loop {
+                let st = session.pcm.state();
+                match st {
+                    progressive_stream::StreamState::Ready | progressive_stream::StreamState::Eof => {
+                        break;
+                    }
+                    progressive_stream::StreamState::NetworkError(msg) => {
+                        session.cancel();
+                        return Err(FlowlyError::Network { msg });
+                    }
+                    progressive_stream::StreamState::Cancelled => {
+                        return Err(FlowlyError::Internal {
+                            msg: "Progressive stream cancelled".to_string(),
+                        });
+                    }
+                    _ => {
+                        if buf_t0.elapsed() > std::time::Duration::from_secs(3) {
+                            session.cancel();
+                            return Err(FlowlyError::Network {
+                                msg: "Timed out buffering initial PCM frames".to_string(),
+                            });
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(8)).await;
+                    }
+                }
+            }
+            let initial_buffer_ms = buf_t0.elapsed().as_secs_f64() * 1000.0;
+            let sample_rate = session.pcm.sample_rate().max(44_100);
+            let channels = session.pcm.channels().max(1) as u32;
+            let raw_ptr = Arc::as_ptr(&session) as u64;
+
+            if let Ok(mut map) = self.progressive_streams.lock() {
+                map.insert(stream_id, (cache_key.clone(), session));
+            }
+
+            Ok(FfiProgressiveStreamInfo {
+                stream_id,
+                raw_ptr,
+                generation: stream_id,
+                cache_key,
+                cached_path: None,
+                sample_rate,
+                channels,
+                endpoint_host: last_host,
+                url_resolve_ms: total_url_ms,
+                http_ttfb_ms: ttfb_ms,
+                initial_buffer_ms,
+            })
+        })
+    }
+
+    pub fn progressive_stream_metrics(
+        &self,
+        stream_id: u64,
+    ) -> Option<FfiProgressiveStreamMetrics> {
+        let (cache_key, session) = {
+            let map = self.progressive_streams.lock().ok()?;
+            map.get(&stream_id).cloned()?
+        };
+        let m = session.metrics();
+        let st_code = match session.pcm.state() {
+            progressive_stream::StreamState::Buffering => progressive_stream::STREAM_STATE_BUFFERING,
+            progressive_stream::StreamState::Ready => progressive_stream::STREAM_STATE_READY,
+            progressive_stream::StreamState::UnderrunRecovering => {
+                progressive_stream::STREAM_STATE_UNDERRUN
+            }
+            progressive_stream::StreamState::Eof => progressive_stream::STREAM_STATE_EOF,
+            progressive_stream::StreamState::NetworkError(_) => {
+                progressive_stream::STREAM_STATE_ERROR
+            }
+            progressive_stream::StreamState::Cancelled => progressive_stream::STREAM_STATE_CANCELLED,
+        };
+        let cached_path = if m.cache_committed {
+            self.ios_audio_cache
+                .lookup(&cache_key)
+                .map(|p| p.to_string_lossy().to_string())
+        } else {
+            None
+        };
+        Some(FfiProgressiveStreamMetrics {
+            state_code: st_code,
+            available_frames: session.pcm.available_frames() as u64,
+            frames_decoded: m.frames_decoded,
+            frames_consumed: m.frames_consumed,
+            underrun_count: m.underrun_count,
+            cache_committed: m.cache_committed,
+            cached_path,
+        })
+    }
+
+    pub fn cancel_progressive_stream(&self, stream_id: u64) {
+        if let Ok(map) = self.progressive_streams.lock() {
+            if let Some((_, session)) = map.get(&stream_id) {
+                session.cancel();
+            }
+        }
+    }
+
+    /// Releases the `Arc<ProgressiveStreamSession>` ONLY after `AVAudioSourceNode` is stopped & detached.
+    pub fn release_progressive_stream(&self, stream_id: u64) {
+        if let Ok(mut map) = self.progressive_streams.lock() {
+            if let Some((_, session)) = map.remove(&stream_id) {
+                session.cancel();
+            }
+        }
     }
 
     pub fn get_cached_audio_analysis(&self, track_id: String) -> Option<AudioAnalysisV2> {

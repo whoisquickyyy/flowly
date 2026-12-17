@@ -742,6 +742,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func cancelAudioAnalysis(trackId: String) 
     
+    func cancelProgressiveStream(streamId: UInt64) 
+    
     func checkAiTracks(ids: [String])  -> [FfiAiResult]
     
     func clearAudioAnalysisCache() 
@@ -790,6 +792,13 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func pollYandexDeviceAuth(deviceCode: String) throws  -> String?
     
+    func progressiveStreamMetrics(streamId: UInt64)  -> FfiProgressiveStreamMetrics?
+    
+    /**
+     * Releases the `Arc<ProgressiveStreamSession>` ONLY after `AVAudioSourceNode` is stopped & detached.
+     */
+    func releaseProgressiveStream(streamId: UInt64) 
+    
     func reportPlay(trackId: String, playedSec: Double, finished: Bool, context: String, contextItem: String, isWave: Bool) 
     
     func reportPlayDetailed(trackId: String, playedSec: Double, trackDurationSec: Double?, finished: Bool, context: String, contextItem: String, isWave: Bool)  -> FfiPostReportResult
@@ -831,6 +840,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
     func setYandexToken(token: String, accountName: String?) 
     
     func similarTracks(trackId: String) throws  -> [FfiTrack]
+    
+    /**
+     * Starts progressive HTTP + Symphonia streaming for a cold track (or returns `cached_path` on cache hit).
+     */
+    func startProgressiveStream(trackId: String) throws  -> FfiProgressiveStreamInfo
     
     func startYandexDeviceAuth() throws  -> FfiDeviceAuth
     
@@ -977,6 +991,13 @@ open func cacheDir() -> String {
 open func cancelAudioAnalysis(trackId: String) {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_cancel_audio_analysis(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
+    )
+}
+}
+    
+open func cancelProgressiveStream(streamId: UInt64) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_cancel_progressive_stream(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(streamId),$0
     )
 }
 }
@@ -1164,6 +1185,24 @@ open func pollYandexDeviceAuth(deviceCode: String)throws  -> String? {
 })
 }
     
+open func progressiveStreamMetrics(streamId: UInt64) -> FfiProgressiveStreamMetrics? {
+    return try!  FfiConverterOptionTypeFfiProgressiveStreamMetrics.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_progressive_stream_metrics(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(streamId),$0
+    )
+})
+}
+    
+    /**
+     * Releases the `Arc<ProgressiveStreamSession>` ONLY after `AVAudioSourceNode` is stopped & detached.
+     */
+open func releaseProgressiveStream(streamId: UInt64) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_release_progressive_stream(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(streamId),$0
+    )
+}
+}
+    
 open func reportPlay(trackId: String, playedSec: Double, finished: Bool, context: String, contextItem: String, isWave: Bool) {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_report_play(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),
@@ -1309,6 +1348,17 @@ open func setYandexToken(token: String, accountName: String?) {try! rustCall() {
 open func similarTracks(trackId: String)throws  -> [FfiTrack] {
     return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_similar_tracks(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+    /**
+     * Starts progressive HTTP + Symphonia streaming for a cold track (or returns `cached_path` on cache hit).
+     */
+open func startProgressiveStream(trackId: String)throws  -> FfiProgressiveStreamInfo {
+    return try  FfiConverterTypeFfiProgressiveStreamInfo.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_start_progressive_stream(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
     )
 })
@@ -3527,6 +3577,250 @@ public func FfiConverterTypeFfiPostReportResult_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeFfiPostReportResult_lower(_ value: FfiPostReportResult) -> RustBuffer {
     return FfiConverterTypeFfiPostReportResult.lower(value)
+}
+
+
+public struct FfiProgressiveStreamInfo {
+    public var streamId: UInt64
+    public var rawPtr: UInt64
+    public var generation: UInt64
+    public var cacheKey: String
+    public var cachedPath: String?
+    public var sampleRate: UInt32
+    public var channels: UInt32
+    public var endpointHost: String
+    public var urlResolveMs: Double
+    public var httpTtfbMs: Double
+    public var initialBufferMs: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(streamId: UInt64, rawPtr: UInt64, generation: UInt64, cacheKey: String, cachedPath: String?, sampleRate: UInt32, channels: UInt32, endpointHost: String, urlResolveMs: Double, httpTtfbMs: Double, initialBufferMs: Double) {
+        self.streamId = streamId
+        self.rawPtr = rawPtr
+        self.generation = generation
+        self.cacheKey = cacheKey
+        self.cachedPath = cachedPath
+        self.sampleRate = sampleRate
+        self.channels = channels
+        self.endpointHost = endpointHost
+        self.urlResolveMs = urlResolveMs
+        self.httpTtfbMs = httpTtfbMs
+        self.initialBufferMs = initialBufferMs
+    }
+}
+
+
+
+extension FfiProgressiveStreamInfo: Equatable, Hashable {
+    public static func ==(lhs: FfiProgressiveStreamInfo, rhs: FfiProgressiveStreamInfo) -> Bool {
+        if lhs.streamId != rhs.streamId {
+            return false
+        }
+        if lhs.rawPtr != rhs.rawPtr {
+            return false
+        }
+        if lhs.generation != rhs.generation {
+            return false
+        }
+        if lhs.cacheKey != rhs.cacheKey {
+            return false
+        }
+        if lhs.cachedPath != rhs.cachedPath {
+            return false
+        }
+        if lhs.sampleRate != rhs.sampleRate {
+            return false
+        }
+        if lhs.channels != rhs.channels {
+            return false
+        }
+        if lhs.endpointHost != rhs.endpointHost {
+            return false
+        }
+        if lhs.urlResolveMs != rhs.urlResolveMs {
+            return false
+        }
+        if lhs.httpTtfbMs != rhs.httpTtfbMs {
+            return false
+        }
+        if lhs.initialBufferMs != rhs.initialBufferMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(streamId)
+        hasher.combine(rawPtr)
+        hasher.combine(generation)
+        hasher.combine(cacheKey)
+        hasher.combine(cachedPath)
+        hasher.combine(sampleRate)
+        hasher.combine(channels)
+        hasher.combine(endpointHost)
+        hasher.combine(urlResolveMs)
+        hasher.combine(httpTtfbMs)
+        hasher.combine(initialBufferMs)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProgressiveStreamInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProgressiveStreamInfo {
+        return
+            try FfiProgressiveStreamInfo(
+                streamId: FfiConverterUInt64.read(from: &buf), 
+                rawPtr: FfiConverterUInt64.read(from: &buf), 
+                generation: FfiConverterUInt64.read(from: &buf), 
+                cacheKey: FfiConverterString.read(from: &buf), 
+                cachedPath: FfiConverterOptionString.read(from: &buf), 
+                sampleRate: FfiConverterUInt32.read(from: &buf), 
+                channels: FfiConverterUInt32.read(from: &buf), 
+                endpointHost: FfiConverterString.read(from: &buf), 
+                urlResolveMs: FfiConverterDouble.read(from: &buf), 
+                httpTtfbMs: FfiConverterDouble.read(from: &buf), 
+                initialBufferMs: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProgressiveStreamInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.streamId, into: &buf)
+        FfiConverterUInt64.write(value.rawPtr, into: &buf)
+        FfiConverterUInt64.write(value.generation, into: &buf)
+        FfiConverterString.write(value.cacheKey, into: &buf)
+        FfiConverterOptionString.write(value.cachedPath, into: &buf)
+        FfiConverterUInt32.write(value.sampleRate, into: &buf)
+        FfiConverterUInt32.write(value.channels, into: &buf)
+        FfiConverterString.write(value.endpointHost, into: &buf)
+        FfiConverterDouble.write(value.urlResolveMs, into: &buf)
+        FfiConverterDouble.write(value.httpTtfbMs, into: &buf)
+        FfiConverterDouble.write(value.initialBufferMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProgressiveStreamInfo_lift(_ buf: RustBuffer) throws -> FfiProgressiveStreamInfo {
+    return try FfiConverterTypeFfiProgressiveStreamInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProgressiveStreamInfo_lower(_ value: FfiProgressiveStreamInfo) -> RustBuffer {
+    return FfiConverterTypeFfiProgressiveStreamInfo.lower(value)
+}
+
+
+public struct FfiProgressiveStreamMetrics {
+    public var stateCode: UInt8
+    public var availableFrames: UInt64
+    public var framesDecoded: UInt64
+    public var framesConsumed: UInt64
+    public var underrunCount: UInt64
+    public var cacheCommitted: Bool
+    public var cachedPath: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(stateCode: UInt8, availableFrames: UInt64, framesDecoded: UInt64, framesConsumed: UInt64, underrunCount: UInt64, cacheCommitted: Bool, cachedPath: String?) {
+        self.stateCode = stateCode
+        self.availableFrames = availableFrames
+        self.framesDecoded = framesDecoded
+        self.framesConsumed = framesConsumed
+        self.underrunCount = underrunCount
+        self.cacheCommitted = cacheCommitted
+        self.cachedPath = cachedPath
+    }
+}
+
+
+
+extension FfiProgressiveStreamMetrics: Equatable, Hashable {
+    public static func ==(lhs: FfiProgressiveStreamMetrics, rhs: FfiProgressiveStreamMetrics) -> Bool {
+        if lhs.stateCode != rhs.stateCode {
+            return false
+        }
+        if lhs.availableFrames != rhs.availableFrames {
+            return false
+        }
+        if lhs.framesDecoded != rhs.framesDecoded {
+            return false
+        }
+        if lhs.framesConsumed != rhs.framesConsumed {
+            return false
+        }
+        if lhs.underrunCount != rhs.underrunCount {
+            return false
+        }
+        if lhs.cacheCommitted != rhs.cacheCommitted {
+            return false
+        }
+        if lhs.cachedPath != rhs.cachedPath {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(stateCode)
+        hasher.combine(availableFrames)
+        hasher.combine(framesDecoded)
+        hasher.combine(framesConsumed)
+        hasher.combine(underrunCount)
+        hasher.combine(cacheCommitted)
+        hasher.combine(cachedPath)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProgressiveStreamMetrics: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProgressiveStreamMetrics {
+        return
+            try FfiProgressiveStreamMetrics(
+                stateCode: FfiConverterUInt8.read(from: &buf), 
+                availableFrames: FfiConverterUInt64.read(from: &buf), 
+                framesDecoded: FfiConverterUInt64.read(from: &buf), 
+                framesConsumed: FfiConverterUInt64.read(from: &buf), 
+                underrunCount: FfiConverterUInt64.read(from: &buf), 
+                cacheCommitted: FfiConverterBool.read(from: &buf), 
+                cachedPath: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProgressiveStreamMetrics, into buf: inout [UInt8]) {
+        FfiConverterUInt8.write(value.stateCode, into: &buf)
+        FfiConverterUInt64.write(value.availableFrames, into: &buf)
+        FfiConverterUInt64.write(value.framesDecoded, into: &buf)
+        FfiConverterUInt64.write(value.framesConsumed, into: &buf)
+        FfiConverterUInt64.write(value.underrunCount, into: &buf)
+        FfiConverterBool.write(value.cacheCommitted, into: &buf)
+        FfiConverterOptionString.write(value.cachedPath, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProgressiveStreamMetrics_lift(_ buf: RustBuffer) throws -> FfiProgressiveStreamMetrics {
+    return try FfiConverterTypeFfiProgressiveStreamMetrics.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProgressiveStreamMetrics_lower(_ value: FfiProgressiveStreamMetrics) -> RustBuffer {
+    return FfiConverterTypeFfiProgressiveStreamMetrics.lower(value)
 }
 
 
@@ -7436,6 +7730,30 @@ fileprivate struct FfiConverterOptionTypeFfiArtistInfo: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiProgressiveStreamMetrics: FfiConverterRustBuffer {
+    typealias SwiftType = FfiProgressiveStreamMetrics?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiProgressiveStreamMetrics.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiProgressiveStreamMetrics.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiTrack: FfiConverterRustBuffer {
     typealias SwiftType = FfiTrack?
 
@@ -7995,6 +8313,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_cancel_audio_analysis() != 16975) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_cancel_progressive_stream() != 34878) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_check_ai_tracks() != 15354) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -8067,6 +8388,12 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_poll_yandex_device_auth() != 743) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_progressive_stream_metrics() != 40937) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_release_progressive_stream() != 17386) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_report_play() != 38356) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -8116,6 +8443,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_similar_tracks() != 43191) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_start_progressive_stream() != 39839) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_start_yandex_device_auth() != 7078) {

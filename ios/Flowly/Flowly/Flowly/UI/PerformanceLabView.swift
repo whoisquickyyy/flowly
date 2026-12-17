@@ -196,6 +196,15 @@ struct PerformanceLabView: View {
                     row("Cache Hit/Miss/Ret", "\(nd.cacheHits) / \(nd.cacheMisses) / \(nd.retriesCount)")
                 }
 
+                Section("Progressive Streaming") {
+                    let ps = perf.progressiveStreamDiagnostics
+                    row("Playback Path", ps.playbackPath)
+                    row("TTFA / InitBuf", "\(formatMs(ps.actualTtfaMs)) / \(formatMs(ps.initialBufferMs))")
+                    row("Buffer Fill / Underruns", "\(formatMs(ps.bufferFillMs)) / \(ps.underrunCount)")
+                    row("Rendered Frames", "\(ps.renderedFrames)")
+                    row("Cache Completed", ps.cacheCompleted ? "Yes" : "No")
+                }
+
                 Section("AnalysisV2 & MusicIndex") {
                     let av2 = perf.analysisV2Diagnostics
                     let sq = perf.smartQueueDiagnostics
