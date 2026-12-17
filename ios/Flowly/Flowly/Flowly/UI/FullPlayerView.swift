@@ -391,6 +391,8 @@ struct FullPlayerView: View {
             } else {
                 GeometryReader { geo in
                     PlayerVerticalScrollView(
+                        resetScrollKey: playerStore.currentTrack?.id ?? "",
+                        reduceMotion: reduceMotion,
                         onStickyChanged: { sticky in
                             guard sticky != showStickyControls else { return }
                             if reduceMotion {
@@ -598,6 +600,32 @@ struct FullPlayerView: View {
                                     .allowsHitTesting(!hideChromeForVideo)
                             }
                             .frame(minHeight: max(540, geo.size.height - 8))
+                            .background {
+                                if !showLyrics, playerStore.videoshotsEnabled, let videoURL = playerStore.currentVideoshotURL {
+                                    VideoshotBackgroundView(
+                                        videoURL: videoURL,
+                                        isPlaying: audioEngine.isPlaying,
+                                        hideScrim: hideChromeForVideo,
+                                        onVideoReadyChanged: { ready in
+                                            withAnimation(.easeInOut(duration: 0.35)) {
+                                                isMotionVideoReady = ready
+                                            }
+                                        }
+                                    )
+                                    .mask {
+                                        LinearGradient(
+                                            stops: [
+                                                .init(color: .black, location: 0.0),
+                                                .init(color: .black, location: 0.82),
+                                                .init(color: .clear, location: 1.0)
+                                            ],
+                                            startPoint: .top,
+                                            endPoint: .bottom
+                                        )
+                                    }
+                                    .ignoresSafeArea(edges: .top)
+                                }
+                            }
 
                             if !hideChromeForVideo, let track = playerStore.currentTrack {
                                 let artistName = primaryArtistKey(for: track)
@@ -628,8 +656,8 @@ struct FullPlayerView: View {
                                 )
                                 .equatable()
                                 .padding(.horizontal, 20)
-                                .padding(.top, 12)
-                                .padding(.bottom, 36)
+                                .padding(.top, 16)
+                                .padding(.bottom, max(40, geo.safeAreaInsets.bottom + 24))
                                 .onAppear {
                                     extendedAppeared = true
                                     loadExtendedArtistIfNeeded(for: track)
@@ -679,31 +707,17 @@ struct FullPlayerView: View {
             ZStack {
                 AtmospherePalette.oledBlack
 
-                // Unified Atmosphere Artwork Layer (also seamless fallback while Motion loads)
+                // Unified Atmosphere Artwork Layer (calm OLED base behind Extended View)
                 AtmosphereBackground(
                     mode: .cover,
-                    intensity: .high,
+                    intensity: showStickyControls ? .low : .high,
                     coverPalette: playerStore.coverPalette,
                     accent: playerStore.effectiveAccentColor,
                     artworkSource: playerStore.currentArtwork.map { .uiImage($0) } ?? .none,
                     oledEnabled: playerStore.oledModeEnabled,
                     grainEnabled: playerStore.atmosphereGrainEnabled,
-                    showWaves: true
+                    showWaves: !showStickyControls
                 )
-
-                // Unified Atmosphere Motion Layer (muted looped video over Atmosphere base)
-                if !showLyrics, playerStore.videoshotsEnabled, let videoURL = playerStore.currentVideoshotURL {
-                    VideoshotBackgroundView(
-                        videoURL: videoURL,
-                        isPlaying: audioEngine.isPlaying,
-                        hideScrim: hideChromeForVideo,
-                        onVideoReadyChanged: { ready in
-                            withAnimation(.easeInOut(duration: 0.35)) {
-                                isMotionVideoReady = ready
-                            }
-                        }
-                    )
-                }
 
                 if showLyrics {
                     Color.black.opacity(0.36)
@@ -2389,14 +2403,21 @@ private struct FullPlayerExtendedSection: View, Equatable {
 }
 
 private struct PlayerVerticalScrollView<Content: View>: UIViewRepresentable {
+    let resetScrollKey: String
+    let reduceMotion: Bool
     let onStickyChanged: (Bool) -> Void
     let onDismissDrag: (CGFloat) -> Void
     let onDismissEnded: (Bool) -> Void
     @ViewBuilder let content: () -> Content
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(
-            hostController: UIHostingController(rootView: content()),
+        let hc = UIHostingController(rootView: content())
+        if #available(iOS 16.0, *) {
+            hc.sizingOptions = [.intrinsicContentSize]
+        }
+        return Coordinator(
+            hostController: hc,
+            lastResetKey: resetScrollKey,
             onStickyChanged: onStickyChanged,
             onDismissDrag: onDismissDrag,
             onDismissEnded: onDismissEnded
@@ -2442,31 +2463,47 @@ private struct PlayerVerticalScrollView<Content: View>: UIViewRepresentable {
         context.coordinator.onDismissDrag = onDismissDrag
         context.coordinator.onDismissEnded = onDismissEnded
         context.coordinator.hostController.rootView = content()
+        context.coordinator.hostController.view.invalidateIntrinsicContentSize()
+        uiView.setNeedsLayout()
+
+        if context.coordinator.lastResetKey != resetScrollKey {
+            context.coordinator.lastResetKey = resetScrollKey
+            if context.coordinator.lastSticky {
+                context.coordinator.lastSticky = false
+                onStickyChanged(false)
+            }
+            if uiView.contentOffset.y > 1 {
+                uiView.setContentOffset(.zero, animated: !reduceMotion)
+            }
+        }
     }
 
     final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
         let hostController: UIHostingController<Content>
         weak var scrollView: UIScrollView?
         weak var dismissPan: UIPanGestureRecognizer?
+        var lastResetKey: String
         var onStickyChanged: (Bool) -> Void
         var onDismissDrag: (CGFloat) -> Void
         var onDismissEnded: (Bool) -> Void
-        private var lastSticky = false
+        var lastSticky = false
 
         init(
             hostController: UIHostingController<Content>,
+            lastResetKey: String,
             onStickyChanged: @escaping (Bool) -> Void,
             onDismissDrag: @escaping (CGFloat) -> Void,
             onDismissEnded: @escaping (Bool) -> Void
         ) {
             self.hostController = hostController
+            self.lastResetKey = lastResetKey
             self.onStickyChanged = onStickyChanged
             self.onDismissDrag = onDismissDrag
             self.onDismissEnded = onDismissEnded
         }
 
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
-            let sticky = scrollView.contentOffset.y > 360
+            let sticky = scrollView.contentOffset.y > 540
             if sticky != lastSticky {
                 lastSticky = sticky
                 onStickyChanged(sticky)
@@ -2479,7 +2516,6 @@ private struct PlayerVerticalScrollView<Content: View>: UIViewRepresentable {
                   let sv = scrollView else {
                 return true
             }
-            // Capture scroll position AT gesture start: if inside Extended View, only scrollView owns the gesture.
             guard sv.contentOffset.y <= 1.0 else { return false }
             let vel = pan.velocity(in: sv)
             return vel.y > 0 && vel.y > abs(vel.x) * 1.25
