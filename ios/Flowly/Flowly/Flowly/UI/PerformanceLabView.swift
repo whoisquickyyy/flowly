@@ -71,6 +71,8 @@ struct DiagnosticExportReport: Codable {
     let activeBackgroundTasks: Int
     let networkDiagnostics: NetworkDiagnosticsSnapshot
     let progressiveStreamDiagnostics: ProgressiveStreamDiagnosticsSnapshot
+    let resumeDiagnostics: ResumeDiagnosticsSnapshot
+    let videoShotDiagnostics: VideoShotDiagnosticsSnapshot
     let analysisV2Diagnostics: AnalysisV2DiagnosticsSnapshot
     let waveDiagnostics: WaveDiagnosticsSnapshot
     let shadowTransitionDiagnostics: ShadowTransitionDiagnosticsSnapshot
@@ -579,6 +581,19 @@ struct PerformanceLabView: View {
                 metricRow("Кэш обложек / Видео / Офлайн", String(format: "%.1f / %llu / %llu МБ", artworkCacheMB, motionMB, offlineMB), hint: nil)
             }
 
+            card(title: "Восстановление после фона (Resume)") {
+                let rd = perf.resumeDiagnostics
+                metricRow("Причина / Восстановлений", "\(rd.lastReconnectReason) (\(rd.staleConnectionRecoveries))", hint: "Сброс устаревших пулов и DNS без повторного входа")
+                metricRow("Простой (Idle)", rd.lastIdleDurationSec > 0 ? String(format: "%.0f с", rd.lastIdleDurationSec) : "—", hint: nil)
+                metricRow("Time-to-Ready", rd.lastTimeToReadyMs > 0 ? formatMs(rd.lastTimeToReadyMs) : "—", hint: rd.lastResumeAt)
+            }
+
+            card(title: "Video Shots") {
+                let vs = perf.videoShotDiagnostics
+                metricRow("Буферизация / Плееры", "\(vs.bufferingCount) / active=\(vs.activePlayers)", hint: "waiting: \(vs.lastWaitingReason)")
+                metricRow("Старт / Кэш Hit:Miss", "\(vs.lastStartupLatencyMs > 0 ? formatMs(vs.lastStartupLatencyMs) : "—") / \(vs.cacheHits):\(vs.cacheMisses)", hint: "recovery: \(vs.lastRecoveryReason)")
+            }
+
             if isAdvancedMode {
                 card(title: "Моя волна (Rotor 2.0) и Wave Recorder") {
                     let wd = perf.waveDiagnostics
@@ -913,6 +928,10 @@ struct PerformanceLabView: View {
         audioCacheMB = playerStore.getAudioCacheMb()
         offlineMB = playerStore.getOfflineDownloadsMb()
         motionMB = playerStore.getLockMotionCacheMb()
+        let liveFrames = audioEngine.activeProgressiveRenderedFrames
+        if liveFrames > 0 {
+            perf.progressiveStreamDiagnostics.renderedFrames = liveFrames
+        }
         lastRefreshAt = Date()
         Task {
             let artBytes = await ImageDiskCache.shared.totalBytes()
@@ -953,6 +972,8 @@ struct PerformanceLabView: View {
             activeBackgroundTasks: perf.activeBackgroundTaskCount,
             networkDiagnostics: perf.networkDiagnostics,
             progressiveStreamDiagnostics: perf.progressiveStreamDiagnostics,
+            resumeDiagnostics: perf.resumeDiagnostics,
+            videoShotDiagnostics: perf.videoShotDiagnostics,
             analysisV2Diagnostics: perf.analysisV2Diagnostics,
             waveDiagnostics: perf.waveDiagnostics,
             shadowTransitionDiagnostics: perf.shadowTransitionDiagnostics,

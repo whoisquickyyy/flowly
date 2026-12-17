@@ -480,6 +480,13 @@ pub struct FfiProgressiveSeekResult {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiResumeRecoveryResult {
+    pub did_refresh: bool,
+    pub reason: String,
+    pub time_to_ready_ms: f64,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiPostReportResult {
     pub plays_ok: bool,
     pub plays_status: u16,
@@ -1616,11 +1623,11 @@ impl FlowlyCore {
                 });
 
             let stream_id = self.progressive_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            // Adaptive initial prebuffer: ~166ms on fast network, ~333ms if TTFB >= 300ms
-            let adaptive_prebuf = if ttfb_ms >= 300.0 { 14_700 } else { 7_350 };
+            // Fast initial prebuffer (~139ms at 44.1kHz) so cold TLS resume doesn't stall Initial Buffer;
+            // BoundedPcmRingBuffer adaptively increases recovery prebuffer if an underrun occurs.
             let cfg = progressive_stream::StreamConfig {
                 generation: stream_id,
-                initial_prebuffer_frames: adaptive_prebuf,
+                initial_prebuffer_frames: 6_144,
                 ..Default::default()
             };
 
@@ -1806,6 +1813,42 @@ impl FlowlyCore {
         }
     }
 
+    /// Rebuilds stale HTTP connection pools, DNS cache, and expired CDN URL cache after
+    /// long background suspension or network path change without resetting user auth.
+    pub fn prepare_network_for_resume(
+        &self,
+        idle_secs: u64,
+        network_changed: bool,
+    ) -> FfiResumeRecoveryResult {
+        if idle_secs < 60 && !network_changed {
+            return FfiResumeRecoveryResult {
+                did_refresh: false,
+                reason: "short_idle".to_string(),
+                time_to_ready_ms: 0.0,
+            };
+        }
+        let t0 = std::time::Instant::now();
+        self.rt.block_on(async {
+            network::doh::clear_dns_cache();
+            network::proxy::refresh_direct_client();
+            let mut ym = self.yandex.write().await;
+            ym.clear_resolve_cache();
+            ym.refresh_http_client();
+        });
+        let reason = if network_changed && idle_secs >= 60 {
+            "foreground_idle_and_network_change"
+        } else if network_changed {
+            "network_recovered"
+        } else {
+            "foreground_idle"
+        };
+        FfiResumeRecoveryResult {
+            did_refresh: true,
+            reason: reason.to_string(),
+            time_to_ready_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        }
+    }
+
     pub fn cancel_progressive_stream(&self, stream_id: u64) {
         if let Ok(map) = self.progressive_streams.lock() {
             if let Some((_, session)) = map.get(&stream_id) {
@@ -1930,6 +1973,40 @@ mod core_phase11c_tests {
 
         core.set_yandex_credentials(None, None, None);
         assert!(core.lyrics_token.blocking_read().is_none());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_network_for_resume_preserves_auth_and_skips_short_idle() {
+        let base = std::env::temp_dir().join(format!("flowly_resume_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let core = FlowlyCore::new(
+            base.to_string_lossy().to_string(),
+            base.join("cache").to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        core.set_yandex_credentials(Some("resume_tok".into()), Some("ResumeUser".into()), Some(99));
+
+        // Short idle without network change must NOT trigger reconnect
+        let short = core.prepare_network_for_resume(12, false);
+        assert!(!short.did_refresh);
+        assert_eq!(short.reason, "short_idle");
+
+        // Long idle (e.g. 4 hours suspended) must refresh pool/DNS/URLs while preserving auth
+        let long = core.prepare_network_for_resume(4 * 3600, false);
+        assert!(long.did_refresh);
+        assert_eq!(long.reason, "foreground_idle");
+        assert_eq!(
+            core.lyrics_token.blocking_read().as_deref(),
+            Some("resume_tok")
+        );
+
+        // Network recovery even with short idle must refresh
+        let net_rec = core.prepare_network_for_resume(5, true);
+        assert!(net_rec.did_refresh);
+        assert_eq!(net_rec.reason, "network_recovered");
 
         let _ = std::fs::remove_dir_all(&base);
     }

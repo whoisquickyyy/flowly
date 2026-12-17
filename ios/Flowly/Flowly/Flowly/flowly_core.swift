@@ -792,6 +792,12 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func pollYandexDeviceAuth(deviceCode: String) throws  -> String?
     
+    /**
+     * Rebuilds stale HTTP connection pools, DNS cache, and expired CDN URL cache after
+     * long background suspension or network path change without resetting user auth.
+     */
+    func prepareNetworkForResume(idleSecs: UInt64, networkChanged: Bool)  -> FfiResumeRecoveryResult
+    
     func progressiveStreamMetrics(streamId: UInt64)  -> FfiProgressiveStreamMetrics?
     
     /**
@@ -1183,6 +1189,19 @@ open func pollYandexDeviceAuth(deviceCode: String)throws  -> String? {
     return try  FfiConverterOptionString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_poll_yandex_device_auth(self.uniffiClonePointer(),
         FfiConverterString.lower(deviceCode),$0
+    )
+})
+}
+    
+    /**
+     * Rebuilds stale HTTP connection pools, DNS cache, and expired CDN URL cache after
+     * long background suspension or network path change without resetting user auth.
+     */
+open func prepareNetworkForResume(idleSecs: UInt64, networkChanged: Bool) -> FfiResumeRecoveryResult {
+    return try!  FfiConverterTypeFfiResumeRecoveryResult.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_prepare_network_for_resume(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(idleSecs),
+        FfiConverterBool.lower(networkChanged),$0
     )
 })
 }
@@ -3954,6 +3973,80 @@ public func FfiConverterTypeFfiProgressiveStreamMetrics_lift(_ buf: RustBuffer) 
 #endif
 public func FfiConverterTypeFfiProgressiveStreamMetrics_lower(_ value: FfiProgressiveStreamMetrics) -> RustBuffer {
     return FfiConverterTypeFfiProgressiveStreamMetrics.lower(value)
+}
+
+
+public struct FfiResumeRecoveryResult {
+    public var didRefresh: Bool
+    public var reason: String
+    public var timeToReadyMs: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(didRefresh: Bool, reason: String, timeToReadyMs: Double) {
+        self.didRefresh = didRefresh
+        self.reason = reason
+        self.timeToReadyMs = timeToReadyMs
+    }
+}
+
+
+
+extension FfiResumeRecoveryResult: Equatable, Hashable {
+    public static func ==(lhs: FfiResumeRecoveryResult, rhs: FfiResumeRecoveryResult) -> Bool {
+        if lhs.didRefresh != rhs.didRefresh {
+            return false
+        }
+        if lhs.reason != rhs.reason {
+            return false
+        }
+        if lhs.timeToReadyMs != rhs.timeToReadyMs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(didRefresh)
+        hasher.combine(reason)
+        hasher.combine(timeToReadyMs)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiResumeRecoveryResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiResumeRecoveryResult {
+        return
+            try FfiResumeRecoveryResult(
+                didRefresh: FfiConverterBool.read(from: &buf), 
+                reason: FfiConverterString.read(from: &buf), 
+                timeToReadyMs: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiResumeRecoveryResult, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.didRefresh, into: &buf)
+        FfiConverterString.write(value.reason, into: &buf)
+        FfiConverterDouble.write(value.timeToReadyMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiResumeRecoveryResult_lift(_ buf: RustBuffer) throws -> FfiResumeRecoveryResult {
+    return try FfiConverterTypeFfiResumeRecoveryResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiResumeRecoveryResult_lower(_ value: FfiResumeRecoveryResult) -> RustBuffer {
+    return FfiConverterTypeFfiResumeRecoveryResult.lower(value)
 }
 
 
@@ -8519,6 +8612,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_poll_yandex_device_auth() != 743) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_prepare_network_for_resume() != 48408) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_progressive_stream_metrics() != 40937) {

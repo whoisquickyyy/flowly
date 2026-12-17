@@ -61,7 +61,10 @@ struct FlowlyApp: App {
                 PerformanceCoordinator.shared.updateScenePhase(newPhase == .active)
                 if newPhase == .active {
                     connectService.resyncIfNeeded()
-                } else if newPhase == .background || newPhase == .inactive {
+                    playerStore.handleScenePhaseDidBecomeActive()
+                } else if newPhase == .background {
+                    playerStore.handleScenePhaseDidEnterBackground()
+                } else if newPhase == .inactive {
                     playerStore.saveState()
                 }
             }

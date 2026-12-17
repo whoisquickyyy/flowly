@@ -1,5 +1,109 @@
+import CryptoKit
 import SwiftUI
 import AVFoundation
+
+actor VideoDiskCache {
+    static let shared = VideoDiskCache()
+
+    private let dir: URL
+    private let maxBytes: UInt64 = 60 * 1024 * 1024 // 60 MB LRU cap
+    private var inflight: [URL: Task<URL?, Never>] = [:]
+
+    private init() {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager.default.temporaryDirectory
+        dir = caches.appendingPathComponent("FlowlyVideoshotCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    }
+
+    private func fileURL(for remoteURL: URL) -> URL {
+        let digest = SHA256.hash(data: Data(remoteURL.absoluteString.utf8))
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        let ext = remoteURL.pathExtension.isEmpty ? "mp4" : remoteURL.pathExtension
+        return dir.appendingPathComponent("\(hex).\(ext)")
+    }
+
+    func cachedFile(for remoteURL: URL) -> URL? {
+        if remoteURL.isFileURL { return remoteURL }
+        let target = fileURL(for: remoteURL)
+        if FileManager.default.fileExists(atPath: target.path) {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: target.path)
+            return target
+        }
+        return nil
+    }
+
+    func prefetchInBackground(remoteURL: URL) {
+        guard !remoteURL.isFileURL else { return }
+        let ext = remoteURL.pathExtension.lowercased()
+        if ext == "m3u8" || remoteURL.absoluteString.contains(".m3u8") { return }
+        if cachedFile(for: remoteURL) != nil { return }
+        if inflight[remoteURL] != nil { return }
+
+        let target = fileURL(for: remoteURL)
+        let task = Task<URL?, Never>(priority: .background) {
+            // Music always has priority: skip background video caching during AutoMix critical window
+            let isCritical = await MainActor.run { PerformanceCoordinator.shared.isAutoMixCriticalWindow }
+            if isCritical { return nil }
+
+            var req = URLRequest(url: remoteURL)
+            req.timeoutInterval = 15
+            guard let (tmpURL, resp) = try? await URLSession.shared.download(for: req),
+                  let http = resp as? HTTPURLResponse,
+                  (200...299).contains(http.statusCode) else {
+                return nil
+            }
+            let size = (try? FileManager.default.attributesOfItem(atPath: tmpURL.path)[.size] as? UInt64) ?? 0
+            guard size > 4096 && size <= 15 * 1024 * 1024 else {
+                try? FileManager.default.removeItem(at: tmpURL)
+                return nil
+            }
+            try? FileManager.default.removeItem(at: target)
+            try? FileManager.default.moveItem(at: tmpURL, to: target)
+            await self.evictIfNeeded()
+            return target
+        }
+        inflight[remoteURL] = task
+        Task.detached(priority: .background) { [weak self] in
+            _ = await task.value
+            await self?.clearInflight(for: remoteURL)
+        }
+    }
+
+    private func clearInflight(for url: URL) {
+        inflight.removeValue(forKey: url)
+    }
+
+    private func evictIfNeeded() {
+        guard let urls = try? FileManager.default.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else { return }
+
+        var entries: [(url: URL, size: UInt64, date: Date)] = []
+        var total: UInt64 = 0
+        for u in urls {
+            let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let sz = UInt64(vals?.fileSize ?? 0)
+            let dt = vals?.contentModificationDate ?? .distantPast
+            entries.append((u, sz, dt))
+            total += sz
+        }
+        if total <= maxBytes { return }
+        entries.sort { $0.date < $1.date }
+        for e in entries where total > maxBytes {
+            try? FileManager.default.removeItem(at: e.url)
+            total = total.saturatingSubtract(e.size)
+        }
+    }
+}
+
+private extension UInt64 {
+    func saturatingSubtract(_ other: UInt64) -> UInt64 {
+        self > other ? self - other : 0
+    }
+}
 
 struct VideoshotBackgroundView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -107,6 +211,13 @@ private struct LoopedVideoPlayer: UIViewRepresentable {
         private var backgroundObserver: NSObjectProtocol?
         private var readyObserver: NSKeyValueObservation?
         private var statusObserver: NSKeyValueObservation?
+        private var timeControlObserver: NSKeyValueObservation?
+        private var stalledObserver: NSObjectProtocol?
+        private var configureGen: UInt64 = 0
+        private var isTornDown = false
+        private var hasCountedActive = false
+        private var configureStartAt: CFTimeInterval = 0
+        private var didReportReadyForCurrent = false
         var onReadyChanged: ((Bool) -> Void)?
         var onFailed: (() -> Void)?
 
@@ -122,7 +233,12 @@ private struct LoopedVideoPlayer: UIViewRepresentable {
                 queue: .main
             ) { [weak self] _ in
                 guard let self, self.shouldPlay else { return }
-                self.queuePlayer?.play()
+                if self.queuePlayer?.currentItem?.status == .failed, let url = self.currentURL {
+                    PerformanceCoordinator.shared.videoShotDiagnostics.lastRecoveryReason = "foreground_retry"
+                    self.configure(url: url, shouldPlay: true)
+                } else {
+                    self.queuePlayer?.play()
+                }
             }
 
             backgroundObserver = NotificationCenter.default.addObserver(
@@ -154,33 +270,67 @@ private struct LoopedVideoPlayer: UIViewRepresentable {
         }
 
         func tearDown() {
+            isTornDown = true
+            configureGen &+= 1
             readyObserver?.invalidate()
             readyObserver = nil
             statusObserver?.invalidate()
             statusObserver = nil
+            timeControlObserver?.invalidate()
+            timeControlObserver = nil
+            if let stObs = stalledObserver {
+                NotificationCenter.default.removeObserver(stObs)
+                stalledObserver = nil
+            }
             looper?.disableLooping()
             looper = nil
             queuePlayer?.pause()
             queuePlayer?.removeAllItems()
             queuePlayer = nil
             playerLayer.player = nil
+            if hasCountedActive {
+                hasCountedActive = false
+                PerformanceCoordinator.shared.videoShotDiagnostics.activePlayers = max(
+                    0,
+                    PerformanceCoordinator.shared.videoShotDiagnostics.activePlayers - 1
+                )
+            }
         }
 
         func configure(url: URL, shouldPlay: Bool) {
             currentURL = url
             self.shouldPlay = shouldPlay
             tearDown()
+            isTornDown = false
+            configureGen &+= 1
+            let myGen = configureGen
+            configureStartAt = CACurrentMediaTime()
+            didReportReadyForCurrent = false
             onReadyChanged?(false)
 
             Task.detached(priority: .utility) {
-                let asset = AVURLAsset(url: url)
+                let cached = await VideoDiskCache.shared.cachedFile(for: url)
+                let playbackURL = cached ?? url
+                if cached == nil {
+                    await VideoDiskCache.shared.prefetchInBackground(remoteURL: url)
+                }
+                let asset = AVURLAsset(url: playbackURL)
                 let item = AVPlayerItem(asset: asset)
+                item.preferredForwardBufferDuration = 3.0
                 await MainActor.run { [weak self] in
-                    guard let self, self.currentURL == url else { return }
+                    guard let self,
+                          !self.isTornDown,
+                          self.configureGen == myGen,
+                          self.currentURL == url else { return }
+                    if cached != nil {
+                        PerformanceCoordinator.shared.videoShotDiagnostics.cacheHits += 1
+                    } else {
+                        PerformanceCoordinator.shared.videoShotDiagnostics.cacheMisses += 1
+                    }
                     let player = AVQueuePlayer(playerItem: item)
                     player.isMuted = true
                     player.allowsExternalPlayback = false
-                    player.automaticallyWaitsToMinimizeStalling = false
+                    player.automaticallyWaitsToMinimizeStalling = true
                     player.preventsDisplaySleepDuringVideoPlayback = false
                     player.actionAtItemEnd = .none
                     let looper = AVPlayerLooper(player: player, templateItem: item)
@@ -188,20 +338,52 @@ private struct LoopedVideoPlayer: UIViewRepresentable {
                     self.queuePlayer = player
                     self.looper = looper
                     self.playerLayer.player = player
+                    if !self.hasCountedActive {
+                        self.hasCountedActive = true
+                        PerformanceCoordinator.shared.videoShotDiagnostics.activePlayers += 1
+                    }
 
                     self.readyObserver = self.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] layer, _ in
-                        guard let self, self.currentURL == url else { return }
+                        guard let self, !self.isTornDown, self.configureGen == myGen, self.currentURL == url else { return }
                         if layer.isReadyForDisplay {
                             DispatchQueue.main.async {
+                                guard !self.isTornDown, self.configureGen == myGen else { return }
+                                if !self.didReportReadyForCurrent {
+                                    self.didReportReadyForCurrent = true
+                                    let elapsedMs = (CACurrentMediaTime() - self.configureStartAt) * 1000.0
+                                    PerformanceCoordinator.shared.videoShotDiagnostics.lastStartupLatencyMs = elapsedMs
+                                }
                                 self.onReadyChanged?(true)
                             }
                         }
                     }
 
+                    self.timeControlObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+                        guard let self, !self.isTornDown, self.configureGen == myGen else { return }
+                        if p.timeControlStatus == .waitingToPlayAtSpecifiedRate {
+                            let reason = p.reasonForWaitingToPlay?.rawValue ?? "buffering"
+                            DispatchQueue.main.async {
+                                PerformanceCoordinator.shared.videoShotDiagnostics.bufferingCount += 1
+                                PerformanceCoordinator.shared.videoShotDiagnostics.lastWaitingReason = reason
+                            }
+                        }
+                    }
+
+                    self.stalledObserver = NotificationCenter.default.addObserver(
+                        forName: .AVPlayerItemPlaybackStalled,
+                        object: item,
+                        queue: .main
+                    ) { [weak self] _ in
+                        guard let self, !self.isTornDown, self.configureGen == myGen, self.shouldPlay else { return }
+                        PerformanceCoordinator.shared.videoShotDiagnostics.lastRecoveryReason = "stalled_resume"
+                        self.queuePlayer?.play()
+                    }
+
                     self.statusObserver = item.observe(\.status, options: [.new]) { [weak self] item, _ in
-                        guard let self, self.currentURL == url else { return }
+                        guard let self, !self.isTornDown, self.configureGen == myGen, self.currentURL == url else { return }
                         if item.status == .failed {
                             DispatchQueue.main.async {
+                                PerformanceCoordinator.shared.videoShotDiagnostics.lastRecoveryReason = "item_failed_fallback"
                                 self.tearDown()
                                 self.onFailed?()
                             }

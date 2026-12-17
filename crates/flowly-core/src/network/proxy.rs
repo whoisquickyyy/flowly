@@ -7,7 +7,7 @@ use crate::models::{ProxyConfig, ProxyMode};
 use crate::network::doh::DohResolver;
 
 static SHARED_DOH: OnceLock<Arc<DohResolver>> = OnceLock::new();
-static SHARED_DIRECT_CLIENT: OnceLock<Client> = OnceLock::new();
+static SHARED_DIRECT_CLIENT: OnceLock<std::sync::RwLock<Client>> = OnceLock::new();
 
 pub fn shared_doh() -> Arc<DohResolver> {
     Arc::clone(SHARED_DOH.get_or_init(|| Arc::new(DohResolver::new())))
@@ -15,9 +15,21 @@ pub fn shared_doh() -> Arc<DohResolver> {
 
 /// Long-lived shared Direct HTTP client reusing connection pools and `shared_doh()`.
 pub fn shared_direct_client() -> Client {
-    SHARED_DIRECT_CLIENT
-        .get_or_init(|| build_client(&ProxyConfig::direct()).unwrap_or_else(|_| Client::new()))
-        .clone()
+    let lock = SHARED_DIRECT_CLIENT.get_or_init(|| {
+        std::sync::RwLock::new(
+            build_client(&ProxyConfig::direct()).unwrap_or_else(|_| Client::new()),
+        )
+    });
+    lock.read().map(|g| g.clone()).unwrap_or_else(|_| Client::new())
+}
+
+/// Rebuilds the shared direct HTTP client pool (used after long background suspension or network change).
+pub fn refresh_direct_client() {
+    let fresh = build_client(&ProxyConfig::direct()).unwrap_or_else(|_| Client::new());
+    let lock = SHARED_DIRECT_CLIENT.get_or_init(|| std::sync::RwLock::new(fresh.clone()));
+    if let Ok(mut g) = lock.write() {
+        *g = fresh;
+    }
 }
 
 /// Parses raw `Retry-After` integer seconds header (minimum 1 second).
@@ -157,6 +169,7 @@ pub fn build_client(config: &ProxyConfig) -> Result<Client, NetworkError> {
         .connect_timeout(Duration::from_secs(10))
         .http1_only()
         .tcp_nodelay(true)
+        .tcp_keepalive(Duration::from_secs(15))
         .pool_idle_timeout(Duration::from_secs(15))
         .user_agent("FlowlyMusicPlayer/0.1.0");
 

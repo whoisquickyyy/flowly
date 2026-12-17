@@ -196,6 +196,24 @@ struct ProgressiveStreamDiagnosticsSnapshot: Codable {
     var cacheCompleted: Bool = false
 }
 
+struct ResumeDiagnosticsSnapshot: Codable {
+    var lastIdleDurationSec: Double = 0
+    var lastReconnectReason: String = "—"
+    var staleConnectionRecoveries: Int = 0
+    var lastTimeToReadyMs: Double = 0
+    var lastResumeAt: String?
+}
+
+struct VideoShotDiagnosticsSnapshot: Codable {
+    var bufferingCount: Int = 0
+    var lastStartupLatencyMs: Double = 0
+    var cacheHits: Int = 0
+    var cacheMisses: Int = 0
+    var activePlayers: Int = 0
+    var lastWaitingReason: String = "—"
+    var lastRecoveryReason: String = "—"
+}
+
 struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var transitionId: UUID?
     var plannedStrategy: String = "—"
@@ -415,6 +433,8 @@ final class PerformanceCoordinator {
     var playbackStallDiagnostics = PlaybackStallDiagnosticsSnapshot()
     var networkDiagnostics = NetworkDiagnosticsSnapshot()
     var progressiveStreamDiagnostics = ProgressiveStreamDiagnosticsSnapshot()
+    var resumeDiagnostics = ResumeDiagnosticsSnapshot()
+    var videoShotDiagnostics = VideoShotDiagnosticsSnapshot()
     var shuffleDiagnostics = ShuffleDiagnosticsSnapshot()
     private(set) var transitionHistory: [TransitionHistoryEntry] = []
 

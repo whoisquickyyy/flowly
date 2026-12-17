@@ -21,7 +21,7 @@ const RESOLVE_URL_TTL_SECS: u64 = 300; // 5 минут
 #[derive(Clone, Debug)]
 struct CachedResolvedUrl {
     url: String,
-    expires_at: std::time::Instant,
+    expires_at: std::time::SystemTime,
     quality: u8,
     epoch: u64,
 }
@@ -315,6 +315,19 @@ impl YandexMusicProvider {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(raw_id);
+    }
+
+    pub fn clear_resolve_cache(&self) {
+        self.resolve_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    pub fn refresh_http_client(&mut self) {
+        if let Ok(fresh) = build_client(&self.proxy) {
+            self.client = fresh;
+        }
     }
 
     pub fn quality(&self) -> u8 {
@@ -2740,7 +2753,7 @@ impl MusicProvider for YandexMusicProvider {
         let raw_id = track_id.strip_prefix("ym:").unwrap_or(track_id);
         let start_epoch = self.auth_epoch();
         let quality = self.quality;
-        let now = std::time::Instant::now();
+        let now = std::time::SystemTime::now();
 
         // Кэш с TTL: preload_next_track и next_track резолвят один трек дважды подряд —
         // без кэша получались разные CDN-хосты и предзагруженная дека перезагружалась
@@ -2776,7 +2789,7 @@ impl MusicProvider for YandexMusicProvider {
                         raw_id.to_string(),
                         CachedResolvedUrl {
                             url: flac_url.clone(),
-                            expires_at: std::time::Instant::now()
+                            expires_at: std::time::SystemTime::now()
                                 + std::time::Duration::from_secs(RESOLVE_URL_TTL_SECS),
                             quality,
                             epoch: start_epoch,
@@ -2818,7 +2831,7 @@ impl MusicProvider for YandexMusicProvider {
                         raw_id.to_string(),
                         CachedResolvedUrl {
                             url: direct_url.to_string(),
-                            expires_at: std::time::Instant::now()
+                            expires_at: std::time::SystemTime::now()
                                 + std::time::Duration::from_secs(RESOLVE_URL_TTL_SECS),
                             quality,
                             epoch: start_epoch,
@@ -2875,7 +2888,7 @@ impl MusicProvider for YandexMusicProvider {
                 raw_id.to_string(),
                 CachedResolvedUrl {
                     url: url.clone(),
-                    expires_at: std::time::Instant::now()
+                    expires_at: std::time::SystemTime::now()
                         + std::time::Duration::from_secs(RESOLVE_URL_TTL_SECS),
                     quality,
                     epoch: start_epoch,
@@ -3111,7 +3124,7 @@ mod tests {
                 "42".into(),
                 CachedResolvedUrl {
                     url: "https://cdn.example/42.mp3".into(),
-                    expires_at: std::time::Instant::now() + std::time::Duration::from_secs(300),
+                    expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(300),
                     quality: 1,
                     epoch: e1,
                 },
@@ -3138,7 +3151,7 @@ mod tests {
             "999".into(),
             CachedResolvedUrl {
                 url: "https://cdn.example/999.mp3".into(),
-                expires_at: std::time::Instant::now() + std::time::Duration::from_secs(300),
+                expires_at: std::time::SystemTime::now() + std::time::Duration::from_secs(300),
                 quality: 1,
                 epoch: e,
             },
@@ -3646,7 +3659,7 @@ mod tests {
                 key.clone(),
                 CachedResolvedUrl {
                     url: "https://cdn.example/expired.mp3".to_string(),
-                    expires_at: std::time::Instant::now()
+                    expires_at: std::time::SystemTime::now()
                         - std::time::Duration::from_secs(5),
                     quality: ym.quality(),
                     epoch: ym.auth_epoch(),
@@ -3654,7 +3667,7 @@ mod tests {
             );
         }
         // Expired entry must be treated as stale
-        let now = std::time::Instant::now();
+        let now = std::time::SystemTime::now();
         let is_fresh = ym
             .resolve_cache
             .lock()

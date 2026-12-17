@@ -536,6 +536,7 @@ final class PlayerStore {
     var useAutoMixV2Execution: Bool = true
     private var autoMixPrepTask: Task<Void, Never>?
     private var activePreloadTasks: [String: Task<String?, Never>] = [:]
+    private var lastBackgroundAt: Date?
     private var recentSkipTimestamps: [CFTimeInterval] = []
     private var shadowPlanTask: Task<Void, Never>?
     private var smartQueueTask: Task<Void, Never>?
@@ -2446,6 +2447,49 @@ final class PlayerStore {
         }
     }
 
+    func handleScenePhaseDidEnterBackground() {
+        lastBackgroundAt = Date()
+        saveState()
+    }
+
+    func handleScenePhaseDidBecomeActive() {
+        let idleSec = lastBackgroundAt.map { max(0, Date().timeIntervalSince($0)) } ?? 0
+        lastBackgroundAt = nil
+        guard idleSec >= 60, let core else { return }
+
+        let activeId = currentTrack?.id
+        for (pid, pTask) in activePreloadTasks where pid != activeId {
+            pTask.cancel()
+        }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            await TrackAnalyzer.shared.cancelBackgroundAnalysis(except: activeId)
+            let res = core.prepareNetworkForResume(idleSecs: UInt64(idleSec), networkChanged: false)
+            await MainActor.run {
+                guard let self else { return }
+                var rd = PerformanceCoordinator.shared.resumeDiagnostics
+                rd.lastIdleDurationSec = idleSec
+                rd.lastReconnectReason = res.reason
+                if res.didRefresh {
+                    rd.staleConnectionRecoveries += 1
+                }
+                rd.lastTimeToReadyMs = res.timeToReadyMs
+                rd.lastResumeAt = ISO8601DateFormatter().string(from: Date())
+                PerformanceCoordinator.shared.resumeDiagnostics = rd
+                PerformanceCoordinator.shared.recordEvent(
+                    category: "Resume",
+                    message: String(format: "idle=%.0fs reason=%@ ready=%.1fms", idleSec, res.reason, res.timeToReadyMs)
+                )
+                if self.authState == .offlineAuthenticated,
+                   let tok = KeychainHelper.load(key: Self.tokenKey),
+                   !tok.isEmpty {
+                    Task { await self.verifyAndSignIn(token: tok, isBackgroundValidation: true) }
+                } else if self.currentTrack != nil {
+                    self.preloadNextTrack()
+                }
+            }
+        }
+    }
+
     private func startNetworkMonitor() {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
@@ -2455,6 +2499,19 @@ final class PlayerStore {
                 let recovered = !self.wasNetworkSatisfied && satisfied
                 self.wasNetworkSatisfied = satisfied
                 if recovered {
+                    if let core = self.core {
+                        let res = await Task.detached(priority: .userInitiated) {
+                            core.prepareNetworkForResume(idleSecs: 0, networkChanged: true)
+                        }.value
+                        var rd = PerformanceCoordinator.shared.resumeDiagnostics
+                        rd.lastReconnectReason = res.reason
+                        if res.didRefresh {
+                            rd.staleConnectionRecoveries += 1
+                        }
+                        rd.lastTimeToReadyMs = res.timeToReadyMs
+                        rd.lastResumeAt = ISO8601DateFormatter().string(from: Date())
+                        PerformanceCoordinator.shared.resumeDiagnostics = rd
+                    }
                     if self.authState == .offlineAuthenticated,
                        let tok = KeychainHelper.load(key: Self.tokenKey),
                        !tok.isEmpty {
@@ -4545,6 +4602,13 @@ final class PlayerStore {
 
     private func loadVideoshot(for track: FfiTrack, generation: UInt64) async {
         guard PerformanceCoordinator.shared.shouldPlayVideoArtwork else { return }
+        // Music always has priority: defer videoshot fetch until active track loading finishes
+        for _ in 0..<8 {
+            if !isLoadingTrack && !PerformanceCoordinator.shared.isAutoMixCriticalWindow { break }
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            if Task.isCancelled || artworkGeneration != generation || currentTrack?.id != track.id { return }
+        }
+        guard !PerformanceCoordinator.shared.isAutoMixCriticalWindow else { return }
         guard let core, !Task.isCancelled else { return }
         var resolvedURL: URL?
 

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::Client;
@@ -28,6 +28,12 @@ fn config_lock() -> &'static std::sync::RwLock<DohRuntimeConfig> {
 
 fn shared_cache() -> Arc<RwLock<HashMap<String, CachedEntry>>> {
     Arc::clone(DOH_CACHE.get_or_init(|| Arc::new(RwLock::new(HashMap::new()))))
+}
+
+pub fn clear_dns_cache() {
+    if let Ok(mut cache) = shared_cache().try_write() {
+        cache.clear();
+    }
 }
 
 pub fn set_doh_config(enabled: bool, provider: &str) {
@@ -90,7 +96,7 @@ struct DohAnswer {
 
 struct CachedEntry {
     ips: Vec<IpAddr>,
-    expires_at: Instant,
+    expires_at: SystemTime,
 }
 
 fn build_dns_a_query(host: &str) -> Vec<u8> {
@@ -284,7 +290,7 @@ impl DohResolver {
         {
             let cache = self.cache.read().await;
             if let Some(entry) = cache.get(host) {
-                if Instant::now() < entry.expires_at {
+                if SystemTime::now() < entry.expires_at {
                     return Ok(entry.ips.clone());
                 }
             }
@@ -302,7 +308,7 @@ impl DohResolver {
                     host.to_string(),
                     CachedEntry {
                         ips: addrs.clone(),
-                        expires_at: Instant::now() + Duration::from_secs(300),
+                        expires_at: SystemTime::now() + Duration::from_secs(300),
                     },
                 );
                 return Ok(addrs);
@@ -336,7 +342,7 @@ impl DohResolver {
                     host.to_string(),
                     CachedEntry {
                         ips: ips.clone(),
-                        expires_at: Instant::now() + Duration::from_secs(ttl.max(120)),
+                        expires_at: SystemTime::now() + Duration::from_secs(ttl.max(120)),
                     },
                 );
                 return Ok(ips);
