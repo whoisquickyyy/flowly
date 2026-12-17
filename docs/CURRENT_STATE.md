@@ -6,8 +6,9 @@
 - **Target Device:** Physical `iPhone 812` (iPhone 12, `arm64`, Wi-Fi). Simulator unused.
 
 ## Verified Baseline
+- **Phase 13E Accepted (`b524d2d`):** Desktop Legacy DSP `v0.1.22` sync (`Muffle`, `Rise`, `Bass Swap`, `Bass Cut`, `Filter Cut`, `Smooth Fade`, `pow(..., 1.15)` equal-power curves, exponential filter sweeps, `resetDeckDsp`, Eco/Thermal protection). Rust tests: **108/108 passing**. Deferred Legacy FX: `Vinyl Brake`, `Tape Whoosh`, `Clean Whip`, `Echo Tail`.
+- **Phase 14A Complete (Rust Core Foundation):** `progressive_stream.rs` + `StreamCacheWriter` in `track_cache.rs` + updated [IOS_PROGRESSIVE_STREAMING_PLAN.md](file:///Users/dmitrij/.gemini/antigravity/scratch/flowly/docs/plans/IOS_PROGRESSIVE_STREAMING_PLAN.md). Rust tests: **110/110 passing** (no Xcode build; working playback path & Phase 13E DSP untouched).
 - **Physical Device Acceptance (`iPhone 812`, iPhone 12):** **iOS Playback Reliability ACCEPTED (6/6 manual checks passed)** — includes **Silent Handoff Fix** (`13a0d8d`) and **Network Performance Fix** (`7ac6014`, `4c30cfd`).
-- Rust unit & regression tests: **107/107 passing** (`cargo test --manifest-path crates/flowly-core/Cargo.toml -j 2 --lib`).
 - iOS consolidated build & install (`./scripts/dev-ios.sh -j 2`): `** BUILD SUCCEEDED **`, deployed to `iPhone 812` in 23s (`Xcode: 18s`, `Install: 4s`, Rust Core cached).
 - **Silent Handoff After AutoMix Fix:**
   - `AudioEngineManager.swift`: uses `at: nil` immediate segment scheduling when lead time `<= 100ms` (prevents `AVAudioPlayerNode` silently dropping segments on tight `hostTime`), adds a 350ms post-handoff render watchdog (`sampleTime` progress check + automatic reschedule recovery), and adds a background-safe `DispatchSource`/GCD backup completion at `mixDur + 0.30s` so `incomingMixer.outputVolume` always reaches `inGain` even if `RunLoop.main` `Timer` is coalesced when locked.

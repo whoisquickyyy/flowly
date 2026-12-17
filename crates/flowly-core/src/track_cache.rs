@@ -179,6 +179,113 @@ impl AudioCacheV2 {
         }
         None
     }
+}
+
+/// Incremental streaming writer for `AudioCacheV2` that writes to a `.tmp` file
+/// and atomically commits on completion, or cleans up `.tmp` on abort/drop.
+pub struct StreamCacheWriter<'a> {
+    cache: &'a AudioCacheV2,
+    cache_key: String,
+    tmp_path: PathBuf,
+    file: Option<tokio::fs::File>,
+    header_buf: Vec<u8>,
+    detected_ext: Option<&'static str>,
+    total_bytes: u64,
+    committed: bool,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl<'a> StreamCacheWriter<'a> {
+    pub async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
+        if chunk.is_empty() {
+            return Ok(());
+        }
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len() as u64);
+        if self.total_bytes > MAX_AUDIO_FILE_BYTES {
+            return Err("Audio payload exceeds maximum cache size".to_string());
+        }
+        if self.header_buf.len() < 4096 {
+            let need = (4096 - self.header_buf.len()).min(chunk.len());
+            self.header_buf.extend_from_slice(&chunk[..need]);
+            if self.header_buf.len() >= 12 && self.detected_ext.is_none() {
+                self.detected_ext = detect_audio_ext(&self.header_buf);
+            }
+        }
+        if let Some(ref mut file) = self.file {
+            file.write_all(chunk)
+                .await
+                .map_err(|e| format!("Failed writing temp audio file: {e}"))?;
+        }
+        Ok(())
+    }
+
+    pub async fn commit(mut self) -> Result<PathBuf, String> {
+        if let Some(mut file) = self.file.take() {
+            file.flush()
+                .await
+                .map_err(|e| format!("Failed flushing temp audio file: {e}"))?;
+        }
+        let ext = self
+            .detected_ext
+            .or_else(|| detect_audio_ext(&self.header_buf))
+            .ok_or_else(|| "Payload is not a supported audio format".to_string())?;
+        if self.total_bytes < 16 * 1024 {
+            return Err("Payload too small to cache".to_string());
+        }
+        let out_path = self.cache.dir.join(format!("{}.{ext}", self.cache_key));
+        tokio::fs::rename(&self.tmp_path, &out_path)
+            .await
+            .map_err(|e| format!("Failed to commit cached audio: {e}"))?;
+        self.committed = true;
+        self.cache.mark_active_path(&out_path);
+        self.cache.cleanup_abandoned_tmp(Duration::from_secs(300));
+        self.cache.enforce_limit();
+        Ok(out_path)
+    }
+
+    pub async fn abort(mut self) {
+        self.file.take();
+        let _ = tokio::fs::remove_file(&self.tmp_path).await;
+        self.committed = true;
+    }
+}
+
+impl Drop for StreamCacheWriter<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.file.take();
+            let _ = std::fs::remove_file(&self.tmp_path);
+        }
+    }
+}
+
+impl AudioCacheV2 {
+    pub async fn begin_stream_write(
+        &self,
+        cache_key: &str,
+    ) -> Result<StreamCacheWriter<'_>, String> {
+        let _ = tokio::fs::create_dir_all(&self.dir).await;
+        let lock = self.key_lock(cache_key).await;
+        let guard = lock.lock_owned().await;
+        let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = self
+            .dir
+            .join(format!("{cache_key}.tmp.{}.{seq}", std::process::id()));
+        let file = tokio::fs::File::create(&tmp_path)
+            .await
+            .map_err(|e| format!("Failed to create temp audio file: {e}"))?;
+        Ok(StreamCacheWriter {
+            cache: self,
+            cache_key: cache_key.to_string(),
+            tmp_path,
+            file: Some(file),
+            header_buf: Vec::with_capacity(4096),
+            detected_ext: None,
+            total_bytes: 0,
+            committed: false,
+            _guard: guard,
+        })
+    }
 
     /// Streams an HTTP audio response into a temporary file, validates its magic header,
     /// atomically renames it into place, and enforces the LRU budget.

@@ -4,6 +4,7 @@ pub mod lyrics;
 pub mod lyrics_v2;
 pub mod models;
 pub mod network;
+pub mod progressive_stream;
 pub mod providers;
 pub mod smart_queue;
 pub mod track_cache;
