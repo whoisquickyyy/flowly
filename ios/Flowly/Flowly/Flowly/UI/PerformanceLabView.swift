@@ -69,6 +69,9 @@ struct DiagnosticExportReport: Codable {
     let lockMotionCacheMB: UInt64
     let artworkCacheMB: Double
     let activeBackgroundTasks: Int
+    let networkDiagnostics: NetworkDiagnosticsSnapshot
+    let progressiveStreamDiagnostics: ProgressiveStreamDiagnosticsSnapshot
+    let analysisV2Diagnostics: AnalysisV2DiagnosticsSnapshot
     let waveDiagnostics: WaveDiagnosticsSnapshot
     let shadowTransitionDiagnostics: ShadowTransitionDiagnosticsSnapshot
     let autoMixExecutionDiagnostics: AutoMixExecutionDiagnosticsSnapshot
@@ -85,25 +88,99 @@ struct DiagnosticExportReport: Codable {
     let recentEvents: [DiagnosticEvent]
 }
 
+private enum PerfLabTab: Int, CaseIterable, Identifiable {
+    case overview = 0
+    case audio = 1
+    case network = 2
+    case system = 3
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .overview: return "Обзор"
+        case .audio: return "Аудио"
+        case .network: return "Сеть"
+        case .system: return "Система"
+        }
+    }
+
+    var icon: String {
+        switch self {
+        case .overview: return "gauge.with.dots.needle.33percent"
+        case .audio: return "waveform"
+        case .network: return "network"
+        case .system: return "cpu"
+        }
+    }
+}
+
+private struct PerfSparkline: View {
+    let values: [Double]
+    let tint: Color
+    let maxReference: Double?
+
+    var body: some View {
+        GeometryReader { geo in
+            if values.count >= 2 {
+                let lo = 0.0
+                let hi = max(maxReference ?? (values.max() ?? 1.0), 1.0)
+                let stepX = geo.size.width / CGFloat(max(values.count - 1, 1))
+                Path { path in
+                    for (idx, val) in values.enumerated() {
+                        let norm = min(max((val - lo) / (hi - lo), 0.0), 1.0)
+                        let x = CGFloat(idx) * stepX
+                        let y = geo.size.height * (1.0 - CGFloat(norm))
+                        if idx == 0 {
+                            path.move(to: CGPoint(x: x, y: y))
+                        } else {
+                            path.addLine(to: CGPoint(x: x, y: y))
+                        }
+                    }
+                }
+                .stroke(tint, style: StrokeStyle(lineWidth: 1.75, lineCap: .round, lineJoin: .round))
+            } else {
+                Path { path in
+                    let mid = geo.size.height * 0.5
+                    path.move(to: CGPoint(x: 0, y: mid))
+                    path.addLine(to: CGPoint(x: geo.size.width, y: mid))
+                }
+                .stroke(tint.opacity(0.25), style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+            }
+        }
+        .frame(height: 24)
+    }
+}
+
 struct PerformanceLabView: View {
     @Environment(AudioEngineManager.self) private var audioEngine
     @Environment(PlayerStore.self) private var playerStore
     @Environment(\.dismiss) private var dismiss
 
+    @State private var selectedTab: PerfLabTab = .overview
+    @State private var isAdvancedMode: Bool = false
+
     @State private var cadenceSampler = DisplayCadenceSampler()
     @State private var memoryMB: Double?
     @State private var cpuPct: Double?
+    @State private var cpuHistory: [Double] = []
+    @State private var ramHistory: [Double] = []
     @State private var artworkCacheMB: Double = 0
     @State private var audioCacheMB: UInt64 = 0
     @State private var offlineMB: UInt64 = 0
     @State private var motionMB: UInt64 = 0
     @State private var sampleTimer: Timer?
-    @State private var exportedFileURL: URL?
+    @State private var lastRefreshAt: Date?
+
+    @State private var exportedTxtURL: URL?
+    @State private var exportedJsonURL: URL?
     @State private var waveExportedFileURL: URL?
     @State private var waveRecorderSummary: WaveRecorderSummary?
     @State private var sessionNameInput: String = "Flowly Session"
 
+    private let maxHistoryPoints = 60
     private var perf: PerformanceCoordinator { PerformanceCoordinator.shared }
+    private var isGlass: Bool { perf.effectiveVisualStyle == .glass }
 
     private var appVersion: String {
         Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0"
@@ -123,376 +200,68 @@ struct PerformanceLabView: View {
         }
     }
 
-    private var thermalLabel: String {
+    private var thermalLabelRu: String {
         switch perf.thermalState {
-        case .nominal: return "Nominal"
-        case .fair: return "Fair"
-        case .serious: return "Serious"
-        case .critical: return "Critical"
-        @unknown default: return "Unknown"
+        case .nominal: return "Норма"
+        case .fair: return "Тёплый"
+        case .serious: return "Нагрев"
+        case .critical: return "Перегрев"
+        @unknown default: return "Неизвестно"
+        }
+    }
+
+    private var thermalColor: Color {
+        switch perf.thermalState {
+        case .nominal: return .green
+        case .fair: return .yellow
+        case .serious: return .orange
+        case .critical: return .red
+        @unknown default: return .secondary
         }
     }
 
     var body: some View {
         NavigationStack {
-            List {
-                Section("Система и профиль") {
-                    row("App", "\(appVersion) (\(appBuild)) • 12C.2.5")
-                    row("Device", "\(deviceMachineId) • \(ProcessInfo.processInfo.operatingSystemVersionString)")
-                    row("Profile", perf.profile.rawValue)
-                    row("Visual Mode", "\(perf.visualMode.shortTitle) -> \(perf.effectiveVisualStyle.rawValue)\(perf.isClassicRecommendedDevice ? " (Rec: Classic)" : "")")
-                    row("Thermal State", thermalLabel)
-                    row("Low Power Mode", perf.isLowPowerMode ? "Enabled" : "Off")
-                    row("Reduce Motion", perf.isReduceMotionEnabled ? "Enabled" : "Off")
-                    row("Memory Warnings", "\(perf.memoryWarningCount)")
-
-                    Picker("Debug Profile Override", selection: Binding(
-                        get: { perf.simulatedProfileOverride },
-                        set: { perf.simulatedProfileOverride = $0 }
-                    )) {
-                        Text("Auto (System)").tag(PerformanceProfile?.none)
-                        ForEach(PerformanceProfile.allCases, id: \.self) { p in
-                            Text("Sim: \(p.rawValue)").tag(PerformanceProfile?.some(p))
+            VStack(spacing: 0) {
+                headerControls
+                ScrollView {
+                    LazyVStack(spacing: 14) {
+                        switch selectedTab {
+                        case .overview:
+                            overviewTab
+                        case .audio:
+                            audioTab
+                        case .network:
+                            networkTab
+                        case .system:
+                            systemTab
                         }
                     }
-                }
-
-                Section("Процесс и рендер (во время HUD)") {
-                    row("Memory Footprint", memoryMB.map { String(format: "%.1f MB", $0) } ?? "Unavailable")
-                    row("CPU Usage (est.)", cpuPct.map { String(format: "%.1f%%", $0) } ?? "Unavailable")
-                    row(
-                        "DisplayLink Cadence (est.)",
-                        cadenceSampler.estimatedHz.map { String(format: "%.1f Hz", $0) } ?? "Sampling…"
-                    )
-                }
-
-                Section("Старт (OSSignposter / ms)") {
-                    row("Cached Home Render", formatMs(perf.startupTimings.cachedHomeRenderMs))
-                    row("Snapshot Load", formatMs(perf.startupTimings.snapshotLoadMs))
-                    row("Rust Core Init", formatMs(perf.startupTimings.coreInitMs))
-                    row("YM Auth Validation", formatMs(perf.startupTimings.authValidationMs))
-                }
-
-                Section("Аудио-движок") {
-                    let st = perf.playbackStallDiagnostics
-                    row("State", audioEngine.isPlaying ? "Playing" : "Paused/Idle")
-                    row("Format", audioEngine.activeAudioFormatSummary)
-                    row("Active Deck", "\(audioEngine.activeDeckLabel) (playing=\(st.activeDeckPlaying ? "1" : "0") eng=\(st.engineRunning ? "1" : "0"))")
-                    row("Preloaded Deck", audioEngine.hasInactiveDeckFile ? "Ready" : "Empty")
-                    row("Crossfading", audioEngine.isCrossfading ? "Yes" : "No")
-                    row("Stalls / Interrupts", "\(st.stallCount) / \(audioEngine.interruptionCount)")
-                    if let stallReason = st.lastStallReason, !stallReason.isEmpty {
-                        row("Last Stall", stallReason)
-                    }
-                    row("Audio Underruns", "Unavailable (no public API)")
-                }
-
-                Section("Network Diagnostics") {
-                    let nd = perf.networkDiagnostics
-                    row("Endpoint / Mode", "\(nd.lastEndpointHost) (\(nd.lastTrackMode))")
-                    row("Time to First Audio", formatMs(nd.lastTimeToFirstAudioMs))
-                    row("URL / TTFB / DL", "\(formatMs(nd.lastUrlResolveMs)) / \(formatMs(nd.lastHttpTtfbMs)) / \(formatMs(nd.lastDownloadMs))")
-                    row("UNCUT / AudioPrep", "\(formatMs(nd.lastUncutResolveMs)) / \(formatMs(nd.lastAudioPrepMs))")
-                    row("Cache Hit/Miss/Ret", "\(nd.cacheHits) / \(nd.cacheMisses) / \(nd.retriesCount)")
-                }
-
-                Section("Progressive Streaming") {
-                    let ps = perf.progressiveStreamDiagnostics
-                    row("Playback Path", ps.playbackPath)
-                    row("TTFA / InitBuf", "\(formatMs(ps.actualTtfaMs)) / \(formatMs(ps.initialBufferMs))")
-                    row("Buffer Fill / Underruns", "\(formatMs(ps.bufferFillMs)) / \(ps.underrunCount)")
-                    row("Rendered Frames", "\(ps.renderedFrames)")
-                    row("Cache Completed", ps.cacheCompleted ? "Yes" : "No")
-                }
-
-                Section("AnalysisV2 & MusicIndex") {
-                    let av2 = perf.analysisV2Diagnostics
-                    let sq = perf.smartQueueDiagnostics
-                    row("Req / Pend / Done", "\(av2.requestedCount) / \(av2.pendingCount) / \(av2.completedCount)")
-                    row("Fail / Cache Hits", "\(av2.failedCount) / \(av2.cacheHits)")
-                    row("MusicIndex Cov", "\(sq.analyzedCandidateCount)/\(sq.candidateCount)")
-                    if let fail = av2.lastFailureReason, !fail.isEmpty {
-                        row("Last Analysis Err", fail)
-                    }
-                }
-
-                Section("Wave Diagnostics (Rotor 2.0)") {
-                    let wd = perf.waveDiagnostics
-                    row("Station", wd.stationType)
-                    row("Seeds", wd.activeSeeds.isEmpty ? "default" : wd.activeSeeds.joined(separator: ", "))
-                    row("Session", "\(wd.sessionMode) (\(wd.sessionPrefix) / \(wd.batchPrefix))")
-                    row("Last Batch", "raw=\(wd.lastRawCount) -> acc=\(wd.lastAcceptedCount)")
-                    row("Excluded", "queue=\(wd.lastExcludedQueueCount), hist=\(wd.lastExcludedHistoryCount)\(wd.softHistoryRelaxed ? " (relaxed)" : "")")
-                    row("Feedback (/feedback)", "q=\(wd.feedbackQueuedCount) ok=\(wd.feedbackSentCount) fail=\(wd.feedbackFailedCount) status=\(wd.lastFeedbackHttpStatus)")
-                    row("Plays (/plays)", "ok=\(wd.playsSentCount) fail=\(wd.playsFailedCount) status=\(wd.lastPlaysHttpStatus)")
-                    row("Prefetch / Err", "pref=\(wd.prefetchCount) hit=\(wd.prefetchHitCount) miss=\(wd.prefetchMissCount) starv=\(wd.queueStarvationCount) err=\(wd.retryOrErrorCount)")
-                    row(
-                        "Latencies (ms)",
-                        "rotor=\(formatMs(wd.lastRotorLatencyMs)) url=\(formatMs(wd.lastUrlResolveMs)) prep=\(formatMs(wd.lastAudioPrepMs))"
-                    )
-                    if let err = wd.lastError, !err.isEmpty {
-                        row("Last Error", err)
-                    }
-                }
-
-                Section("Wave Session Recorder") {
-                    let rec = waveRecorderSummary ?? playerStore.waveRecorderSummary()
-                    let isRec = rec?.enabled ?? false
-                    row("Status", isRec ? "Recording (10 MB cap)" : "Stopped (default off)")
-                    if let rec {
-                        row("Events / Size", "\(rec.eventCount) (drop=\(rec.droppedEventsCount)) • \(rec.approxBytes / 1024) KB")
-                        row("Unique", "\(rec.uniqueTracksCount) tracks • \(rec.uniqueArtistsCount) artists • \(rec.batchesCount) batches")
-                        row("HTTP", "/plays \(rec.playsOk)/\(rec.playsFail) • /feedback \(rec.feedbackOk)/\(rec.feedbackFail)")
-                    }
-                    HStack {
-                        Button(isRec ? "Stop Recording" : "Start Recording") {
-                            if isRec {
-                                playerStore.waveRecorderStop()
-                            } else {
-                                playerStore.waveRecorderStart()
-                            }
-                            waveRecorderSummary = playerStore.waveRecorderSummary()
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(isRec ? .orange : AtmospherePalette.primaryAccent)
-
-                        Button("Clear Log") {
-                            playerStore.waveRecorderClear()
-                            waveExportedFileURL = nil
-                            waveRecorderSummary = playerStore.waveRecorderSummary()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    HStack {
-                        Button("Export JSON") {
-                            if let json = playerStore.waveRecorderExportJson() {
-                                let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_wave_session.json")
-                                try? json.write(to: url, atomically: true, encoding: .utf8)
-                                waveExportedFileURL = url
-                            }
-                        }
-                        .buttonStyle(.bordered)
-
-                        Button("Export TXT") {
-                            if let txt = playerStore.waveRecorderExportTxt() {
-                                let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_wave_session.txt")
-                                try? txt.write(to: url, atomically: true, encoding: .utf8)
-                                waveExportedFileURL = url
-                            }
-                        }
-                        .buttonStyle(.bordered)
-                    }
-                    if let waveExportedFileURL {
-                        ShareLink(item: waveExportedFileURL) {
-                            Label("Share Wave Session Log", systemImage: "square.and.arrow.up")
-                        }
-                    }
-                }
-
-                Section("Transition Intelligence (Shadow 12B)") {
-                    let st = perf.shadowTransitionDiagnostics
-                    row("Strategy", st.strategy)
-                    let bpmText = "\(st.fromBpm.map { String(format: "%.1f", $0) } ?? "?") -> \(st.toBpm.map { String(format: "%.1f", $0) } ?? "?") (x\(String(format: "%.4f", st.targetTempoRatio)))"
-                    row("BPM / Ratio", bpmText)
-                    let camText = "\(st.fromCamelot ?? "?") -> \(st.toCamelot ?? "?")"
-                    row("Key Compat", "\(st.keyCompatibility) (\(camText))")
-                    row("Out / In (src)", String(format: "%.1f–%.1f s -> %.1f s", st.outStartSourceSec, st.outEndSourceSec, st.inStartSourceSec))
-                    let barsText = st.durationBars.map { " (\($0) bars)" } ?? ""
-                    row("Duration", String(format: "%.2f s%@", st.durationSec, barsText))
-                    row("Confidence", "\(Int((st.confidence * 100).rounded()))% • \(st.planningTimeUs) µs")
-                    if let reason = st.fallbackReason, !reason.isEmpty {
-                        row("Fallback", reason)
-                    }
-                }
-
-                Section("AutoMix 2.0 Execution") {
-                    let am = perf.autoMixExecutionDiagnostics
-                    let rd = perf.autoMixReadiness
-                    Toggle("Enable AutoMix 2.0 Execution", isOn: Binding(
-                        get: { playerStore.useAutoMixV2Execution },
-                        set: { playerStore.useAutoMixV2Execution = $0 }
-                    ))
-                    row("Readiness (A/D/An/P/M)", "\(rd.audioReady ? "1" : "0")/\(rd.deckReady ? "1" : "0")/\(rd.analysisReady ? "1" : "0")/\(rd.transitionPlanReady ? "1" : "0")/\(rd.mixReady ? "1" : "0")")
-                    row("Planned / Executed", "\(am.plannedStrategy) / \(am.executedStrategy) [DSP: \(am.executedDspPreset)]")
-                    row("State", am.transitionState)
-                    let startText = "\(am.plannedStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—") / \(am.actualStartSourceSec.map { String(format: "%.2f s", $0) } ?? "—")"
-                    row("Start (Plan / Actual)", startText)
-                    row("Skipped Out / In", String(format: "%.1f s / %.1f s", am.skippedOutroSec, am.skippedIntroSec))
-                    row("Planned Lead Time", am.plannedLeadTimeSec.map { String(format: "%.2f s", $0) } ?? "—")
-                    row("Start Timing Error", formatMs(am.startTimingErrorMs))
-                    row("Beat Alignment Error", am.beatAlignmentErrorMs.map { String(format: "%.1f ms", $0) } ?? "N/A (non-beatmatch)")
-                    row("Tempo Ratio / DSP Lat", String(format: "x%.4f / %.1f ms", am.tempoRatio, am.dspLatencyMs))
-                    row("Duration / Gains", String(format: "%.2f s / out=%.2f in=%.2f", am.transitionDurationSec, am.outgoingGainLinear, am.incomingGainLinear))
-                    row("Measured Peak", am.measuredPeakDbfs.map { String(format: "%.1f dBFS", $0) } ?? "Unavailable (tap off)")
-                    row("Prep Latency", formatMs(am.preparationLatencyMs))
-                    row("Completed / Cancelled", "\(am.completedCount) / \(am.cancelledCount)")
-                    if !perf.strategyDistribution.isEmpty {
-                        let distText = perf.strategyDistribution.sorted(by: { $0.key < $1.key }).map { "\($0.key)=\($0.value)" }.joined(separator: ", ")
-                        row("Strategy Dist", distText)
-                    }
-                    if let reason = am.fallbackReason, !reason.isEmpty {
-                        row("Fallback Reason", reason)
-                    }
-                    let stabText = "G:\(am.fromGlobalTempoStability.map { String(format: "%.2f", $0) } ?? "?")/\(am.toGlobalTempoStability.map { String(format: "%.2f", $0) } ?? "?") L:\(am.fromLocalTempoStability.map { String(format: "%.2f", $0) } ?? "?")/\(am.toLocalTempoStability.map { String(format: "%.2f", $0) } ?? "?")"
-                    row("Stability (Out/In)", stabText)
-                    let confText = "B:\(am.fromBpmConfidence.map { String(format: "%.2f", $0) } ?? "?")/\(am.toBpmConfidence.map { String(format: "%.2f", $0) } ?? "?") G:\(am.fromBeatGridConfidence.map { String(format: "%.2f", $0) } ?? "?")/\(am.toBeatGridConfidence.map { String(format: "%.2f", $0) } ?? "?") D:\(am.fromDownbeatConfidence.map { String(format: "%.2f", $0) } ?? "?")/\(am.toDownbeatConfidence.map { String(format: "%.2f", $0) } ?? "?")"
-                    row("Conf (BPM/Grid/DB)", confText)
-                    row("Half/Double", am.halfDoubleInterpretation)
-                    if let detail = am.failedConditionDetail, !detail.isEmpty {
-                        row("Failed Condition", detail)
-                    }
-                    if !am.rejectedStrategies.isEmpty {
-                        row("Rejected", am.rejectedStrategies.joined(separator: "; "))
-                    }
-                }
-
-                if !perf.transitionHistory.isEmpty {
-                    Section("Transition History (Last \(perf.transitionHistory.count))") {
-                        ForEach(perf.transitionHistory.prefix(10)) { item in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("\(item.executedStrategy) • \(item.state) • \(Int((item.confidence * 100).rounded()))%")
-                                    .font(.caption.monospaced())
-                                Text(String(format: "dur=%.1fs skip=%.1f/%.1fs ratio=x%.3f err=%@", item.durationSec, item.skippedOutroSec, item.skippedIntroSec, item.tempoRatio, formatMs(item.startTimingErrorMs)))
-                                    .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }
-
-                Section("Smart Queue (12C.2.1)") {
-                    let sq = perf.smartQueueDiagnostics
-                    row("Smart Mix / State", "\(sq.smartMixEnabled ? "On" : "Off") / \(sq.state)")
-                    row("Candidates (Tot/An/Compat)", "\(sq.candidateCount) / \(sq.analyzedCandidateCount) / \(sq.compatibleCandidateCount)")
-                    row("Musical Index / Cov", "\(sq.analyzedIndexCount) (\(String(format: "%.1f%%", sq.musicalIndexCoveragePct)))")
-                    row("Musical Mix Share", String(format: "%.0f%%", sq.musicalTransitionSharePct))
-                    row("Cache Hit / Miss", "\(sq.analysisCacheHitCount) / \(sq.analysisCacheMissCount)")
-                    if sq.missingAnalysisReasons != "—" && !sq.missingAnalysisReasons.isEmpty {
-                        row("Missing Analysis", sq.missingAnalysisReasons)
-                    }
-                    row("Candidate Source", sq.candidateSource)
-                    row("Selected Pos", sq.selectedCandidatePos > 0 ? "#\(sq.selectedCandidatePos)" : "—")
-                    let scoreText = sq.compatibilityScore.map { String(format: "%.1f", $0) } ?? "—"
-                    let origText = sq.originalNextScore.map { String(format: "%.1f", $0) } ?? "—"
-                    let confText = sq.compatibilityConfidence.map { "\(Int(($0 * 100).rounded()))%" } ?? "—"
-                    row("Score (Sel / Orig / Conf)", "\(scoreText) / \(origText) / \(confText)")
-                    row("Tempo / Key / Energy", "\(sq.tempoScore.map { String(format: "%.0f", $0) } ?? "—") / \(sq.harmonicScore.map { String(format: "%.0f", $0) } ?? "—") / \(sq.energyScore.map { String(format: "%.0f", $0) } ?? "—")")
-                    row("Strategy (Pred / Exec)", "\(sq.predictedStrategy) / \(sq.executedStrategy)")
-                    row("Planning Latency", "\(sq.planningLatencyUs) µs")
-                    row("Reason", sq.selectionReason)
-                    if let reason = sq.fallbackReason, !reason.isEmpty {
-                        row("Fallback Reason", reason)
-                    }
-                }
-
-                Section("Shuffle Engine") {
-                    let sh = perf.shuffleDiagnostics
-                    row("Mode / Shuffle State", "\(sh.queueMode) / \(sh.shuffleState)")
-                    row("Collection (Loaded / IDs / Total)", "\(sh.loadedTrackCount) / \(sh.availableTrackIdsCount) / \(sh.collectionTotalCount)\(sh.isPartialCollection ? " (Partial)" : "")")
-                    row("Queue Source", "\(sh.queueSource) (init=\(sh.initialPlaybackQueueCount), partialSnap=\(sh.partialSnapshotUsed ? "Yes" : "No"))")
-                    row("Queue / Played / Rem", "\(sh.shuffledQueueCount) / \(sh.playedCount) / \(sh.remainingCount)")
-                    row("Duplicates / Gen", "\(sh.duplicateCount) / \(sh.queueGeneration)")
-                }
-
-                Section("Smart Preload 2.0") {
-                    let sp = perf.smartPreloadDiagnostics
-                    row("Preload Depth / Ready", "\(sp.preloadDepth) / \(sp.readyTracksCount)")
-                    row("Cache Hit / Miss", "\(sp.cacheHitCount) / \(sp.cacheMissCount)")
-                    row("Prepared Deck Hit / Miss", "\(sp.preparedDeckHitCount) / \(sp.preparedDeckMissCount)")
-                    row("Skip-to-Audio", formatMs(sp.lastSkipToAudioMs))
-                    row("Download / Audio Prep", "\(formatMs(sp.lastDownloadMs)) / \(formatMs(sp.lastAudioPrepMs))")
-                    row("Active Downloads", "\(sp.activeDownloadCount)")
-                    row("Frequent Skip Mode", sp.isFrequentSkipMode ? "Active" : "Off")
-                    row("Starvation Count", "\(sp.queueStarvationCount + perf.waveDiagnostics.queueStarvationCount)")
-                    if let reason = sp.lastWaitReason, !reason.isEmpty {
-                        row("Last Wait Reason", reason)
-                    }
-                }
-
-                Section("Loudness Normalization") {
-                    let ln = perf.loudnessDiagnostics
-                    row("State", ln.normalizationState)
-                    row("Integrated / Target", "\(ln.integratedLufs.map { String(format: "%.1f LUFS", $0) } ?? "—") / \(String(format: "%.0f LUFS", ln.targetLufs))")
-                    row("Applied Gain", String(format: "%+.1f dB", ln.appliedGainDb))
-                    row("Peak Headroom", ln.peakHeadroomDb.map { String(format: "%.1f dB", $0) } ?? "—")
-                    if let reason = ln.fallbackReason, !reason.isEmpty {
-                        row("Fallback Reason", reason)
-                    }
-                }
-
-                Section("Кеши") {
-                    row("Audio Cache (LRU 1024 MB)", "\(audioCacheMB) MB")
-                    row("Artwork Disk Cache (100 MB)", String(format: "%.1f MB", artworkCacheMB))
-                    row("Lock Motion Cache (150 MB)", "\(motionMB) MB")
-                    row("Offline Downloads (Permanent)", "\(offlineMB) MB")
-                }
-
-                Section("Диагностическая сессия") {
-                    TextField("Название сессии", text: $sessionNameInput)
-                        .textInputAutocapitalization(.never)
-                        .disabled(perf.isDiagnosticSessionActive)
-
-                    HStack {
-                        Button(perf.isDiagnosticSessionActive ? "Stop Diagnostic Session" : "Start Diagnostic Session") {
-                            if perf.isDiagnosticSessionActive {
-                                perf.stopDiagnosticSession()
-                            } else {
-                                perf.startDiagnosticSession(title: sessionNameInput)
-                            }
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(perf.isDiagnosticSessionActive ? .orange : AtmospherePalette.primaryAccent)
-
-                        Spacer()
-
-                        Button("Export") {
-                            exportedFileURL = buildExportFile()
-                        }
-                        .buttonStyle(.bordered)
-                    }
-
-                    if let summary = perf.currentSessionSummary() {
-                        row("Session Duration", String(format: "%.0f s", summary.durationSec))
-                        if let mem = summary.memoryStatsMB {
-                            row("Mem (min/avg/p95/max)", String(format: "%.1f / %.1f / %.1f / %.1f MB (n=%d)", mem.min, mem.avg, mem.p95, mem.max, mem.count))
-                        }
-                        if let cpu = summary.cpuStats {
-                            row("CPU (min/avg/p95/max)", String(format: "%.1f / %.1f / %.1f / %.1f%% (n=%d)", cpu.min, cpu.avg, cpu.p95, cpu.max, cpu.count))
-                        }
-                        if let hz = summary.cadenceStatsHz {
-                            row("Cadence (min/avg/max)", String(format: "%.1f / %.1f / %.1f Hz", hz.min, hz.avg, hz.max))
-                        }
-                        row("Hitches (>33.3ms)", "\(summary.hitchCount) • max=\(formatMs(summary.maxUiDelayMs))")
-                        row("Active Tasks", "\(perf.activeBackgroundTaskCount)")
-                    }
-
-                    if let exportedFileURL {
-                        ShareLink(item: exportedFileURL) {
-                            Label("Share Diagnostic Report (JSON + Summary)", systemImage: "square.and.arrow.up")
-                        }
-                    }
-
-                    ForEach(perf.events.suffix(25).reversed()) { ev in
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("[\(ev.category)] \(ev.message)")
-                                .font(.caption.monospaced())
-                            Text(ev.timestamp.formatted(date: .omitted, time: .standard))
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 12)
                 }
             }
-            .navigationTitle("Flowly Performance Lab")
+            .background(AtmospherePalette.oledBlack.ignoresSafeArea())
+            .navigationTitle("Performance Lab 2.0")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Text(isAdvancedMode ? "Расшир." : "Базовый")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(AtmospherePalette.primaryAccent)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(AtmospherePalette.primaryAccent.opacity(0.16), in: Capsule())
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Готово") { dismiss() }
+                        .foregroundStyle(AtmospherePalette.primaryText)
                 }
             }
             .onAppear {
                 cadenceSampler.start()
                 refreshMetrics()
+                sampleTimer?.invalidate()
                 sampleTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { _ in
                     Task { @MainActor in
                         refreshMetrics()
@@ -508,44 +277,663 @@ struct PerformanceLabView: View {
         .preferredColorScheme(.dark)
     }
 
-    private func row(_ label: String, _ value: String) -> some View {
-        LabeledContent(label) {
+    // MARK: - Top Controls
+
+    private var headerControls: some View {
+        VStack(spacing: 10) {
+            Picker("Раздел", selection: $selectedTab) {
+                ForEach(PerfLabTab.allCases) { tab in
+                    Label(tab.title, systemImage: tab.icon).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            HStack(spacing: 10) {
+                Picker("Режим", selection: $isAdvancedMode) {
+                    Text("Базовый").tag(false)
+                    Text("Расширенный").tag(true)
+                }
+                .pickerStyle(.segmented)
+
+                if let lastRefreshAt {
+                    Text(lastRefreshAt.formatted(date: .omitted, time: .standard))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(AtmospherePalette.mutedText)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
+        .padding(.bottom, 10)
+        .background(AtmospherePalette.oledBlack)
+    }
+
+    // MARK: - Tab 1: Обзор
+
+    private var overviewTab: some View {
+        Group {
+            let ps = perf.progressiveStreamDiagnostics
+            let nd = perf.networkDiagnostics
+            let effectiveTtfa = ps.actualTtfaMs > 0 ? ps.actualTtfaMs : nd.lastTimeToFirstAudioMs
+            let totalUnderruns = ps.underrunCount + perf.playbackStallDiagnostics.stallCount
+
+            card {
+                HStack(spacing: 12) {
+                    Circle()
+                        .fill(audioEngine.isPlaying ? Color.green : Color.secondary)
+                        .frame(width: 10, height: 10)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(audioEngine.isPlaying ? "Воспроизведение активно" : "Пауза / Ожидание")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(AtmospherePalette.primaryText)
+                        Text("\(playerStore.playbackContext.displayTitle) • \(perf.profile.rawValue) • \(perf.effectiveVisualStyle.rawValue)")
+                            .font(.caption)
+                            .foregroundStyle(AtmospherePalette.secondaryText)
+                    }
+                    Spacer()
+                    Text(thermalLabelRu)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(thermalColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(thermalColor.opacity(0.15), in: Capsule())
+                }
+            }
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                kpiCard(
+                    title: "CPU",
+                    value: cpuPct.map { String(format: "%.1f%%", $0) } ?? "—",
+                    hint: "Нагрузка процесса (1 Гц)",
+                    accent: (cpuPct ?? 0) > 85 ? .orange : AtmospherePalette.primaryAccent,
+                    sparkValues: cpuHistory,
+                    sparkMax: 100
+                )
+                kpiCard(
+                    title: "RAM",
+                    value: memoryMB.map { String(format: "%.0f МБ", $0) } ?? "—",
+                    hint: "Потребление памяти",
+                    accent: .cyan,
+                    sparkValues: ramHistory,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "TTFA",
+                    value: effectiveTtfa > 0 ? formatMs(effectiveTtfa) : "—",
+                    hint: "Время до первого звука",
+                    accent: effectiveTtfa > 900 ? .orange : .green,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "Underruns",
+                    value: "\(totalUnderruns)",
+                    hint: "Сбои буфера / паузы",
+                    accent: totalUnderruns > 0 ? .orange : .green,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+            }
+
+            card(title: "Состояние подсистем") {
+                statusRow(
+                    "Аудио-движок",
+                    value: audioEngine.activeAudioFormatSummary,
+                    ok: perf.playbackStallDiagnostics.engineRunning || !audioEngine.isPlaying
+                )
+                statusRow(
+                    "AutoMix 2.0",
+                    value: "\(perf.autoMixExecutionDiagnostics.executedStrategy) • \(perf.autoMixExecutionDiagnostics.transitionState)",
+                    ok: perf.autoMixExecutionDiagnostics.transitionState != AutoMixTransitionState.fallback.rawValue
+                )
+                statusRow(
+                    "Стриминг и сеть",
+                    value: ps.playbackPath == "—" ? nd.lastEndpointHost : ps.playbackPath,
+                    ok: ps.underrunCount == 0
+                )
+                statusRow(
+                    "Моя волна (Rotor)",
+                    value: "\(perf.waveDiagnostics.sessionMode) • ok=\(perf.waveDiagnostics.feedbackSentCount)",
+                    ok: perf.waveDiagnostics.lastError == nil
+                )
+            }
+
+            sessionRecorderCard
+
+            if isAdvancedMode {
+                eventTimelineCard
+            }
+        }
+    }
+
+    // MARK: - Tab 2: Аудио
+
+    private var audioTab: some View {
+        Group {
+            let ps = perf.progressiveStreamDiagnostics
+            let am = perf.autoMixExecutionDiagnostics
+            let rd = perf.autoMixReadiness
+            let av2 = perf.analysisV2Diagnostics
+            let ln = perf.loudnessDiagnostics
+            let curSec = audioEngine.liveCurrentTimeSec()
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                kpiCard(
+                    title: "Качество",
+                    value: playerStore.activeAudioBadge,
+                    hint: audioEngine.activeAudioFormatSummary,
+                    accent: AtmospherePalette.primaryAccent,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "PCM-буфер",
+                    value: ps.bufferFillMs > 0 ? formatMs(ps.bufferFillMs) : "—",
+                    hint: "Underruns: \(ps.underrunCount)",
+                    accent: ps.underrunCount > 0 ? .orange : .green,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "AudioClock",
+                    value: String(format: "%.1f / %.1f с", curSec, audioEngine.durationSec),
+                    hint: "Дека \(audioEngine.activeDeckLabel)",
+                    accent: .cyan,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "AnalysisV2",
+                    value: "\(av2.completedCount)/\(av2.requestedCount)",
+                    hint: "Кэш: \(av2.cacheHits) • Ошибки: \(av2.failedCount)",
+                    accent: av2.failedCount > 0 ? .orange : .green,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+            }
+
+            card(title: "Движок и Деки (Deck A/B)") {
+                metricRow("Состояние", audioEngine.isPlaying ? "Играет" : "Пауза / Idle", hint: "Статус активного узла")
+                metricRow("Активная дека", audioEngine.activeDeckLabel, hint: "Вторая: \(audioEngine.hasInactiveDeckFile ? "Готова" : "Пусто")")
+                metricRow("Кроссфейд", audioEngine.isCrossfading ? "Идёт" : "Нет", hint: "Прерывания: \(audioEngine.interruptionCount)")
+                metricRow("Громкость (LUFS)", "\(ln.normalizationState) (\(String(format: "%+.1f дБ", ln.appliedGainDb)))", hint: ln.integratedLufs.map { String(format: "Интегральная: %.1f LUFS", $0) } ?? "Ожидание анализа")
+                if let stall = perf.playbackStallDiagnostics.lastStallReason, !stall.isEmpty {
+                    metricRow("Последний stall", stall, hint: nil)
+                }
+            }
+
+            card(title: "AutoMix 2.0 и Фактический DSP") {
+                Toggle("Включить AutoMix 2.0", isOn: Binding(
+                    get: { playerStore.useAutoMixV2Execution },
+                    set: { playerStore.useAutoMixV2Execution = $0 }
+                ))
+                .tint(AtmospherePalette.primaryAccent)
+                .font(.subheadline)
+
+                metricRow("План / Факт", "\(am.plannedStrategy) / \(am.executedStrategy)", hint: "Выбранная и выполненная стратегия")
+                metricRow("Фактический DSP", am.executedDspPreset, hint: "Реально применённый пресет эффектов")
+                metricRow("Состояние перехода", am.transitionState, hint: "Готовность: A\(rd.audioReady ? 1 : 0)/D\(rd.deckReady ? 1 : 0)/An\(rd.analysisReady ? 1 : 0)/P\(rd.transitionPlanReady ? 1 : 0)/M\(rd.mixReady ? 1 : 0)")
+                metricRow("Завершено / Отменено", "\(am.completedCount) / \(am.cancelledCount)", hint: nil)
+
+                if isAdvancedMode {
+                    DisclosureGroup("Детали планирования и синхронизации") {
+                        VStack(spacing: 8) {
+                            let st = perf.shadowTransitionDiagnostics
+                            metricRow("Shadow 12B", "\(st.strategy) (\(Int((st.confidence * 100).rounded()))%)", hint: "\(st.planningTimeUs) мкс")
+                            metricRow("BPM / Ratio", "\(st.fromBpm.map { String(format: "%.1f", $0) } ?? "?") → \(st.toBpm.map { String(format: "%.1f", $0) } ?? "?")", hint: String(format: "x%.4f", am.tempoRatio))
+                            metricRow("Start Error / Beat Err", "\(formatMs(am.startTimingErrorMs)) / \(am.beatAlignmentErrorMs.map { String(format: "%.1f ms", $0) } ?? "—")", hint: nil)
+                            metricRow("Prep Latency", formatMs(am.preparationLatencyMs), hint: nil)
+                            if let reason = am.fallbackReason, !reason.isEmpty {
+                                metricRow("Fallback", reason, hint: nil)
+                            }
+                            if !perf.transitionHistory.isEmpty {
+                                ForEach(perf.transitionHistory.prefix(5)) { item in
+                                    HStack {
+                                        Text("\(item.executedStrategy) • \(item.state)")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(AtmospherePalette.primaryText)
+                                        Spacer()
+                                        Text(String(format: "%.1fs • %@", item.durationSec, formatMs(item.startTimingErrorMs)))
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(AtmospherePalette.secondaryText)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(AtmospherePalette.secondaryText)
+                }
+            }
+
+            if isAdvancedMode {
+                card(title: "Smart Queue и Shuffle") {
+                    let sq = perf.smartQueueDiagnostics
+                    let sh = perf.shuffleDiagnostics
+                    metricRow("Smart Mix", "\(sq.smartMixEnabled ? "Вкл" : "Выкл") • \(sq.state)", hint: "Кандидаты: \(sq.analyzedCandidateCount)/\(sq.candidateCount)")
+                    metricRow("MusicIndex", "\(sq.analyzedIndexCount) (\(String(format: "%.1f%%", sq.musicalIndexCoveragePct)))", hint: "Музыкальных миксов: \(String(format: "%.0f%%", sq.musicalTransitionSharePct))")
+                    metricRow("Режим / Очередь", "\(sh.queueMode) • \(sh.shuffleState)", hint: "Коллекция: \(sh.loadedTrackCount)/\(sh.collectionTotalCount)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 3: Сеть
+
+    private var networkTab: some View {
+        Group {
+            let nd = perf.networkDiagnostics
+            let ps = perf.progressiveStreamDiagnostics
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                kpiCard(
+                    title: "TTFB",
+                    value: nd.lastHttpTtfbMs > 0 ? formatMs(nd.lastHttpTtfbMs) : "—",
+                    hint: "Первый байт ответа HTTP",
+                    accent: nd.lastHttpTtfbMs > 350 ? .orange : .green,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "Загрузка",
+                    value: nd.lastDownloadMs > 0 ? formatMs(nd.lastDownloadMs) : "—",
+                    hint: nd.lastEndpointHost,
+                    accent: .cyan,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "TTFA",
+                    value: (ps.actualTtfaMs > 0 ? ps.actualTtfaMs : nd.lastTimeToFirstAudioMs) > 0
+                        ? formatMs(ps.actualTtfaMs > 0 ? ps.actualTtfaMs : nd.lastTimeToFirstAudioMs)
+                        : "—",
+                    hint: "Старт воспроизведения",
+                    accent: AtmospherePalette.primaryAccent,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "Recovery",
+                    value: "\(nd.retriesCount)",
+                    hint: "Повторные HTTP-попытки",
+                    accent: nd.retriesCount > 0 ? .orange : .green,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+            }
+
+            card(title: "Progressive Streaming") {
+                metricRow("Путь воспроизведения", ps.playbackPath, hint: "Живой поток vs локальный файл")
+                metricRow("Initial Buffer", ps.initialBufferMs > 0 ? formatMs(ps.initialBufferMs) : "—", hint: "Начальная предбуферизация")
+                metricRow("Заполнение буфера", ps.bufferFillMs > 0 ? formatMs(ps.bufferFillMs) : "—", hint: "Отрисовано кадров: \(ps.renderedFrames)")
+                metricRow("Underruns", "\(ps.underrunCount)", hint: "Пустые буферы на рендере")
+                metricRow("Cache Committed", ps.cacheCompleted ? "Да" : "Нет", hint: "Атомарная фиксация в AudioCacheV2")
+            }
+
+            card(title: "Этапы сети (DNS / TLS / URL / AudioCacheV2)") {
+                metricRow("Хост и режим", "\(nd.lastEndpointHost) (\(nd.lastTrackMode))", hint: "DNS/TLS входят в TTFB (Rust HTTP/1.1 pool)")
+                metricRow("URL Resolve / UNCUT", "\(formatMs(nd.lastUrlResolveMs)) / \(formatMs(nd.lastUncutResolveMs))", hint: nil)
+                metricRow("AudioPrep", formatMs(nd.lastAudioPrepMs), hint: "Подготовка декодера / AVAudioEngine")
+                metricRow("AudioCacheV2 Hit / Miss", "\(nd.cacheHits) / \(nd.cacheMisses)", hint: "Всего на диске: \(audioCacheMB) МБ")
+                metricRow("Кэш обложек / Видео / Офлайн", String(format: "%.1f / %llu / %llu МБ", artworkCacheMB, motionMB, offlineMB), hint: nil)
+            }
+
+            if isAdvancedMode {
+                card(title: "Моя волна (Rotor 2.0) и Wave Recorder") {
+                    let wd = perf.waveDiagnostics
+                    metricRow("Станция / Сессия", "\(wd.stationType) (\(wd.sessionMode))", hint: "batch: \(wd.lastRawCount) -> \(wd.lastAcceptedCount)")
+                    metricRow("/feedback", "q=\(wd.feedbackQueuedCount) ok=\(wd.feedbackSentCount) fail=\(wd.feedbackFailedCount)", hint: "HTTP \(wd.lastFeedbackHttpStatus)")
+                    metricRow("/plays", "ok=\(wd.playsSentCount) fail=\(wd.playsFailedCount)", hint: "HTTP \(wd.lastPlaysHttpStatus)")
+                    metricRow("Latencies", "rotor=\(formatMs(wd.lastRotorLatencyMs)) url=\(formatMs(wd.lastUrlResolveMs))", hint: nil)
+
+                    let rec = waveRecorderSummary ?? playerStore.waveRecorderSummary()
+                    let isRec = rec?.enabled ?? false
+                    HStack(spacing: 10) {
+                        Button(isRec ? "Стоп Wave Log" : "Запись Wave Log") {
+                            if isRec { playerStore.waveRecorderStop() } else { playerStore.waveRecorderStart() }
+                            waveRecorderSummary = playerStore.waveRecorderSummary()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(isRec ? .orange : AtmospherePalette.primaryAccent)
+
+                        Button("JSON") {
+                            if let json = playerStore.waveRecorderExportJson() {
+                                let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_wave_session.json")
+                                try? json.write(to: url, atomically: true, encoding: .utf8)
+                                waveExportedFileURL = url
+                            }
+                        }
+                        .buttonStyle(.bordered)
+
+                        Button("TXT") {
+                            if let txt = playerStore.waveRecorderExportTxt() {
+                                let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_wave_session.txt")
+                                try? txt.write(to: url, atomically: true, encoding: .utf8)
+                                waveExportedFileURL = url
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                    if let waveExportedFileURL {
+                        ShareLink(item: waveExportedFileURL) {
+                            Label("Поделиться Wave-логом", systemImage: "square.and.arrow.up")
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Tab 4: Система
+
+    private var systemTab: some View {
+        Group {
+            let summary = perf.currentSessionSummary()
+
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                kpiCard(
+                    title: "CPU",
+                    value: cpuPct.map { String(format: "%.1f%%", $0) } ?? "—",
+                    hint: "Средний по процессу",
+                    accent: (cpuPct ?? 0) > 85 ? .orange : AtmospherePalette.primaryAccent,
+                    sparkValues: cpuHistory,
+                    sparkMax: 100
+                )
+                kpiCard(
+                    title: "RAM",
+                    value: memoryMB.map { String(format: "%.1f МБ", $0) } ?? "—",
+                    hint: "Предупреждений: \(perf.memoryWarningCount)",
+                    accent: .cyan,
+                    sparkValues: ramHistory,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "FPS (Cadence)",
+                    value: cadenceSampler.estimatedHz.map { String(format: "%.0f Гц", $0) } ?? "Замер…",
+                    hint: "DisplayLink в HUD",
+                    accent: .green,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+                kpiCard(
+                    title: "Hitches",
+                    value: summary.map { "\($0.hitchCount)" } ?? "—",
+                    hint: summary.map { "max: \(formatMs($0.maxUiDelayMs))" } ?? "Запустите сессию",
+                    accent: (summary?.hitchCount ?? 0) > 10 ? .orange : .green,
+                    sparkValues: nil,
+                    sparkMax: nil
+                )
+            }
+
+            card(title: "Тепло, Энергия и Оформление") {
+                metricRow("Thermal State", thermalLabelRu, hint: "Системный уровень нагрева")
+                metricRow("Режим Eco / Профиль", perf.profile.rawValue, hint: "Автоматическая адаптация нагрузок")
+                metricRow("Энергосбережение (iOS)", perf.isLowPowerMode ? "Включено" : "Выключено", hint: "Low Power Mode")
+                metricRow("Оформление", "\(perf.visualMode.shortTitle) → \(perf.effectiveVisualStyle.rawValue)", hint: perf.isClassicRecommendedDevice ? "Рекомендован Classic" : "Поддерживается Glass")
+                metricRow("Reduce Motion", perf.isReduceMotionEnabled ? "Включено" : "Выключено", hint: nil)
+                metricRow("Устройство / ОС", "\(deviceMachineId) • \(appVersion) (\(appBuild))", hint: ProcessInfo.processInfo.operatingSystemVersionString)
+            }
+
+            card(title: "Время старта (OSSignposter)") {
+                metricRow("Cached Home Render", formatMs(perf.startupTimings.cachedHomeRenderMs), hint: "Первый кадр Home")
+                metricRow("Snapshot Load", formatMs(perf.startupTimings.snapshotLoadMs), hint: "Чтение локального снимка")
+                metricRow("Rust Core Init", formatMs(perf.startupTimings.coreInitMs), hint: "Инициализация ядра")
+                metricRow("YM Auth Validation", formatMs(perf.startupTimings.authValidationMs), hint: "Проверка токена")
+            }
+
+            if isAdvancedMode {
+                card(title: "Отладка профиля и Фоновые задачи") {
+                    metricRow("Активные задачи", "\(perf.activeBackgroundTaskCount)", hint: "Трекинг PerformanceCoordinator")
+                    Picker("Debug Profile Override", selection: Binding(
+                        get: { perf.simulatedProfileOverride },
+                        set: { perf.simulatedProfileOverride = $0 }
+                    )) {
+                        Text("Авто (Система)").tag(PerformanceProfile?.none)
+                        ForEach(PerformanceProfile.allCases, id: \.self) { p in
+                            Text("Sim: \(p.rawValue)").tag(PerformanceProfile?.some(p))
+                        }
+                    }
+                    .font(.caption)
+                }
+            }
+        }
+    }
+
+    // MARK: - Session Recorder & Event Timeline
+
+    private var sessionRecorderCard: some View {
+        card(title: "Запись диагностической сессии и экспорт") {
+            TextField("Название сессии", text: $sessionNameInput)
+                .textInputAutocapitalization(.never)
+                .padding(8)
+                .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+                .disabled(perf.isDiagnosticSessionActive)
+                .font(.caption)
+
+            HStack(spacing: 10) {
+                Button(perf.isDiagnosticSessionActive ? "Остановить запись" : "Начать запись") {
+                    if perf.isDiagnosticSessionActive {
+                        perf.stopDiagnosticSession()
+                    } else {
+                        perf.startDiagnosticSession(title: sessionNameInput)
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(perf.isDiagnosticSessionActive ? .orange : AtmospherePalette.primaryAccent)
+                .font(.caption.weight(.semibold))
+
+                Spacer()
+
+                Button("Краткий TXT") {
+                    exportedTxtURL = buildTxtExportFile()
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+
+                Button("Полный JSON") {
+                    exportedJsonURL = buildJsonExportFile()
+                }
+                .buttonStyle(.bordered)
+                .font(.caption)
+            }
+
+            if let summary = perf.currentSessionSummary() {
+                metricRow("Длительность", String(format: "%.0f с", summary.durationSec), hint: "Фоновая запись активна только во время сессии")
+                if let mem = summary.memoryStatsMB {
+                    metricRow("RAM (avg / p95 / max)", String(format: "%.0f / %.0f / %.0f МБ", mem.avg, mem.p95, mem.max), hint: nil)
+                }
+                if let cpu = summary.cpuStats {
+                    metricRow("CPU (avg / p95 / max)", String(format: "%.1f / %.1f / %.1f%%", cpu.avg, cpu.p95, cpu.max), hint: nil)
+                }
+            }
+
+            if exportedTxtURL != nil || exportedJsonURL != nil {
+                HStack(spacing: 12) {
+                    if let exportedTxtURL {
+                        ShareLink(item: exportedTxtURL) {
+                            Label("Поделиться TXT", systemImage: "doc.text")
+                        }
+                        .font(.caption)
+                    }
+                    if let exportedJsonURL {
+                        ShareLink(item: exportedJsonURL) {
+                            Label("Поделиться JSON", systemImage: "curlybraces")
+                        }
+                        .font(.caption)
+                    }
+                }
+            }
+        }
+    }
+
+    private var eventTimelineCard: some View {
+        card(title: "Event Timeline (последние \(min(perf.events.count, 30)))") {
+            if perf.events.isEmpty {
+                Text("Событий пока нет")
+                    .font(.caption)
+                    .foregroundStyle(AtmospherePalette.mutedText)
+            } else {
+                ForEach(perf.events.suffix(30).reversed()) { ev in
+                    HStack(alignment: .top, spacing: 8) {
+                        Text(ev.timestamp.formatted(date: .omitted, time: .standard))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(AtmospherePalette.mutedText)
+                        Text("[\(ev.category)] \(ev.message)")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(AtmospherePalette.primaryText)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
+    // MARK: - Reusable Cards & Rows
+
+    private func card<Content: View>(title: String? = nil, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let title {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+            }
+            content()
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            if isGlass {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(.ultraThinMaterial)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.11), lineWidth: 0.75)
+                    )
+            } else {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(AtmospherePalette.surface)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(Color.white.opacity(0.06), lineWidth: 0.75)
+                    )
+            }
+        }
+    }
+
+    private func kpiCard(
+        title: String,
+        value: String,
+        hint: String,
+        accent: Color,
+        sparkValues: [Double]?,
+        sparkMax: Double?
+    ) -> some View {
+        card {
+            Text(title)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AtmospherePalette.secondaryText)
+            Text(value)
+                .font(.title3.weight(.bold).monospacedDigit())
+                .foregroundStyle(AtmospherePalette.primaryText)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+            if let sparkValues {
+                PerfSparkline(values: sparkValues, tint: accent, maxReference: sparkMax)
+            }
+            Text(hint)
+                .font(.caption2)
+                .foregroundStyle(AtmospherePalette.mutedText)
+                .lineLimit(1)
+        }
+    }
+
+    private func statusRow(_ label: String, value: String, ok: Bool) -> some View {
+        HStack(spacing: 8) {
+            Circle()
+                .fill(ok ? Color.green : Color.orange)
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(AtmospherePalette.primaryText)
+            Spacer()
             Text(value)
                 .font(.caption.monospaced())
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.trailing)
+                .foregroundStyle(AtmospherePalette.secondaryText)
+                .lineLimit(1)
+        }
+    }
+
+    private func metricRow(_ label: String, _ value: String, hint: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(label)
+                    .font(.caption)
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                Spacer()
+                Text(value)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(AtmospherePalette.secondaryText)
+                    .multilineTextAlignment(.trailing)
+            }
+            if let hint, !hint.isEmpty {
+                Text(hint)
+                    .font(.caption2)
+                    .foregroundStyle(AtmospherePalette.mutedText)
+            }
         }
     }
 
     private func formatMs(_ val: Double?) -> String {
-        guard let val else { return "Unavailable" }
+        guard let val else { return "—" }
         return String(format: "%.1f ms", val)
     }
 
+    // MARK: - 1 Hz Metrics Refresh (Bounded History)
+
     private func refreshMetrics() {
-        memoryMB = PerformanceCoordinator.currentMemoryFootprintMB()
-        cpuPct = PerformanceCoordinator.currentProcessCPUPercent()
+        let mem = PerformanceCoordinator.currentMemoryFootprintMB()
+        let cpu = PerformanceCoordinator.currentProcessCPUPercent()
+        memoryMB = mem
+        cpuPct = cpu
+        if let cpu {
+            cpuHistory.append(cpu)
+            if cpuHistory.count > maxHistoryPoints {
+                cpuHistory.removeFirst(cpuHistory.count - maxHistoryPoints)
+            }
+        }
+        if let mem {
+            ramHistory.append(mem)
+            if ramHistory.count > maxHistoryPoints {
+                ramHistory.removeFirst(ramHistory.count - maxHistoryPoints)
+            }
+        }
         audioCacheMB = playerStore.getAudioCacheMb()
         offlineMB = playerStore.getOfflineDownloadsMb()
         motionMB = playerStore.getLockMotionCacheMb()
+        lastRefreshAt = Date()
         Task {
             let artBytes = await ImageDiskCache.shared.totalBytes()
             artworkCacheMB = Double(artBytes) / (1024.0 * 1024.0)
         }
     }
 
-    private func buildExportFile() -> URL? {
-        let report = DiagnosticExportReport(
+    // MARK: - Export (Brief TXT & Full JSON)
+
+    private func buildReportModel() -> DiagnosticExportReport {
+        DiagnosticExportReport(
             generatedAt: ISO8601DateFormatter().string(from: Date()),
             appVersion: appVersion,
             appBuild: appBuild,
-            buildIdentifier: "\(appVersion) (\(appBuild)) • Phase 12C.2.5",
+            buildIdentifier: "\(appVersion) (\(appBuild)) • Phase 14D",
             deviceModel: deviceMachineId,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             performanceProfile: perf.profile.rawValue,
             visualMode: perf.visualMode.rawValue,
             effectiveVisualStyle: perf.effectiveVisualStyle.rawValue,
-            thermalState: thermalLabel,
+            thermalState: thermalLabelRu,
             lowPowerMode: perf.isLowPowerMode,
             reduceMotion: perf.isReduceMotionEnabled,
             memoryFootprintMB: memoryMB,
@@ -563,6 +951,9 @@ struct PerformanceLabView: View {
             lockMotionCacheMB: motionMB,
             artworkCacheMB: artworkCacheMB,
             activeBackgroundTasks: perf.activeBackgroundTaskCount,
+            networkDiagnostics: perf.networkDiagnostics,
+            progressiveStreamDiagnostics: perf.progressiveStreamDiagnostics,
+            analysisV2Diagnostics: perf.analysisV2Diagnostics,
             waveDiagnostics: perf.waveDiagnostics,
             shadowTransitionDiagnostics: perf.shadowTransitionDiagnostics,
             autoMixExecutionDiagnostics: perf.autoMixExecutionDiagnostics,
@@ -578,29 +969,37 @@ struct PerformanceLabView: View {
             sessionTimeSeries: perf.sessionTimeSeries,
             recentEvents: Array(perf.events.suffix(100))
         )
+    }
 
+    private func buildTxtExportFile() -> URL? {
+        let r = buildReportModel()
+        let ps = r.progressiveStreamDiagnostics
+        let nd = r.networkDiagnostics
+        let summary = """
+        Flowly Performance Lab 2.0 — Краткий отчёт
+        Generated: \(r.generatedAt)
+        App: \(r.buildIdentifier) | Device: \(r.deviceModel)
+        Profile: \(r.performanceProfile) (\(r.effectiveVisualStyle)) | Thermal: \(r.thermalState) | LPM: \(r.lowPowerMode)
+        CPU: \(r.cpuPercent.map { String(format: "%.1f%%", $0) } ?? "N/A") | RAM: \(r.memoryFootprintMB.map { String(format: "%.1f MB", $0) } ?? "N/A") | FPS: \(r.estimatedDisplayCadenceHz.map { String(format: "%.1f Hz", $0) } ?? "N/A")
+        Audio: \(r.audioEngineState) | \(r.audioFormat) | Deck \(r.activeDeck) | Interruptions: \(r.audioInterruptions)
+        AutoMix: \(r.autoMixExecutionDiagnostics.executedStrategy) [DSP: \(r.autoMixExecutionDiagnostics.executedDspPreset)] | State: \(r.autoMixExecutionDiagnostics.transitionState)
+        Stream: \(ps.playbackPath) | TTFA: \(String(format: "%.1f ms", ps.actualTtfaMs > 0 ? ps.actualTtfaMs : nd.lastTimeToFirstAudioMs)) | Buffer: \(String(format: "%.1f ms", ps.bufferFillMs)) | Underruns: \(ps.underrunCount) | Retries: \(nd.retriesCount)
+        Network: \(nd.lastEndpointHost) | TTFB: \(String(format: "%.1f ms", nd.lastHttpTtfbMs)) | Cache Hit/Miss: \(nd.cacheHits)/\(nd.cacheMisses)
+        """
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_perf_summary.txt")
+        try? summary.data(using: .utf8)?.write(to: url, options: .atomic)
+        return url
+    }
+
+    private func buildJsonExportFile() -> URL? {
+        let report = buildReportModel()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let jsonData = try? encoder.encode(report),
-              let jsonText = String(data: jsonData, encoding: .utf8) else {
+        guard let jsonData = try? encoder.encode(report) else {
             return nil
         }
-
-        let summary = """
-        Flowly Performance Lab Diagnostic Report
-        Generated: \(report.generatedAt)
-        App: \(report.appVersion) (\(report.appBuild)) | Device: \(report.deviceModel)
-        OS: \(report.osVersion)
-        Profile: \(report.performanceProfile) | Thermal: \(report.thermalState) | LPM: \(report.lowPowerMode)
-        Memory: \(report.memoryFootprintMB.map { String(format: "%.1f MB", $0) } ?? "N/A") | CPU: \(report.cpuPercent.map { String(format: "%.1f%%", $0) } ?? "N/A")
-        Audio: \(report.audioEngineState) | \(report.audioFormat) | \(report.activeDeck) | Interruptions: \(report.audioInterruptions)
-
-        --- JSON ---
-        \(jsonText)
-        """
-
-        let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_perf_report.txt")
-        try? summary.data(using: .utf8)?.write(to: url, options: .atomic)
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("flowly_perf_full.json")
+        try? jsonData.write(to: url, options: .atomic)
         return url
     }
 }
