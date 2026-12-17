@@ -833,9 +833,11 @@ final class AudioEngineManager {
         let compensatedDeltaSec = max(0.02, rawDeltaSec - dspLatencySec)
         let hostNow = mach_absolute_time()
         let rawTargetHostTime = outgoingRenderTime.hostTime + AVAudioTime.hostTime(forSeconds: compensatedDeltaSec)
-        let minSafeHostTime = hostNow + AVAudioTime.hostTime(forSeconds: 0.02)
+        let minSafeHostTime = hostNow + AVAudioTime.hostTime(forSeconds: 0.08)
         let targetHostTime = max(rawTargetHostTime, minSafeHostTime)
-        let scheduledAudioTime = AVAudioTime(hostTime: targetHostTime)
+        // If lead time is tight (<= 100ms), schedule at: nil so AVAudioPlayerNode never drops the segment on a missed hostTime.
+        let useImmediateSchedule = compensatedDeltaSec <= 0.10
+        let scheduledAudioTime: AVAudioTime? = useImmediateSchedule ? nil : AVAudioTime(hostTime: targetHostTime)
 
         let eqMode: TransitionEqMode = switch plan.eqMode {
         case .centerBassSwap: .centerBassSwap
@@ -923,10 +925,12 @@ final class AudioEngineManager {
 
         let isBeatAlignedStrategy = plan.strategy == .beatBlend || plan.strategy == .phraseMix || plan.strategy == .bassSwap || plan.strategy == .manual
 
-        let timerDeltaSec = max(
-            0.01,
-            AVAudioTime.seconds(forHostTime: targetHostTime) - AVAudioTime.seconds(forHostTime: mach_absolute_time())
-        )
+        let timerDeltaSec = useImmediateSchedule
+            ? 0.01
+            : max(
+                0.01,
+                AVAudioTime.seconds(forHostTime: targetHostTime) - AVAudioTime.seconds(forHostTime: mach_absolute_time())
+            )
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + timerDeltaSec, leeway: .milliseconds(2))
         timer.setEventHandler { [weak self] in
@@ -982,6 +986,48 @@ final class AudioEngineManager {
                     PerformanceCoordinator.shared.playbackStallDiagnostics.lastStallReason = "handoff_deck_not_playing(engine=\(self.engine.isRunning),deck=\(incomingNode.isPlaying))"
                 }
                 onTransitionStart()
+
+                // Watchdog: verify incomingNode actually advances sampleTime after handoff (prevents silent handoff)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self,
+                          self.playbackGeneration == nextGen,
+                          self.activeDeck == incomingDeck,
+                          self.isPlaying else { return }
+                    let renderedFrames: AVAudioFramePosition = {
+                        guard let rt = incomingNode.lastRenderTime,
+                              let pt = incomingNode.playerTime(forNodeTime: rt) else { return 0 }
+                        return pt.sampleTime
+                    }()
+                    if renderedFrames <= 0 || !incomingNode.isPlaying || !self.engine.isRunning {
+                        if !self.engine.isRunning {
+                            try? self.engine.start()
+                        }
+                        incomingNode.stop()
+                        incomingNode.scheduleSegment(
+                            incomingFile,
+                            startingFrame: inStartFrame,
+                            frameCount: inRemainingFrames,
+                            at: nil,
+                            completionCallbackType: .dataPlayedBack
+                        ) { [weak self] _ in
+                            Task { @MainActor [weak self] in
+                                guard let self,
+                                      !self.isRecoveringConfiguration,
+                                      self.playbackGeneration == nextGen,
+                                      self.isPlaying else { return }
+                                self.isPlaying = false
+                                self.stopPositionTimer()
+                                self.onTrackFinished?()
+                            }
+                        }
+                        incomingNode.play()
+                        if self.transitionState != .mixing {
+                            incomingMixer.outputVolume = self.activeTrackNormalizationGain
+                        }
+                        PerformanceCoordinator.shared.playbackStallDiagnostics.stallCount += 1
+                        PerformanceCoordinator.shared.playbackStallDiagnostics.lastStallReason = "silent_handoff_recovered(frames=\(renderedFrames))"
+                    }
+                }
 
                 let inGain: Float = applyLoudnessNormalization
                     ? Float(min(max(plan.incomingGainLinear, 0.25), 1.5))
@@ -1134,6 +1180,42 @@ final class AudioEngineManager {
                 }
                 self.crossfadeTimer = mixTimer
                 RunLoop.main.add(mixTimer, forMode: .common)
+
+                // Background-safe backup completion in case RunLoop.main Timer is coalesced while screen is locked
+                DispatchQueue.main.asyncAfter(deadline: .now() + mixDur + 0.30) { [weak self] in
+                    guard let self,
+                          self.transitionGeneration == transGen,
+                          self.transitionState == .mixing else { return }
+                    self.crossfadeTimer?.invalidate()
+                    self.crossfadeTimer = nil
+                    if !self.engine.isRunning {
+                        try? self.engine.start()
+                    }
+                    if !incomingNode.isPlaying {
+                        incomingNode.play()
+                    }
+                    incomingMixer.outputVolume = inGain
+                    outgoingNode.stop()
+                    outgoingMixer.outputVolume = 0.0
+                    outgoingEq.bands[0].gain = 0.0
+                    incomingEq.bands[0].gain = 0.0
+                    outgoingEq.bands[1].bypass = true
+                    incomingEq.bands[1].bypass = true
+                    outgoingPitch.rate = 1.0
+                    incomingPitch.rate = 1.0
+                    let keepPitch = abs(incomingPitch.pitch) > 1.0
+                    outgoingPitch.bypass = !keepPitch
+                    incomingPitch.bypass = !keepPitch
+                    self.isCrossfading = false
+                    self.transitionState = .completed
+                    self.activeTransitionDurationSec = 0
+                    PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
+                    PerformanceCoordinator.shared.autoMixReadiness.deckReady = self.hasInactiveDeckFile
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.completed.rawValue
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
+                    self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
+                    self.activeTransitionId = nil
+                }
             }
         }
         scheduledTransitionTimer = timer
