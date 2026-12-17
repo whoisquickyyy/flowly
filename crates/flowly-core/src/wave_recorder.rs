@@ -502,6 +502,7 @@ mod tests {
                     accepted_count: accepted.len() as u32,
                     excluded_queue_count: ex_q,
                     excluded_history_count: ex_h,
+                    filtered_disliked_count: 0,
                     soft_history_relaxed: soft_relaxed,
                     deferred_sent_count: 0,
                     radio_started_sent: *batch_num == 1,

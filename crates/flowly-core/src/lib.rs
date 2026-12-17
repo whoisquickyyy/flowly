@@ -414,6 +414,7 @@ pub struct FfiWaveDiagnostics {
     pub accepted_count: u32,
     pub excluded_queue_count: u32,
     pub excluded_history_count: u32,
+    pub filtered_disliked_count: u32,
     pub soft_history_relaxed: bool,
     pub deferred_sent_count: u32,
     pub radio_started_sent: bool,
@@ -537,6 +538,7 @@ impl FlowlyCore {
             1024,
         ));
         let mut yandex = YandexMusicProvider::new(ProxyConfig::direct(), None, None);
+        yandex.set_data_dir(&data_path);
         yandex.set_device_id(providers::yandex::load_or_create_device_id(&data_path));
         yandex.set_device_os("iOS");
         // Use 320kbps MP3 on iOS for universal AVAudioFile compatibility & fast mobile caching
@@ -728,6 +730,7 @@ impl FlowlyCore {
                     accepted_count: batch.diagnostics.accepted_count,
                     excluded_queue_count: batch.diagnostics.excluded_queue_count,
                     excluded_history_count: batch.diagnostics.excluded_history_count,
+                    filtered_disliked_count: batch.diagnostics.filtered_disliked_count,
                     soft_history_relaxed: batch.diagnostics.soft_history_relaxed,
                     deferred_sent_count: batch.diagnostics.deferred_sent_count,
                     radio_started_sent: batch.diagnostics.radio_started_sent,
@@ -772,6 +775,7 @@ impl FlowlyCore {
                     accepted_count: batch.diagnostics.accepted_count,
                     excluded_queue_count: batch.diagnostics.excluded_queue_count,
                     excluded_history_count: batch.diagnostics.excluded_history_count,
+                    filtered_disliked_count: batch.diagnostics.filtered_disliked_count,
                     soft_history_relaxed: batch.diagnostics.soft_history_relaxed,
                     deferred_sent_count: batch.diagnostics.deferred_sent_count,
                     radio_started_sent: batch.diagnostics.radio_started_sent,
@@ -1043,6 +1047,44 @@ impl FlowlyCore {
             let ym = self.yandex.read().await;
             let ids = ym.fetch_liked_track_ids().await?;
             Ok(ids)
+        })
+    }
+
+    pub fn fetch_liked_track_ids_fresh(&self) -> Result<Vec<String>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let ids = ym.fetch_liked_track_ids_fresh().await?;
+            Ok(ids)
+        })
+    }
+
+    pub fn liked_cache_age_secs(&self) -> Option<u64> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            ym.liked_cache_age_secs()
+        })
+    }
+
+    pub fn fetch_disliked_track_ids(&self) -> Result<Vec<String>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let ids = ym.fetch_disliked_track_ids().await?;
+            Ok(ids)
+        })
+    }
+
+    pub fn get_disliked_track_ids(&self) -> Vec<String> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            ym.get_disliked_track_ids()
+        })
+    }
+
+    pub fn remove_track_dislike(&self, track_id: String) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            ym.remove_track_dislike(&track_id).await?;
+            Ok(())
         })
     }
 

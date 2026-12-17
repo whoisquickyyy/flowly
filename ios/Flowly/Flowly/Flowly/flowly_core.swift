@@ -762,7 +762,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func fetchChartTracks() throws  -> [FfiTrack]
     
+    func fetchDislikedTrackIds() throws  -> [String]
+    
     func fetchLikedTrackIds() throws  -> [String]
+    
+    func fetchLikedTrackIdsFresh() throws  -> [String]
     
     func fetchLikedTracks() throws  -> [FfiTrack]
     
@@ -778,11 +782,15 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func getCachedAudioAnalysis(trackId: String)  -> AudioAnalysisV2?
     
+    func getDislikedTrackIds()  -> [String]
+    
     func getLyricsUserOffsetMs(track: FfiTrack)  -> Int32
     
     func invalidateTransitionPlans(accountEpoch: UInt64, queueGeneration: UInt64) 
     
     func isAnalyzingAudio(trackId: String)  -> Bool
+    
+    func likedCacheAgeSecs()  -> UInt64?
     
     func planPlaylistMix(tracks: [PlaylistMixCandidateInput], settings: AutoMixSettingsInput)  -> PlaylistMixResult
     
@@ -804,6 +812,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
      * Releases the `Arc<ProgressiveStreamSession>` ONLY after `AVAudioSourceNode` is stopped & detached.
      */
     func releaseProgressiveStream(streamId: UInt64) 
+    
+    func removeTrackDislike(trackId: String) throws 
     
     func reportPlay(trackId: String, playedSec: Double, finished: Bool, context: String, contextItem: String, isWave: Bool) 
     
@@ -1073,9 +1083,23 @@ open func fetchChartTracks()throws  -> [FfiTrack] {
 })
 }
     
+open func fetchDislikedTrackIds()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_disliked_track_ids(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func fetchLikedTrackIds()throws  -> [String] {
     return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_fetch_liked_track_ids(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func fetchLikedTrackIdsFresh()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_liked_track_ids_fresh(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1136,6 +1160,13 @@ open func getCachedAudioAnalysis(trackId: String) -> AudioAnalysisV2? {
 })
 }
     
+open func getDislikedTrackIds() -> [String] {
+    return try!  FfiConverterSequenceString.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_get_disliked_track_ids(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func getLyricsUserOffsetMs(track: FfiTrack) -> Int32 {
     return try!  FfiConverterInt32.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_get_lyrics_user_offset_ms(self.uniffiClonePointer(),
@@ -1156,6 +1187,13 @@ open func isAnalyzingAudio(trackId: String) -> Bool {
     return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_is_analyzing_audio(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+open func likedCacheAgeSecs() -> UInt64? {
+    return try!  FfiConverterOptionUInt64.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_liked_cache_age_secs(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1220,6 +1258,13 @@ open func progressiveStreamMetrics(streamId: UInt64) -> FfiProgressiveStreamMetr
 open func releaseProgressiveStream(streamId: UInt64) {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_release_progressive_stream(self.uniffiClonePointer(),
         FfiConverterUInt64.lower(streamId),$0
+    )
+}
+}
+    
+open func removeTrackDislike(trackId: String)throws  {try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_remove_track_dislike(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
     )
 }
 }
@@ -4489,19 +4534,21 @@ public struct FfiWaveDiagnostics {
     public var acceptedCount: UInt32
     public var excludedQueueCount: UInt32
     public var excludedHistoryCount: UInt32
+    public var filteredDislikedCount: UInt32
     public var softHistoryRelaxed: Bool
     public var deferredSentCount: UInt32
     public var radioStartedSent: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(sessionMode: String, usedSeeds: [String], rawCount: UInt32, acceptedCount: UInt32, excludedQueueCount: UInt32, excludedHistoryCount: UInt32, softHistoryRelaxed: Bool, deferredSentCount: UInt32, radioStartedSent: Bool) {
+    public init(sessionMode: String, usedSeeds: [String], rawCount: UInt32, acceptedCount: UInt32, excludedQueueCount: UInt32, excludedHistoryCount: UInt32, filteredDislikedCount: UInt32, softHistoryRelaxed: Bool, deferredSentCount: UInt32, radioStartedSent: Bool) {
         self.sessionMode = sessionMode
         self.usedSeeds = usedSeeds
         self.rawCount = rawCount
         self.acceptedCount = acceptedCount
         self.excludedQueueCount = excludedQueueCount
         self.excludedHistoryCount = excludedHistoryCount
+        self.filteredDislikedCount = filteredDislikedCount
         self.softHistoryRelaxed = softHistoryRelaxed
         self.deferredSentCount = deferredSentCount
         self.radioStartedSent = radioStartedSent
@@ -4530,6 +4577,9 @@ extension FfiWaveDiagnostics: Equatable, Hashable {
         if lhs.excludedHistoryCount != rhs.excludedHistoryCount {
             return false
         }
+        if lhs.filteredDislikedCount != rhs.filteredDislikedCount {
+            return false
+        }
         if lhs.softHistoryRelaxed != rhs.softHistoryRelaxed {
             return false
         }
@@ -4549,6 +4599,7 @@ extension FfiWaveDiagnostics: Equatable, Hashable {
         hasher.combine(acceptedCount)
         hasher.combine(excludedQueueCount)
         hasher.combine(excludedHistoryCount)
+        hasher.combine(filteredDislikedCount)
         hasher.combine(softHistoryRelaxed)
         hasher.combine(deferredSentCount)
         hasher.combine(radioStartedSent)
@@ -4569,6 +4620,7 @@ public struct FfiConverterTypeFfiWaveDiagnostics: FfiConverterRustBuffer {
                 acceptedCount: FfiConverterUInt32.read(from: &buf), 
                 excludedQueueCount: FfiConverterUInt32.read(from: &buf), 
                 excludedHistoryCount: FfiConverterUInt32.read(from: &buf), 
+                filteredDislikedCount: FfiConverterUInt32.read(from: &buf), 
                 softHistoryRelaxed: FfiConverterBool.read(from: &buf), 
                 deferredSentCount: FfiConverterUInt32.read(from: &buf), 
                 radioStartedSent: FfiConverterBool.read(from: &buf)
@@ -4582,6 +4634,7 @@ public struct FfiConverterTypeFfiWaveDiagnostics: FfiConverterRustBuffer {
         FfiConverterUInt32.write(value.acceptedCount, into: &buf)
         FfiConverterUInt32.write(value.excludedQueueCount, into: &buf)
         FfiConverterUInt32.write(value.excludedHistoryCount, into: &buf)
+        FfiConverterUInt32.write(value.filteredDislikedCount, into: &buf)
         FfiConverterBool.write(value.softHistoryRelaxed, into: &buf)
         FfiConverterUInt32.write(value.deferredSentCount, into: &buf)
         FfiConverterBool.write(value.radioStartedSent, into: &buf)
@@ -8569,7 +8622,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_chart_tracks() != 47988) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_disliked_track_ids() != 35975) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_track_ids() != 32884) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_track_ids_fresh() != 13182) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_tracks() != 21484) {
@@ -8593,6 +8652,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_get_cached_audio_analysis() != 49275) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_get_disliked_track_ids() != 20035) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_get_lyrics_user_offset_ms() != 18285) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -8600,6 +8662,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_is_analyzing_audio() != 30697) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_liked_cache_age_secs() != 37409) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_plan_playlist_mix() != 29075) {
@@ -8621,6 +8686,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_release_progressive_stream() != 17386) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_remove_track_dislike() != 37158) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_report_play() != 38356) {

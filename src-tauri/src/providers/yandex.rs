@@ -818,35 +818,104 @@ impl YandexMusicProvider {
         self.fetch_wave_tracks_excluding(&empty, None).await
     }
 
+    pub fn canonical_track_id(id: &str) -> String {
+        let raw = id.strip_prefix("ym:").unwrap_or(id);
+        if let Some((left, right)) = raw.split_once(':') {
+            if !left.is_empty()
+                && !right.is_empty()
+                && left.bytes().all(|b| b.is_ascii_digit())
+                && right.bytes().all(|b| b.is_ascii_digit())
+            {
+                return format!("ym:{left}");
+            }
+        }
+        format!("ym:{raw}")
+    }
+
+    pub async fn fetch_disliked_track_ids(&mut self) -> Result<Vec<String>, ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let url = format!("https://api.music.yandex.net/users/{}/dislikes/tracks", uid);
+        let resp = self
+            .client
+            .get(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .send()
+            .await?
+            .error_for_status()?;
+        let json: serde_json::Value = resp.json().await?;
+        let arr_opt = json["result"]["library"]["tracks"]
+            .as_array()
+            .or_else(|| json["result"]["tracks"].as_array())
+            .or_else(|| json["result"].as_array());
+        let ids = arr_opt
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item["id"]
+                            .as_str()
+                            .map(String::from)
+                            .or_else(|| item["id"].as_u64().map(|n| n.to_string()))
+                            .or_else(|| item.as_str().map(String::from))
+                    })
+                    .map(|raw| Self::canonical_track_id(&raw))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ids)
+    }
+
     pub async fn set_track_dislike(&mut self, track_id: &str) -> Result<(), ProviderError> {
         let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
         let uid = self.ensure_uid().await?;
         let raw_id = track_id.strip_prefix("ym:").unwrap_or(track_id);
         let url = format!("https://api.music.yandex.net/users/{}/dislikes/tracks/add", uid);
-        let _ = self
-            .client
+        self.client
             .post(&url)
             .header("Authorization", format!("OAuth {}", token))
             .header("User-Agent", "Yandex-Music-API")
             .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
             .form(&[("track-ids", raw_id)])
             .send()
-            .await;
+            .await?
+            .error_for_status()?;
 
-        // Также отправим фидбек ротору волны, чтобы этот трек больше не подбирался
-        let fb_url = "https://api.music.yandex.net/rotor/station/user:onyourwave/feedback";
-        let _ = self
-            .client
-            .post(fb_url)
-            .header("Authorization", format!("OAuth {}", token))
-            .header("User-Agent", "Yandex-Music-API")
-            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
-            .json(&serde_json::json!({
+        if let Some(ref sid) = self.rotor_session {
+            let fb_url = format!("https://api.music.yandex.net/rotor/session/{sid}/feedback/");
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs_f64();
+            let mut event = serde_json::json!({
                 "type": "dislike",
+                "timestamp": now,
                 "trackId": raw_id
-            }))
-            .send()
-            .await;
+            });
+            if let Some(ref bid) = self.rotor_batch_id {
+                event["batchId"] = serde_json::json!(bid);
+            }
+            let body = serde_json::json!({
+                "event": event,
+                "from": "desktop-wave_landing_screen-my_wave-radio-default"
+            });
+            let _ = self.rotor_post(&fb_url, &body).await;
+        } else {
+            let fb_url = "https://api.music.yandex.net/rotor/station/user:onyourwave/feedback";
+            let _ = self
+                .client
+                .post(fb_url)
+                .header("Authorization", format!("OAuth {}", token))
+                .header("User-Agent", "Yandex-Music-API")
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                .json(&serde_json::json!({
+                    "type": "dislike",
+                    "trackId": raw_id
+                }))
+                .send()
+                .await;
+        }
         Ok(())
     }
 

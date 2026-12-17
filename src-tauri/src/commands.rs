@@ -1653,6 +1653,22 @@ pub async fn toggle_like_track(
 
 #[tauri::command]
 pub async fn get_disliked_ids(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let remote = {
+        let mut registry = state.registry.write().await;
+        if registry.yandex.auth_status().connected {
+            registry.yandex.fetch_disliked_track_ids().await.ok()
+        } else {
+            None
+        }
+    };
+    if let Some(ids) = remote {
+        let mut vault = state.vault.write().await;
+        for id in ids {
+            vault.data.disliked_ids.insert(id);
+        }
+        let _ = vault.save();
+        return Ok(vault.data.disliked_ids.iter().cloned().collect());
+    }
     let vault = state.vault.read().await;
     Ok(vault.data.disliked_ids.iter().cloned().collect())
 }

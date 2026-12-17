@@ -600,6 +600,7 @@ struct PerformanceLabView: View {
                     metricRow("Станция / Сессия", "\(wd.stationType) (\(wd.sessionMode))", hint: "batch: \(wd.lastRawCount) -> \(wd.lastAcceptedCount)")
                     metricRow("/feedback", "q=\(wd.feedbackQueuedCount) ok=\(wd.feedbackSentCount) fail=\(wd.feedbackFailedCount)", hint: "HTTP \(wd.lastFeedbackHttpStatus)")
                     metricRow("/plays", "ok=\(wd.playsSentCount) fail=\(wd.playsFailedCount)", hint: "HTTP \(wd.lastPlaysHttpStatus)")
+                    metricRow("Disliked / Likes Src", "filtered=\(wd.filteredDislikedTracks) • \(wd.likeStateSource)", hint: wd.favoritesCacheAgeSec.map { "fav cache age: \($0)s" } ?? nil)
                     metricRow("Latencies", "rotor=\(formatMs(wd.lastRotorLatencyMs)) url=\(formatMs(wd.lastUrlResolveMs))", hint: nil)
 
                     let rec = waveRecorderSummary ?? playerStore.waveRecorderSummary()

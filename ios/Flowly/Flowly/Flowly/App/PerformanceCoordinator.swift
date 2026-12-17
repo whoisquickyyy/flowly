@@ -78,6 +78,9 @@ struct WaveDiagnosticsSnapshot: Codable {
     var lastPlaysHttpStatus: Int = 0
     var lastFeedbackHttpStatus: Int = 0
     var retryOrErrorCount: Int = 0
+    var filteredDislikedTracks: Int = 0
+    var favoritesCacheAgeSec: Int?
+    var likeStateSource: String = "server_sync"
     var lastError: String?
 }
 

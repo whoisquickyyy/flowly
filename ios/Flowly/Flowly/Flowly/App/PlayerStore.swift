@@ -377,6 +377,7 @@ final class PlayerStore {
     private(set) var orderedLikedTrackIds: [String] = []
     private var likedTracksById: [String: FfiTrack] = [:]
     private(set) var likedTrackIds: Set<String> = []
+    private(set) var dislikedTrackIds: Set<String> = []
     private(set) var totalLikedCount: Int = 0
     private(set) var isLibraryPartialFromCache: Bool = false
     var displayedLikedCount: Int { max(likedTracks.count, orderedLikedTrackIds.count, totalLikedCount) }
@@ -691,7 +692,7 @@ final class PlayerStore {
                 self.chartTracks = snap.chartTracks.map { $0.toFfi() }
             }
             if let current = self.currentTrack {
-                self.isCurrentLiked = self.likedTrackIds.contains(current.id)
+                self.isCurrentLiked = self.isLiked(current.id)
             }
             if self.authState == .restoringSession {
                 self.authState = .cachedAwaitingValidation
@@ -968,6 +969,7 @@ final class PlayerStore {
         orderedLikedTrackIds = []
         likedTracksById = [:]
         likedTrackIds = []
+        dislikedTrackIds = []
         totalLikedCount = 0
         isLibraryPartialFromCache = false
         lastQueueSource = "—"
@@ -1016,6 +1018,9 @@ final class PlayerStore {
         if let cur = currentTrack, seen.insert(cur.id).inserted {
             ids.append(cur.id)
         }
+        for d in dislikedTrackIds {
+            if seen.insert(d).inserted { ids.append(d) }
+        }
         return ids
     }
 
@@ -1030,6 +1035,7 @@ final class PlayerStore {
         diag.lastAcceptedCount = Int(batch.diagnostics.acceptedCount)
         diag.lastExcludedQueueCount = Int(batch.diagnostics.excludedQueueCount)
         diag.lastExcludedHistoryCount = Int(batch.diagnostics.excludedHistoryCount)
+        diag.filteredDislikedTracks += Int(batch.diagnostics.filteredDislikedCount)
         diag.softHistoryRelaxed = batch.diagnostics.softHistoryRelaxed
         if let latencyMs {
             diag.lastRotorLatencyMs = latencyMs
@@ -1806,7 +1812,7 @@ final class PlayerStore {
         }
         currentArtwork = nil
         currentBpm = nil
-        isCurrentLiked = likedTrackIds.contains(track.id)
+        isCurrentLiked = isLiked(track.id)
         uncutStatus = .unknownOriginal
         lyricsTask?.cancel()
         lyricsGeneration &+= 1
@@ -2483,8 +2489,13 @@ final class PlayerStore {
                    let tok = KeychainHelper.load(key: Self.tokenKey),
                    !tok.isEmpty {
                     Task { await self.verifyAndSignIn(token: tok, isBackgroundValidation: true) }
-                } else if self.currentTrack != nil {
-                    self.preloadNextTrack()
+                } else {
+                    if self.isAuthorized {
+                        Task { await self.syncLikesAndDislikesFromServer(forceFresh: true) }
+                    }
+                    if self.currentTrack != nil {
+                        self.preloadNextTrack()
+                    }
                 }
             }
         }
@@ -2554,8 +2565,64 @@ final class PlayerStore {
         }
     }
 
+    static func canonicalTrackId(_ id: String) -> String {
+        let raw = id.hasPrefix("ym:") ? String(id.dropFirst(3)) : id
+        if let colonIdx = raw.firstIndex(of: ":") {
+            let left = raw[..<colonIdx]
+            let right = raw[raw.index(after: colonIdx)...]
+            if !left.isEmpty && !right.isEmpty
+                && left.allSatisfy({ $0.isASCII && $0.isNumber })
+                && right.allSatisfy({ $0.isASCII && $0.isNumber }) {
+                return "ym:\(left)"
+            }
+        }
+        return "ym:\(raw)"
+    }
+
     func isLiked(_ trackId: String) -> Bool {
-        likedTrackIds.contains(trackId)
+        likedTrackIds.contains(trackId) || likedTrackIds.contains(Self.canonicalTrackId(trackId))
+    }
+
+    func isDisliked(_ trackId: String) -> Bool {
+        dislikedTrackIds.contains(trackId) || dislikedTrackIds.contains(Self.canonicalTrackId(trackId))
+    }
+
+    func syncLikesAndDislikesFromServer(forceFresh: Bool = false) async {
+        guard let core, isAuthorized else { return }
+        let myAuthGen = authGeneration
+        let likedResult = await Task.detached(priority: .utility) {
+            forceFresh ? (try? core.fetchLikedTrackIdsFresh()) : (try? core.fetchLikedTrackIds())
+        }.value
+        let dislikedResult = await Task.detached(priority: .utility) {
+            try? core.fetchDislikedTrackIds()
+        }.value
+        let cacheAge = await Task.detached(priority: .utility) {
+            core.likedCacheAgeSecs()
+        }.value
+
+        guard authGeneration == myAuthGen else { return }
+        if let ids = likedResult {
+            let canonicalSet = Set(ids.map(Self.canonicalTrackId))
+            self.orderedLikedTrackIds = ids
+            self.likedTrackIds = canonicalSet
+            self.totalLikedCount = max(self.likedTracks.count, ids.count)
+            if let cur = currentTrack {
+                let liked = isLiked(cur.id)
+                self.isCurrentLiked = liked
+                nowPlaying.updateLikeStatus(liked)
+            }
+            PerformanceCoordinator.shared.waveDiagnostics.likeStateSource = forceFresh ? "yandex_likes_fresh" : "yandex_likes_cache"
+        }
+        if let age = cacheAge {
+            PerformanceCoordinator.shared.waveDiagnostics.favoritesCacheAgeSec = Int(age)
+        }
+        if let dIds = dislikedResult {
+            let dSet = Set(dIds.map(Self.canonicalTrackId))
+            self.dislikedTrackIds = dSet
+            if let cur = currentTrack {
+                self.queue.removeAll { $0.id != cur.id && dSet.contains(Self.canonicalTrackId($0.id)) }
+            }
+        }
     }
 
     func toggleLikeCurrent() async {
@@ -2566,16 +2633,19 @@ final class PlayerStore {
     func toggleLike(track: FfiTrack) async {
         guard let core else { return }
         Haptics.success()
-        let nextLiked = !likedTrackIds.contains(track.id)
+        let myAuthGen = authGeneration
+        let canonId = Self.canonicalTrackId(track.id)
+        let nextLiked = !isLiked(track.id)
         if nextLiked {
-            likedTrackIds.insert(track.id)
-            if !likedTracks.contains(where: { $0.id == track.id }) {
+            likedTrackIds.insert(canonId)
+            if !likedTracks.contains(where: { Self.canonicalTrackId($0.id) == canonId }) {
                 likedTracks.insert(track, at: 0)
                 totalLikedCount = max(likedTracks.count, totalLikedCount + 1)
             }
         } else {
             likedTrackIds.remove(track.id)
-            likedTracks.removeAll { $0.id == track.id }
+            likedTrackIds.remove(canonId)
+            likedTracks.removeAll { Self.canonicalTrackId($0.id) == canonId }
             totalLikedCount = max(likedTracks.count, max(0, totalLikedCount - 1))
         }
         if currentTrack?.id == track.id {
@@ -2587,19 +2657,38 @@ final class PlayerStore {
                 try core.setTrackLike(trackId: track.id, liked: nextLiked)
             }.value
         } catch {
+            guard authGeneration == myAuthGen else { return }
             // Rollback on failure
             if !nextLiked {
-                likedTrackIds.insert(track.id)
-                if !likedTracks.contains(where: { $0.id == track.id }) {
+                likedTrackIds.insert(canonId)
+                if !likedTracks.contains(where: { Self.canonicalTrackId($0.id) == canonId }) {
                     likedTracks.insert(track, at: 0)
                 }
             } else {
                 likedTrackIds.remove(track.id)
-                likedTracks.removeAll { $0.id == track.id }
+                likedTrackIds.remove(canonId)
+                likedTracks.removeAll { Self.canonicalTrackId($0.id) == canonId }
             }
             if currentTrack?.id == track.id {
                 isCurrentLiked = !nextLiked
+                nowPlaying.updateLikeStatus(!nextLiked)
             }
+        }
+    }
+
+    func undislikeTrack(_ track: FfiTrack) async {
+        guard let core else { return }
+        let myAuthGen = authGeneration
+        let canonId = Self.canonicalTrackId(track.id)
+        dislikedTrackIds.remove(track.id)
+        dislikedTrackIds.remove(canonId)
+        do {
+            try await Task.detached {
+                try core.removeTrackDislike(trackId: track.id)
+            }.value
+        } catch {
+            guard authGeneration == myAuthGen else { return }
+            dislikedTrackIds.insert(canonId)
         }
     }
 
@@ -2610,6 +2699,11 @@ final class PlayerStore {
 
         let isWave = playbackContext.isWave
         let played = audioEngine.currentTimeSec
+        let canonId = Self.canonicalTrackId(track.id)
+        dislikedTrackIds.insert(canonId)
+        activePreloadTasks[track.id]?.cancel()
+        activePreloadTasks.removeValue(forKey: track.id)
+        queue.removeAll { $0.id != track.id && Self.canonicalTrackId($0.id) == canonId }
         if isWave {
             if core.waveQueueFeedback(kind: "dislike", trackId: track.id, playedSec: played) {
                 PerformanceCoordinator.shared.waveDiagnostics.feedbackQueuedCount += 1
@@ -2617,9 +2711,7 @@ final class PlayerStore {
             recordWaveEvent(kind: "track_dislike", endpoint: "/feedback", track: track, details: "played=\(Int(played))s")
         }
         Task.detached {
-            // Rotor dislike is already queued with sessionId/batchId/playedSec via waveQueueFeedback;
-            // pass isWave: false here to avoid duplicate immediate Rotor feedback.
-            try? core.setTrackDislikeWithContext(trackId: track.id, isWave: false)
+            try? core.setTrackDislikeWithContext(trackId: track.id, isWave: isWave)
         }
         await playNext(finished: false, skipRotorFeedback: true)
     }
@@ -2895,17 +2987,27 @@ final class PlayerStore {
             }
             StartupTelemetry.endInterval("LibrarySync", signpost)
         }
-        let idsTask = Task.detached { try? core.fetchLikedTrackIds() }
+        let idsTask = Task.detached { try? core.fetchLikedTrackIdsFresh() }
+        let dislikedTask = Task.detached { try? core.fetchDislikedTrackIds() }
         let likedTask = Task.detached { try? core.fetchLikedTracks() }
         let plsTask = Task.detached { try? core.fetchPlaylists() }
 
-        if let ids = await idsTask.value, !ids.isEmpty {
+        if let ids = await idsTask.value {
             guard self.authGeneration == authGen, self.librarySyncGeneration == syncGen else { return }
             self.orderedLikedTrackIds = ids
             self.totalLikedCount = max(self.totalLikedCount, ids.count)
-            self.likedTrackIds.formUnion(ids)
+            self.likedTrackIds = Set(ids.map(Self.canonicalTrackId))
+            if let cur = currentTrack {
+                self.isCurrentLiked = self.isLiked(cur.id)
+                self.nowPlaying.updateLikeStatus(self.isCurrentLiked)
+            }
+            PerformanceCoordinator.shared.waveDiagnostics.likeStateSource = "yandex_likes_fresh"
             self.updateShuffleDiagnostics()
             self.persistHomeSnapshot()
+        }
+        if let dIds = await dislikedTask.value {
+            guard self.authGeneration == authGen, self.librarySyncGeneration == syncGen else { return }
+            self.dislikedTrackIds = Set(dIds.map(Self.canonicalTrackId))
         }
 
         let (fetchedLiked, fetchedPlaylists) = await (likedTask.value, plsTask.value)
@@ -2921,7 +3023,7 @@ final class PlayerStore {
             self.isLibraryPartialFromCache = false
             self.likedTrackIds = Set(likedTracks.map(\.id)).union(self.orderedLikedTrackIds)
             if let current = currentTrack {
-                self.isCurrentLiked = self.likedTrackIds.contains(current.id)
+                self.isCurrentLiked = self.isLiked(current.id)
             }
             // Replace placeholders and merge newly loaded tracks fairly!
             if playbackContext == .likedTracks, !likedTracks.isEmpty {
@@ -4080,7 +4182,7 @@ final class PlayerStore {
                 self.manualPinnedTrackIds.remove(toId)
                 self.deferredTrackCounts.removeValue(forKey: toId)
                 self.currentBpm = toAnalysis?.bpm
-                self.isCurrentLiked = self.likedTrackIds.contains(toId)
+                self.isCurrentLiked = self.isLiked(toId)
                 if self.loudnessNormalizationEnabled {
                     let gainDb = (20.0 * log10(max(plan.incomingGainLinear, 1e-4)) * 10.0).rounded() / 10.0
                     let headroom = toAnalysis?.samplePeakDb.map { (-($0 + gainDb) * 10.0).rounded() / 10.0 }

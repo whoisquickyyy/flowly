@@ -2594,7 +2594,18 @@
       if (!nextLiked) updated.delete(track.id);
       likedIds = updated;
     } catch {
-      // keep optimistic state
+      // Rollback optimistic like state on API failure
+      const rollbackSet = new Set(likedIds);
+      if (nextLiked) {
+        rollbackSet.delete(track.id);
+        likedTracks = likedTracks.filter((t) => t.id !== track.id);
+      } else {
+        rollbackSet.add(track.id);
+        if (!likedTracks.some((t) => t.id === track.id)) {
+          likedTracks = [track, ...likedTracks];
+        }
+      }
+      likedIds = rollbackSet;
     }
   }
 

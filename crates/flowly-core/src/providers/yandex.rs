@@ -18,6 +18,20 @@ use crate::providers::{MusicProvider, ProviderError};
 
 const RESOLVE_URL_TTL_SECS: u64 = 300; // 5 минут
 
+pub fn canonical_yandex_track_id(id: &str) -> String {
+    let raw = id.strip_prefix("ym:").unwrap_or(id);
+    if let Some((left, right)) = raw.split_once(':') {
+        if !left.is_empty()
+            && !right.is_empty()
+            && left.bytes().all(|b| b.is_ascii_digit())
+            && right.bytes().all(|b| b.is_ascii_digit())
+        {
+            return format!("ym:{left}");
+        }
+    }
+    format!("ym:{raw}")
+}
+
 #[derive(Clone, Debug)]
 struct CachedResolvedUrl {
     url: String,
@@ -141,6 +155,7 @@ pub struct RotorBatchDiagnostics {
     pub accepted_count: u32,
     pub excluded_queue_count: u32,
     pub excluded_history_count: u32,
+    pub filtered_disliked_count: u32,
     pub soft_history_relaxed: bool,
     pub deferred_sent_count: u32,
     pub radio_started_sent: bool,
@@ -163,6 +178,7 @@ pub struct RotorFetchSnapshot {
     pub wave_generation: u64,
     pub auth_epoch: u64,
     pub wave_recent_history: std::collections::VecDeque<String>,
+    pub disliked_ids: std::collections::HashSet<String>,
 }
 
 /// Результат сетевого запроса Rotor до атомарного коммита.
@@ -187,8 +203,10 @@ pub struct YandexMusicProvider {
     account_name: Option<String>,
     uid: std::sync::Mutex<Option<u64>>,
     auth_epoch: std::sync::atomic::AtomicU64,
-    liked_cache: std::sync::Mutex<Option<(std::time::Instant, u64, Vec<Track>)>>,
-    liked_ids_cache: std::sync::Mutex<Option<(std::time::Instant, u64, Vec<String>)>>,
+    liked_cache: std::sync::Mutex<Option<(std::time::SystemTime, u64, Vec<Track>)>>,
+    liked_ids_cache: std::sync::Mutex<Option<(std::time::SystemTime, u64, Vec<String>)>>,
+    disliked_ids: std::sync::Mutex<std::collections::HashSet<String>>,
+    data_dir: Option<std::path::PathBuf>,
     /// Живая ротор-сессия волны (radioSessionId): держим между пакетами
     rotor_session: Option<String>,
     /// Предыдущий трек для rotor-queue ([prev, current], как у оригинала)
@@ -252,7 +270,74 @@ impl YandexMusicProvider {
             auth_epoch: std::sync::atomic::AtomicU64::new(1),
             liked_cache: std::sync::Mutex::new(None),
             liked_ids_cache: std::sync::Mutex::new(None),
+            disliked_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            data_dir: None,
         }
+    }
+
+    pub fn set_data_dir(&mut self, dir: impl Into<std::path::PathBuf>) {
+        self.data_dir = Some(dir.into());
+        self.load_disliked_from_disk();
+    }
+
+    fn dislikes_file_path(&self) -> Option<std::path::PathBuf> {
+        let dir = self.data_dir.as_ref()?;
+        let scope = self.account_scope();
+        Some(dir.join(format!("dislikes_{scope}.json")))
+    }
+
+    fn load_disliked_from_disk(&self) {
+        let Some(path) = self.dislikes_file_path() else { return };
+        let Ok(data) = std::fs::read_to_string(&path) else { return };
+        let Ok(items) = serde_json::from_str::<Vec<String>>(&data) else { return };
+        if let Ok(mut g) = self.disliked_ids.lock() {
+            g.clear();
+            for id in items {
+                g.insert(canonical_yandex_track_id(&id));
+            }
+        }
+    }
+
+    fn save_disliked_to_disk(&self) {
+        let Some(path) = self.dislikes_file_path() else { return };
+        let snapshot: Vec<String> = self
+            .disliked_ids
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string(&snapshot) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, json).is_ok() {
+                let _ = std::fs::rename(&tmp, &path);
+            }
+        }
+    }
+
+    pub fn get_disliked_track_ids(&self) -> Vec<String> {
+        self.disliked_ids
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn is_track_disliked(&self, track_id: &str) -> bool {
+        let canon = canonical_yandex_track_id(track_id);
+        self.disliked_ids
+            .lock()
+            .map(|g| g.contains(&canon))
+            .unwrap_or(false)
+    }
+
+    pub fn liked_cache_age_secs(&self) -> Option<u64> {
+        let guard = self.liked_ids_cache.lock().ok()?;
+        let (ts, epoch, _) = guard.as_ref()?;
+        if *epoch != self.auth_epoch() {
+            return None;
+        }
+        ts.elapsed().ok().map(|d| d.as_secs())
     }
 
     pub fn set_device_id(&mut self, device_id: String) {
@@ -461,6 +546,10 @@ impl YandexMusicProvider {
         *self.uid.lock().unwrap_or_else(|e| e.into_inner()) = uid;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if let Ok(mut d) = self.disliked_ids.lock() {
+            d.clear();
+        }
+        self.load_disliked_from_disk();
     }
 
     pub async fn fetch_account_status_with_client(
@@ -683,26 +772,42 @@ impl YandexMusicProvider {
 
     /// Быстро получает полный упорядоченный список ID всех любимых треков (один HTTP-запрос).
     pub async fn fetch_liked_track_ids(&self) -> Result<Vec<String>, ProviderError> {
+        self.fetch_liked_track_ids_with_options(false).await
+    }
+
+    pub async fn fetch_liked_track_ids_fresh(&self) -> Result<Vec<String>, ProviderError> {
+        self.fetch_liked_track_ids_with_options(true).await
+    }
+
+    async fn fetch_liked_track_ids_with_options(
+        &self,
+        force_refresh: bool,
+    ) -> Result<Vec<String>, ProviderError> {
         let start_epoch = self.auth_epoch();
-        {
+        if !force_refresh {
             let guard = self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((ts, cached_epoch, ref cached)) = *guard {
                 if cached_epoch == start_epoch
-                    && ts.elapsed() < std::time::Duration::from_secs(120)
+                    && ts.elapsed().unwrap_or(std::time::Duration::MAX)
+                        < std::time::Duration::from_secs(120)
                     && !cached.is_empty()
                 {
                     return Ok(cached.clone());
                 }
             }
         }
-        {
+        if !force_refresh {
             let guard = self.liked_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((ts, cached_epoch, ref cached)) = *guard {
                 if cached_epoch == start_epoch
-                    && ts.elapsed() < std::time::Duration::from_secs(120)
+                    && ts.elapsed().unwrap_or(std::time::Duration::MAX)
+                        < std::time::Duration::from_secs(120)
                     && !cached.is_empty()
                 {
-                    return Ok(cached.iter().map(|t| t.id.clone()).collect());
+                    return Ok(cached
+                        .iter()
+                        .map(|t| canonical_yandex_track_id(&t.id))
+                        .collect());
                 }
             }
         }
@@ -730,22 +835,64 @@ impl YandexMusicProvider {
                             .map(String::from)
                             .or_else(|| item["id"].as_u64().map(|n| n.to_string()))
                     })
-                    .map(|raw| {
-                        if raw.starts_with("ym:") {
-                            raw
-                        } else {
-                            format!("ym:{}", raw)
-                        }
-                    })
+                    .map(|raw| canonical_yandex_track_id(&raw))
                     .collect()
             })
             .unwrap_or_default();
 
         if self.auth_epoch() == start_epoch {
             *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((std::time::Instant::now(), start_epoch, track_ids.clone()));
+                Some((std::time::SystemTime::now(), start_epoch, track_ids.clone()));
         }
         Ok(track_ids)
+    }
+
+    /// Синхронизирует серверный список дизлайкнутых треков (`/users/{uid}/dislikes/tracks`).
+    pub async fn fetch_disliked_track_ids(&self) -> Result<Vec<String>, ProviderError> {
+        let start_epoch = self.auth_epoch();
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let url = format!("https://api.music.yandex.net/users/{}/dislikes/tracks", uid);
+        let resp = send_idempotent_with_retry(2, || {
+            self.client
+                .get(&url)
+                .header("Authorization", format!("OAuth {}", token))
+                .header("User-Agent", "Yandex-Music-API")
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                .send()
+        })
+        .await?
+        .error_for_status()?;
+
+        let json: Value = resp.json().await?;
+        let arr_opt = json["result"]["library"]["tracks"]
+            .as_array()
+            .or_else(|| json["result"]["tracks"].as_array())
+            .or_else(|| json["result"].as_array());
+        let ids: Vec<String> = arr_opt
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item["id"]
+                            .as_str()
+                            .map(String::from)
+                            .or_else(|| item["id"].as_u64().map(|n| n.to_string()))
+                            .or_else(|| item.as_str().map(String::from))
+                    })
+                    .map(|raw| canonical_yandex_track_id(&raw))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if self.auth_epoch() == start_epoch {
+            if let Ok(mut g) = self.disliked_ids.lock() {
+                for id in &ids {
+                    g.insert(id.clone());
+                }
+            }
+            self.save_disliked_to_disk();
+        }
+        Ok(ids)
     }
 
     /// Лениво загружает метаданные только для указанного списка ID (чанки по 100, порядок сохраняется).
@@ -826,7 +973,8 @@ impl YandexMusicProvider {
             let guard = self.liked_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((ts, cached_epoch, ref cached)) = *guard {
                 if cached_epoch == start_epoch
-                    && ts.elapsed() < std::time::Duration::from_secs(120)
+                    && ts.elapsed().unwrap_or(std::time::Duration::MAX)
+                        < std::time::Duration::from_secs(120)
                     && !cached.is_empty()
                 {
                     return Ok(cached.clone());
@@ -873,13 +1021,13 @@ impl YandexMusicProvider {
                 })
                 .collect();
             *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((std::time::Instant::now(), start_epoch, norm_ids));
+                Some((std::time::SystemTime::now(), start_epoch, norm_ids));
         }
 
         if track_ids.is_empty() {
             if self.auth_epoch() == start_epoch {
                 *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some((std::time::Instant::now(), start_epoch, Vec::new()));
+                    Some((std::time::SystemTime::now(), start_epoch, Vec::new()));
             }
             return Ok(Vec::new());
         }
@@ -931,7 +1079,7 @@ impl YandexMusicProvider {
         let all_tracks: Vec<Track> = batches.into_iter().flat_map(|(_, t)| t).collect();
         if failed_chunks == 0 && self.auth_epoch() == start_epoch && !all_tracks.is_empty() {
             *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) =
-                Some((std::time::Instant::now(), start_epoch, all_tracks.clone()));
+                Some((std::time::SystemTime::now(), start_epoch, all_tracks.clone()));
         }
         Ok(all_tracks)
     }
@@ -1171,6 +1319,11 @@ impl YandexMusicProvider {
             wave_generation: self.wave_generation,
             auth_epoch: self.auth_epoch(),
             wave_recent_history: self.wave_recent_history.clone(),
+            disliked_ids: self
+                .disliked_ids
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
         })
     }
 
@@ -1439,42 +1592,97 @@ impl YandexMusicProvider {
                         Some(batch_id.as_str())
                     },
                 );
-                radio_started_sent = Self::rotor_post_with_client(
-                    &snapshot.client,
-                    &snapshot.token,
-                    &snapshot.device_header,
-                    &format!("{base}/rotor/session/{sid}/feedback/"),
-                    &fb_body,
-                )
-                .await
-                .is_ok();
+                let client_bg = snapshot.client.clone();
+                let token_bg = snapshot.token.clone();
+                let dev_bg = snapshot.device_header.clone();
+                let url_bg = format!("{base}/rotor/session/{sid}/feedback/");
+                tokio::spawn(async move {
+                    let _ = Self::rotor_post_with_client(
+                        &client_bg,
+                        &token_bg,
+                        &dev_bg,
+                        &url_bg,
+                        &fb_body,
+                    )
+                    .await;
+                });
+                radio_started_sent = true;
             }
         }
 
-        // Разделяем строгую дедупликацию текущей очереди/текущего батча и мягкое ограничение недавних повторов.
+        // Разделяем строгую дедупликацию текущей очереди/текущего батча + дизлайков и мягкое ограничение недавних повторов.
         // Сохраняем точный серверный порядок Rotor и никогда не подменяем /tracks/{id}/similar или лайками.
         let mut hard_exclude: std::collections::HashSet<String> = std::collections::HashSet::new();
         for id in exclude_ids {
-            let raw = id.trim_start_matches("ym:").to_string();
+            let canon = canonical_yandex_track_id(id);
+            let raw = canon.trim_start_matches("ym:").to_string();
             if !raw.is_empty() {
                 hard_exclude.insert(raw);
             }
         }
+        let disliked_raw: std::collections::HashSet<String> = snapshot
+            .disliked_ids
+            .iter()
+            .map(|id| canonical_yandex_track_id(id).trim_start_matches("ym:").to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         let soft_history: std::collections::HashSet<String> =
             snapshot.wave_recent_history.iter().cloned().collect();
 
-        let raw_count = raw_tracks.len() as u32;
+        let mut raw_tracks = raw_tracks;
+        let mut batch_id = batch_id;
+        let mut raw_count = raw_tracks.len() as u32;
         let mut batch_seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut after_queue: Vec<Track> = Vec::new();
         let mut excluded_queue_count: u32 = 0;
+        let mut filtered_disliked_count: u32 = 0;
 
-        for t in &raw_tracks {
-            let raw_id = t.id.trim_start_matches("ym:").to_string();
-            if !batch_seen.insert(raw_id.clone()) || hard_exclude.contains(&raw_id) {
-                excluded_queue_count += 1;
-                continue;
+        for attempt in 0..=2 {
+            for t in &raw_tracks {
+                let canon_raw = canonical_yandex_track_id(&t.id)
+                    .trim_start_matches("ym:")
+                    .to_string();
+                if disliked_raw.contains(&canon_raw) {
+                    filtered_disliked_count += 1;
+                    continue;
+                }
+                if !batch_seen.insert(canon_raw.clone()) || hard_exclude.contains(&canon_raw) {
+                    excluded_queue_count += 1;
+                    continue;
+                }
+                after_queue.push(t.clone());
             }
-            after_queue.push(t.clone());
+            if !after_queue.is_empty() || attempt == 2 {
+                break;
+            }
+            let Some(ref sid) = active_session else {
+                break;
+            };
+            let next_body = serde_json::json!({
+                "queue": queue,
+                "includeTracksInResponse": true,
+                "includeWaveModel": true,
+            });
+            match Self::rotor_post_with_client(
+                &snapshot.client,
+                &snapshot.token,
+                &snapshot.device_header,
+                &format!("{base}/rotor/session/{sid}/tracks"),
+                &next_body,
+            )
+            .await
+            {
+                Ok(v) => {
+                    if let Some((next_bid, next_tracks)) = Self::parse_rotor_batch(&v) {
+                        batch_id = next_bid;
+                        raw_tracks = next_tracks;
+                        raw_count += raw_tracks.len() as u32;
+                    } else {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
         }
 
         let mut after_soft: Vec<Track> = Vec::new();
@@ -1515,6 +1723,7 @@ impl YandexMusicProvider {
             accepted_count: collected.len() as u32,
             excluded_queue_count,
             excluded_history_count,
+            filtered_disliked_count,
             soft_history_relaxed,
             deferred_sent_count: deferred_consumed as u32,
             radio_started_sent,
@@ -1624,6 +1833,13 @@ impl YandexMusicProvider {
     ) -> bool {
         if let Some(t) = track_id {
             self.record_wave_history(t);
+            if kind == "dislike" {
+                let canon = canonical_yandex_track_id(t);
+                if let Ok(mut g) = self.disliked_ids.lock() {
+                    g.insert(canon);
+                }
+                self.save_disliked_to_disk();
+            }
         }
         if self.rotor_session.is_none() {
             return false;
@@ -2004,20 +2220,25 @@ impl YandexMusicProvider {
         let uid = self.ensure_uid().await?;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let canon = canonical_yandex_track_id(track_id);
+        if let Ok(mut g) = self.disliked_ids.lock() {
+            g.insert(canon);
+        }
+        self.save_disliked_to_disk();
         let raw_id = track_id.strip_prefix("ym:").unwrap_or(track_id);
         let url = format!(
             "https://api.music.yandex.net/users/{}/dislikes/tracks/add",
             uid
         );
-        let _ = self
-            .client
+        self.client
             .post(&url)
             .header("Authorization", format!("OAuth {}", token))
             .header("User-Agent", "Yandex-Music-API")
             .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
             .form(&[("track-ids", raw_id)])
             .send()
-            .await;
+            .await?
+            .error_for_status()?;
 
         if is_wave {
             if let Some(ref sid) = self.rotor_session {
@@ -2053,6 +2274,31 @@ impl YandexMusicProvider {
 
     pub async fn set_track_dislike(&self, track_id: &str) -> Result<(), ProviderError> {
         self.set_track_dislike_with_context(track_id, true).await
+    }
+
+    pub async fn remove_track_dislike(&self, track_id: &str) -> Result<(), ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let raw_id = track_id.strip_prefix("ym:").unwrap_or(track_id);
+        let url = format!(
+            "https://api.music.yandex.net/users/{}/dislikes/tracks/remove",
+            uid
+        );
+        self.client
+            .post(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .form(&[("track-ids", raw_id)])
+            .send()
+            .await?
+            .error_for_status()?;
+        let canon = canonical_yandex_track_id(track_id);
+        if let Ok(mut g) = self.disliked_ids.lock() {
+            g.remove(&canon);
+        }
+        self.save_disliked_to_disk();
+        Ok(())
     }
 
     pub async fn set_track_like(&self, track_id: &str, liked: bool) -> Result<(), ProviderError> {
@@ -3132,7 +3378,7 @@ mod tests {
         }
         {
             let mut liked = ym.liked_cache.lock().unwrap_or_else(|e| e.into_inner());
-            *liked = Some((std::time::Instant::now(), e1, Vec::new()));
+            *liked = Some((std::time::SystemTime::now(), e1, Vec::new()));
         }
 
         ym.set_credentials(Some("tok_b".into()), Some("User B".into()), Some(2002));
@@ -3730,5 +3976,97 @@ mod tests {
         assert_eq!(fb["event"]["batchId"], "batch-xyz");
         assert_eq!(fb["event"]["timestamp"].as_str().unwrap().len(), 24);
         assert!(fb["event"]["timestamp"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[test]
+    fn canonical_track_id_handles_album_suffix_without_merging_distinct_ids() {
+        assert_eq!(canonical_yandex_track_id("12345"), "ym:12345");
+        assert_eq!(canonical_yandex_track_id("ym:12345"), "ym:12345");
+        assert_eq!(canonical_yandex_track_id("ym:12345:67890"), "ym:12345");
+        assert_eq!(canonical_yandex_track_id("12345:67890"), "ym:12345");
+        // Distinct tracks or UUIDs must never be merged
+        assert_ne!(
+            canonical_yandex_track_id("ym:12345"),
+            canonical_yandex_track_id("ym:54321")
+        );
+        assert_eq!(
+            canonical_yandex_track_id("ym:abc-uuid-1"),
+            "ym:abc-uuid-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn dislike_persists_per_account_filters_rotor_and_undislike_restores() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let body = if req.contains("/rotor/session/new") {
+                        serde_json::json!({
+                            "result": {
+                                "radioSessionId": "sid-dislike-test",
+                                "batchId": "b-1",
+                                "sequence": [
+                                    { "track": { "id": 701, "title": "Disliked Song", "durationMs": 180000, "artists": [{"name": "A"}] } },
+                                    { "track": { "id": 702, "title": "Good Song", "durationMs": 180000, "artists": [{"name": "B"}] } }
+                                ]
+                            }
+                        })
+                        .to_string()
+                    } else {
+                        r#"{"result":"ok"}"#.to_string()
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("flowly_dislike_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ym = YandexMusicProvider::new(ProxyConfig::direct(), Some("tok1".into()), Some("A".into()));
+        ym.set_data_dir(&dir);
+        ym.set_credentials(Some("tok1".into()), Some("A".into()), Some(101));
+        ym.set_rotor_base_url(format!("http://{addr}"));
+
+        // Queue dislike feedback on track 701 (persists to account 101 disk file)
+        assert!(!ym.is_track_disliked("ym:701"));
+        ym.queue_rotor_feedback("dislike", Some("ym:701"), Some(4.0));
+        assert!(ym.is_track_disliked("ym:701"));
+
+        // Account switch isolates dislikes
+        ym.set_credentials(Some("tok2".into()), Some("B".into()), Some(202));
+        assert!(!ym.is_track_disliked("ym:701"));
+
+        // Switch back to account 101 -> dislike reloads from disk
+        ym.set_credentials(Some("tok1".into()), Some("A".into()), Some(101));
+        assert!(ym.is_track_disliked("ym:701"));
+
+        // Rotor batch must strictly exclude disliked track 701 even when < 3 tracks remain
+        let snap = ym.prepare_rotor_fetch(None).unwrap();
+        let out = YandexMusicProvider::execute_rotor_fetch(snap, &std::collections::HashSet::new(), None)
+            .await
+            .unwrap();
+        let batch = ym.commit_rotor_fetch(out).unwrap();
+        assert_eq!(batch.diagnostics.filtered_disliked_count, 1);
+        assert_eq!(
+            batch.tracks.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(),
+            vec!["ym:702"]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
