@@ -1864,16 +1864,48 @@ final class PlayerStore {
                     resolvedPathCache.removeValue(forKey: track.id)
                 }
             }
+            var progressiveFallbackReason: String? = useCrossfade ? "use_crossfade" : (progressiveStreamingEnabled ? nil : "progressive_disabled")
+            let competingSnapshot = "preload=\(activePreloadTasks.count),av2=\(PerformanceCoordinator.shared.analysisV2Diagnostics.pendingCount),vs=\(PerformanceCoordinator.shared.videoShotDiagnostics.activePlayers)"
             if localPath == nil, let inflight = activePreloadTasks[track.id] {
-                waitReason = "in_flight_preload"
-                netMode = "preloaded"
-                if let preloadedPath = await inflight.value,
-                   FileManager.default.fileExists(atPath: preloadedPath) {
-                    localPath = preloadedPath
-                    if let cached = resolvedPathCache[track.id] {
-                        uncutStatus = cached.isClean ? .confirmedUncut : .unknownOriginal
+                if progressiveStreamingEnabled && !useCrossfade {
+                    let fastResult: String? = await withTaskGroup(of: String?.self) { group in
+                        group.addTask { await inflight.value }
+                        group.addTask {
+                            try? await Task.sleep(nanoseconds: 120_000_000)
+                            return nil
+                        }
+                        let first = await group.next() ?? nil
+                        group.cancelAll()
+                        return first
                     }
-                    PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
+                    if let preloadedPath = fastResult,
+                       FileManager.default.fileExists(atPath: preloadedPath) {
+                        waitReason = "in_flight_preload"
+                        netMode = "preloaded"
+                        localPath = preloadedPath
+                        if let cached = resolvedPathCache[track.id] {
+                            uncutStatus = cached.isClean ? .confirmedUncut : .unknownOriginal
+                        }
+                        PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
+                    } else {
+                        inflight.cancel()
+                        activePreloadTasks.removeValue(forKey: track.id)
+                        Task.detached(priority: .userInitiated) {
+                            core.cancelPreloadDownload(trackId: track.id)
+                        }
+                        progressiveFallbackReason = nil
+                    }
+                } else {
+                    waitReason = "in_flight_preload"
+                    netMode = "preloaded"
+                    if let preloadedPath = await inflight.value,
+                       FileManager.default.fileExists(atPath: preloadedPath) {
+                        localPath = preloadedPath
+                        if let cached = resolvedPathCache[track.id] {
+                            uncutStatus = cached.isClean ? .confirmedUncut : .unknownOriginal
+                        }
+                        PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
+                    }
                 }
             }
             if localPath == nil {
@@ -1884,6 +1916,9 @@ final class PlayerStore {
                 // Priority: Current Playback > Next Preload > Background Analysis
                 for (pid, pTask) in activePreloadTasks where pid != track.id {
                     pTask.cancel()
+                }
+                Task.detached(priority: .userInitiated) { [tid = track.id] in
+                    core.cancelAllPreloadDownloads(exceptTrackId: tid)
                 }
                 await TrackAnalyzer.shared.cancelBackgroundAnalysis(except: track.id)
                 progressiveObserverTask?.cancel()
@@ -1901,13 +1936,14 @@ final class PlayerStore {
                     var streamIsClean = false
                     if let cleanId {
                         if censorBypassEnabled {
-                            if let info = try? await Task.detached(priority: .userInitiated, operation: {
-                                try core.startProgressiveStream(trackId: cleanId)
-                            }).value {
+                            do {
+                                let info = try await Task.detached(priority: .userInitiated) {
+                                    try core.startProgressiveStream(trackId: cleanId)
+                                }.value
                                 streamInfo = info
                                 streamIsClean = true
                                 uncutStatus = .confirmedUncut
-                            } else {
+                            } catch {
                                 uncutStatus = .uncutUnavailable
                             }
                         } else {
@@ -1921,9 +1957,13 @@ final class PlayerStore {
                         return
                     }
                     if streamInfo == nil {
-                        streamInfo = try? await Task.detached(priority: .userInitiated) {
-                            try core.startProgressiveStream(trackId: track.id)
-                        }.value
+                        do {
+                            streamInfo = try await Task.detached(priority: .userInitiated) {
+                                try core.startProgressiveStream(trackId: track.id)
+                            }.value
+                        } catch {
+                            progressiveFallbackReason = error.localizedDescription
+                        }
                     }
                     guard trackLoadGeneration == myGen else {
                         if let sid = streamInfo?.streamId, sid > 0 {
@@ -1981,6 +2021,39 @@ final class PlayerStore {
                             ps.renderedFrames = 0
                             ps.cacheCompleted = false
                             PerformanceCoordinator.shared.progressiveStreamDiagnostics = ps
+
+                            let launchType: String = {
+                                if streamIsClean { return "uncut" }
+                                if track.id.contains("-") { return "ugc" }
+                                return info.isLossless ? "cold_flac" : "cold_mp3"
+                            }()
+                            let slowReason: String? = {
+                                guard skipToAudioElapsedMs > 1200 else { return nil }
+                                if info.httpTtfbMs > 600 { return "ttfb_slow" }
+                                if info.probeMs > 400 { return "probe_slow" }
+                                if info.urlResolveMs > 500 { return "url_resolve_slow" }
+                                return "buffer_wait"
+                            }()
+                            PerformanceCoordinator.shared.recordLaunch(TrackLaunchRecord(
+                                id: UUID(),
+                                timestamp: Date(),
+                                launchType: launchType,
+                                playbackPath: "AVAudioSourceNode (live)",
+                                cdnHost: info.endpointHost,
+                                codec: info.codecName,
+                                cacheHit: false,
+                                fallbackReason: nil,
+                                tapToStartMs: tapToRustMs,
+                                urlResolveMs: info.urlResolveMs,
+                                ttfbMs: info.httpTtfbMs,
+                                probeMs: info.probeMs,
+                                firstPcmMs: info.firstPcmMs,
+                                bufferReadyMs: info.bufferReadyMs,
+                                firstRenderMs: audioPrepElapsedMs,
+                                totalTtfaMs: skipToAudioElapsedMs,
+                                competingTasks: competingSnapshot,
+                                slowReason: slowReason
+                            ))
 
                             if playbackContext.isWave {
                                 PerformanceCoordinator.shared.waveDiagnostics.lastUrlResolveMs = info.urlResolveMs + info.httpTtfbMs
@@ -2225,6 +2298,41 @@ final class PlayerStore {
             ps.renderedFrames = 0
             ps.cacheCompleted = true
             PerformanceCoordinator.shared.progressiveStreamDiagnostics = ps
+
+            let launchType: String = {
+                if waitReason == "in_flight_preload" { return "preloaded" }
+                if netCacheHit || waitReason == "cache_hit" || waitReason == "offline" { return "cached" }
+                if uncutStatus == .confirmedUncut { return "uncut" }
+                if track.id.contains("-") { return "ugc" }
+                return audioEngine.activeAudioDetails?.isLossless == true ? "cold_flac" : "cold_mp3"
+            }()
+            let slowReason: String? = {
+                guard skipToAudioElapsedMs > 1200 else { return nil }
+                if let progressiveFallbackReason { return "fallback:\(progressiveFallbackReason)" }
+                if ttfbMs > 600 { return "ttfb_slow" }
+                if dlMs > 700 { return "full_download" }
+                return "prep_wait"
+            }()
+            PerformanceCoordinator.shared.recordLaunch(TrackLaunchRecord(
+                id: UUID(),
+                timestamp: Date(),
+                launchType: launchType,
+                playbackPath: "AVAudioFile (\(waitReason))",
+                cdnHost: netHost,
+                codec: audioEngine.activeAudioDetails?.codec ?? "Audio",
+                cacheHit: netCacheHit || waitReason == "cache_hit" || waitReason == "offline",
+                fallbackReason: progressiveFallbackReason,
+                tapToStartMs: tapToRustMs,
+                urlResolveMs: urlMs,
+                ttfbMs: ttfbMs,
+                probeMs: 0,
+                firstPcmMs: 0,
+                bufferReadyMs: dlMs,
+                firstRenderMs: audioPrepElapsedMs,
+                totalTtfaMs: skipToAudioElapsedMs,
+                competingTasks: competingSnapshot,
+                slowReason: slowReason
+            ))
             if playbackContext.isWave {
                 PerformanceCoordinator.shared.waveDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
             }
@@ -3969,13 +4077,13 @@ final class PlayerStore {
                 var chosenPath: String?
                 var wasClean = false
                 if censorOn, let cleanId = core.resolveCleanTrackId(trackId: id) {
-                    if let path = try? core.resolveAndCacheTrack(trackId: cleanId) {
-                        chosenPath = path
+                    if let res = try? core.resolveAndCacheTrackForPreload(trackId: cleanId) {
+                        chosenPath = res.localPath
                         wasClean = true
                     }
                 }
-                if chosenPath == nil, !Task.isCancelled, let path = try? core.resolveAndCacheTrack(trackId: id) {
-                    chosenPath = path
+                if chosenPath == nil, !Task.isCancelled, let res = try? core.resolveAndCacheTrackForPreload(trackId: id) {
+                    chosenPath = res.localPath
                 }
                 if Task.isCancelled {
                     wasCancelled = true

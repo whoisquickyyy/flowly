@@ -85,6 +85,7 @@ struct DiagnosticExportReport: Codable {
     let shuffleDiagnostics: ShuffleDiagnosticsSnapshot
     let loudnessDiagnostics: LoudnessNormalizationDiagnosticsSnapshot
     let recentTrackedTasks: [TrackedTaskRecord]
+    let launchHistory: [TrackLaunchRecord]
     let sessionSummary: DiagnosticSessionSummary?
     let sessionTimeSeries: [DiagnosticSample]
     let recentEvents: [DiagnosticEvent]
@@ -594,6 +595,38 @@ struct PerformanceLabView: View {
                 metricRow("Старт / Кэш Hit:Miss", "\(vs.lastStartupLatencyMs > 0 ? formatMs(vs.lastStartupLatencyMs) : "—") / \(vs.cacheHits):\(vs.cacheMisses)", hint: "recovery: \(vs.lastRecoveryReason)")
             }
 
+            if !perf.launchHistory.isEmpty {
+                card(title: "История запусков (последние \(perf.launchHistory.count))") {
+                    let summaries = perf.launchSummaryByType()
+                    ForEach(summaries, id: \.type) { s in
+                        metricRow(
+                            "\(s.type) (n=\(s.count))",
+                            "med \(formatMs(s.medianMs)) • p95 \(formatMs(s.p95Ms))",
+                            hint: "max \(formatMs(s.maxMs))"
+                        )
+                    }
+                    if isAdvancedMode {
+                        DisclosureGroup("Разбивка по последним 20 трекам") {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(perf.launchHistory) { rec in
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text("\(rec.launchType) • \(rec.codec) • \(formatMs(rec.totalTtfaMs))\(rec.slowReason.map { " [\($0)]" } ?? "")")
+                                            .font(.caption.monospaced())
+                                            .foregroundStyle(rec.totalTtfaMs > 1200 ? Color.orange : AtmospherePalette.primaryText)
+                                        Text(String(format: "url=%.0f ttfb=%.0f probe=%.0f pcm=%.0f buf=%.0f rnd=%.0f • %@", rec.urlResolveMs, rec.ttfbMs, rec.probeMs, rec.firstPcmMs, rec.bufferReadyMs, rec.firstRenderMs, rec.competingTasks))
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(AtmospherePalette.secondaryText)
+                                    }
+                                }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                    }
+                }
+            }
+
             if isAdvancedMode {
                 card(title: "Моя волна (Rotor 2.0) и Wave Recorder") {
                     let wd = perf.waveDiagnostics
@@ -987,6 +1020,7 @@ struct PerformanceLabView: View {
             shuffleDiagnostics: perf.shuffleDiagnostics,
             loudnessDiagnostics: perf.loudnessDiagnostics,
             recentTrackedTasks: perf.recentTrackedTasks,
+            launchHistory: perf.launchHistory,
             sessionSummary: perf.currentSessionSummary(),
             sessionTimeSeries: perf.sessionTimeSeries,
             recentEvents: Array(perf.events.suffix(100))

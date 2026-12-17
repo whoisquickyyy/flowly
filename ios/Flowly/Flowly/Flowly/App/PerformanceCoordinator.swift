@@ -217,6 +217,27 @@ struct VideoShotDiagnosticsSnapshot: Codable {
     var lastRecoveryReason: String = "—"
 }
 
+struct TrackLaunchRecord: Identifiable, Codable {
+    let id: UUID
+    let timestamp: Date
+    let launchType: String
+    let playbackPath: String
+    let cdnHost: String
+    let codec: String
+    let cacheHit: Bool
+    let fallbackReason: String?
+    let tapToStartMs: Double
+    let urlResolveMs: Double
+    let ttfbMs: Double
+    let probeMs: Double
+    let firstPcmMs: Double
+    let bufferReadyMs: Double
+    let firstRenderMs: Double
+    let totalTtfaMs: Double
+    let competingTasks: String
+    let slowReason: String?
+}
+
 struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var transitionId: UUID?
     var plannedStrategy: String = "—"
@@ -440,6 +461,26 @@ final class PerformanceCoordinator {
     var videoShotDiagnostics = VideoShotDiagnosticsSnapshot()
     var shuffleDiagnostics = ShuffleDiagnosticsSnapshot()
     private(set) var transitionHistory: [TransitionHistoryEntry] = []
+    private(set) var launchHistory: [TrackLaunchRecord] = []
+
+    func recordLaunch(_ entry: TrackLaunchRecord) {
+        launchHistory.insert(entry, at: 0)
+        if launchHistory.count > 20 {
+            launchHistory.removeLast(launchHistory.count - 20)
+        }
+    }
+
+    func launchSummaryByType() -> [(type: String, count: Int, medianMs: Double, p95Ms: Double, maxMs: Double)] {
+        let grouped = Dictionary(grouping: launchHistory, by: \.launchType)
+        return grouped.keys.sorted().compactMap { key in
+            guard let items = grouped[key], !items.isEmpty else { return nil }
+            let sorted = items.map(\.totalTtfaMs).sorted()
+            let n = sorted.count
+            let med = sorted[n / 2]
+            let p95Idx = min(max(Int(ceil(Double(n) * 0.95)) - 1, 0), n - 1)
+            return (type: key, count: n, medianMs: med, p95Ms: sorted[p95Idx], maxMs: sorted[n - 1])
+        }
+    }
 
     var strategyDistribution: [String: Int] {
         var counts: [String: Int] = [:]

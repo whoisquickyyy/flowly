@@ -459,6 +459,9 @@ pub struct FfiProgressiveStreamInfo {
     pub url_resolve_ms: f64,
     pub http_ttfb_ms: f64,
     pub initial_buffer_ms: f64,
+    pub probe_ms: f64,
+    pub first_pcm_ms: f64,
+    pub buffer_ready_ms: f64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -518,6 +521,7 @@ pub struct FlowlyCore {
         HashMap<u64, (String, Arc<progressive_stream::ProgressiveStreamSession>)>,
     >,
     progressive_gen: Arc<std::sync::atomic::AtomicU64>,
+    preload_cancels: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 #[uniffi::export]
@@ -550,6 +554,7 @@ impl FlowlyCore {
         let wave_recorder = Arc::new(WaveSessionRecorder::default());
         let progressive_streams = std::sync::Mutex::new(HashMap::new());
         let progressive_gen = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        let preload_cancels = std::sync::Mutex::new(HashMap::new());
         let lyrics_v2 = Arc::new(LyricsEngine::new(
             &data_path,
             &cache_path,
@@ -582,6 +587,7 @@ impl FlowlyCore {
             wave_recorder,
             progressive_streams,
             progressive_gen,
+            preload_cancels,
         }))
     }
 
@@ -1402,138 +1408,45 @@ impl FlowlyCore {
         &self,
         track_id: String,
     ) -> Result<FfiTrackResolveResult, FlowlyError> {
-        self.rt.block_on(async {
-            let is_direct_url = track_id.starts_with("http://") || track_id.starts_with("https://");
-            let (start_epoch, account_scope, quality) = {
-                let ym = self.yandex.read().await;
-                (ym.auth_epoch(), ym.account_scope(), ym.quality())
-            };
+        self.resolve_and_cache_track_inner(track_id, None)
+    }
 
-            let cache_key: String = if is_direct_url {
-                use md5::{Digest, Md5};
-                let mut h = Md5::new();
-                h.update(track_id.as_bytes());
-                format!("public_direct_{:x}", h.finalize())
-            } else {
-                let safe_id: String = track_id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                format!("{account_scope}_ym_q{quality}_{safe_id}")
-            };
+    pub fn resolve_and_cache_track_for_preload(
+        &self,
+        track_id: String,
+    ) -> Result<FfiTrackResolveResult, FlowlyError> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        if let Ok(mut map) = self.preload_cancels.lock() {
+            map.insert(track_id.clone(), Arc::clone(&notify));
+        }
+        let res = self.resolve_and_cache_track_inner(track_id.clone(), Some(notify));
+        if let Ok(mut map) = self.preload_cancels.lock() {
+            map.remove(&track_id);
+        }
+        res
+    }
 
-            let key_mutex = self.ios_audio_cache.key_lock(&cache_key).await;
-            let _inflight_guard = key_mutex.lock().await;
-
-            if let Some(hit) = self.ios_audio_cache.lookup(&cache_key) {
-                return Ok(FfiTrackResolveResult {
-                    local_path: hit.to_string_lossy().to_string(),
-                    cache_hit: true,
-                    endpoint_host: "cache://AudioCacheV2".to_string(),
-                    url_resolve_ms: 0.0,
-                    http_ttfb_ms: 0.0,
-                    download_ms: 0.0,
-                    retries: 0,
-                });
+    pub fn cancel_preload_download(&self, track_id: String) {
+        if let Ok(mut map) = self.preload_cancels.lock() {
+            if let Some(n) = map.remove(&track_id) {
+                n.notify_waiters();
             }
+        }
+    }
 
-            let mut retried_expired = false;
-            let mut retries: u32 = 0;
-            let mut total_url_ms: f64 = 0.0;
-            let mut last_ttfb_ms: f64 = 0.0;
-            let mut last_dl_ms: f64 = 0.0;
-            let mut last_host = String::new();
-
-            let out_path = loop {
-                let url_t0 = std::time::Instant::now();
-                let (url, client) = if is_direct_url {
-                    (track_id.clone(), network::proxy::shared_direct_client())
-                } else {
-                    let ym = self.yandex.read().await;
-                    if ym.auth_epoch() != start_epoch {
-                        return Err(FlowlyError::Auth {
-                            msg: "Account changed during track resolution".to_string(),
-                        });
-                    }
-                    let url = ym.resolve_playback_url(&track_id).await?.ok_or_else(|| {
-                        FlowlyError::NotFound {
-                            msg: format!("No playback URL for track {track_id}"),
-                        }
-                    })?;
-                    (url, ym.client().clone())
-                };
-                total_url_ms += url_t0.elapsed().as_secs_f64() * 1000.0;
-                if let Ok(parsed) = url::Url::parse(&url) {
-                    last_host = parsed.host_str().unwrap_or("cdn").to_string();
+    pub fn cancel_all_preload_downloads(&self, except_track_id: Option<String>) {
+        if let Ok(mut map) = self.preload_cancels.lock() {
+            let keys: Vec<String> = map
+                .keys()
+                .filter(|k| except_track_id.as_deref() != Some(k.as_str()))
+                .cloned()
+                .collect();
+            for k in keys {
+                if let Some(n) = map.remove(&k) {
+                    n.notify_waiters();
                 }
-
-                let ttfb_t0 = std::time::Instant::now();
-                let resp = client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
-                last_ttfb_ms = ttfb_t0.elapsed().as_secs_f64() * 1000.0;
-
-                let status = resp.status();
-                if !is_direct_url
-                    && !retried_expired
-                    && (status == reqwest::StatusCode::FORBIDDEN
-                        || status == reqwest::StatusCode::GONE)
-                {
-                    retried_expired = true;
-                    retries += 1;
-                    let ym = self.yandex.read().await;
-                    ym.invalidate_resolved_url(&track_id);
-                    continue;
-                }
-
-                if !status.is_success() {
-                    return Err(FlowlyError::Network {
-                        msg: format!("HTTP {} fetching audio", status),
-                    });
-                }
-
-                if !is_direct_url {
-                    let ym = self.yandex.read().await;
-                    if ym.auth_epoch() != start_epoch {
-                        return Err(FlowlyError::Auth {
-                            msg: "Account changed during audio download".to_string(),
-                        });
-                    }
-                }
-
-                let dl_t0 = std::time::Instant::now();
-                let path = self
-                    .ios_audio_cache
-                    .stream_response_to_cache(&cache_key, resp)
-                    .await
-                    .map_err(|msg| FlowlyError::Internal { msg })?;
-                last_dl_ms = dl_t0.elapsed().as_secs_f64() * 1000.0;
-                break path;
-            };
-
-            let path_str = out_path.to_string_lossy().to_string();
-            if let Some(listener) = self.listener.read().await.as_ref() {
-                listener.on_track_cached(track_id, path_str.clone());
             }
-
-            Ok(FfiTrackResolveResult {
-                local_path: path_str,
-                cache_hit: false,
-                endpoint_host: last_host,
-                url_resolve_ms: total_url_ms,
-                http_ttfb_ms: last_ttfb_ms,
-                download_ms: last_dl_ms,
-                retries,
-            })
-        })
+        }
     }
 
     /// Starts progressive HTTP + Symphonia streaming for a cold track (or returns `cached_path` on cache hit).
@@ -1587,6 +1500,9 @@ impl FlowlyCore {
                     url_resolve_ms: 0.0,
                     http_ttfb_ms: 0.0,
                     initial_buffer_ms: 0.0,
+                    probe_ms: 0.0,
+                    first_pcm_ms: 0.0,
+                    buffer_ready_ms: 0.0,
                 });
             }
 
@@ -1761,6 +1677,8 @@ impl FlowlyCore {
                 }
             }
             let initial_buffer_ms = buf_t0.elapsed().as_secs_f64() * 1000.0;
+            session.mark_buffer_ready_now();
+            let breakdown = session.timing_breakdown();
             let sample_rate = session.pcm.sample_rate().max(44_100);
             let channels = session.pcm.channels().max(1) as u32;
             let meta = session.format_meta();
@@ -1788,6 +1706,9 @@ impl FlowlyCore {
                 url_resolve_ms: total_url_ms,
                 http_ttfb_ms: ttfb_ms,
                 initial_buffer_ms,
+                probe_ms: breakdown.probe_ms,
+                first_pcm_ms: breakdown.first_pcm_ms,
+                buffer_ready_ms: breakdown.buffer_ready_ms,
             })
         })
     }
@@ -1960,6 +1881,158 @@ impl FlowlyCore {
         settings: transition_planner::AutoMixSettingsInput,
     ) -> PlaylistMixResult {
         plan_playlist_mix(&tracks, &settings)
+    }
+}
+
+impl FlowlyCore {
+    fn resolve_and_cache_track_inner(
+        &self,
+        track_id: String,
+        cancel_notify: Option<Arc<tokio::sync::Notify>>,
+    ) -> Result<FfiTrackResolveResult, FlowlyError> {
+        self.rt.block_on(async {
+            let is_direct_url = track_id.starts_with("http://") || track_id.starts_with("https://");
+            let (start_epoch, account_scope, quality) = {
+                let ym = self.yandex.read().await;
+                (ym.auth_epoch(), ym.account_scope(), ym.quality())
+            };
+
+            let cache_key: String = if is_direct_url {
+                use md5::{Digest, Md5};
+                let mut h = Md5::new();
+                h.update(track_id.as_bytes());
+                format!("public_direct_{:x}", h.finalize())
+            } else {
+                let safe_id: String = track_id
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                format!("{account_scope}_ym_q{quality}_{safe_id}")
+            };
+
+            let key_mutex = self.ios_audio_cache.key_lock(&cache_key).await;
+            let _inflight_guard = key_mutex.lock().await;
+
+            if let Some(hit) = self.ios_audio_cache.lookup(&cache_key) {
+                return Ok(FfiTrackResolveResult {
+                    local_path: hit.to_string_lossy().to_string(),
+                    cache_hit: true,
+                    endpoint_host: "cache://AudioCacheV2".to_string(),
+                    url_resolve_ms: 0.0,
+                    http_ttfb_ms: 0.0,
+                    download_ms: 0.0,
+                    retries: 0,
+                });
+            }
+
+            let mut retried_expired = false;
+            let mut retries: u32 = 0;
+            let mut total_url_ms: f64 = 0.0;
+            let mut last_ttfb_ms: f64 = 0.0;
+            let mut last_dl_ms: f64 = 0.0;
+            let mut last_host = String::new();
+
+            let out_path = loop {
+                let url_t0 = std::time::Instant::now();
+                let (url, client) = if is_direct_url {
+                    (track_id.clone(), network::proxy::shared_direct_client())
+                } else {
+                    let ym = self.yandex.read().await;
+                    if ym.auth_epoch() != start_epoch {
+                        return Err(FlowlyError::Auth {
+                            msg: "Account changed during track resolution".to_string(),
+                        });
+                    }
+                    let url = ym.resolve_playback_url(&track_id).await?.ok_or_else(|| {
+                        FlowlyError::NotFound {
+                            msg: format!("No playback URL for track {track_id}"),
+                        }
+                    })?;
+                    (url, ym.client().clone())
+                };
+                total_url_ms += url_t0.elapsed().as_secs_f64() * 1000.0;
+                if let Ok(parsed) = url::Url::parse(&url) {
+                    last_host = parsed.host_str().unwrap_or("cdn").to_string();
+                }
+
+                let ttfb_t0 = std::time::Instant::now();
+                let resp = client
+                    .get(&url)
+                    .send()
+                    .await
+                    .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
+                last_ttfb_ms = ttfb_t0.elapsed().as_secs_f64() * 1000.0;
+
+                let status = resp.status();
+                if !is_direct_url
+                    && !retried_expired
+                    && (status == reqwest::StatusCode::FORBIDDEN
+                        || status == reqwest::StatusCode::GONE)
+                {
+                    retried_expired = true;
+                    retries += 1;
+                    let ym = self.yandex.read().await;
+                    ym.invalidate_resolved_url(&track_id);
+                    continue;
+                }
+
+                if !status.is_success() {
+                    return Err(FlowlyError::Network {
+                        msg: format!("HTTP {} fetching audio", status),
+                    });
+                }
+
+                if !is_direct_url {
+                    let ym = self.yandex.read().await;
+                    if ym.auth_epoch() != start_epoch {
+                        return Err(FlowlyError::Auth {
+                            msg: "Account changed during audio download".to_string(),
+                        });
+                    }
+                }
+
+                let dl_t0 = std::time::Instant::now();
+                let path = if let Some(ref notify) = cancel_notify {
+                    tokio::select! {
+                        biased;
+                        _ = notify.notified() => {
+                            return Err(FlowlyError::Internal { msg: "Preload cancelled".to_string() });
+                        }
+                        res = self.ios_audio_cache.stream_response_to_cache(&cache_key, resp) => {
+                            res.map_err(|msg| FlowlyError::Internal { msg })?
+                        }
+                    }
+                } else {
+                    self.ios_audio_cache
+                        .stream_response_to_cache(&cache_key, resp)
+                        .await
+                        .map_err(|msg| FlowlyError::Internal { msg })?
+                };
+                last_dl_ms = dl_t0.elapsed().as_secs_f64() * 1000.0;
+                break path;
+            };
+
+            let path_str = out_path.to_string_lossy().to_string();
+            if let Some(listener) = self.listener.read().await.as_ref() {
+                listener.on_track_cached(track_id, path_str.clone());
+            }
+
+            Ok(FfiTrackResolveResult {
+                local_path: path_str,
+                cache_hit: false,
+                endpoint_host: last_host,
+                url_resolve_ms: total_url_ms,
+                http_ttfb_ms: last_ttfb_ms,
+                download_ms: last_dl_ms,
+                retries,
+            })
+        })
     }
 }
 

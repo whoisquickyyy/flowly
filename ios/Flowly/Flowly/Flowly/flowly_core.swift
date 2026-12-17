@@ -740,7 +740,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func cacheDir()  -> String
     
+    func cancelAllPreloadDownloads(exceptTrackId: String?) 
+    
     func cancelAudioAnalysis(trackId: String) 
+    
+    func cancelPreloadDownload(trackId: String) 
     
     func cancelProgressiveStream(streamId: UInt64) 
     
@@ -827,6 +831,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     func resolveAndCacheTrack(trackId: String) throws  -> String
     
     func resolveAndCacheTrackDetailed(trackId: String) throws  -> FfiTrackResolveResult
+    
+    func resolveAndCacheTrackForPreload(trackId: String) throws  -> FfiTrackResolveResult
     
     /**
      * Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
@@ -1006,8 +1012,22 @@ open func cacheDir() -> String {
 })
 }
     
+open func cancelAllPreloadDownloads(exceptTrackId: String?) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_cancel_all_preload_downloads(self.uniffiClonePointer(),
+        FfiConverterOptionString.lower(exceptTrackId),$0
+    )
+}
+}
+    
 open func cancelAudioAnalysis(trackId: String) {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_cancel_audio_analysis(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+}
+}
+    
+open func cancelPreloadDownload(trackId: String) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_cancel_preload_download(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
     )
 }
@@ -1311,6 +1331,14 @@ open func resolveAndCacheTrack(trackId: String)throws  -> String {
 open func resolveAndCacheTrackDetailed(trackId: String)throws  -> FfiTrackResolveResult {
     return try  FfiConverterTypeFfiTrackResolveResult.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_resolve_and_cache_track_detailed(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+open func resolveAndCacheTrackForPreload(trackId: String)throws  -> FfiTrackResolveResult {
+    return try  FfiConverterTypeFfiTrackResolveResult.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_resolve_and_cache_track_for_preload(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
     )
 })
@@ -3738,10 +3766,13 @@ public struct FfiProgressiveStreamInfo {
     public var urlResolveMs: Double
     public var httpTtfbMs: Double
     public var initialBufferMs: Double
+    public var probeMs: Double
+    public var firstPcmMs: Double
+    public var bufferReadyMs: Double
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(streamId: UInt64, rawPtr: UInt64, generation: UInt64, cacheKey: String, cachedPath: String?, sampleRate: UInt32, channels: UInt32, codecName: String, bitDepth: UInt32?, bitrateKbps: UInt32?, isLossless: Bool, isSeekable: Bool, endpointHost: String, urlResolveMs: Double, httpTtfbMs: Double, initialBufferMs: Double) {
+    public init(streamId: UInt64, rawPtr: UInt64, generation: UInt64, cacheKey: String, cachedPath: String?, sampleRate: UInt32, channels: UInt32, codecName: String, bitDepth: UInt32?, bitrateKbps: UInt32?, isLossless: Bool, isSeekable: Bool, endpointHost: String, urlResolveMs: Double, httpTtfbMs: Double, initialBufferMs: Double, probeMs: Double, firstPcmMs: Double, bufferReadyMs: Double) {
         self.streamId = streamId
         self.rawPtr = rawPtr
         self.generation = generation
@@ -3758,6 +3789,9 @@ public struct FfiProgressiveStreamInfo {
         self.urlResolveMs = urlResolveMs
         self.httpTtfbMs = httpTtfbMs
         self.initialBufferMs = initialBufferMs
+        self.probeMs = probeMs
+        self.firstPcmMs = firstPcmMs
+        self.bufferReadyMs = bufferReadyMs
     }
 }
 
@@ -3813,6 +3847,15 @@ extension FfiProgressiveStreamInfo: Equatable, Hashable {
         if lhs.initialBufferMs != rhs.initialBufferMs {
             return false
         }
+        if lhs.probeMs != rhs.probeMs {
+            return false
+        }
+        if lhs.firstPcmMs != rhs.firstPcmMs {
+            return false
+        }
+        if lhs.bufferReadyMs != rhs.bufferReadyMs {
+            return false
+        }
         return true
     }
 
@@ -3833,6 +3876,9 @@ extension FfiProgressiveStreamInfo: Equatable, Hashable {
         hasher.combine(urlResolveMs)
         hasher.combine(httpTtfbMs)
         hasher.combine(initialBufferMs)
+        hasher.combine(probeMs)
+        hasher.combine(firstPcmMs)
+        hasher.combine(bufferReadyMs)
     }
 }
 
@@ -3859,7 +3905,10 @@ public struct FfiConverterTypeFfiProgressiveStreamInfo: FfiConverterRustBuffer {
                 endpointHost: FfiConverterString.read(from: &buf), 
                 urlResolveMs: FfiConverterDouble.read(from: &buf), 
                 httpTtfbMs: FfiConverterDouble.read(from: &buf), 
-                initialBufferMs: FfiConverterDouble.read(from: &buf)
+                initialBufferMs: FfiConverterDouble.read(from: &buf), 
+                probeMs: FfiConverterDouble.read(from: &buf), 
+                firstPcmMs: FfiConverterDouble.read(from: &buf), 
+                bufferReadyMs: FfiConverterDouble.read(from: &buf)
         )
     }
 
@@ -3880,6 +3929,9 @@ public struct FfiConverterTypeFfiProgressiveStreamInfo: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.urlResolveMs, into: &buf)
         FfiConverterDouble.write(value.httpTtfbMs, into: &buf)
         FfiConverterDouble.write(value.initialBufferMs, into: &buf)
+        FfiConverterDouble.write(value.probeMs, into: &buf)
+        FfiConverterDouble.write(value.firstPcmMs, into: &buf)
+        FfiConverterDouble.write(value.bufferReadyMs, into: &buf)
     }
 }
 
@@ -8589,7 +8641,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_cache_dir() != 47055) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_cancel_all_preload_downloads() != 47631) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_cancel_audio_analysis() != 16975) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_cancel_preload_download() != 3423) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_cancel_progressive_stream() != 34878) {
@@ -8701,6 +8759,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track_detailed() != 53474) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track_for_preload() != 18433) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_clean_track_id() != 54946) {

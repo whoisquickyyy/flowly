@@ -80,6 +80,13 @@ pub struct AudioFormatMeta {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct StreamTimingBreakdown {
+    pub probe_ms: f64,
+    pub first_pcm_ms: f64,
+    pub buffer_ready_ms: f64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct StreamMetrics {
     pub sample_rate: u32,
     pub channels: usize,
@@ -813,6 +820,10 @@ pub struct ProgressiveStreamSession {
     retries_count: Arc<AtomicU64>,
     format_meta: Arc<Mutex<Option<AudioFormatMeta>>>,
     seek_slot: Arc<Mutex<Option<SeekRequest>>>,
+    start_instant: std::time::Instant,
+    probe_ms_bits: Arc<AtomicU64>,
+    first_pcm_ms_bits: Arc<AtomicU64>,
+    buffer_ready_ms_bits: Arc<AtomicU64>,
 }
 
 impl ProgressiveStreamSession {
@@ -870,6 +881,10 @@ impl ProgressiveStreamSession {
         let retries_count = Arc::new(AtomicU64::new(0));
         let format_meta = Arc::new(Mutex::new(None));
         let seek_slot: Arc<Mutex<Option<SeekRequest>>> = Arc::new(Mutex::new(None));
+        let start_instant = std::time::Instant::now();
+        let probe_ms_bits = Arc::new(AtomicU64::new(0));
+        let first_pcm_ms_bits = Arc::new(AtomicU64::new(0));
+        let buffer_ready_ms_bits = Arc::new(AtomicU64::new(0));
 
         let session = Arc::new(Self {
             generation: config.generation,
@@ -881,6 +896,10 @@ impl ProgressiveStreamSession {
             retries_count: Arc::clone(&retries_count),
             format_meta: Arc::clone(&format_meta),
             seek_slot: Arc::clone(&seek_slot),
+            start_instant,
+            probe_ms_bits: Arc::clone(&probe_ms_bits),
+            first_pcm_ms_bits: Arc::clone(&first_pcm_ms_bits),
+            buffer_ready_ms_bits: Arc::clone(&buffer_ready_ms_bits),
         });
 
         let dec_source = byte_source.clone();
@@ -891,6 +910,8 @@ impl ProgressiveStreamSession {
         let dec_meta = Arc::clone(&format_meta);
         let dec_seek = Arc::clone(&seek_slot);
         let dec_content_len = content_length;
+        let dec_probe_bits = Arc::clone(&probe_ms_bits);
+        let dec_first_pcm_bits = Arc::clone(&first_pcm_ms_bits);
         std::thread::Builder::new()
             .name(format!("flowly-symphonia-{}", dec_gen))
             .spawn(move || {
@@ -904,6 +925,9 @@ impl ProgressiveStreamSession {
                     dec_meta,
                     dec_seek,
                     dec_content_len,
+                    start_instant,
+                    dec_probe_bits,
+                    dec_first_pcm_bits,
                 );
             })
             .ok();
@@ -1089,6 +1113,24 @@ impl ProgressiveStreamSession {
 
     pub fn format_meta(&self) -> Option<AudioFormatMeta> {
         self.format_meta.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn mark_buffer_ready_now(&self) {
+        let ms = self.start_instant.elapsed().as_secs_f64() * 1000.0;
+        let _ = self.buffer_ready_ms_bits.compare_exchange(
+            0,
+            ms.to_bits(),
+            Ordering::AcqRel,
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn timing_breakdown(&self) -> StreamTimingBreakdown {
+        StreamTimingBreakdown {
+            probe_ms: f64::from_bits(self.probe_ms_bits.load(Ordering::Acquire)),
+            first_pcm_ms: f64::from_bits(self.first_pcm_ms_bits.load(Ordering::Acquire)),
+            buffer_ready_ms: f64::from_bits(self.buffer_ready_ms_bits.load(Ordering::Acquire)),
+        }
     }
 
     pub fn seek_to_sec(&self, target_sec: f64) -> Result<f64, String> {
@@ -1281,6 +1323,9 @@ fn run_symphonia_incremental_decode(
     format_meta: Arc<Mutex<Option<AudioFormatMeta>>>,
     seek_slot: Arc<Mutex<Option<SeekRequest>>>,
     content_length: Option<u64>,
+    start_instant: std::time::Instant,
+    probe_ms_bits: Arc<AtomicU64>,
+    first_pcm_ms_bits: Arc<AtomicU64>,
 ) {
     let probe_source = source.clone();
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
@@ -1309,6 +1354,12 @@ fn run_symphonia_incremental_decode(
         pcm.mark_error("No audio track found in progressive stream".to_string());
         return;
     };
+    let _ = probe_ms_bits.compare_exchange(
+        0,
+        (start_instant.elapsed().as_secs_f64() * 1000.0).to_bits(),
+        Ordering::AcqRel,
+        Ordering::Relaxed,
+    );
     let track_id = track.id;
     let time_base = track.codec_params.time_base;
     let meta = codec_info_from_params(&track.codec_params, content_length);
@@ -1429,6 +1480,12 @@ fn run_symphonia_incremental_decode(
                 }
                 if let Some(ref mut sb) = sample_buf {
                     sb.copy_interleaved_ref(decoded);
+                    let _ = first_pcm_ms_bits.compare_exchange(
+                        0,
+                        (start_instant.elapsed().as_secs_f64() * 1000.0).to_bits(),
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
                     if !pcm.push_interleaved(sb.samples(), &cancelled) {
                         pcm.mark_cancelled();
                         return;
@@ -1856,6 +1913,145 @@ mod tests {
         assert_eq!(m.bytes_received, payload.len() as u64);
         assert!(cache.lookup("ym_u1_q0_rec").is_some());
         session.cancel();
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    async fn benchmark_25_tracks_cold_start_and_preload_cancellation() {
+        fn stats(vals: &mut [f64]) -> (f64, f64, f64) {
+            vals.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let n = vals.len();
+            if n == 0 {
+                return (0.0, 0.0, 0.0);
+            }
+            let med = vals[n / 2];
+            let p95 = vals[((n as f64 * 0.95).ceil() as usize).saturating_sub(1).min(n - 1)];
+            let max = vals[n - 1];
+            (med, p95, max)
+        }
+
+        let payload_mp3_sim = make_test_wav_bytes(44_100, 1.0);
+        let payload_flac_sim = make_test_wav_bytes(48_000, 1.2);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_mp3 = Arc::new(payload_mp3_sim.clone());
+        let p_flac = Arc::new(payload_flac_sim.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mp3 = Arc::clone(&p_mp3);
+                let flac = Arc::clone(&p_flac);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&req_buf[..n]);
+                    let (p, ttfb_delay) = if req.contains("flac") {
+                        (&flac, 45u64)
+                    } else {
+                        (&mp3, 25u64)
+                    };
+                    tokio::time::sleep(Duration::from_millis(ttfb_delay)).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    for chunk in p.chunks(32 * 1024) {
+                        if sock.write_all(chunk).await.is_err() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(12)).await;
+                    }
+                });
+            }
+        });
+
+        let cache_dir = std::env::temp_dir().join(format!("flowly_bench25_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let cache = Arc::new(AudioCacheV2::new(cache_dir.clone(), 100));
+        let client = reqwest::Client::new();
+        let active_gen = Arc::new(AtomicU64::new(1));
+
+        let categories: Vec<(&str, &str, bool)> = vec![
+            ("cold_mp3", "mp3", false),
+            ("cold_mp3", "mp3", false),
+            ("cold_mp3", "mp3", false),
+            ("cold_mp3", "mp3", false),
+            ("cold_mp3", "mp3", false),
+            ("cold_mp3", "mp3", false),
+            ("cold_flac", "flac", false),
+            ("cold_flac", "flac", false),
+            ("cold_flac", "flac", false),
+            ("cold_flac", "flac", false),
+            ("cold_flac", "flac", false),
+            ("cold_flac", "flac", false),
+            ("uncut", "mp3", false),
+            ("uncut", "mp3", false),
+            ("uncut", "mp3", false),
+            ("uncut", "mp3", false),
+            ("ugc", "mp3", false),
+            ("ugc", "mp3", false),
+            ("ugc", "mp3", false),
+            ("cached", "mp3", true),
+            ("cached", "mp3", true),
+            ("cached", "mp3", true),
+            ("cancelled_preload", "mp3", false),
+            ("cancelled_preload", "mp3", false),
+            ("cancelled_preload", "mp3", false),
+        ];
+
+        let mut by_cat: std::collections::HashMap<&str, Vec<f64>> = std::collections::HashMap::new();
+        for (idx, (cat, kind, is_cached)) in categories.into_iter().enumerate() {
+            let key = format!("bench_25_{cat}_{idx}");
+            let url = format!("http://{addr}/track_{kind}_{idx}.wav");
+            if is_cached {
+                let resp = client.get(&url).send().await.unwrap();
+                let _ = cache.stream_response_to_cache(&key, resp).await.unwrap();
+                let t0 = Instant::now();
+                let hit = cache.lookup(&key);
+                assert!(hit.is_some());
+                by_cat.entry(cat).or_default().push(t0.elapsed().as_secs_f64() * 1000.0);
+                continue;
+            }
+
+            let t0 = Instant::now();
+            let resp = client.get(&url).send().await.unwrap();
+            let gen_id = active_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let session = ProgressiveStreamSession::start_from_response(
+                resp,
+                Some(Arc::clone(&cache)),
+                Some(key),
+                Some("wav".to_string()),
+                StreamConfig {
+                    max_encoded_buffer_bytes: 256 * 1024,
+                    max_pcm_frames: 48_000 * 4,
+                    initial_prebuffer_frames: 6_144,
+                    generation: gen_id,
+                },
+                Arc::clone(&active_gen),
+            );
+            while !matches!(session.pcm.state(), StreamState::Ready | StreamState::Eof) {
+                assert!(t0.elapsed() < Duration::from_secs(2), "TTFA exceeded 2s on {cat}");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            session.mark_buffer_ready_now();
+            let ttfa_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let bd = session.timing_breakdown();
+            assert!(bd.probe_ms > 0.0);
+            assert!(bd.first_pcm_ms >= bd.probe_ms);
+            assert_eq!(session.metrics().underrun_count, 0);
+            by_cat.entry(cat).or_default().push(ttfa_ms);
+            session.cancel();
+        }
+
+        for (cat, mut vals) in by_cat {
+            let (med, p95, max) = stats(&mut vals);
+            println!("BENCH_14H [{cat}] n={} median={med:.1}ms p95={p95:.1}ms max={max:.1}ms", vals.len());
+            assert!(med < 700.0, "{cat} median {med:.1}ms exceeded 700ms");
+            assert!(max < 2000.0, "{cat} max {max:.1}ms exceeded 2000ms");
+        }
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

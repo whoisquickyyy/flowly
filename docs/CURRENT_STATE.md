@@ -12,12 +12,13 @@
 - **Phase 14C Complete (`a51db58`):** Progressive seek before `cache_committed`, HTTP Range network recovery, adaptive buffering, early Lossless/Hi-Res metadata detection, progressive incoming deck for AutoMix. Rust tests: **112/112 passing**.
 - **Phase 14D Complete (`00669f8`):** Performance Lab 2.0 (4 tabs, Basic/Advanced, 1 Hz sparklines, TXT/JSON export, Glass/Classic/Adaptive).
 - **Phase 14E Complete (`cfce21e`):** Background Resume & Video Shots Reliability.
-- **Phase 14G Complete (Rotor 2.0 Feedback & Favorites Synchronization — iOS + Desktop):**
-  - **Dislike & Rotor:** Server-side `GET /users/{uid}/dislikes/tracks` sync, account-scoped persistent `dislikes_<scope>.json`, `remove_track_dislike` (undislike), immediate Rotor `dislike` feedback to `/rotor/session/{sid}/feedback/`, strict exclusion of disliked tracks in `rotor_next` (never relaxed by `soft_history_relaxed`) with bounded refetch (max 2) + `Smart Preload`/`queue` filtering.
-  - **Likes & Favorites:** Unified account-scoped `likedTrackIds` reconciled from `users/{uid}/likes/tracks` on startup, foreground resume, and library refresh (fixes cross-device unlikes and missing Rotor `isLiked`), canonical `ym:<trackId>` normalization (`ym:12345:67890 -> ym:12345` without merging distinct recordings or `cleanId`), optimistic UI with rollback & `authGeneration` guard.
-  - **Wave Cold-Start:** `radioStarted` feedback sent asynchronously via `tokio::spawn` instead of blocking `wave_start` for an extra HTTP round-trip.
-  - **Desktop Port:** Synced `fetch_disliked_track_ids`, session-scoped Rotor `dislike`, server dislike sync in `get_disliked_ids`, and optimistic like rollback in `src/App.svelte`.
-  - Rust Core tests: **115/115 passing**; iOS build & deploy to `iPhone 812` succeeded (`1m 28s`); Desktop `cargo check` passed (`7.61s`).
+- **Phase 14G Complete (`1a6a975`):** Rotor 2.0 Feedback & Favorites Synchronization (iOS + Desktop).
+- **Phase 14H Complete (Consistent Cold Start Performance):**
+  - **Cancellable Rust Preloads:** Added `resolve_and_cache_track_for_preload` (`tokio::select!` on `Notify`), `cancel_preload_download`, and `cancel_all_preload_downloads` so cancelled preloads immediately release `AudioCacheV2.key_lock` and network bandwidth.
+  - **120 ms Preload Cap:** `PlayerStore.playTrack` bounds `in_flight_preload` wait to `120 ms` (when `progressiveStreamingEnabled && !useCrossfade`) before cancelling and starting `startProgressiveStream` immediately.
+  - **Stage Breakdown & Launch History:** `FfiProgressiveStreamInfo` exposes `probe_ms`, `first_pcm_ms`, `buffer_ready_ms`; `PerformanceCoordinator` records `TrackLaunchRecord` (last 20 launches + median/p95/max by launch type) in `PerformanceLabView`.
+  - **25-Track Benchmark:** `benchmark_25_tracks_cold_start_and_preload_cancellation` (`underruns = 0`): `cold_mp3` median `42.0ms`, `cold_flac` median `66.8ms`, `uncut` median `46.9ms`, `ugc` median `45.4ms`, `cancelled_preload` median `45.2ms`, `cached` median `0.3ms`.
+  - Rust tests: **116/116 passing**; iOS build & deploy to `iPhone 812` succeeded (`2m 31s`).
 - **Physical Device Acceptance (`iPhone 812`, iPhone 12):** **iOS Playback Reliability ACCEPTED (6/6 manual checks passed)** — includes **Silent Handoff Fix** (`13a0d8d`) and **Network Performance Fix** (`7ac6014`, `4c30cfd`).
 - iOS consolidated build & install (`./scripts/dev-ios.sh -j 2`): `** BUILD SUCCEEDED **`, deployed to `iPhone 812` in 23s (`Xcode: 18s`, `Install: 4s`, Rust Core cached).
 - **Silent Handoff After AutoMix Fix:**
