@@ -308,7 +308,7 @@ struct LibraryView: View {
             } label: {
                 quickNavCard(
                     title: "История",
-                    subtitle: "\(playerStore.history.count) треков",
+                    subtitle: FlowlyFormatters.trackCount(playerStore.history.count),
                     icon: "clock.arrow.circlepath"
                 )
             }
@@ -319,7 +319,7 @@ struct LibraryView: View {
             } label: {
                 quickNavCard(
                     title: "Офлайн",
-                    subtitle: "\(offlineTracks.count) треков",
+                    subtitle: FlowlyFormatters.trackCount(offlineTracks.count),
                     icon: "arrow.down.circle.fill"
                 )
             }
@@ -377,9 +377,7 @@ struct LibraryView: View {
                 playlistsCarouselSection
             }
         case .albums:
-            if !playerStore.recentArtistReleases.isEmpty {
-                albumsCarouselSection
-            }
+            EmptyView()
         }
     }
 
@@ -609,29 +607,35 @@ struct LibraryView: View {
                 LikedTracksDetailView()
             } label: {
                 HStack(spacing: 14) {
-                    likedCollageThumb
+                    ZStack {
+                        Circle()
+                            .fill(playerStore.effectiveAccentColor.opacity(0.16))
+                            .frame(width: 52, height: 52)
+                        Image(systemName: "heart.fill")
+                            .font(.system(size: 22, weight: .semibold))
+                            .foregroundStyle(playerStore.effectiveAccentColor)
+                    }
 
                     VStack(alignment: .leading, spacing: 4) {
                         Text("КОЛЛЕКЦИЯ")
-                            .font(.caption2.weight(.bold))
-                            .tracking(0.8)
-                            .foregroundStyle(.white.opacity(0.65))
+                            .font(AtmosphereTypography.eyebrow)
+                            .tracking(1.1)
+                            .foregroundStyle(AtmospherePalette.secondaryText)
 
                         Text("Всё, что любишь")
-                            .font(AtmosphereTypography.cardTitle)
-                            .font(.title2.bold())
-                            .foregroundStyle(.white)
+                            .font(AtmosphereTypography.sectionTitle)
+                            .foregroundStyle(AtmospherePalette.primaryText)
 
-                        Text("\(playerStore.displayedLikedCount) треков")
-                            .font(.subheadline)
-                            .foregroundStyle(.white.opacity(0.72))
+                        Text(FlowlyFormatters.trackCount(playerStore.displayedLikedCount))
+                            .font(AtmosphereTypography.caption)
+                            .foregroundStyle(AtmospherePalette.secondaryText)
                     }
 
                     Spacer()
 
                     Image(systemName: "chevron.right")
                         .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.5))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
                 }
                 .contentShape(Rectangle())
             }
@@ -707,19 +711,18 @@ struct LibraryView: View {
         .background {
             LinearGradient(
                 colors: [
-                    Color(red: 0.34, green: 0.22, blue: 0.80).opacity(0.55),
-                    playerStore.effectiveAccentColor.opacity(0.28),
-                    Color(red: 0.10, green: 0.12, blue: 0.20).opacity(0.85)
+                    playerStore.effectiveAccentColor.opacity(0.16),
+                    AtmospherePalette.oledBlack.opacity(0.92)
                 ],
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            .flowlySurface(in: RoundedRectangle(cornerRadius: FlowlyTokens.radiusXl, style: .continuous))
+            .flowlySurface(in: RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous))
         }
-        .clipShape(RoundedRectangle(cornerRadius: FlowlyTokens.radiusXl, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: FlowlyTokens.radiusXl, style: .continuous)
-                .stroke(.white.opacity(0.2), lineWidth: 0.8)
+            RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusLg, style: .continuous)
+                .stroke(AtmospherePalette.subtleBorder, lineWidth: 0.7)
         }
     }
 

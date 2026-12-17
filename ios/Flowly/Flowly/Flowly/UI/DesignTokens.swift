@@ -1,4 +1,5 @@
 import SwiftUI
+import Vision
 
 // MARK: - Atmosphere Modes & Intensity
 
@@ -251,4 +252,161 @@ enum FlowlyTokens {
     static let radiusMd: CGFloat = AtmosphereSpacing.radiusMd
     static let radiusLg: CGFloat = AtmosphereSpacing.radiusLg
     static let radiusXl: CGFloat = AtmosphereSpacing.radiusXl
+}
+
+// MARK: - Shared Formatters & Localization
+
+enum FlowlyFormatters {
+    private static let spacedIntFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.groupingSeparator = " "
+        f.usesGroupingSeparator = true
+        return f
+    }()
+
+    static func grouped(_ value: Int) -> String {
+        spacedIntFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    static func grouped(_ value: UInt64) -> String {
+        spacedIntFormatter.string(from: NSNumber(value: value)) ?? "\(value)"
+    }
+
+    static func trackCount(_ count: Int) -> String {
+        let n = abs(count)
+        let mod100 = n % 100
+        let mod10 = n % 10
+        let word: String
+        if mod100 >= 11 && mod100 <= 19 {
+            word = "треков"
+        } else if mod10 == 1 {
+            word = "трек"
+        } else if mod10 >= 2 && mod10 <= 4 {
+            word = "трека"
+        } else {
+            word = "треков"
+        }
+        return "\(grouped(count)) \(word)"
+    }
+
+    static func listenersCount(_ count: UInt64) -> String {
+        "\(grouped(count)) слушателей в месяц"
+    }
+
+    static func year(_ year: UInt16) -> String {
+        String(year)
+    }
+
+    static func localizedGenre(_ raw: String) -> String {
+        let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let map: [String: String] = [
+            "rap": "Рэп",
+            "rusrap": "Русский рэп",
+            "hiphop": "Хип-хоп",
+            "hip-hop": "Хип-хоп",
+            "pop": "Поп",
+            "ruspop": "Русская поп-музыка",
+            "rock": "Рок",
+            "rusrock": "Русский рок",
+            "indie": "Инди",
+            "electronic": "Электроника",
+            "electronics": "Электроника",
+            "dance": "Танцевальная",
+            "rnb": "R&B",
+            "metal": "Метал",
+            "punk": "Панк",
+            "jazz": "Джаз",
+            "classical": "Классика",
+            "soundtrack": "Саундтрек",
+            "alternative": "Альтернатива",
+            "lofi": "Lo-Fi",
+            "hyperpop": "Гиперпоп",
+            "phonk": "Фонк",
+            "folk": "Фолк",
+            "ambient": "Эмбиент",
+            "house": "Хаус"
+        ]
+        return map[key] ?? raw.capitalized
+    }
+}
+
+// MARK: - Adaptive Artist Framing (Apple Vision Face-Aware)
+
+@MainActor
+final class ArtistFramingStore {
+    static let shared = ArtistFramingStore()
+    private var cache: [String: Alignment] = [:]
+    private var inflight: Set<String> = []
+
+    func cachedAlignment(for url: URL) -> Alignment {
+        cache[url.absoluteString] ?? .top
+    }
+
+    func resolveAlignment(for url: URL) async -> Alignment {
+        let key = url.absoluteString
+        if let hit = cache[key] { return hit }
+        guard !inflight.contains(key) else { return .top }
+        inflight.insert(key)
+        defer { inflight.remove(key) }
+
+        let detected: Alignment = await Task.detached(priority: .utility) {
+            let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let uiImg = UIImage(data: data),
+                  let cgImg = uiImg.cgImage else {
+                return .top
+            }
+            let request = VNDetectFaceRectanglesRequest()
+            let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
+            try? handler.perform([request])
+            guard let faces = request.results, !faces.isEmpty else {
+                return .top
+            }
+            // Vision coordinates: origin at bottom-left (maxY near 1.0 = top of image)
+            let topMostY = faces.map { $0.boundingBox.maxY }.max() ?? 0.7
+            let avgMidY = faces.map { $0.boundingBox.midY }.reduce(0, +) / CGFloat(faces.count)
+            if topMostY >= 0.62 || avgMidY >= 0.55 {
+                return .top
+            } else if avgMidY <= 0.30 {
+                return .bottom
+            } else {
+                return .center
+            }
+        }.value
+
+        cache[key] = detected
+        return detected
+    }
+}
+
+struct FramedArtistImage: View {
+    let url: URL?
+    let width: CGFloat?
+    let height: CGFloat
+    var targetSize: CGSize = CGSize(width: 400, height: 400)
+    @State private var alignment: Alignment = .top
+
+    var body: some View {
+        Group {
+            if let url {
+                CachedAsyncImage(url: url, targetSize: targetSize) {
+                    Color.white.opacity(0.06)
+                }
+                .aspectRatio(contentMode: .fill)
+                .frame(width: width, height: height, alignment: alignment)
+                .clipped()
+                .task(id: url.absoluteString) {
+                    alignment = ArtistFramingStore.shared.cachedAlignment(for: url)
+                    let resolved = await ArtistFramingStore.shared.resolveAlignment(for: url)
+                    if resolved != alignment {
+                        alignment = resolved
+                    }
+                }
+            } else {
+                Color.white.opacity(0.06)
+                    .frame(width: width, height: height)
+            }
+        }
+    }
 }

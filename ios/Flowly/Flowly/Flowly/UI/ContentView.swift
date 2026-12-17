@@ -477,12 +477,12 @@ private struct HomeScrollBackdropHost<Content: View>: View {
                 let dynamicOpacity = baseOpacity * (0.15 + 0.85 * scrollAttenuation)
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
-                    CachedAsyncImage(url: artistPhotoURL, targetSize: CGSize(width: 380, height: 420)) {
-                        Color.clear
-                    }
-                    .aspectRatio(contentMode: .fill)
-                    .frame(width: 310, height: 410)
-                    .clipped()
+                    FramedArtistImage(
+                        url: artistPhotoURL,
+                        width: 310,
+                        height: 410,
+                        targetSize: CGSize(width: 380, height: 420)
+                    )
                     .mask {
                         LinearGradient(
                             stops: [
@@ -1116,7 +1116,7 @@ private struct HomeView: View {
                                     .font(AtmosphereTypography.ui(size: 13, weight: .semibold))
                                     .foregroundStyle(AtmospherePalette.primaryText)
                                     .lineLimit(1)
-                                Text("\(release.artistName) · \(release.year)")
+                                Text("\(release.artistName) · \(FlowlyFormatters.year(release.year))")
                                     .font(AtmosphereTypography.caption)
                                     .foregroundStyle(AtmospherePalette.secondaryText)
                                     .lineLimit(1)
@@ -1264,8 +1264,10 @@ private struct AtmospherePlaybackHero: View {
     }
 
     private var heroTitleText: String {
-        guard hasTrack else { return "Моя волна" }
-        return playerStore.playbackContext.displayTitle
+        if let track = playerStore.currentTrack {
+            return track.title
+        }
+        return "Моя волна"
     }
 
     var body: some View {
@@ -1287,7 +1289,7 @@ private struct AtmospherePlaybackHero: View {
                     .lineLimit(2)
 
                 if let track = playerStore.currentTrack {
-                    Text("\(track.title) · \(track.artist)")
+                    Text("\(track.artist) · \(playerStore.playbackContext.displayTitle)")
                         .font(AtmosphereTypography.body)
                         .foregroundStyle(AtmospherePalette.secondaryText)
                         .lineLimit(1)

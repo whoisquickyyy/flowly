@@ -41,20 +41,13 @@ struct ArtistDetailView: View {
                     VStack(alignment: .leading, spacing: 20) {
                         // Spotify-style Full-Bleed Header Banner
                         ZStack(alignment: .bottomLeading) {
-                            AsyncImage(url: URL(string: info.artworkUrl ?? "")) { phase in
-                                if let img = phase.image {
-                                    img.resizable().scaledToFill()
-                                } else {
-                                    LinearGradient(
-                                        colors: [playerStore.effectiveAccentColor.opacity(0.45), surfaceBg],
-                                        startPoint: .top,
-                                        endPoint: .bottom
-                                    )
-                                }
-                            }
-                            .frame(height: 300)
+                            FramedArtistImage(
+                                url: URL(string: info.artworkUrl ?? ""),
+                                width: nil,
+                                height: 300,
+                                targetSize: CGSize(width: 440, height: 320)
+                            )
                             .frame(maxWidth: .infinity)
-                            .clipped()
                             .overlay {
                                 LinearGradient(
                                     stops: [
