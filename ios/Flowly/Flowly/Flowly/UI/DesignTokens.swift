@@ -147,7 +147,7 @@ enum AtmospherePalette {
 
     static let primaryAccent = Color(red: 1.000, green: 0.176, blue: 0.333)   // #FF2D55
     static let primaryText = Color(red: 0.961, green: 0.949, blue: 0.937)     // #F5F2EF
-    static let secondaryText = Color(red: 0.639, green: 0.627, blue: 0.647)   // #A3A0A5
+    static let secondaryText = Color(red: 0.745, green: 0.737, blue: 0.761)   // #BEBFC2
     static let mutedText = Color(red: 0.412, green: 0.404, blue: 0.427)       // #69676D
 
     static let subtleBorder = Color.white.opacity(0.11)

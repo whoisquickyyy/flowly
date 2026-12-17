@@ -173,7 +173,7 @@ struct ContentView: View {
                     SearchView()
                 }
             }
-            .tint(playerStore.brandAccentColor)
+            .tint(playerStore.effectiveAccentColor)
             .tabViewBottomAccessory {
                 MiniPlayerBar(
                     showConnectSheet: showConnectBinding,
@@ -210,7 +210,7 @@ struct ContentView: View {
                     playerNamespace: playerTransition,
                     isNativeBottomAccessory: false
                 )
-                FlowlyTabBar(selectedTab: $selectedTab, accent: playerStore.brandAccentColor)
+                FlowlyTabBar(selectedTab: $selectedTab, accent: playerStore.effectiveAccentColor)
             }
             .padding(.horizontal, 14)
             .padding(.bottom, -4)
@@ -473,30 +473,42 @@ private struct HomeScrollBackdropHost<Content: View>: View {
 
             if let artistPhotoURL {
                 let isEco = PerformanceCoordinator.shared.profile == .eco
-                let baseOpacity: Double = isEco ? 0.36 : (visualStyle == .classic ? 0.44 : 0.50)
-                let dynamicOpacity = baseOpacity * (0.20 + 0.80 * scrollAttenuation)
-                ZStack(alignment: .bottom) {
-                    CachedAsyncImage(url: artistPhotoURL, targetSize: CGSize(width: 440, height: 340)) {
+                let baseOpacity: Double = isEco ? 0.52 : (visualStyle == .classic ? 0.66 : 0.78)
+                let dynamicOpacity = baseOpacity * (0.15 + 0.85 * scrollAttenuation)
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    CachedAsyncImage(url: artistPhotoURL, targetSize: CGSize(width: 380, height: 420)) {
                         Color.clear
                     }
                     .aspectRatio(contentMode: .fill)
-                    .frame(height: 340)
+                    .frame(width: 310, height: 410)
                     .clipped()
-                    .opacity(dynamicOpacity)
-                    .overlay {
+                    .mask {
                         LinearGradient(
                             stops: [
-                                .init(color: AtmospherePalette.oledBlack.opacity(0.28), location: 0.0),
-                                .init(color: AtmospherePalette.oledBlack.opacity(0.12), location: 0.35),
-                                .init(color: AtmospherePalette.oledBlack.opacity(0.68), location: 0.72),
-                                .init(color: AtmospherePalette.oledBlack, location: 1.0)
+                                .init(color: .clear, location: 0.0),
+                                .init(color: .black.opacity(0.32), location: 0.28),
+                                .init(color: .black, location: 0.68)
+                            ],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    }
+                    .mask {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .black.opacity(0.65), location: 0.0),
+                                .init(color: .black, location: 0.14),
+                                .init(color: .black.opacity(0.85), location: 0.50),
+                                .init(color: .clear, location: 1.0)
                             ],
                             startPoint: .top,
                             endPoint: .bottom
                         )
                     }
+                    .opacity(dynamicOpacity)
                 }
-                .frame(height: 340)
+                .frame(maxWidth: .infinity, alignment: .topTrailing)
                 .ignoresSafeArea(edges: .top)
                 .allowsHitTesting(false)
                 .id(artistPhotoURL)
@@ -848,7 +860,7 @@ private struct HomeView: View {
                     }
                 } label: {
                     ZStack(alignment: .topTrailing) {
-                        Image(systemName: connectService.connectedDeviceName != nil ? "hifispeaker.2.fill" : "ellipsis")
+                        Image(systemName: connectService.connectedDeviceName != nil ? "hifispeaker.2.fill" : "slider.horizontal.3")
                             .font(.system(size: 14, weight: .semibold))
                             .foregroundStyle(connectService.connectedDeviceName != nil ? Color.flowlySpotifyGreen : AtmospherePalette.primaryText)
                             .frame(width: 36, height: 36)
@@ -2173,7 +2185,7 @@ struct YandexLoginSheet: View {
                                 if playerStore.isPollingAuth {
                                     HStack(spacing: 10) {
                                         ProgressView()
-                                            .tint(playerStore.brandAccentColor)
+                                            .tint(playerStore.effectiveAccentColor)
                                         Text("Ожидаем подтверждения входа…")
                                             .font(AtmosphereTypography.metadata)
                                             .foregroundStyle(AtmospherePalette.secondaryText)
