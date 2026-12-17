@@ -596,6 +596,21 @@ final class PlayerStore {
                 coreRef.seekProgressiveStream(streamId: streamId, targetSec: targetSec)
             }.value
         }
+        audioEngine.onProgressiveSeekCompleted = { [weak self] actualSec, _ in
+            guard let self, let track = self.currentTrack else { return }
+            PerformanceCoordinator.shared.handoffAndSeekDiagnostics.uiPositionSec = actualSec
+            self.nowPlaying.update(
+                title: track.title,
+                artist: track.artist,
+                album: track.album,
+                duration: self.audioEngine.durationSec,
+                elapsed: actualSec,
+                isPlaying: self.audioEngine.isPlaying,
+                playbackRate: self.audioEngine.basePlaybackRate,
+                artwork: self.currentArtwork,
+                isLiked: self.isLiked(track.id)
+            )
+        }
         audioEngine.onPrepareAutoMixTransition = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self, self.useAutoMixV2Execution else { return }
@@ -1867,7 +1882,7 @@ final class PlayerStore {
             var progressiveFallbackReason: String? = useCrossfade ? "use_crossfade" : (progressiveStreamingEnabled ? nil : "progressive_disabled")
             let competingSnapshot = "preload=\(activePreloadTasks.count),av2=\(PerformanceCoordinator.shared.analysisV2Diagnostics.pendingCount),vs=\(PerformanceCoordinator.shared.videoShotDiagnostics.activePlayers)"
             if localPath == nil, let inflight = activePreloadTasks[track.id] {
-                if progressiveStreamingEnabled && !useCrossfade {
+                if progressiveStreamingEnabled {
                     let fastResult: String? = await withTaskGroup(of: String?.self) { group in
                         group.addTask { await inflight.value }
                         group.addTask {
@@ -1931,7 +1946,7 @@ final class PlayerStore {
                 uncutMs = (CFAbsoluteTimeGetCurrent() - uncutT0) * 1000.0
                 guard trackLoadGeneration == myGen else { return }
 
-                if progressiveStreamingEnabled && !useCrossfade {
+                if progressiveStreamingEnabled {
                     var streamInfo: FfiProgressiveStreamInfo?
                     var streamIsClean = false
                     if let cleanId {
@@ -1985,7 +2000,8 @@ final class PlayerStore {
                                 try audioEngine.playProgressiveStream(
                                     streamInfo: info,
                                     durationSec: Double(track.durationSec),
-                                    normalizationGain: 1.0
+                                    normalizationGain: 1.0,
+                                    crossfadeSec: useCrossfade ? crossfadeSec : 0
                                 )
                             } catch {
                                 Task.detached(priority: .utility) { core.releaseProgressiveStream(streamId: sid) }
@@ -2086,58 +2102,12 @@ final class PlayerStore {
                             }
                             preloadNextTrack()
                             saveState()
-
-                            let tid = track.id
-                            let sr = max(Double(info.sampleRate), 1.0)
-                            let curEffKey = effectiveAnalysisKey(for: tid, isClean: streamIsClean)
-                            var lastObservedRetries: UInt64 = 0
-                            progressiveObserverTask = Task { [weak self] in
-                                while !Task.isCancelled {
-                                    try? await Task.sleep(nanoseconds: 250_000_000)
-                                    guard !Task.isCancelled else { break }
-                                    let metrics = await Task.detached(priority: .utility) {
-                                        core.progressiveStreamMetrics(streamId: sid)
-                                    }.value
-                                    guard let self, !Task.isCancelled, self.trackLoadGeneration == myGen, self.currentTrack?.id == tid else { break }
-                                    guard let m = metrics else { break }
-
-                                    if m.retriesCount > lastObservedRetries {
-                                        let delta = Int(m.retriesCount - lastObservedRetries)
-                                        lastObservedRetries = m.retriesCount
-                                        PerformanceCoordinator.shared.networkDiagnostics.retriesCount += delta
-                                    }
-                                    var snap = PerformanceCoordinator.shared.progressiveStreamDiagnostics
-                                    snap.bufferFillMs = Double(m.availableFrames) / sr * 1000.0
-                                    snap.underrunCount = Int(m.underrunCount)
-                                    snap.renderedFrames = self.audioEngine.activeProgressiveRenderedFrames
-                                    snap.cacheCompleted = m.cacheCommitted
-                                    PerformanceCoordinator.shared.progressiveStreamDiagnostics = snap
-
-                                    if m.cacheCommitted, let committedPath = m.cachedPath {
-                                        let committedURL = URL(fileURLWithPath: committedPath)
-                                        self.audioEngine.setProgressiveStreamCachedURL(committedURL, streamId: sid)
-                                        self.cacheResolvedPath(committedPath, isClean: streamIsClean, for: tid)
-                                        if let file = try? AVAudioFile(forReading: committedURL) {
-                                            let fSr = file.processingFormat.sampleRate
-                                            let fDur = fSr > 0 ? Double(file.length) / fSr : Double(track.durationSec)
-                                            let details = AudioStreamDetails.inspect(url: committedURL, file: file, durationSec: fDur)
-                                            self.audioEngine.updateActiveAudioDetails(details)
-                                            self.activeAudioBadge = details.categoryLabel
-                                        }
-                                        if !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
-                                            let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, effectiveKey: curEffKey, fileURL: committedURL, priorityTrack: true)
-                                            if !Task.isCancelled && self.currentTrack?.id == tid {
-                                                self.currentBpm = analysis?.detectedBpm
-                                                self.scheduleShadowTransitionPlanIfPossible()
-                                            }
-                                        }
-                                        break
-                                    }
-                                    if m.stateCode >= 4 {
-                                        break
-                                    }
-                                }
-                            }
+                            startProgressiveStreamObserver(
+                                streamInfo: info,
+                                track: track,
+                                isClean: streamIsClean,
+                                expectedGen: myGen
+                            )
                             return
                         }
                     }
@@ -3934,6 +3904,68 @@ final class PlayerStore {
 
     // MARK: - Helpers
 
+    private func startProgressiveStreamObserver(
+        streamInfo: FfiProgressiveStreamInfo,
+        track: FfiTrack,
+        isClean: Bool,
+        expectedGen: Int
+    ) {
+        guard let core else { return }
+        progressiveObserverTask?.cancel()
+        let sid = streamInfo.streamId
+        let tid = track.id
+        let sr = max(Double(streamInfo.sampleRate), 1.0)
+        let curEffKey = effectiveAnalysisKey(for: tid, isClean: isClean)
+        var lastObservedRetries: UInt64 = 0
+        progressiveObserverTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled else { break }
+                let metrics = await Task.detached(priority: .utility) {
+                    core.progressiveStreamMetrics(streamId: sid)
+                }.value
+                guard let self, !Task.isCancelled, self.trackLoadGeneration == expectedGen, self.currentTrack?.id == tid else { break }
+                guard let m = metrics else { break }
+
+                if m.retriesCount > lastObservedRetries {
+                    let delta = Int(m.retriesCount - lastObservedRetries)
+                    lastObservedRetries = m.retriesCount
+                    PerformanceCoordinator.shared.networkDiagnostics.retriesCount += delta
+                }
+                var snap = PerformanceCoordinator.shared.progressiveStreamDiagnostics
+                snap.bufferFillMs = Double(m.availableFrames) / sr * 1000.0
+                snap.underrunCount = Int(m.underrunCount)
+                snap.renderedFrames = self.audioEngine.activeProgressiveRenderedFrames
+                snap.cacheCompleted = m.cacheCommitted
+                PerformanceCoordinator.shared.progressiveStreamDiagnostics = snap
+
+                if m.cacheCommitted, let committedPath = m.cachedPath {
+                    let committedURL = URL(fileURLWithPath: committedPath)
+                    self.audioEngine.setProgressiveStreamCachedURL(committedURL, streamId: sid)
+                    self.cacheResolvedPath(committedPath, isClean: isClean, for: tid)
+                    if let file = try? AVAudioFile(forReading: committedURL) {
+                        let fSr = file.processingFormat.sampleRate
+                        let fDur = fSr > 0 ? Double(file.length) / fSr : Double(track.durationSec)
+                        let details = AudioStreamDetails.inspect(url: committedURL, file: file, durationSec: fDur)
+                        self.audioEngine.updateActiveAudioDetails(details)
+                        self.activeAudioBadge = details.categoryLabel
+                    }
+                    if !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
+                        let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, effectiveKey: curEffKey, fileURL: committedURL, priorityTrack: true)
+                        if !Task.isCancelled && self.currentTrack?.id == tid {
+                            self.currentBpm = analysis?.detectedBpm
+                            self.scheduleShadowTransitionPlanIfPossible()
+                        }
+                    }
+                    break
+                }
+                if m.stateCode >= 4 {
+                    break
+                }
+            }
+        }
+    }
+
     private func recordSkipAndUpdateFrequentMode() {
         let now = CFAbsoluteTimeGetCurrent()
         recentSkipTimestamps.append(now)
@@ -4346,21 +4378,80 @@ final class PlayerStore {
                 self.saveState()
                 self.preloadNextTrack()
 
+                if let nextStream = nextProgressiveStream {
+                    self.startProgressiveStreamObserver(
+                        streamInfo: nextStream,
+                        track: nextTrack,
+                        isClean: false,
+                        expectedGen: self.trackLoadGeneration
+                    )
+                }
+
                 if isWaveCtx, self.isWaveConfirmedActive, let toTrack = self.currentTrack {
                     self.sendWaveTrackStartedFeedback(core: core, track: toTrack)
                 }
             }
 
             if !scheduled {
-                if let sid = nextProgressiveStream?.streamId, sid > 0 {
-                    Task.detached(priority: .utility) { core.releaseProgressiveStream(streamId: sid) }
+                var recoveredSchedule = false
+                if nextProgressiveStream != nil || nextURL != nil {
+                    let livePos = self.audioEngine.liveCurrentTimeSec()
+                    let rem = fromDur - livePos
+                    if rem > 0.25 {
+                        let immediateDur = min(max(self.crossfadeSec, 2.0), max(0.2, rem - 0.12))
+                        var immediatePlan = plan
+                        immediatePlan.strategy = .smoothFade
+                        immediatePlan.outStartSourceSec = livePos + 0.08
+                        immediatePlan.durationSec = immediateDur
+                        immediatePlan.fallbackReason = plan.fallbackReason ?? "Immediate stream handoff"
+                        recoveredSchedule = self.audioEngine.scheduleAutoMixTransition(
+                            url: nextURL,
+                            incomingStream: nextProgressiveStream,
+                            incomingDurationSec: Double(nextTrack.durationSec),
+                            plan: immediatePlan,
+                            outgoingBeatGridSec: fromAnalysis?.beatGridSec ?? [],
+                            applyLoudnessNormalization: self.loudnessNormalizationEnabled
+                        ) { [weak self] in
+                            guard let self,
+                                  self.trackLoadGeneration == startGen,
+                                  self.currentTrack?.id == fromId else { return }
+                            self.trackLoadGeneration += 1
+                            if let nextIdx = self.queue.firstIndex(where: { $0.id == toId }) {
+                                self.currentQueueIndex = nextIdx
+                                if nextIdx > self.committedFrontierIndex {
+                                    self.committedFrontierIndex = nextIdx
+                                }
+                                self.history = Array(self.queue[max(0, nextIdx - 50)..<nextIdx])
+                            }
+                            self.previousArtwork = self.currentArtwork
+                            self.currentTrack = nextTrack
+                            self.uncutStatus = (self.resolvedPathCache[toId]?.isClean == true) ? .confirmedUncut : .unknownOriginal
+                            self.activeTransitionCue = nil
+                            self.isCurrentLiked = self.isLiked(toId)
+                            if let nextStream = nextProgressiveStream {
+                                self.startProgressiveStreamObserver(
+                                    streamInfo: nextStream,
+                                    track: nextTrack,
+                                    isClean: false,
+                                    expectedGen: self.trackLoadGeneration
+                                )
+                            }
+                            self.saveState()
+                            self.preloadNextTrack()
+                        }
+                    }
                 }
-                prepStatus = "fallback"
-                prepCancelReason = PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason
-                // Safe legacy rollback only if we are already inside crossfadeLeadSec; otherwise onApproachingEnd will handle
-                if (fromDur - self.audioEngine.liveCurrentTimeSec()) <= self.audioEngine.crossfadeLeadSec {
-                    self.audioEngine.markApproachingTransitionStarted()
-                    await self.playNext(finished: true, useCrossfade: true)
+                if !recoveredSchedule {
+                    if let sid = nextProgressiveStream?.streamId, sid > 0 {
+                        Task.detached(priority: .utility) { core.releaseProgressiveStream(streamId: sid) }
+                    }
+                    prepStatus = "fallback"
+                    prepCancelReason = PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason
+                    // Safe legacy rollback only if we are already inside crossfadeLeadSec; otherwise onApproachingEnd will handle
+                    if (fromDur - self.audioEngine.liveCurrentTimeSec()) <= self.audioEngine.crossfadeLeadSec {
+                        self.audioEngine.markApproachingTransitionStarted()
+                        await self.playNext(finished: true, useCrossfade: true)
+                    }
                 }
             }
         }

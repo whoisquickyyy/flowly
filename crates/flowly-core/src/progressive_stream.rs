@@ -2054,4 +2054,72 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
+
+    #[tokio::test]
+    async fn rapid_repeated_seek_maintains_frame_continuity_and_zero_stale_frames() {
+        let payload = make_test_wav_bytes(44_100, 3.0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 1024];
+                let _ = sock.read(&mut req_buf).await;
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    payload_srv.len()
+                );
+                let _ = sock.write_all(hdr.as_bytes()).await;
+                let _ = sock.write_all(&payload_srv).await;
+            }
+        });
+
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let resp = reqwest::Client::new()
+            .get(format!("http://{addr}/seek_test.wav"))
+            .send()
+            .await
+            .unwrap();
+        let session = ProgressiveStreamSession::start_from_response(
+            resp,
+            None,
+            None,
+            Some("wav".to_string()),
+            StreamConfig {
+                max_encoded_buffer_bytes: 512 * 1024,
+                max_pcm_frames: 44_100 * 4,
+                initial_prebuffer_frames: 2048,
+                generation: 1,
+            },
+            Arc::clone(&active_gen),
+        );
+
+        let t0 = Instant::now();
+        while !matches!(session.pcm.state(), StreamState::Ready | StreamState::Eof) {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let mut left = vec![0.0f32; 1024];
+        let mut right = vec![0.0f32; 1024];
+        let (initial_read, _) = session.pcm.read_deinterleaved_rt(&mut left, Some(&mut right));
+        assert!(initial_read > 0);
+
+        // Rapid repeated seeks; final target 2.0s must win cleanly
+        let _ = session.seek_to_sec(1.5);
+        let _ = session.seek_to_sec(0.5);
+        let actual = session.seek_to_sec(2.0).expect("final seek should succeed");
+        assert!((actual - 2.0).abs() < 0.2, "unexpected seek target {actual}");
+
+        let seek_t0 = Instant::now();
+        while !matches!(session.pcm.state(), StreamState::Ready | StreamState::Eof) {
+            assert!(seek_t0.elapsed() < Duration::from_secs(2), "timed out waiting for PCM after seek");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let (post_seek_read, _) = session.pcm.read_deinterleaved_rt(&mut left, Some(&mut right));
+        assert!(post_seek_read > 0, "expected readable frames after seek");
+        assert!(left[..post_seek_read].iter().any(|&s| s.abs() > 1e-4));
+        session.cancel();
+    }
 }

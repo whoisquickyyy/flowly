@@ -84,6 +84,7 @@ struct DiagnosticExportReport: Codable {
     let smartQueueDiagnostics: SmartQueueDiagnosticsSnapshot
     let shuffleDiagnostics: ShuffleDiagnosticsSnapshot
     let loudnessDiagnostics: LoudnessNormalizationDiagnosticsSnapshot
+    let handoffAndSeekDiagnostics: HandoffAndSeekDiagnosticsSnapshot
     let recentTrackedTasks: [TrackedTaskRecord]
     let launchHistory: [TrackLaunchRecord]
     let sessionSummary: DiagnosticSessionSummary?
@@ -418,6 +419,7 @@ struct PerformanceLabView: View {
             let rd = perf.autoMixReadiness
             let av2 = perf.analysisV2Diagnostics
             let ln = perf.loudnessDiagnostics
+            let hs = perf.handoffAndSeekDiagnostics
             let curSec = audioEngine.liveCurrentTimeSec()
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
@@ -460,6 +462,17 @@ struct PerformanceLabView: View {
                 metricRow("Активная дека", audioEngine.activeDeckLabel, hint: "Вторая: \(audioEngine.hasInactiveDeckFile ? "Готова" : "Пусто")")
                 metricRow("Кроссфейд", audioEngine.isCrossfading ? "Идёт" : "Нет", hint: "Прерывания: \(audioEngine.interruptionCount)")
                 metricRow("Громкость (LUFS)", "\(ln.normalizationState) (\(String(format: "%+.1f дБ", ln.appliedGainDb)))", hint: ln.integratedLufs.map { String(format: "Интегральная: %.1f LUFS", $0) } ?? "Ожидание анализа")
+                metricRow("Handoff Mode", "\(hs.lastHandoffMode) (\(formatMs(hs.handoffGapMs)))", hint: "Переход между деками")
+                metricRow(
+                    "Progressive Seek",
+                    hs.seekLatencyMs > 0 ? "\(formatMs(hs.seekLatencyMs)) • \(hs.seekAccepted ? "OK" : "Fallback")" : "—",
+                    hint: hs.seekLatencyMs > 0
+                        ? String(format: "Req %.1fs → Act %.1fs / UI %.1fs", hs.requestedPositionSec, hs.actualPositionSec, hs.uiPositionSec)
+                        : "Перемотка не выполнялась"
+                )
+                if let seekErr = hs.seekFallbackReason, !seekErr.isEmpty {
+                    metricRow("Seek Fallback", seekErr, hint: nil)
+                }
                 if let stall = perf.playbackStallDiagnostics.lastStallReason, !stall.isEmpty {
                     metricRow("Последний stall", stall, hint: nil)
                 }
@@ -1019,6 +1032,7 @@ struct PerformanceLabView: View {
             smartQueueDiagnostics: perf.smartQueueDiagnostics,
             shuffleDiagnostics: perf.shuffleDiagnostics,
             loudnessDiagnostics: perf.loudnessDiagnostics,
+            handoffAndSeekDiagnostics: perf.handoffAndSeekDiagnostics,
             recentTrackedTasks: perf.recentTrackedTasks,
             launchHistory: perf.launchHistory,
             sessionSummary: perf.currentSessionSummary(),
@@ -1031,6 +1045,7 @@ struct PerformanceLabView: View {
         let r = buildReportModel()
         let ps = r.progressiveStreamDiagnostics
         let nd = r.networkDiagnostics
+        let hs = r.handoffAndSeekDiagnostics
         let summary = """
         Flowly Performance Lab 2.0 — Краткий отчёт
         Generated: \(r.generatedAt)
@@ -1038,7 +1053,8 @@ struct PerformanceLabView: View {
         Profile: \(r.performanceProfile) (\(r.effectiveVisualStyle)) | Thermal: \(r.thermalState) | LPM: \(r.lowPowerMode)
         CPU: \(r.cpuPercent.map { String(format: "%.1f%%", $0) } ?? "N/A") | RAM: \(r.memoryFootprintMB.map { String(format: "%.1f MB", $0) } ?? "N/A") | FPS: \(r.estimatedDisplayCadenceHz.map { String(format: "%.1f Hz", $0) } ?? "N/A")
         Audio: \(r.audioEngineState) | \(r.audioFormat) | Deck \(r.activeDeck) | Interruptions: \(r.audioInterruptions)
-        AutoMix: \(r.autoMixExecutionDiagnostics.executedStrategy) [DSP: \(r.autoMixExecutionDiagnostics.executedDspPreset)] | State: \(r.autoMixExecutionDiagnostics.transitionState)
+        AutoMix: \(r.autoMixExecutionDiagnostics.executedStrategy) [DSP: \(r.autoMixExecutionDiagnostics.executedDspPreset)] | State: \(r.autoMixExecutionDiagnostics.transitionState) | Handoff: \(hs.lastHandoffMode) (\(String(format: "%.1f ms", hs.handoffGapMs)))
+        Seek: \(hs.seekAccepted ? "OK" : "Fallback") (\(String(format: "%.1f ms", hs.seekLatencyMs))) req=\(String(format: "%.1fs", hs.requestedPositionSec)) act=\(String(format: "%.1fs", hs.actualPositionSec)) ui=\(String(format: "%.1fs", hs.uiPositionSec))\(hs.seekFallbackReason.map { " [\($0)]" } ?? "")
         Stream: \(ps.playbackPath) | TTFA: \(String(format: "%.1f ms", ps.actualTtfaMs > 0 ? ps.actualTtfaMs : nd.lastTimeToFirstAudioMs)) | Buffer: \(String(format: "%.1f ms", ps.bufferFillMs)) | Underruns: \(ps.underrunCount) | Retries: \(nd.retriesCount)
         Network: \(nd.lastEndpointHost) | TTFB: \(String(format: "%.1f ms", nd.lastHttpTtfbMs)) | Cache Hit/Miss: \(nd.cacheHits)/\(nd.cacheMisses)
         """

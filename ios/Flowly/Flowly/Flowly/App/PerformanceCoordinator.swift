@@ -238,6 +238,17 @@ struct TrackLaunchRecord: Identifiable, Codable {
     let slowReason: String?
 }
 
+struct HandoffAndSeekDiagnosticsSnapshot: Codable {
+    var handoffGapMs: Double = 0
+    var lastHandoffMode: String = "—"
+    var seekLatencyMs: Double = 0
+    var requestedPositionSec: Double = 0
+    var actualPositionSec: Double = 0
+    var uiPositionSec: Double = 0
+    var seekFallbackReason: String?
+    var seekAccepted: Bool = true
+}
+
 struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var transitionId: UUID?
     var plannedStrategy: String = "—"
@@ -459,6 +470,7 @@ final class PerformanceCoordinator {
     var progressiveStreamDiagnostics = ProgressiveStreamDiagnosticsSnapshot()
     var resumeDiagnostics = ResumeDiagnosticsSnapshot()
     var videoShotDiagnostics = VideoShotDiagnosticsSnapshot()
+    var handoffAndSeekDiagnostics = HandoffAndSeekDiagnosticsSnapshot()
     var shuffleDiagnostics = ShuffleDiagnosticsSnapshot()
     private(set) var transitionHistory: [TransitionHistoryEntry] = []
     private(set) var launchHistory: [TrackLaunchRecord] = []
