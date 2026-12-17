@@ -756,6 +756,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func clearTransitionPlans() 
     
+    /**
+     * Returns the Rust Core version and compiled Git SHA for build verification.
+     */
+    func coreBuildId()  -> String
+    
     func dataDir()  -> String
     
     func exportWaveHistory()  -> [String]
@@ -1064,6 +1069,16 @@ open func clearTransitionPlans() {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_clear_transition_plans(self.uniffiClonePointer(),$0
     )
 }
+}
+    
+    /**
+     * Returns the Rust Core version and compiled Git SHA for build verification.
+     */
+open func coreBuildId() -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_core_build_id(self.uniffiClonePointer(),$0
+    )
+})
 }
     
 open func dataDir() -> String {
@@ -8663,6 +8678,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_clear_transition_plans() != 61317) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_core_build_id() != 3369) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_data_dir() != 51278) {

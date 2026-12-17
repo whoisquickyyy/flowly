@@ -470,7 +470,7 @@ final class AudioEngineManager {
         let pausedPtr = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
         pausedPtr.initialize(to: initiallyPaused ? 1 : 0)
         let stateCodePtr = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
-        stateCodePtr.initialize(to: 0)
+        stateCodePtr.initialize(to: 1) // Rust only returns FfiProgressiveStreamInfo once Ready/Eof
 
         let rawPtr = streamInfo.rawPtr
         let generation = streamInfo.generation
@@ -1403,21 +1403,37 @@ final class AudioEngineManager {
                 if !self.engine.isRunning {
                     try? self.engine.start()
                 }
+                let handoffT0 = CACurrentMediaTime()
                 if let inStream = inStreamOpt {
                     let st = inStream.stateCodePtr.pointee
-                    if st != 1 && st != 3 {
-                        // Incoming progressive stream is not PCM-ready yet; NEVER silence outgoing deck prematurely.
-                        self.cancelScheduledTransition(reason: "Incoming progressive stream not PCM-ready (state=\(st))")
+                    if st == 2 || st == 4 || st == 5 {
+                        // Incoming progressive stream errored or was cancelled; NEVER silence outgoing deck prematurely.
+                        self.cancelScheduledTransition(reason: "Incoming progressive stream unavailable (state=\(st))")
                         PerformanceCoordinator.shared.handoffAndSeekDiagnostics.lastHandoffMode = "\(handoffModeLabel) (deferred)"
                         return
                     }
                     inStream.seekBaseSec = 0
                     inStream.pausedPtr.pointee = 0
+                    Task { @MainActor [weak self] in
+                        for _ in 0..<24 {
+                            try? await Task.sleep(nanoseconds: 15_000_000)
+                            guard let self, self.playbackGeneration == nextGen else { return }
+                            if inStream.renderedFramesPtr.pointee > 0 {
+                                PerformanceCoordinator.shared.handoffAndSeekDiagnostics.handoffGapMs = (CACurrentMediaTime() - handoffT0) * 1000.0
+                                return
+                            }
+                        }
+                        PerformanceCoordinator.shared.handoffAndSeekDiagnostics.handoffGapMs = (CACurrentMediaTime() - handoffT0) * 1000.0
+                        PerformanceCoordinator.shared.playbackStallDiagnostics.stallCount += 1
+                        PerformanceCoordinator.shared.playbackStallDiagnostics.lastStallReason = "progressive_handoff_no_frames"
+                    }
                 } else if !incomingNode.isPlaying {
                     incomingNode.play()
                 }
                 PerformanceCoordinator.shared.handoffAndSeekDiagnostics.lastHandoffMode = handoffModeLabel
-                PerformanceCoordinator.shared.handoffAndSeekDiagnostics.handoffGapMs = 0
+                if inStreamOpt == nil {
+                    PerformanceCoordinator.shared.handoffAndSeekDiagnostics.handoffGapMs = (CACurrentMediaTime() - handoffT0) * 1000.0
+                }
                 self.isBufferingSeek = false
                 self.activeDeck = incomingDeck
                 self.scheduledDeck = nil
@@ -1890,8 +1906,15 @@ final class AudioEngineManager {
         playbackGeneration += 1
         let gen = playbackGeneration
 
+        let fileSeekT0 = CACurrentMediaTime()
         if activeDeck == .a { startFrameA = frame } else { startFrameB = frame }
         currentTimeSec = clamped
+        PerformanceCoordinator.shared.handoffAndSeekDiagnostics.requestedPositionSec = clamped
+        PerformanceCoordinator.shared.handoffAndSeekDiagnostics.actualPositionSec = clamped
+        PerformanceCoordinator.shared.handoffAndSeekDiagnostics.uiPositionSec = clamped
+        PerformanceCoordinator.shared.handoffAndSeekDiagnostics.seekAccepted = true
+        PerformanceCoordinator.shared.handoffAndSeekDiagnostics.seekFallbackReason = nil
+        PerformanceCoordinator.shared.handoffAndSeekDiagnostics.seekLatencyMs = (CACurrentMediaTime() - fileSeekT0) * 1000.0
         if durationSec > crossfadeLeadSec + 8, (durationSec - clamped) > crossfadeLeadSec {
             approachingEndFired = false
         }

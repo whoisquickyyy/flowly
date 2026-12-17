@@ -1879,7 +1879,7 @@ final class PlayerStore {
                     resolvedPathCache.removeValue(forKey: track.id)
                 }
             }
-            var progressiveFallbackReason: String? = useCrossfade ? "use_crossfade" : (progressiveStreamingEnabled ? nil : "progressive_disabled")
+            var progressiveFallbackReason: String? = progressiveStreamingEnabled ? nil : "progressive_disabled"
             let competingSnapshot = "preload=\(activePreloadTasks.count),av2=\(PerformanceCoordinator.shared.analysisV2Diagnostics.pendingCount),vs=\(PerformanceCoordinator.shared.videoShotDiagnostics.activePlayers)"
             if localPath == nil, let inflight = activePreloadTasks[track.id] {
                 if progressiveStreamingEnabled {
@@ -3903,6 +3903,10 @@ final class PlayerStore {
     }
 
     // MARK: - Helpers
+
+    var coreBuildId: String {
+        core?.coreBuildId() ?? "unavailable"
+    }
 
     private func startProgressiveStreamObserver(
         streamInfo: FfiProgressiveStreamInfo,

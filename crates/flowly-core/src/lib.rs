@@ -1449,6 +1449,11 @@ impl FlowlyCore {
         }
     }
 
+    /// Returns the Rust Core version and compiled Git SHA for build verification.
+    pub fn core_build_id(&self) -> String {
+        format!("{}-{}", env!("CARGO_PKG_VERSION"), env!("FLOWLY_GIT_SHA"))
+    }
+
     /// Starts progressive HTTP + Symphonia streaming for a cold track (or returns `cached_path` on cache hit).
     pub fn start_progressive_stream(
         &self,

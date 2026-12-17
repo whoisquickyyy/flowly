@@ -314,8 +314,14 @@ impl Read for ProgressiveByteSource {
             if g.eof {
                 return Ok(0);
             }
-            // During a seek probe beyond downloaded_end: use HTTP Range if supported, else fail fast
-            if g.seek_probe_no_wait {
+            // During a seek probe beyond downloaded_end OR when skipping large metadata blocks (>32KB)
+            // during initial probe (e.g., FLAC embedded PICTURE art): use HTTP Range if supported.
+            let should_range_fetch = g.seek_probe_no_wait
+                || (g.accept_ranges
+                    && g.content_length.is_some()
+                    && self.recovery.is_some()
+                    && g.read_pos >= g.downloaded_end.saturating_add(32 * 1024));
+            if should_range_fetch {
                 if g.accept_ranges {
                     if let (Some(total), Some(ref rec), Some(ref rt)) =
                         (g.content_length, &self.recovery, &self.rt_handle)
@@ -352,15 +358,17 @@ impl Read for ProgressiveByteSource {
                                 g.read_pos = req_start + n as u64;
                                 return Ok(n);
                             }
-                        } else {
+                        } else if g.seek_probe_no_wait {
                             g.accept_ranges = false;
                         }
                     }
                 }
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "seek target beyond downloaded bytes without range support",
-                ));
+                if g.seek_probe_no_wait {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "seek target beyond downloaded bytes without range support",
+                    ));
+                }
             }
             g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
         }
@@ -1334,11 +1342,15 @@ fn run_symphonia_incremental_decode(
         hint.with_extension(ext);
     }
 
+    let meta_opts = symphonia::core::meta::MetadataOptions {
+        limit_metadata_bytes: symphonia::core::meta::Limit::Maximum(64 * 1024),
+        limit_visual_bytes: symphonia::core::meta::Limit::Maximum(0),
+    };
     let probed = match symphonia::default::get_probe().format(
         &hint,
         mss,
         &FormatOptions::default(),
-        &MetadataOptions::default(),
+        &meta_opts,
     ) {
         Ok(p) => p,
         Err(e) => {
@@ -2121,5 +2133,69 @@ mod tests {
         assert!(post_seek_read > 0, "expected readable frames after seek");
         assert!(left[..post_seek_read].iter().any(|&s| s.abs() > 1e-4));
         session.cancel();
+    }
+
+    #[tokio::test]
+    async fn large_metadata_skip_uses_http_range_instead_of_blocking_probe() {
+        let total_len: usize = 512 * 1024;
+        let mut payload = vec![0x11u8; total_len];
+        payload[256 * 1024..256 * 1024 + 4].copy_from_slice(b"FLAC");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = payload.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut req_buf = [0u8; 2048];
+                let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]).to_string();
+                let p = payload_srv.clone();
+                tokio::spawn(async move {
+                    if let Some(line) = req_str.lines().find(|l| l.to_ascii_lowercase().starts_with("range: bytes=")) {
+                        let spec = line.split('=').nth(1).unwrap_or("0-").trim();
+                        let mut parts = spec.split('-');
+                        let start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let end: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(p.len() - 1).min(p.len() - 1);
+                        let body = &p[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                            p.len(),
+                            body.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/art.flac");
+        let client = reqwest::Client::new();
+        let recovery: Arc<dyn StreamRecoveryProvider> = Arc::new(TestRecovery { url, client });
+        let rt = tokio::runtime::Handle::current();
+        let mut src = ProgressiveByteSource::new(
+            1024 * 1024,
+            Some(total_len as u64),
+            true,
+            None,
+            Some(recovery),
+            Some(rt),
+        );
+        // Simulate only 4 KB downloaded sequentially so far
+        src.push_chunk(&payload[..4096]);
+
+        let t0 = Instant::now();
+        let out = tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek, SeekFrom};
+            src.seek(SeekFrom::Start(256 * 1024)).unwrap();
+            let mut buf = [0u8; 4];
+            src.read_exact(&mut buf).unwrap();
+            buf
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(&out, b"FLAC");
+        assert!(t0.elapsed() < Duration::from_secs(1), "metadata skip blocked instead of using HTTP Range");
     }
 }
