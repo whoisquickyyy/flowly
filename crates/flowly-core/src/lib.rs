@@ -593,6 +593,17 @@ impl FlowlyCore {
         })
     }
 
+    pub fn set_yandex_token(&self, token: String, account_name: Option<String>) {
+        if token.trim().is_empty() {
+            return;
+        }
+        {
+            let mut ym = self.yandex.blocking_write();
+            ym.set_credentials(Some(token.clone()), account_name, None);
+        }
+        *self.lyrics_token.blocking_write() = Some(token);
+    }
+
     pub fn verify_yandex_token(&self, token: String) -> Result<FfiAccountInfo, FlowlyError> {
         self.rt.block_on(async {
             let (client, start_epoch, prev_scope) = {

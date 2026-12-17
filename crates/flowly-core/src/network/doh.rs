@@ -378,5 +378,17 @@ mod tests {
         let t1 = Instant::now();
         let _ = resolver.resolve_host("api.music.yandex.net").await;
         assert!(t1.elapsed() < Duration::from_millis(1200));
+
+        let client = crate::network::proxy::build_client(&crate::models::ProxyConfig::direct()).unwrap();
+        let res = client.post("https://oauth.yandex.ru/device/code").send().await;
+        if let Err(ref e) = res {
+            let mut chain = format!("{e}");
+            let mut cur: Option<&dyn std::error::Error> = std::error::Error::source(e);
+            while let Some(s) = cur {
+                chain.push_str(&format!(" -> {s}"));
+                cur = s.source();
+            }
+            panic!("oauth.yandex.ru failed: {chain}");
+        }
     }
 }

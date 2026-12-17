@@ -8,11 +8,10 @@
 ## Verified Baseline
 - Rust unit & regression tests: **107/107 passing** (`cargo test --manifest-path crates/flowly-core/Cargo.toml -j 2 --lib`).
 - iOS consolidated build & install (`./scripts/dev-ios.sh -j 2`): `** BUILD SUCCEEDED **`, deployed to `iPhone 812` in 1m 26s (`Rust Core: 35s`, `Xcode: 41s`, `Install: 8s`, `Launch: 1s`).
-- **Network & Time-to-First-Audio Fix:**
-  - `DohResolver`: system DNS first (5–60ms) with DoH fallback only if system DNS fails (eliminates ~1.18–1.5s DoH stall per cold host: `api.music.yandex.net`, `storage.mds.yandex.net`, `s*.storage.yandex.net`).
-  - `network/proxy.rs`: enabled HTTP/2 ALPN multiplexing (`http1_only` removed), `pool_max_idle_per_host(8)`, `pool_idle_timeout(60s)`, `connect_timeout(5s)`, `read_timeout(20s)` (no 20s total-body timeout).
-  - `yandex.rs`: cached `direct: true` stream URLs in `resolve_cache`.
-  - `PlayerStore.swift` + `lib.rs`: added `resolveAndCacheTrackDetailed`, priority preemption (cancels competing background preloads and `TrackAnalyzer` background tasks on user track tap), and `Network Diagnostics` in `PerformanceLabView.swift`.
+- **Network & Auth Regression Fix:**
+  - `network/proxy.rs`: restored `.http1_only()`, `connect_timeout(10s)`, `pool_idle_timeout(15s)` with `read_timeout(20s)`.
+  - `providers/yandex.rs` & `providers/mod.rs`: added system-DNS/proxy fallback client for `start_device_auth`, `poll_device_auth`, and `fetch_account_status_with_client`; mapped HTTP 401/403 explicitly to `ProviderError::Unauthorized` (never conflating transport errors with 401); exposed full `reqwest::Error` source chain in `ProviderError::Http`.
+  - `lib.rs` & `PlayerStore.swift`: added `set_yandex_token` so Keychain token is set in Rust Core before `verifyAndSignIn` (preventing false `FlowlyError.Auth` when offline/transient network error occurs), localized `FlowlyError` messages, and auto-revalidation on `NWPathMonitor` recovery.
 - Accepted iOS subsystems preserved: Atmosphere Glass/Classic/Adaptive, Eco Mode, Lyrics V2, UNCUT, My Wave / Rotor 2.0, Smart Preload 2.0, Loudness Normalization, Smart Mix 2.0, Playlist Mix, AutoMix Live, Performance Lab.
 
 ## Completed in Desktop v0.1.22 Sync

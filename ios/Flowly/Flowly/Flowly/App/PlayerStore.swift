@@ -704,6 +704,10 @@ final class PlayerStore {
 
             let tokenToVerify = savedToken ?? KeychainHelper.load(key: Self.tokenKey)
             if let tokenToVerify, !tokenToVerify.isEmpty {
+                let cachedName = self.accountName
+                await Task.detached(priority: .userInitiated) {
+                    instance.setYandexToken(token: tokenToVerify, accountName: cachedName)
+                }.value
                 await verifyAndSignIn(token: tokenToVerify, isBackgroundValidation: true)
             } else if authState == .restoringSession {
                 authState = .guest
@@ -754,9 +758,25 @@ final class PlayerStore {
                 }
             }
         } catch {
-            self.errorMessage = error.localizedDescription
+            self.errorMessage = Self.localizedUserError(error)
             self.isPollingAuth = false
         }
+    }
+
+    static func localizedUserError(_ error: Error) -> String {
+        if let fe = error as? FlowlyError {
+            switch fe {
+            case .Auth(let msg):
+                return msg.isEmpty ? "Требуется повторная авторизация в Яндекс Музыке." : msg
+            case .Network:
+                return "Не удалось связаться с сервером Яндекс Музыки. Проверьте подключение к интернету и повторите попытку."
+            case .NotFound(let msg):
+                return msg.isEmpty ? "Трек или ресурс не найден." : msg
+            case .Internal(let msg):
+                return msg.isEmpty ? "Внутренняя ошибка сервиса." : msg
+            }
+        }
+        return error.localizedDescription
     }
 
     func cancelDeviceAuth() {
@@ -827,19 +847,24 @@ final class PlayerStore {
         } catch {
             guard self.authGeneration == gen else { return }
             let msg = error.localizedDescription.lowercased()
-            let isExplicitAuthRejection = msg.contains("401")
+            let isFlowlyAuth: Bool = {
+                if case .Auth = error as? FlowlyError { return true }
+                return false
+            }()
+            let isExplicitAuthRejection = isFlowlyAuth
+                || msg.contains("401")
                 || msg.contains("unauthorized")
                 || msg.contains("invalid_token")
                 || msg.contains("revoked")
                 || msg.contains("expired")
             if isBackgroundValidation && !isExplicitAuthRejection {
-                // Temporary network/offline failure must not log the user out.
+                // Temporary network/offline failure must not log the user out or clear Keychain/Core token.
                 self.authState = .offlineAuthenticated
             } else if isExplicitAuthRejection {
                 self.authState = .expiredOrRevoked
-                self.errorMessage = error.localizedDescription
+                self.errorMessage = Self.localizedUserError(error)
             } else {
-                self.errorMessage = error.localizedDescription
+                self.errorMessage = Self.localizedUserError(error)
             }
         }
     }
@@ -2222,6 +2247,11 @@ final class PlayerStore {
                 let recovered = !self.wasNetworkSatisfied && satisfied
                 self.wasNetworkSatisfied = satisfied
                 if recovered {
+                    if self.authState == .offlineAuthenticated,
+                       let tok = KeychainHelper.load(key: Self.tokenKey),
+                       !tok.isEmpty {
+                        Task { await self.verifyAndSignIn(token: tok, isBackgroundValidation: true) }
+                    }
                     if self.pendingWavePlayIntent && !self.userManuallyPausedWave && self.playbackContext.isWave && !self.isLoadingWave {
                         self.pendingWavePlayIntent = false
                         Task { await self.continueWave(prevTrack: self.currentTrack, prevPlayed: 0, finished: true, skipRotorFeedback: true) }

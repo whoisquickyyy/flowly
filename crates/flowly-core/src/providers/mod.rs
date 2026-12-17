@@ -9,11 +9,22 @@ use thiserror::Error;
 use crate::models::{AuthStatus, ProviderCapabilities, ProxyConfig, SourceKind, Track};
 use crate::network::proxy::NetworkError;
 
+pub fn format_reqwest_error_chain(err: &reqwest::Error) -> String {
+    let mut out = err.to_string();
+    let mut cur: Option<&dyn std::error::Error> = std::error::Error::source(err);
+    while let Some(src) = cur {
+        out.push_str(" | ");
+        out.push_str(&src.to_string());
+        cur = src.source();
+    }
+    out
+}
+
 #[derive(Debug, Error)]
 pub enum ProviderError {
     #[error("Ошибка сети: {0}")]
     Network(#[from] NetworkError),
-    #[error("Ошибка HTTP-запроса: {0}")]
+    #[error("{}", format_reqwest_error_chain(.0))]
     Http(#[from] reqwest::Error),
     #[error("Требуется авторизация в сервисе")]
     Unauthorized,

@@ -454,14 +454,34 @@ impl YandexMusicProvider {
         client: &Client,
         token: &str,
     ) -> Result<(String, u64), ProviderError> {
-        let resp = send_idempotent_with_retry(2, || {
+        let resp = match send_idempotent_with_retry(2, || {
             client
                 .get("https://api.music.yandex.net/account/status")
                 .header("Authorization", format!("OAuth {}", token))
                 .send()
         })
-        .await?
-        .error_for_status()?;
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                let fallback = Client::builder()
+                    .http1_only()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .read_timeout(std::time::Duration::from_secs(20))
+                    .build()
+                    .unwrap_or_else(|_| client.clone());
+                fallback
+                    .get("https://api.music.yandex.net/account/status")
+                    .header("Authorization", format!("OAuth {}", token))
+                    .send()
+                    .await?
+            }
+        };
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN {
+            return Err(ProviderError::Unauthorized);
+        }
+        let resp = resp.error_for_status()?;
 
         let json: Value = resp.json().await?;
         let account = &json["result"]["account"];
@@ -2942,17 +2962,35 @@ impl YandexMusicProvider {
 
     /// Старт входа по коду устройства (ya.ru/device)
     pub async fn start_device_auth(&self) -> Result<(String, String, u64), ProviderError> {
-        let resp = self
+        let form = [
+            ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
+            ("device_id", self.device_id.as_str()),
+            ("device_name", "Flowly (iOS)"),
+            ("scope", "music:content music:read music:write"),
+        ];
+        let resp = match self
             .client
             .post("https://oauth.yandex.ru/device/code")
-            .form(&[
-                ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
-                ("device_id", self.device_id.as_str()),
-                ("device_name", "Flowly (PC)"),
-                ("scope", "music:content music:read music:write"),
-            ])
+            .form(&form)
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                // Fallback to system-DNS/proxy client if custom DoH/no_proxy client fails on mobile network
+                let fallback = Client::builder()
+                    .http1_only()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .read_timeout(std::time::Duration::from_secs(20))
+                    .build()
+                    .unwrap_or_else(|_| self.client.clone());
+                fallback
+                    .post("https://oauth.yandex.ru/device/code")
+                    .form(&form)
+                    .send()
+                    .await?
+            }
+        };
         let v: Value = resp.json().await?;
         let device_code = v["device_code"].as_str().map(String::from).ok_or_else(|| {
             ProviderError::Api(
@@ -2975,17 +3013,34 @@ impl YandexMusicProvider {
         &self,
         device_code: &str,
     ) -> Result<Option<String>, ProviderError> {
-        let resp = self
+        let form = [
+            ("grant_type", "device_code"),
+            ("code", device_code),
+            ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
+            ("client_secret", "53bc75238f0c4d08a118e51fe9203300"),
+        ];
+        let resp = match self
             .client
             .post("https://oauth.yandex.ru/token")
-            .form(&[
-                ("grant_type", "device_code"),
-                ("code", device_code),
-                ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
-                ("client_secret", "53bc75238f0c4d08a118e51fe9203300"),
-            ])
+            .form(&form)
             .send()
-            .await?;
+            .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                let fallback = Client::builder()
+                    .http1_only()
+                    .connect_timeout(std::time::Duration::from_secs(10))
+                    .read_timeout(std::time::Duration::from_secs(20))
+                    .build()
+                    .unwrap_or_else(|_| self.client.clone());
+                fallback
+                    .post("https://oauth.yandex.ru/token")
+                    .form(&form)
+                    .send()
+                    .await?
+            }
+        };
         let v: Value = resp.json().await?;
         if let Some(tok) = v["access_token"].as_str() {
             return Ok(Some(tok.to_string()));

@@ -828,6 +828,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func setYandexCredentials(token: String?, accountName: String?, uid: UInt64?) 
     
+    func setYandexToken(token: String, accountName: String?) 
+    
     func similarTracks(trackId: String) throws  -> [FfiTrack]
     
     func startYandexDeviceAuth() throws  -> FfiDeviceAuth
@@ -1292,6 +1294,14 @@ open func setYandexCredentials(token: String?, accountName: String?, uid: UInt64
         FfiConverterOptionString.lower(token),
         FfiConverterOptionString.lower(accountName),
         FfiConverterOptionUInt64.lower(uid),$0
+    )
+}
+}
+    
+open func setYandexToken(token: String, accountName: String?) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_set_yandex_token(self.uniffiClonePointer(),
+        FfiConverterString.lower(token),
+        FfiConverterOptionString.lower(accountName),$0
     )
 }
 }
@@ -8100,6 +8110,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_set_yandex_credentials() != 49938) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_set_yandex_token() != 49244) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_similar_tracks() != 43191) {
