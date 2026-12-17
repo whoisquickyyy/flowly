@@ -648,15 +648,15 @@ private struct HomeView: View {
     }
 
     private var favoriteArtists: [(name: String, artworkUrl: String)] {
-        var seen = Set<String>()
-        var result: [(String, String)] = []
-        for track in playerStore.likedTracks + playerStore.queue {
-            let primary = track.artist.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespaces) } ?? track.artist
-            guard !primary.isEmpty, seen.insert(primary.lowercased()).inserted else { continue }
-            result.append((primary, track.artworkUrl))
-            if result.count >= 10 { break }
-        }
-        return result
+        playerStore.historyBasedArtists(limit: 10)
+    }
+
+    private var onRepeatItems: [(track: FfiTrack, count: Int)] {
+        playerStore.onRepeatTracks(limit: 8)
+    }
+
+    private var forgottenItems: [FfiTrack] {
+        playerStore.forgottenLikedTracks(limit: 6)
     }
 
     var body: some View {
@@ -708,6 +708,9 @@ private struct HomeView: View {
             .toolbar(.hidden, for: .navigationBar)
             .task(id: currentPrimaryArtist) {
                 updateArtistBackdrop(for: currentPrimaryArtist)
+            }
+            .onAppear {
+                playerStore.loadLazyReleasesIfNeeded()
             }
             #if DEBUG || FLOWLY_INTERNAL_HUD
             .sheet(isPresented: $showPerformanceLab) {
@@ -761,9 +764,29 @@ private struct HomeView: View {
                     mediaLibraryCarousel
                 }
 
+                // На репите — most played tracks (hidden if < 3 repeated tracks)
+                if !onRepeatItems.isEmpty {
+                    onRepeatSection(items: onRepeatItems)
+                }
+
                 // Снова в твоих наушниках — compact borderless TrackRows
                 if !headphonesTracks.isEmpty {
                     headphonesSection
+                }
+
+                // Твой вайб — personal mood/activity stations
+                if playerStore.isAuthorized {
+                    yourVibeSection
+                }
+
+                // Новое от твоих артистов — lazy cached fresh releases
+                if !playerStore.recentArtistReleases.isEmpty {
+                    newFromArtistsSection(releases: playerStore.recentArtistReleases)
+                }
+
+                // Давно не слушал — forgotten liked tracks
+                if !forgottenItems.isEmpty {
+                    forgottenSection(tracks: forgottenItems)
                 }
 
                 // Editorial Chart Cards
@@ -775,9 +798,9 @@ private struct HomeView: View {
                     )
                 }
 
-                // Favorite Artists circular row
+                // Твои артисты — listening history based circular row
                 if !favoriteArtists.isEmpty {
-                    FavoriteArtistsSection(artists: favoriteArtists)
+                    FavoriteArtistsSection(title: "Твои артисты", artists: favoriteArtists)
                 }
 
                 // Restrained editorial footer
@@ -963,6 +986,187 @@ private struct HomeView: View {
                 }
                 .padding(.horizontal, AtmosphereSpacing.pageMargin)
             }
+        }
+    }
+
+    private func onRepeatSection(items: [(track: FfiTrack, count: Int)]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SectionHeader(title: "На репите")
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(items, id: \.track.id) { item in
+                        Button {
+                            Haptics.light()
+                            Task {
+                                await playerStore.playTrack(
+                                    item.track,
+                                    queueContext: items.map(\.track),
+                                    contextName: "На репите"
+                                )
+                            }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ZStack(alignment: .topTrailing) {
+                                    CachedAsyncImage(url: URL(string: item.track.artworkUrl), targetSize: CGSize(width: 136, height: 136)) {
+                                        Color.white.opacity(0.08)
+                                    }
+                                    .frame(width: 136, height: 136)
+                                    .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                                    Text("×\(item.count)")
+                                        .font(.system(size: 11, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(.black.opacity(0.65), in: Capsule())
+                                        .padding(8)
+                                }
+                                Text(item.track.title)
+                                    .font(AtmosphereTypography.ui(size: 13, weight: .semibold))
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                                    .lineLimit(1)
+                                Text(item.track.artist)
+                                    .font(AtmosphereTypography.caption)
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 136, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+            }
+        }
+    }
+
+    private var yourVibeSection: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SectionHeader(title: "Твой вайб")
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 12) {
+                    ForEach(moods, id: \.title) { mood in
+                        let selected = playerStore.playbackContext.isWave && playerStore.selectedWaveSeed == mood.seed
+                        Button {
+                            Haptics.medium()
+                            Task { await playerStore.startWave(seed: mood.seed) }
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                Image(systemName: mood.icon)
+                                    .font(.system(size: 16, weight: .semibold))
+                                    .foregroundStyle(selected ? playerStore.effectiveAccentColor : AtmospherePalette.primaryText)
+                                Spacer(minLength: 0)
+                                Text(mood.title)
+                                    .font(AtmosphereTypography.ui(size: 14, weight: .semibold))
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                                    .lineLimit(1)
+                            }
+                            .padding(14)
+                            .frame(width: 142, height: 86, alignment: .leading)
+                            .background(
+                                LinearGradient(
+                                    colors: [
+                                        (selected ? playerStore.effectiveAccentColor : AtmospherePalette.primaryText).opacity(selected ? 0.22 : 0.08),
+                                        Color.white.opacity(0.03)
+                                    ],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                ),
+                                in: RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            )
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                    .stroke(
+                                        selected ? playerStore.effectiveAccentColor.opacity(0.65) : AtmospherePalette.subtleBorder,
+                                        lineWidth: 0.75
+                                    )
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+            }
+        }
+    }
+
+    private func newFromArtistsSection(releases: [PlayerStore.HomeArtistReleaseItem]) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            SectionHeader(title: "Новое от твоих артистов")
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(releases) { release in
+                        NavigationLink {
+                            ArtistDetailView(artistName: release.artistName)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                CachedAsyncImage(url: URL(string: release.artworkUrl), targetSize: CGSize(width: 140, height: 140)) {
+                                    Color.white.opacity(0.08)
+                                }
+                                .frame(width: 140, height: 140)
+                                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+
+                                Text(release.title)
+                                    .font(AtmosphereTypography.ui(size: 13, weight: .semibold))
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                                    .lineLimit(1)
+                                Text("\(release.artistName) · \(release.year)")
+                                    .font(AtmosphereTypography.caption)
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 140, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+            }
+        }
+    }
+
+    private func forgottenSection(tracks: [FfiTrack]) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            SectionHeader(title: "Давно не слушал")
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+            LazyVStack(spacing: 4) {
+                ForEach(tracks, id: \.id) { track in
+                    TrackRow(
+                        track: track,
+                        isCurrent: playerStore.currentTrack?.id == track.id,
+                        isPlaying: audioEngine.isPlaying,
+                        isLiked: playerStore.likedTrackIds.contains(track.id),
+                        accent: playerStore.effectiveAccentColor,
+                        onTap: {
+                            Task {
+                                await playerStore.playTrack(
+                                    track,
+                                    queueContext: tracks,
+                                    contextName: "Давно не слушал"
+                                )
+                            }
+                        },
+                        onToggleLike: {
+                            Task { await playerStore.toggleLike(track: track) }
+                        },
+                        onQueueNext: {
+                            playerStore.playNextInQueue(track)
+                            showToast("Сыграет следующим")
+                        },
+                        onNavigateArtist: {
+                            selectedArtistNav = track.artist
+                        }
+                    )
+                }
+            }
+            .padding(.horizontal, AtmosphereSpacing.pageMargin)
         }
     }
 
@@ -1756,11 +1960,12 @@ private struct ChartEditorialSection: View {
 }
 
 private struct FavoriteArtistsSection: View {
+    var title: String = "Твои артисты"
     let artists: [(name: String, artworkUrl: String)]
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            SectionHeader(title: "Любимые артисты")
+            SectionHeader(title: title)
                 .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
             ScrollView(.horizontal, showsIndicators: false) {
