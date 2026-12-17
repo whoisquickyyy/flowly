@@ -544,6 +544,7 @@ struct FullPlayerView: View {
                                         }
                                     }
                                 )
+                                .equatable()
                                 .padding(.horizontal, 20)
                                 .padding(.top, 12)
                                 .padding(.bottom, 36)
@@ -554,6 +555,7 @@ struct FullPlayerView: View {
                             }
                         }
                     }
+                    .scrollDisabled(gesturePhase == .horizontalDragging || gesturePhase == .verticalDismissing)
                     .coordinateSpace(name: "atmosphereScroll")
                     .onPreferenceChange(AtmosphereScrollOffsetKey.self) { minY in
                         let atTop = minY >= -6
@@ -664,7 +666,7 @@ struct FullPlayerView: View {
 
                     if gesturePhase == .undecided {
                         guard abs(dx) >= 14 || abs(dy) >= 14 else { return }
-                        if abs(dx) > abs(dy) * 1.25 {
+                        if isAtTopOfScroll && !showStickyControls && val.startLocation.y < 440 && abs(dx) > abs(dy) * 1.3 {
                             gesturePhase = .horizontalDragging
                             PerformanceCoordinator.shared.recordEvent(
                                 category: "Gesture",
@@ -1058,12 +1060,7 @@ struct FullPlayerView: View {
             .scaleEffect(audioEngine.isPlaying ? 1.0 : 0.90)
             .animation(.spring(response: 0.45, dampingFraction: 0.76), value: audioEngine.isPlaying)
 
-        if let playerNamespace {
-            baseCard
-                .matchedGeometryEffect(id: "playerArtwork", in: playerNamespace, isSource: true)
-        } else {
-            baseCard
-        }
+        baseCard
     }
 
     private var trackInfoRow: some View {
@@ -2154,7 +2151,19 @@ private struct ExtendedArtistStats: Equatable {
     let topRank: Int?
 }
 
-private struct FullPlayerExtendedSection: View {
+private struct FullPlayerExtendedSection: View, Equatable {
+    static func == (lhs: FullPlayerExtendedSection, rhs: FullPlayerExtendedSection) -> Bool {
+        lhs.track.id == rhs.track.id
+            && lhs.artistName == rhs.artistName
+            && lhs.artistInfo?.id == rhs.artistInfo?.id
+            && lhs.artistInfo?.artworkUrl == rhs.artistInfo?.artworkUrl
+            && lhs.stats == rhs.stats
+            && lhs.audioCategory == rhs.audioCategory
+            && lhs.audioFormatSummary == rhs.audioFormatSummary
+            && lhs.hasLoadedAudio == rhs.hasLoadedAudio
+            && lhs.isConfirmedUncut == rhs.isConfirmedUncut
+            && lhs.accent == rhs.accent
+    }
     let track: FfiTrack
     let artistName: String
     let artistInfo: FfiArtistInfo?

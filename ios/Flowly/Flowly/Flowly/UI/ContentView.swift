@@ -2144,6 +2144,16 @@ private struct MiniPlayerBar: View {
                         Image(uiImage: artwork)
                             .resizable()
                             .scaledToFill()
+                    } else if let artUrl = playerStore.currentTrack?.artworkUrl, let url = URL(string: artUrl) {
+                        CachedAsyncImage(url: url, targetSize: CGSize(width: 36, height: 36)) {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(.white.opacity(0.08))
+                                .overlay {
+                                    Image(systemName: "music.note")
+                                        .font(.caption2)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+                        }
                     } else {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(.white.opacity(0.08))
@@ -2156,7 +2166,6 @@ private struct MiniPlayerBar: View {
                 }
                 .frame(width: 36, height: 36)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .matchedGeometryEffect(id: "playerArtwork", in: playerNamespace, isSource: !showFullPlayer)
 
                 Group {
                     if let track = playerStore.currentTrack {
