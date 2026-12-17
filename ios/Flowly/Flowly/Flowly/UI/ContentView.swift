@@ -409,6 +409,9 @@ private struct HomeScrollBackdropHost<Content: View>: View {
     let coverPalette: [Color]
     let accent: Color
     let artworkSource: AtmosphereArtworkSource
+    let artistPhotoURL: URL?
+    let visualStyle: EffectiveVisualStyle
+    let reduceMotion: Bool
     let oledEnabled: Bool
     let grainEnabled: Bool
     let content: Content
@@ -422,6 +425,9 @@ private struct HomeScrollBackdropHost<Content: View>: View {
         coverPalette: [Color],
         accent: Color,
         artworkSource: AtmosphereArtworkSource,
+        artistPhotoURL: URL?,
+        visualStyle: EffectiveVisualStyle,
+        reduceMotion: Bool,
         oledEnabled: Bool,
         grainEnabled: Bool,
         @ViewBuilder content: () -> Content
@@ -432,6 +438,9 @@ private struct HomeScrollBackdropHost<Content: View>: View {
         self.coverPalette = coverPalette
         self.accent = accent
         self.artworkSource = artworkSource
+        self.artistPhotoURL = artistPhotoURL
+        self.visualStyle = visualStyle
+        self.reduceMotion = reduceMotion
         self.oledEnabled = oledEnabled
         self.grainEnabled = grainEnabled
         self.content = content()
@@ -461,6 +470,38 @@ private struct HomeScrollBackdropHost<Content: View>: View {
                 showWaves: true,
                 scrollAttenuation: scrollAttenuation
             )
+
+            if let artistPhotoURL {
+                let isEco = PerformanceCoordinator.shared.profile == .eco
+                let baseOpacity: Double = isEco ? 0.36 : (visualStyle == .classic ? 0.44 : 0.50)
+                let dynamicOpacity = baseOpacity * (0.20 + 0.80 * scrollAttenuation)
+                ZStack(alignment: .bottom) {
+                    CachedAsyncImage(url: artistPhotoURL, targetSize: CGSize(width: 440, height: 340)) {
+                        Color.clear
+                    }
+                    .aspectRatio(contentMode: .fill)
+                    .frame(height: 340)
+                    .clipped()
+                    .opacity(dynamicOpacity)
+                    .overlay {
+                        LinearGradient(
+                            stops: [
+                                .init(color: AtmospherePalette.oledBlack.opacity(0.28), location: 0.0),
+                                .init(color: AtmospherePalette.oledBlack.opacity(0.12), location: 0.35),
+                                .init(color: AtmospherePalette.oledBlack.opacity(0.68), location: 0.72),
+                                .init(color: AtmospherePalette.oledBlack, location: 1.0)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                }
+                .frame(height: 340)
+                .ignoresSafeArea(edges: .top)
+                .allowsHitTesting(false)
+                .id(artistPhotoURL)
+                .transition(reduceMotion ? .identity : .opacity)
+            }
 
             content
                 .modifier(HomeScrollOffsetModifier(scrollOffset: $scrollOffset))
@@ -496,6 +537,13 @@ private struct HomeView: View {
     @State private var showLikedDetail = false
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
+    @State private var artistPhotoURL: URL?
+    @State private var artistPhotoCache: [String: URL] = [:]
+    @State private var artistPhotoMissing: Set<String> = []
+    @State private var artistPhotoTask: Task<Void, Never>?
+    @State private var artistPhotoGeneration: UInt64 = 0
+    @State private var activeBackdropArtistKey: String = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     #if DEBUG || FLOWLY_INTERNAL_HUD
     @State private var showPerformanceLab = false
     #endif
@@ -513,6 +561,55 @@ private struct HomeView: View {
         playerStore.atmosphereMode == .manual
             ? playerStore.atmosphereManualTime
             : AtmosphereTimeOfDay.current()
+    }
+
+    private var currentPrimaryArtist: String? {
+        guard let raw = playerStore.currentTrack?.artist else { return nil }
+        let primary = raw.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return primary.isEmpty ? nil : primary
+    }
+
+    private func updateArtistBackdrop(for artistName: String?) {
+        let key = artistName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
+        guard key != activeBackdropArtistKey else { return }
+        activeBackdropArtistKey = key
+        artistPhotoTask?.cancel()
+        artistPhotoGeneration &+= 1
+        let gen = artistPhotoGeneration
+
+        let applyURL: (URL?) -> Void = { url in
+            if reduceMotion {
+                artistPhotoURL = url
+            } else {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    artistPhotoURL = url
+                }
+            }
+        }
+
+        guard let primary = artistName, !key.isEmpty, !artistPhotoMissing.contains(key) else {
+            applyURL(nil)
+            return
+        }
+        if let cached = artistPhotoCache[key] {
+            applyURL(cached)
+            return
+        }
+        artistPhotoTask = Task {
+            let info = await playerStore.loadArtistInfo(name: primary)
+            guard !Task.isCancelled,
+                  artistPhotoGeneration == gen,
+                  activeBackdropArtistKey == key else { return }
+            if let urlStr = info?.artworkUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
+               urlStr.hasPrefix("http"),
+               let url = URL(string: urlStr) {
+                artistPhotoCache[key] = url
+                applyURL(url)
+            } else {
+                artistPhotoMissing.insert(key)
+                applyURL(nil)
+            }
+        }
     }
 
     private var heroArtworkSource: AtmosphereArtworkSource {
@@ -560,6 +657,9 @@ private struct HomeView: View {
                     coverPalette: playerStore.coverPalette,
                     accent: playerStore.effectiveAccentColor,
                     artworkSource: heroArtworkSource,
+                    artistPhotoURL: artistPhotoURL,
+                    visualStyle: PerformanceCoordinator.shared.effectiveVisualStyle,
+                    reduceMotion: reduceMotion,
                     oledEnabled: playerStore.oledModeEnabled,
                     grainEnabled: playerStore.atmosphereGrainEnabled
                 ) {
@@ -594,6 +694,9 @@ private struct HomeView: View {
                 LikedTracksDetailView()
             }
             .toolbar(.hidden, for: .navigationBar)
+            .task(id: currentPrimaryArtist) {
+                updateArtistBackdrop(for: currentPrimaryArtist)
+            }
             #if DEBUG || FLOWLY_INTERNAL_HUD
             .sheet(isPresented: $showPerformanceLab) {
                 PerformanceLabView()
@@ -726,19 +829,43 @@ private struct HomeView: View {
                 .background(playerStore.effectiveAccentColor, in: Capsule())
                 .foregroundStyle(.white)
             } else {
-                GlassControl(action: { showConnectSheet = true }, size: 36) {
-                    Image(systemName: connectService.connectedDeviceName != nil ? "hifispeaker.2.fill" : "antenna.radiowaves.left.and.right")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(connectService.connectedDeviceName != nil ? Color.flowlySpotifyGreen : AtmospherePalette.primaryText)
-                }
-                .accessibilityLabel("Подключить устройство")
+                Menu {
+                    Button {
+                        Haptics.light()
+                        showConnectSheet = true
+                    } label: {
+                        Label(
+                            connectService.connectedDeviceName.map { "Connect: \($0)" } ?? "Устройства и Connect",
+                            systemImage: connectService.connectedDeviceName != nil ? "hifispeaker.2.fill" : "antenna.radiowaves.left.and.right"
+                        )
+                    }
 
-                GlassControl(action: { showEQ = true }, size: 36) {
-                    Image(systemName: "slider.vertical.3")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(AtmospherePalette.primaryText)
+                    Button {
+                        Haptics.light()
+                        showEQ = true
+                    } label: {
+                        Label("Эквалайзер", systemImage: "slider.vertical.3")
+                    }
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: connectService.connectedDeviceName != nil ? "hifispeaker.2.fill" : "ellipsis")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(connectService.connectedDeviceName != nil ? Color.flowlySpotifyGreen : AtmospherePalette.primaryText)
+                            .frame(width: 36, height: 36)
+                            .flowlyGlass(in: Circle(), interactive: true)
+                            .overlay {
+                                Circle().stroke(AtmospherePalette.subtleBorder, lineWidth: 0.6)
+                            }
+                            .contentShape(Circle())
+                        if connectService.connectedDeviceName != nil {
+                            Circle()
+                                .fill(Color.flowlySpotifyGreen)
+                                .frame(width: 7, height: 7)
+                                .offset(x: 1, y: -1)
+                        }
+                    }
                 }
-                .accessibilityLabel("Эквалайзер")
+                .accessibilityLabel(connectService.connectedDeviceName != nil ? "Быстрые действия (Connect активен)" : "Быстрые действия")
             }
 
             Button {
@@ -1046,13 +1173,86 @@ private struct AtmospherePlaybackHero: View {
                         }
                     }
                     .buttonStyle(.plain)
+
+                    let orderMode = playerStore.effectivePlaybackOrderMode
+                    let repeatText = playerStore.repeatMode == .one ? "Повтор 1" : (playerStore.repeatMode == .all ? "Повтор" : "Выкл")
+                    Menu {
+                        Section("Порядок: \(orderMode.title)") {
+                            Button {
+                                Haptics.light()
+                                playerStore.setPlaybackOrderMode(.smartMix)
+                            } label: {
+                                Label(
+                                    "Smart Mix",
+                                    systemImage: orderMode == .smartMix ? "checkmark" : "wand.and.stars"
+                                )
+                            }
+                            Button {
+                                Haptics.light()
+                                playerStore.setPlaybackOrderMode(.shuffle)
+                            } label: {
+                                Label(
+                                    "Перемешивание",
+                                    systemImage: orderMode == .shuffle ? "checkmark" : "shuffle"
+                                )
+                            }
+                            Button {
+                                Haptics.light()
+                                playerStore.setPlaybackOrderMode(.original)
+                            } label: {
+                                Label(
+                                    "По порядку",
+                                    systemImage: orderMode == .original ? "checkmark" : "list.number"
+                                )
+                            }
+                        }
+
+                        Section {
+                            Button {
+                                Haptics.light()
+                                playerStore.cycleRepeatMode()
+                            } label: {
+                                Label(
+                                    "Повтор: \(repeatText)",
+                                    systemImage: playerStore.repeatMode == .one ? "repeat.1" : "repeat"
+                                )
+                            }
+
+                            Button {
+                                Haptics.light()
+                                openCurrentSource()
+                            } label: {
+                                Label("К источнику", systemImage: "arrow.up.right")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 14, weight: .semibold))
+                            .foregroundStyle(
+                                (orderMode != .original || playerStore.repeatMode != .off)
+                                    ? playerStore.effectiveAccentColor
+                                    : AtmospherePalette.primaryText
+                            )
+                            .frame(width: 38, height: 38)
+                            .flowlyGlass(in: Circle(), interactive: true)
+                            .overlay {
+                                Circle().stroke(
+                                    (orderMode != .original || playerStore.repeatMode != .off)
+                                        ? playerStore.effectiveAccentColor.opacity(0.45)
+                                        : AtmospherePalette.subtleBorder,
+                                    lineWidth: 0.6
+                                )
+                            }
+                            .contentShape(Circle())
+                    }
+                    .accessibilityLabel("Управление очередью")
                 }
 
                 Spacer()
             }
             .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-            // Secondary row: Moods for Wave, or Shuffle/Repeat/Source for collections
+            // Secondary row: Moods for Wave only (collections use the Hero context menu)
             if isWaveContext {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
@@ -1090,76 +1290,6 @@ private struct AtmospherePlaybackHero: View {
                             }
                             .buttonStyle(.plain)
                         }
-                    }
-                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
-                }
-            } else {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        let orderMode = playerStore.effectivePlaybackOrderMode
-                        Button {
-                            Haptics.light()
-                            playerStore.cyclePlaybackOrderMode()
-                        } label: {
-                            Label(orderMode.title, systemImage: orderMode == .smartMix ? "wand.and.stars" : "shuffle")
-                                .font(AtmosphereTypography.pill)
-                                .lineLimit(1)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 8)
-                                .background(
-                                    orderMode != .original ? playerStore.effectiveAccentColor.opacity(0.28) : .white.opacity(0.08),
-                                    in: Capsule()
-                                )
-                                .overlay {
-                                    Capsule().stroke(
-                                        orderMode != .original ? playerStore.effectiveAccentColor.opacity(0.7) : .white.opacity(0.16),
-                                        lineWidth: 0.75
-                                    )
-                                }
-                                .foregroundStyle(AtmospherePalette.primaryText)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            Haptics.light()
-                            playerStore.cycleRepeatMode()
-                        } label: {
-                            Label(
-                                playerStore.repeatMode == .one ? "Повтор 1" : (playerStore.repeatMode == .all ? "Повтор" : "Без повтора"),
-                                systemImage: playerStore.repeatMode == .one ? "repeat.1" : "repeat"
-                            )
-                            .font(AtmosphereTypography.pill)
-                            .padding(.horizontal, 13)
-                            .padding(.vertical, 8)
-                            .background(
-                                playerStore.repeatMode != .off ? playerStore.effectiveAccentColor.opacity(0.28) : .white.opacity(0.08),
-                                in: Capsule()
-                            )
-                            .overlay {
-                                Capsule().stroke(
-                                    playerStore.repeatMode != .off ? playerStore.effectiveAccentColor.opacity(0.7) : .white.opacity(0.16),
-                                    lineWidth: 0.75
-                                )
-                            }
-                            .foregroundStyle(AtmospherePalette.primaryText)
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            Haptics.light()
-                            openCurrentSource()
-                        } label: {
-                            Label("К источнику", systemImage: "arrow.up.right")
-                                .font(AtmosphereTypography.pill)
-                                .padding(.horizontal, 13)
-                                .padding(.vertical, 8)
-                                .background(.white.opacity(0.08), in: Capsule())
-                                .overlay {
-                                    Capsule().stroke(.white.opacity(0.16), lineWidth: 0.75)
-                                }
-                                .foregroundStyle(AtmospherePalette.primaryText.opacity(0.88))
-                        }
-                        .buttonStyle(.plain)
                     }
                     .padding(.horizontal, AtmosphereSpacing.pageMargin)
                 }
