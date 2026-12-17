@@ -518,8 +518,8 @@ final class AudioEngineManager {
                     outFactor = max(0.0, 1.0 - t * 1.85)
                     inFactor = max(0.0, (t - 0.45) / 0.55)
                 case .smooth:
-                    outFactor = cos(t * .pi / 2.0)
-                    inFactor = sin(t * .pi / 2.0)
+                    outFactor = pow(max(0.0, cos(t * .pi / 2.0)), 1.15)
+                    inFactor = pow(max(0.0, sin(t * .pi / 2.0)), 1.15)
                 }
 
                 outgoingMixer.outputVolume = Float(outFactor) * initialOutVol
@@ -547,11 +547,11 @@ final class AudioEngineManager {
 
                 switch effectMode {
                 case .lowPass:
-                    outgoingEq.bands[1].frequency = Float(18000 - t * 17750)
-                    deckEq.bands[1].frequency = Float(250 + t * 17750)
+                    outgoingEq.bands[1].frequency = Self.expFreq(from: 18000, to: 250, t: t)
+                    deckEq.bands[1].frequency = Self.expFreq(from: 250, to: 18000, t: t)
                 case .highPass:
-                    outgoingEq.bands[1].frequency = Float(40 + t * 4460)
-                    deckEq.bands[1].frequency = Float(max(40, 4500 - t * 4460))
+                    outgoingEq.bands[1].frequency = Self.expFreq(from: 60, to: 1400, t: t)
+                    deckEq.bands[1].frequency = Self.expFreq(from: 350, to: 18000, t: t)
                 case .none:
                     break
                 }
@@ -601,6 +601,28 @@ final class AudioEngineManager {
         }
     }
 
+    private static func expFreq(from: Double, to: Double, t: Double) -> Float {
+        let u = min(max(t, 0.0), 1.0)
+        let f0 = max(from, 20.0)
+        let f1 = max(to, 20.0)
+        return Float(f0 * pow(f1 / f0, u))
+    }
+
+    private func resetDeckDsp(_ deck: Deck, targetVolume: Float) {
+        let eq = deck == .a ? deckEqA : deckEqB
+        let pitch = deck == .a ? pitchA : pitchB
+        let varispeed = deck == .a ? varispeedA : varispeedB
+        let mixer = deck == .a ? mixerA : mixerB
+        mixer.outputVolume = targetVolume
+        eq.bands[0].gain = 0.0
+        eq.bands[1].bypass = true
+        eq.bands[1].frequency = 18000
+        pitch.rate = 1.0
+        pitch.bypass = abs(pitch.pitch) <= 1.0
+        varispeed.rate = basePlaybackRate
+        varispeed.bypass = abs(basePlaybackRate - 1.0) <= 0.004
+    }
+
     func cancelScheduledTransition(reason: String? = nil) {
         let wasActive = transitionState == .preparing
             || transitionState == .ready
@@ -616,19 +638,17 @@ final class AudioEngineManager {
 
         if let sDeck = scheduledDeck {
             let sNode = sDeck == .a ? deckA : deckB
-            let sMixer = sDeck == .a ? mixerA : mixerB
-            let sEq = sDeck == .a ? deckEqA : deckEqB
-            let sPitch = sDeck == .a ? pitchA : pitchB
             sNode.stop()
-            sMixer.outputVolume = 0.0
-            sEq.bands[0].gain = 0.0
-            sEq.bands[1].bypass = true
-            sPitch.rate = 1.0
-            sPitch.bypass = abs(sPitch.pitch) <= 1.0
+            resetDeckDsp(sDeck, targetVolume: 0.0)
             scheduledDeck = nil
         }
 
         if wasActive {
+            // Ensure active deck is never left with residual transition EQ/filter/rate
+            resetDeckDsp(activeDeck, targetVolume: activeTrackNormalizationGain)
+            let inactiveDeck: Deck = (activeDeck == .a) ? .b : .a
+            resetDeckDsp(inactiveDeck, targetVolume: 0.0)
+
             transitionState = .cancelled
             PerformanceCoordinator.shared.isAutoMixCriticalWindow = false
             PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
@@ -856,17 +876,47 @@ final class AudioEngineManager {
         case .highPass: .highPass
         }
 
-        let isPhraseEntrySweep = plan.strategy == .phraseMix && fxMode == .none && plan.durationSec >= 3.0
-        incomingEq.bands[0].gain = (plan.durationSec > 0.2 && eqMode != .none) ? -18.0 : 0.0
+        let isPhraseEntrySweep = !simplifyForThermal && plan.strategy == .phraseMix && fxMode == .none && plan.durationSec >= 3.0
+        let legacyPresetName: String = {
+            if simplifyForThermal { return "Smooth Fade (Eco)" }
+            if plan.durationSec <= 0.15 { return "Gapless" }
+            if fxMode == .lowPass { return "Muffle" }
+            if fxMode == .highPass { return "Rise" }
+            switch plan.strategy {
+            case .bassSwap:
+                return eqMode == .earlyBassSwap ? "Bass Cut" : "Bass Swap"
+            case .energyMatch:
+                return "Rise"
+            case .phraseMix, .beatBlend:
+                return isPhraseEntrySweep ? "Rise" : "Bass Swap"
+            case .smoothFade:
+                return "Smooth Fade"
+            case .gapless:
+                return "Gapless"
+            case .manual:
+                return eqMode == .earlyBassSwap ? "Bass Cut" : "Filter Cut"
+            }
+        }()
+
+        incomingEq.bands[0].gain = (!simplifyForThermal && plan.durationSec > 0.2 && eqMode != .none) ? -18.0 : 0.0
         incomingEq.bands[1].bypass = true
-        if plan.durationSec > 0.2 && fxMode != .none {
-            incomingEq.bands[1].filterType = (fxMode == .lowPass) ? .lowPass : .highPass
-            incomingEq.bands[1].frequency = (fxMode == .lowPass) ? 500 : 3500
-            incomingEq.bands[1].bypass = false
-        } else if isPhraseEntrySweep {
-            incomingEq.bands[1].filterType = .highPass
-            incomingEq.bands[1].frequency = 260
-            incomingEq.bands[1].bypass = false
+        if !simplifyForThermal && plan.durationSec > 0.2 {
+            if fxMode == .lowPass {
+                // Muffle: incoming enters clean, outgoing sweeps lowpass 18k -> 250 Hz
+                incomingEq.bands[1].bypass = true
+            } else if fxMode == .highPass || legacyPresetName == "Rise" {
+                incomingEq.bands[1].filterType = .lowPass
+                incomingEq.bands[1].frequency = 350
+                incomingEq.bands[1].bypass = false
+            } else if legacyPresetName == "Bass Cut" || legacyPresetName == "Bass Swap" {
+                incomingEq.bands[1].filterType = .lowPass
+                incomingEq.bands[1].frequency = 120
+                incomingEq.bands[1].bypass = false
+            } else if legacyPresetName == "Filter Cut" {
+                incomingEq.bands[1].filterType = .highPass
+                incomingEq.bands[1].frequency = 220
+                incomingEq.bands[1].bypass = false
+            }
         }
 
         playbackGeneration += 1
@@ -906,14 +956,7 @@ final class AudioEngineManager {
         let prepMs = (CACurrentMediaTime() - prepStart) * 1000.0
         PerformanceCoordinator.shared.autoMixReadiness.mixReady = true
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = executedStrategyName
-        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedDspPreset = {
-            if plan.strategy == .bassSwap || eqMode != .none { return "BassSwap" }
-            switch fxMode {
-            case .lowPass: return "LowPass"
-            case .highPass: return "HighPass"
-            case .none: return "Flat"
-            }
-        }()
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedDspPreset = legacyPresetName
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.scheduled.rawValue
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedLeadTimeSec = (rawDeltaSec * 1000.0).rounded() / 1000.0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.tempoRatio = Double(effectiveRatio)
@@ -1056,10 +1099,16 @@ final class AudioEngineManager {
                 self.isCrossfading = true
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.mixing.rawValue
 
-                if fxMode != .none {
-                    outgoingEq.bands[1].filterType = (fxMode == .lowPass) ? .lowPass : .highPass
-                    outgoingEq.bands[1].frequency = (fxMode == .lowPass) ? 20000 : 40
-                    outgoingEq.bands[1].bypass = false
+                if !simplifyForThermal && legacyPresetName != "Smooth Fade" && legacyPresetName != "Gapless" {
+                    if legacyPresetName == "Muffle" || legacyPresetName == "Bass Swap" || legacyPresetName == "Bass Cut" || legacyPresetName == "Filter Cut" {
+                        outgoingEq.bands[1].filterType = .lowPass
+                        outgoingEq.bands[1].frequency = (legacyPresetName == "Filter Cut") ? 4500 : 18000
+                        outgoingEq.bands[1].bypass = false
+                    } else if legacyPresetName == "Rise" {
+                        outgoingEq.bands[1].filterType = .highPass
+                        outgoingEq.bands[1].frequency = 60
+                        outgoingEq.bands[1].bypass = false
+                    }
                 }
 
                 let mixStartDate = Date()
@@ -1085,49 +1134,58 @@ final class AudioEngineManager {
                             outFactor = max(0.0, 1.0 - t * 1.85)
                             inFactor = max(0.0, (t - 0.45) / 0.55)
                         case .smooth:
-                            outFactor = cos(t * .pi / 2.0)
-                            inFactor = sin(t * .pi / 2.0)
+                            outFactor = pow(max(0.0, cos(t * .pi / 2.0)), 1.15)
+                            inFactor = pow(max(0.0, sin(t * .pi / 2.0)), 1.15)
                         }
 
                         outgoingMixer.outputVolume = Float(outFactor) * initialOutVol
                         incomingMixer.outputVolume = Float(inFactor) * inGain
 
-                        switch eqMode {
-                        case .centerBassSwap:
-                            let outBass = min(t * 2.2, 1.0)
-                            let inBass = max((t - 0.35) / 0.65, 0.0)
-                            outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                            incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
-                        case .earlyBassSwap:
-                            let outBass = min(t * 3.5, 1.0)
-                            let inBass = max((t - 0.12) / 0.50, 0.0)
-                            outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                            incomingEq.bands[0].gain = Float(-24.0 * min(max(1.0 - inBass, 0.0), 1.0))
-                        case .lateBassSwap:
-                            let outBass = min(max((t - 0.35) / 0.5, 0.0), 1.0)
-                            let inBass = max((t - 0.58) / 0.42, 0.0)
-                            outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                            incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
-                        case .none:
-                            if isPhraseEntrySweep {
-                                let sweep = min(max(t / 0.40, 0.0), 1.0)
-                                incomingEq.bands[1].frequency = Float(260.0 - sweep * 220.0)
-                                incomingEq.bands[1].bypass = sweep >= 1.0
+                        if !simplifyForThermal {
+                            switch eqMode {
+                            case .centerBassSwap:
+                                let outBass = min(t * 2.2, 1.0)
+                                let inBass = max((t - 0.35) / 0.65, 0.0)
+                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                            case .earlyBassSwap:
+                                let outBass = min(t * 3.5, 1.0)
+                                let inBass = max((t - 0.12) / 0.50, 0.0)
+                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                incomingEq.bands[0].gain = Float(-24.0 * min(max(1.0 - inBass, 0.0), 1.0))
+                            case .lateBassSwap:
+                                let outBass = min(max((t - 0.35) / 0.5, 0.0), 1.0)
+                                let inBass = max((t - 0.58) / 0.42, 0.0)
+                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                            case .none:
+                                break
                             }
-                        }
 
-                        switch fxMode {
-                        case .lowPass:
-                            outgoingEq.bands[1].frequency = Float(18000 - t * 17750)
-                            incomingEq.bands[1].frequency = Float(250 + t * 17750)
-                        case .highPass:
-                            outgoingEq.bands[1].frequency = Float(40 + t * 4460)
-                            incomingEq.bands[1].frequency = Float(max(40, 4500 - t * 4460))
-                        case .none:
-                            if isPhraseEntrySweep {
-                                let sweep = min(max(t / 0.40, 0.0), 1.0)
-                                incomingEq.bands[1].frequency = Float(260.0 - sweep * 220.0)
-                                incomingEq.bands[1].bypass = sweep >= 1.0
+                            switch legacyPresetName {
+                            case "Muffle":
+                                outgoingEq.bands[1].frequency = Self.expFreq(from: 18000, to: 250, t: t)
+                                incomingEq.bands[1].bypass = true
+                            case "Rise":
+                                outgoingEq.bands[1].frequency = Self.expFreq(from: 60, to: 1400, t: t)
+                                incomingEq.bands[1].frequency = Self.expFreq(from: 350, to: 18000, t: t)
+                            case "Bass Swap":
+                                if t >= 0.5 {
+                                    let p = (t - 0.5) / 0.5
+                                    outgoingEq.bands[1].frequency = Self.expFreq(from: 18000, to: 120, t: p)
+                                    incomingEq.bands[1].frequency = Self.expFreq(from: 120, to: 18000, t: p)
+                                } else {
+                                    outgoingEq.bands[1].frequency = 18000
+                                    incomingEq.bands[1].frequency = 120
+                                }
+                            case "Bass Cut":
+                                outgoingEq.bands[1].frequency = t < 0.25 ? Self.expFreq(from: 18000, to: 120, t: t / 0.25) : 120
+                                incomingEq.bands[1].frequency = t < 0.5 ? 120 : Self.expFreq(from: 120, to: 18000, t: (t - 0.5) / 0.5)
+                            case "Filter Cut":
+                                outgoingEq.bands[1].frequency = Self.expFreq(from: 4500, to: 140, t: t)
+                                incomingEq.bands[1].frequency = Self.expFreq(from: 220, to: 22, t: min(t / 0.7, 1.0))
+                            default:
+                                break
                             }
                         }
 

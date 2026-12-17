@@ -15,7 +15,8 @@
   - `api.music.yandex.net` (`h1`): `dns=4ms`, `connect=28ms`, `tls=69ms`, `ttfb=94ms`.
   - `storage.mds.yandex.net` (`h1`): `dns=54ms`, `connect=78ms`, `tls=102ms`, `ttfb=123ms`.
 - Accepted iOS subsystems preserved: Atmosphere Glass/Classic/Adaptive, Eco Mode, Lyrics V2, UNCUT, My Wave / Rotor 2.0, Smart Preload 2.0, Loudness Normalization, Smart Mix 2.0, Playlist Mix, AutoMix Live, Performance Lab, Network Diagnostics.
-- **Next Planned Phase:** [IOS_PROGRESSIVE_STREAMING_PLAN.md](file:///Users/dmitrij/.gemini/antigravity/scratch/flowly/docs/plans/IOS_PROGRESSIVE_STREAMING_PLAN.md) (not started).
+- **Desktop Legacy DSP v0.1.22 Sync:**
+  - `AudioEngineManager.swift` & `transition_planner/offline_render.rs`: synced `Muffle`, `Rise`, `Bass Swap`, `Bass Cut`, `Filter Cut`, `Smooth Fade` (`pow(..., 1.15)` equal-power gains + exponential frequency sweeps), `resetDeckDsp` on handoff/seek/skip/cancel, Eco/Thermal simplification (`Smooth Fade (Eco)`), and exact `executedDspPreset` diagnostics in `PerformanceLabView`.
 
 ## Completed in Desktop v0.1.22 Sync
 - **Phase 0:** `.agents/rules/flowly-ios-efficiency.md` (`trigger: always_on`), `docs/PROJECT_MAP.md`, `docs/CURRENT_STATE.md`, `scripts/diag-summary.sh`.

@@ -193,3 +193,59 @@ pub fn render_offline_transition(
         },
     )
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LegacyDspPreset {
+    SmoothFade,
+    Rise,
+    Muffle,
+    BassSwap,
+    BassCut,
+    FilterCut,
+    VinylBrake,
+    TapeWhoosh,
+    CleanWhip,
+    EchoTail,
+}
+
+#[inline]
+pub fn eval_equal_power_gains(t: f64) -> (f64, f64) {
+    let u = t.clamp(0.0, 1.0);
+    let out_g = (u * std::f64::consts::FRAC_PI_2).cos().max(0.0).powf(1.15);
+    let in_g = (u * std::f64::consts::FRAC_PI_2).sin().max(0.0).powf(1.15);
+    (out_g, in_g)
+}
+
+#[inline]
+pub fn eval_s_curve_gains(t: f64) -> (f64, f64) {
+    let u = t.clamp(0.0, 1.0);
+    let s = u * u * (3.0 - 2.0 * u);
+    eval_equal_power_gains(s)
+}
+
+#[inline]
+pub fn eval_exp_freq(from_hz: f64, to_hz: f64, t: f64) -> f64 {
+    let u = t.clamp(0.0, 1.0);
+    let f0 = from_hz.max(20.0);
+    let f1 = to_hz.max(20.0);
+    f0 * (f1 / f0).powf(u)
+}
+
+#[cfg(test)]
+mod legacy_dsp_tests {
+    use super::*;
+
+    #[test]
+    fn equal_power_and_exp_freq_match_desktop_v0122() {
+        let (out0, in0) = eval_equal_power_gains(0.0);
+        assert!((out0 - 1.0).abs() < 1e-6 && in0.abs() < 1e-6);
+        let (out_mid, in_mid) = eval_equal_power_gains(0.5);
+        assert!((out_mid - in_mid).abs() < 1e-6);
+        assert!(out_mid < 0.7071, "pow(1.15) avoids +3dB mid-crossfade bump");
+        let (out1, in1) = eval_equal_power_gains(1.0);
+        assert!(out1.abs() < 1e-6 && (in1 - 1.0).abs() < 1e-6);
+
+        let f_mid = eval_exp_freq(18000.0, 250.0, 0.5);
+        assert!((f_mid - (18000.0_f64 * 250.0).sqrt()).abs() < 0.5);
+    }
+}
