@@ -8,7 +8,14 @@
 ## Verified Baseline
 - **Phase 13E Accepted (`b524d2d`):** Desktop Legacy DSP `v0.1.22` sync (`Muffle`, `Rise`, `Bass Swap`, `Bass Cut`, `Filter Cut`, `Smooth Fade`, `pow(..., 1.15)` equal-power curves, exponential filter sweeps, `resetDeckDsp`, Eco/Thermal protection). Rust tests: **108/108 passing**. Deferred Legacy FX: `Vinyl Brake`, `Tape Whoosh`, `Clean Whip`, `Echo Tail`.
 - **Phase 14A Complete (`3f6ae53`):** `progressive_stream.rs` + `StreamCacheWriter` in `track_cache.rs` + updated [IOS_PROGRESSIVE_STREAMING_PLAN.md](file:///Users/dmitrij/.gemini/antigravity/scratch/flowly/docs/plans/IOS_PROGRESSIVE_STREAMING_PLAN.md). Rust tests: **110/110 passing**.
-- **Phase 14B Complete (Pending Physical Verification):** Progressive Streaming Playback Integration — lock-free SPSC `Box<[AtomicU32]>` ring buffer + `flowly_stream_pull_pcm` C ABI connected to `AVAudioSourceNode` in `AudioEngineManager.swift`, integrated with `PlayerStore`, `AudioCacheV2` atomic commit observer, `AnalysisV2`, UNCUT, and `ProgressiveStreamDiagnosticsSnapshot` in `PerformanceLabView`. Rust tests: **110/110 passing**; iOS build & deploy to `iPhone 812` succeeded (`57s`).
+- **Phase 14B Accepted Preliminarily (`890ebba`):** Progressive Streaming Playback Integration — lock-free SPSC `Box<[AtomicU32]>` ring buffer + `flowly_stream_pull_pcm` C ABI connected to `AVAudioSourceNode` in `AudioEngineManager.swift`, `PlayerStore`, `AudioCacheV2` atomic commit observer, `AnalysisV2`, UNCUT, and `ProgressiveStreamDiagnosticsSnapshot` in `PerformanceLabView`.
+- **Phase 14C Complete (Pending Physical Verification):**
+  - **Progressive Seek before `cache_committed`:** Disk-backed `ProgressiveByteSource` (`StreamCacheWriter.tmp_path`) + Symphonia `SeekMode::Accurate` + HTTP `Range` (`206 Partial Content`) with fail-fast when `!accept_ranges` (zero false seeks / position jumps).
+  - **Network Recovery:** Bounded retries (up to 3, `150ms/400ms/900ms` backoff) with `Range: bytes=<offset>-` & URL refresh on 403/410 without aborting `StreamCacheWriter`.
+  - **Adaptive Buffering:** TTFB-aware initial prebuffer (`7350` vs `14700` frames) + automatic prebuffer doubling on underrun recovery.
+  - **Early Lossless / Hi-Res Metadata:** Probed `codec_params` (`FLAC`/`ALAC`/`PCM`/`MP3`/`AAC`/`Vorbis`/`Opus`, `bit_depth`, `bitrate_kbps`, `is_lossless`) returned in `FfiProgressiveStreamInfo` at playback start.
+  - **Progressive Incoming Deck for AutoMix:** `scheduleAutoMixTransition` + `prepareAndScheduleAutoMixV2` support `AVAudioSourceNode` incoming deck when local preload is not ready, preserving Phase 13E DSP & Silent Handoff protection.
+  - Rust tests: **112/112 passing**; iOS build & deploy to `iPhone 812` succeeded (`1m 34s`).
 - **Physical Device Acceptance (`iPhone 812`, iPhone 12):** **iOS Playback Reliability ACCEPTED (6/6 manual checks passed)** — includes **Silent Handoff Fix** (`13a0d8d`) and **Network Performance Fix** (`7ac6014`, `4c30cfd`).
 - iOS consolidated build & install (`./scripts/dev-ios.sh -j 2`): `** BUILD SUCCEEDED **`, deployed to `iPhone 812` in 23s (`Xcode: 18s`, `Install: 4s`, Rust Core cached).
 - **Silent Handoff After AutoMix Fix:**
@@ -28,10 +35,10 @@
 - **AutoMix Lifecycle & Stall Fix:** `onApproachingEnd` handles `.idle`/`.cancelled` alongside `.fallback`; `scheduleShadowTransitionPlanIfPossible` protects active `.mixing`/`.scheduled` plans and preserves valid `pending` cue; `AudioEngineManager` verifies `engine.isRunning` + `incomingNode.isPlaying` before stopping `outgoingNode`, restarts `positionTimer` at handoff, records `executedDspPreset` and `PlaybackStallDiagnosticsSnapshot`.
 
 ## Pending Physical-Device Verification (2–3 min)
-1. Cold-start (uncached) track playback via Progressive Streaming (`AVAudioSourceNode (live)` in Performance Lab, TTFA ~400–700 ms on good network, `underrunCount = 0`).
-2. Cached/preloaded/offline track playback still uses `AVAudioFile`, and natural AutoMix / Phase 13E DSP / Loudness Normalization continue without double DSP or Silent Handoff.
-3. UNCUT, UGC, Lossless badge upgrade after `cache_committed`, pause/resume, skip, and seek after cache commit.
-4. Background playback, Bluetooth, and lockscreen Now Playing controls.
+1. Cold-start (uncached) track playback via Progressive Streaming (`AVAudioSourceNode (live)` in Performance Lab, TTFA ~400–700 ms on good network, `underrunCount = 0`), immediate Lossless/Hi-Res badge before download finishes.
+2. Progressive seek BEFORE `cache_committed`: verify accurate jump & clock sync (and no false jump if server rejects `Range`).
+3. Network drop / Wi-Fi ↔ LTE switch mid-stream: verify seamless recovery (`retriesCount`) and `cache_committed = Yes`.
+4. AutoMix into an uncached progressive incoming track + cached/offline `AVAudioFile` fallback, Phase 13E DSP, UNCUT, background playback & Bluetooth.
 
 ## Backlog (Do Not Expand Scope)
 - Desktop & Android ports are handled separately on `main`.

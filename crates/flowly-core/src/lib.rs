@@ -449,6 +449,11 @@ pub struct FfiProgressiveStreamInfo {
     pub cached_path: Option<String>,
     pub sample_rate: u32,
     pub channels: u32,
+    pub codec_name: String,
+    pub bit_depth: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
+    pub is_lossless: bool,
+    pub is_seekable: bool,
     pub endpoint_host: String,
     pub url_resolve_ms: f64,
     pub http_ttfb_ms: f64,
@@ -462,8 +467,16 @@ pub struct FfiProgressiveStreamMetrics {
     pub frames_decoded: u64,
     pub frames_consumed: u64,
     pub underrun_count: u64,
+    pub retries_count: u64,
     pub cache_committed: bool,
+    pub is_seekable: bool,
     pub cached_path: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiProgressiveSeekResult {
+    pub accepted: bool,
+    pub actual_sec: f64,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -1516,6 +1529,11 @@ impl FlowlyCore {
                     cached_path: Some(hit.to_string_lossy().to_string()),
                     sample_rate: 0,
                     channels: 0,
+                    codec_name: String::new(),
+                    bit_depth: None,
+                    bitrate_kbps: None,
+                    is_lossless: false,
+                    is_seekable: true,
                     endpoint_host: "cache://AudioCacheV2".to_string(),
                     url_resolve_ms: 0.0,
                     http_ttfb_ms: 0.0,
@@ -1526,7 +1544,7 @@ impl FlowlyCore {
             let mut retried_expired = false;
             let mut total_url_ms: f64 = 0.0;
             let mut last_host = String::new();
-            let (resp, ttfb_ms) = loop {
+            let (resp, ttfb_ms, active_url, active_client) = loop {
                 let url_t0 = std::time::Instant::now();
                 let (url, client) = if is_direct_url {
                     (track_id.clone(), network::proxy::shared_direct_client())
@@ -1573,7 +1591,7 @@ impl FlowlyCore {
                         msg: format!("HTTP {} starting progressive stream", status),
                     });
                 }
-                break (resp, ttfb_ms);
+                break (resp, ttfb_ms, url, client);
             };
 
             let ext_hint = resp
@@ -1598,19 +1616,72 @@ impl FlowlyCore {
                 });
 
             let stream_id = self.progressive_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            // Adaptive initial prebuffer: ~166ms on fast network, ~333ms if TTFB >= 300ms
+            let adaptive_prebuf = if ttfb_ms >= 300.0 { 14_700 } else { 7_350 };
             let cfg = progressive_stream::StreamConfig {
                 generation: stream_id,
+                initial_prebuffer_frames: adaptive_prebuf,
                 ..Default::default()
             };
 
+            struct YandexStreamRecovery {
+                yandex: Arc<tokio::sync::RwLock<YandexMusicProvider>>,
+                track_id: String,
+                is_direct: bool,
+                start_epoch: u64,
+                client: reqwest::Client,
+                url: std::sync::Mutex<String>,
+            }
+
+            impl progressive_stream::StreamRecoveryProvider for YandexStreamRecovery {
+                fn http_client(&self) -> reqwest::Client {
+                    self.client.clone()
+                }
+                fn current_url(&self) -> String {
+                    self.url.lock().map(|g| g.clone()).unwrap_or_default()
+                }
+                fn refresh_url<'a>(
+                    &'a self,
+                ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+                    Box::pin(async move {
+                        if self.is_direct {
+                            return None;
+                        }
+                        let ym = self.yandex.read().await;
+                        if ym.auth_epoch() != self.start_epoch {
+                            return None;
+                        }
+                        ym.invalidate_resolved_url(&self.track_id);
+                        if let Ok(Some(fresh)) = ym.resolve_playback_url(&self.track_id).await {
+                            if let Ok(mut g) = self.url.lock() {
+                                *g = fresh.clone();
+                            }
+                            return Some(fresh);
+                        }
+                        None
+                    })
+                }
+            }
+
+            let recovery: Arc<dyn progressive_stream::StreamRecoveryProvider> =
+                Arc::new(YandexStreamRecovery {
+                    yandex: Arc::clone(&self.yandex),
+                    track_id: track_id.clone(),
+                    is_direct: is_direct_url,
+                    start_epoch,
+                    client: active_client,
+                    url: std::sync::Mutex::new(active_url),
+                });
+
             let buf_t0 = std::time::Instant::now();
-            let session = progressive_stream::ProgressiveStreamSession::start_from_response(
+            let session = progressive_stream::ProgressiveStreamSession::start_with_recovery(
                 resp,
                 Some(Arc::clone(&self.ios_audio_cache)),
                 Some(cache_key.clone()),
                 ext_hint,
                 cfg,
                 Arc::clone(&self.progressive_gen),
+                Some(recovery),
             );
 
             // Wait for initial prebuffer (target ~150-350ms, bounded at 3s)
@@ -1643,6 +1714,8 @@ impl FlowlyCore {
             let initial_buffer_ms = buf_t0.elapsed().as_secs_f64() * 1000.0;
             let sample_rate = session.pcm.sample_rate().max(44_100);
             let channels = session.pcm.channels().max(1) as u32;
+            let meta = session.format_meta();
+            let metrics = session.metrics();
             let raw_ptr = Arc::as_ptr(&session) as u64;
 
             if let Ok(mut map) = self.progressive_streams.lock() {
@@ -1657,6 +1730,11 @@ impl FlowlyCore {
                 cached_path: None,
                 sample_rate,
                 channels,
+                codec_name: meta.as_ref().map(|m| m.codec_name.clone()).unwrap_or_else(|| "Audio".to_string()),
+                bit_depth: meta.as_ref().and_then(|m| m.bit_depth),
+                bitrate_kbps: meta.as_ref().and_then(|m| m.bitrate_kbps),
+                is_lossless: meta.as_ref().is_some_and(|m| m.is_lossless),
+                is_seekable: metrics.is_seekable,
                 endpoint_host: last_host,
                 url_resolve_ms: total_url_ms,
                 http_ttfb_ms: ttfb_ms,
@@ -1699,9 +1777,33 @@ impl FlowlyCore {
             frames_decoded: m.frames_decoded,
             frames_consumed: m.frames_consumed,
             underrun_count: m.underrun_count,
+            retries_count: m.retries_count,
             cache_committed: m.cache_committed,
+            is_seekable: m.is_seekable,
             cached_path,
         })
+    }
+
+    pub fn seek_progressive_stream(&self, stream_id: u64, target_sec: f64) -> FfiProgressiveSeekResult {
+        let session = {
+            let Ok(map) = self.progressive_streams.lock() else {
+                return FfiProgressiveSeekResult { accepted: false, actual_sec: 0.0 };
+            };
+            map.get(&stream_id).map(|(_, s)| Arc::clone(s))
+        };
+        let Some(session) = session else {
+            return FfiProgressiveSeekResult { accepted: false, actual_sec: 0.0 };
+        };
+        match session.seek_to_sec(target_sec) {
+            Ok(actual_sec) => FfiProgressiveSeekResult {
+                accepted: true,
+                actual_sec,
+            },
+            Err(_) => FfiProgressiveSeekResult {
+                accepted: false,
+                actual_sec: 0.0,
+            },
+        }
     }
 
     pub fn cancel_progressive_stream(&self, stream_id: u64) {

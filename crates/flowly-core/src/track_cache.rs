@@ -196,6 +196,10 @@ pub struct StreamCacheWriter<'a> {
 }
 
 impl<'a> StreamCacheWriter<'a> {
+    pub fn tmp_path(&self) -> &Path {
+        &self.tmp_path
+    }
+
     pub async fn write_chunk(&mut self, chunk: &[u8]) -> Result<(), String> {
         if chunk.is_empty() {
             return Ok(());

@@ -1,15 +1,21 @@
-use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use symphonia::core::audio::SampleBuffer;
-use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::codecs::{
+    DecoderOptions, CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP3,
+    CODEC_TYPE_OPUS, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24LE,
+    CODEC_TYPE_PCM_S32LE, CODEC_TYPE_VORBIS,
+};
 use symphonia::core::errors::Error as SymphoniaError;
-use symphonia::core::formats::FormatOptions;
+use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::Time;
 
 use crate::track_cache::AudioCacheV2;
 
@@ -63,6 +69,17 @@ impl Default for StreamConfig {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct AudioFormatMeta {
+    pub codec_name: String,
+    pub sample_rate: u32,
+    pub channels: usize,
+    pub bit_depth: Option<u32>,
+    pub bitrate_kbps: Option<u32>,
+    pub is_lossless: bool,
+    pub total_frames: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct StreamMetrics {
     pub sample_rate: u32,
     pub channels: usize,
@@ -70,9 +87,19 @@ pub struct StreamMetrics {
     pub frames_decoded: u64,
     pub frames_consumed: u64,
     pub underrun_count: u64,
+    pub retries_count: u64,
     pub peak_encoded_bytes: usize,
     pub peak_pcm_samples: usize,
     pub cache_committed: bool,
+    pub is_seekable: bool,
+}
+
+pub trait StreamRecoveryProvider: Send + Sync {
+    fn http_client(&self) -> reqwest::Client;
+    fn current_url(&self) -> String;
+    fn refresh_url<'a>(
+        &'a self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>>;
 }
 
 pub trait PortableDeckDspHook: Send {
@@ -81,38 +108,84 @@ pub trait PortableDeckDspHook: Send {
 }
 
 struct ByteQueueState {
-    buf: VecDeque<u8>,
+    tmp_path: Option<PathBuf>,
+    mem_buf: Vec<u8>,
+    read_pos: u64,
+    downloaded_end: u64,
     eof: bool,
     error: Option<String>,
     cancelled: bool,
-    total_bytes: u64,
     peak_bytes: usize,
     content_length: Option<u64>,
-    max_bytes: usize,
+    accept_ranges: bool,
+    seek_probe_no_wait: bool,
+    range_window: Option<(u64, Vec<u8>)>,
 }
 
 #[derive(Clone)]
 pub struct ProgressiveByteSource {
     inner: Arc<(Mutex<ByteQueueState>, Condvar)>,
+    read_file: Arc<Mutex<Option<File>>>,
+    recovery: Option<Arc<dyn StreamRecoveryProvider>>,
+    rt_handle: Option<tokio::runtime::Handle>,
 }
 
 impl ProgressiveByteSource {
-    pub fn new(max_bytes: usize, content_length: Option<u64>) -> Self {
+    pub fn new(
+        _max_bytes: usize,
+        content_length: Option<u64>,
+        accept_ranges: bool,
+        tmp_path: Option<PathBuf>,
+        recovery: Option<Arc<dyn StreamRecoveryProvider>>,
+        rt_handle: Option<tokio::runtime::Handle>,
+    ) -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(ByteQueueState {
-                    buf: VecDeque::with_capacity(64 * 1024),
+                    tmp_path,
+                    mem_buf: Vec::new(),
+                    read_pos: 0,
+                    downloaded_end: 0,
                     eof: false,
                     error: None,
                     cancelled: false,
-                    total_bytes: 0,
                     peak_bytes: 0,
                     content_length,
-                    max_bytes: max_bytes.max(64 * 1024),
+                    accept_ranges,
+                    seek_probe_no_wait: false,
+                    range_window: None,
                 }),
                 Condvar::new(),
             )),
+            read_file: Arc::new(Mutex::new(None)),
+            recovery,
+            rt_handle,
         }
+    }
+
+    pub fn set_tmp_path(&self, path: PathBuf) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.tmp_path = Some(path);
+    }
+
+    pub fn set_seek_probe_no_wait(&self, enabled: bool) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.seek_probe_no_wait = enabled;
+    }
+
+    pub fn set_accept_ranges(&self, accept: bool) {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        g.accept_ranges = accept;
+    }
+
+    pub fn can_seek(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        (g.accept_ranges && g.content_length.is_some() && self.recovery.is_some())
+            || g.downloaded_end > 0
     }
 
     pub fn push_chunk(&self, chunk: &[u8]) -> bool {
@@ -121,17 +194,16 @@ impl ProgressiveByteSource {
         }
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while g.buf.len() >= g.max_bytes && !g.cancelled && g.error.is_none() {
-            g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
         if g.cancelled || g.error.is_some() {
             return false;
         }
-        g.buf.extend(chunk);
-        g.total_bytes = g.total_bytes.saturating_add(chunk.len() as u64);
-        if g.buf.len() > g.peak_bytes {
-            g.peak_bytes = g.buf.len();
+        if g.tmp_path.is_none() {
+            g.mem_buf.extend_from_slice(chunk);
+            if g.mem_buf.len() > g.peak_bytes {
+                g.peak_bytes = g.mem_buf.len();
+            }
         }
+        g.downloaded_end = g.downloaded_end.saturating_add(chunk.len() as u64);
         cvar.notify_all();
         true
     }
@@ -140,6 +212,9 @@ impl ProgressiveByteSource {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.eof = true;
+        if g.content_length.is_none() {
+            g.content_length = Some(g.downloaded_end);
+        }
         cvar.notify_all();
     }
 
@@ -154,14 +229,40 @@ impl ProgressiveByteSource {
         let (lock, cvar) = &*self.inner;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.cancelled = true;
-        g.buf.clear();
+        g.mem_buf.clear();
+        g.range_window = None;
         cvar.notify_all();
     }
 
     pub fn snapshot(&self) -> (u64, usize) {
         let (lock, _) = &*self.inner;
         let g = lock.lock().unwrap_or_else(|e| e.into_inner());
-        (g.total_bytes, g.peak_bytes)
+        (g.downloaded_end, g.peak_bytes)
+    }
+
+    fn read_from_backing(&self, g: &ByteQueueState, pos: u64, out: &mut [u8]) -> std::io::Result<usize> {
+        let avail = (g.downloaded_end - pos) as usize;
+        let n = out.len().min(avail);
+        if n == 0 {
+            return Ok(0);
+        }
+        if let Some(ref path) = g.tmp_path {
+            let mut rf_guard = self.read_file.lock().unwrap_or_else(|e| e.into_inner());
+            if rf_guard.is_none() {
+                *rf_guard = File::open(path).ok();
+            }
+            if let Some(ref mut f) = *rf_guard {
+                f.seek(SeekFrom::Start(pos))?;
+                return f.read(&mut out[..n]);
+            }
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Other,
+                "temp cache file unavailable for progressive read",
+            ));
+        }
+        let start = pos as usize;
+        out[..n].copy_from_slice(&g.mem_buf[start..start + n]);
+        Ok(n)
     }
 }
 
@@ -179,13 +280,23 @@ impl Read for ProgressiveByteSource {
                     "stream cancelled",
                 ));
             }
-            if !g.buf.is_empty() {
-                let n = out.len().min(g.buf.len());
-                for dst in out.iter_mut().take(n) {
-                    *dst = g.buf.pop_front().unwrap();
+            if g.read_pos < g.downloaded_end {
+                let pos = g.read_pos;
+                let n = self.read_from_backing(&g, pos, out)?;
+                if n > 0 {
+                    g.read_pos = pos + n as u64;
+                    return Ok(n);
                 }
-                cvar.notify_all();
-                return Ok(n);
+            }
+            if let Some((win_start, ref win_data)) = g.range_window {
+                let win_end = win_start + win_data.len() as u64;
+                if g.read_pos >= win_start && g.read_pos < win_end {
+                    let off = (g.read_pos - win_start) as usize;
+                    let n = out.len().min(win_data.len() - off);
+                    out[..n].copy_from_slice(&win_data[off..off + n]);
+                    g.read_pos += n as u64;
+                    return Ok(n);
+                }
             }
             if let Some(ref err) = g.error {
                 return Err(std::io::Error::new(
@@ -196,23 +307,97 @@ impl Read for ProgressiveByteSource {
             if g.eof {
                 return Ok(0);
             }
+            // During a seek probe beyond downloaded_end: use HTTP Range if supported, else fail fast
+            if g.seek_probe_no_wait {
+                if g.accept_ranges {
+                    if let (Some(total), Some(ref rec), Some(ref rt)) =
+                        (g.content_length, &self.recovery, &self.rt_handle)
+                    {
+                        if g.read_pos >= total {
+                            return Ok(0);
+                        }
+                        let req_start = g.read_pos;
+                        let req_end = (req_start + 256 * 1024 - 1).min(total - 1);
+                        let url = rec.current_url();
+                        let client = rec.http_client();
+                        drop(g);
+                        let fetched = rt.block_on(async move {
+                            let resp = client
+                                .get(&url)
+                                .header(
+                                    reqwest::header::RANGE,
+                                    format!("bytes={req_start}-{req_end}"),
+                                )
+                                .send()
+                                .await
+                                .ok()?;
+                            if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+                                return None;
+                            }
+                            resp.bytes().await.ok().map(|b| b.to_vec())
+                        });
+                        g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(bytes) = fetched {
+                            if !bytes.is_empty() {
+                                let n = out.len().min(bytes.len());
+                                out[..n].copy_from_slice(&bytes[..n]);
+                                g.range_window = Some((req_start, bytes));
+                                g.read_pos = req_start + n as u64;
+                                return Ok(n);
+                            }
+                        } else {
+                            g.accept_ranges = false;
+                        }
+                    }
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "seek target beyond downloaded bytes without range support",
+                ));
+            }
             g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
         }
     }
 }
 
 impl Seek for ProgressiveByteSource {
-    fn seek(&mut self, _pos: SeekFrom) -> std::io::Result<u64> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "progressive stream is non-seekable",
-        ))
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let (lock, _) = &*self.inner;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let new_pos: i64 = match pos {
+            SeekFrom::Start(p) => p as i64,
+            SeekFrom::Current(delta) => (g.read_pos as i64).saturating_add(delta),
+            SeekFrom::End(delta) => {
+                let len = g.content_length.ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "content length unknown for SeekFrom::End",
+                    )
+                })?;
+                (len as i64).saturating_add(delta)
+            }
+        };
+        if new_pos < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "negative seek position",
+            ));
+        }
+        let target = new_pos as u64;
+        if !g.seek_probe_no_wait && target > g.downloaded_end && !g.eof && !g.accept_ranges {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "progressive stream target not yet buffered",
+            ));
+        }
+        g.read_pos = target;
+        Ok(target)
     }
 }
 
 impl MediaSource for ProgressiveByteSource {
     fn is_seekable(&self) -> bool {
-        false
+        self.can_seek()
     }
 
     fn byte_len(&self) -> Option<u64> {
@@ -237,15 +422,17 @@ pub struct BoundedPcmRingBuffer {
     underrun_count: AtomicU64,
     peak_samples: AtomicUsize,
     decoder_eof: AtomicBool,
-    prebuffer_frames: usize,
+    max_frames: usize,
+    prebuffer_frames: AtomicUsize,
     last_error: Mutex<Option<String>>,
     backpressure_wait: (Mutex<()>, Condvar),
 }
 
 impl BoundedPcmRingBuffer {
     pub fn new(max_frames: usize, prebuffer_frames: usize) -> Self {
+        let clamped_max = max_frames.max(4096);
         // Reserve 1 extra slot to distinguish full vs empty in lock-free ring
-        let capacity_samples = (max_frames.max(4096) * 2) + 1;
+        let capacity_samples = (clamped_max * 2) + 1;
         let storage: Vec<AtomicU32> = (0..capacity_samples).map(|_| AtomicU32::new(0)).collect();
         Self {
             storage: storage.into_boxed_slice(),
@@ -260,10 +447,22 @@ impl BoundedPcmRingBuffer {
             underrun_count: AtomicU64::new(0),
             peak_samples: AtomicUsize::new(0),
             decoder_eof: AtomicBool::new(false),
-            prebuffer_frames,
+            max_frames: clamped_max,
+            prebuffer_frames: AtomicUsize::new(prebuffer_frames.clamp(1024, clamped_max / 2)),
             last_error: Mutex::new(None),
             backpressure_wait: (Mutex::new(()), Condvar::new()),
         }
+    }
+
+    pub fn reset_for_seek(&self) {
+        self.read_idx.store(0, Ordering::Release);
+        self.write_idx.store(0, Ordering::Release);
+        self.decoder_eof.store(false, Ordering::Release);
+        self.frames_decoded.store(0, Ordering::Release);
+        self.state_code
+            .store(STREAM_STATE_BUFFERING, Ordering::Release);
+        let (_, cvar) = &self.backpressure_wait;
+        cvar.notify_all();
     }
 
     pub fn set_format(&self, sample_rate: u32, channels: usize) {
@@ -334,8 +533,9 @@ impl BoundedPcmRingBuffer {
                 self.peak_samples.store(used, Ordering::Relaxed);
             }
             let st = self.state_code.load(Ordering::Acquire);
+            let target_prebuf = self.prebuffer_frames.load(Ordering::Relaxed);
             if (st == STREAM_STATE_BUFFERING || st == STREAM_STATE_UNDERRUN)
-                && (decoded as usize >= self.prebuffer_frames || used >= self.capacity_samples / 2)
+                && (decoded as usize >= target_prebuf || used >= self.capacity_samples / 2)
             {
                 self.state_code.store(STREAM_STATE_READY, Ordering::Release);
             }
@@ -412,6 +612,10 @@ impl BoundedPcmRingBuffer {
             }
             if st == STREAM_STATE_READY {
                 self.underrun_count.fetch_add(1, Ordering::Relaxed);
+                // Adaptive buffering: double recovery prebuffer target up to max_frames / 2
+                let cur_prebuf = self.prebuffer_frames.load(Ordering::Relaxed);
+                let next_prebuf = (cur_prebuf * 2).min(self.max_frames / 2).max(4096);
+                self.prebuffer_frames.store(next_prebuf, Ordering::Relaxed);
                 self.state_code
                     .store(STREAM_STATE_UNDERRUN, Ordering::Release);
                 return (0, STREAM_STATE_UNDERRUN);
@@ -572,6 +776,11 @@ impl BoundedPcmRingBuffer {
         self.used_samples(w, r) / ch
     }
 
+    pub fn wake_backpressure(&self) {
+        let (_, cvar) = &self.backpressure_wait;
+        cvar.notify_all();
+    }
+
     pub fn metrics(&self) -> StreamMetrics {
         StreamMetrics {
             sample_rate: self.sample_rate.load(Ordering::Acquire),
@@ -580,11 +789,18 @@ impl BoundedPcmRingBuffer {
             frames_decoded: self.frames_decoded.load(Ordering::Relaxed),
             frames_consumed: self.frames_consumed.load(Ordering::Relaxed),
             underrun_count: self.underrun_count.load(Ordering::Relaxed),
+            retries_count: 0,
             peak_encoded_bytes: 0,
             peak_pcm_samples: self.peak_samples.load(Ordering::Relaxed),
             cache_committed: false,
+            is_seekable: false,
         }
     }
+}
+
+struct SeekRequest {
+    target_sec: f64,
+    reply: std::sync::mpsc::SyncSender<Result<f64, String>>,
 }
 
 pub struct ProgressiveStreamSession {
@@ -594,6 +810,9 @@ pub struct ProgressiveStreamSession {
     cancelled: Arc<AtomicBool>,
     cancel_notify: Arc<tokio::sync::Notify>,
     cache_committed: Arc<AtomicBool>,
+    retries_count: Arc<AtomicU64>,
+    format_meta: Arc<Mutex<Option<AudioFormatMeta>>>,
+    seek_slot: Arc<Mutex<Option<SeekRequest>>>,
 }
 
 impl ProgressiveStreamSession {
@@ -605,8 +824,42 @@ impl ProgressiveStreamSession {
         config: StreamConfig,
         active_generation: Arc<AtomicU64>,
     ) -> Arc<Self> {
+        Self::start_with_recovery(
+            response,
+            audio_cache,
+            cache_key,
+            ext_hint,
+            config,
+            active_generation,
+            None,
+        )
+    }
+
+    pub fn start_with_recovery(
+        response: reqwest::Response,
+        audio_cache: Option<Arc<AudioCacheV2>>,
+        cache_key: Option<String>,
+        ext_hint: Option<String>,
+        config: StreamConfig,
+        active_generation: Arc<AtomicU64>,
+        recovery: Option<Arc<dyn StreamRecoveryProvider>>,
+    ) -> Arc<Self> {
         let content_length = response.content_length();
-        let byte_source = ProgressiveByteSource::new(config.max_encoded_buffer_bytes, content_length);
+        let accept_ranges = response
+            .headers()
+            .get(reqwest::header::ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
+        let rt_handle = tokio::runtime::Handle::try_current().ok();
+
+        let byte_source = ProgressiveByteSource::new(
+            config.max_encoded_buffer_bytes,
+            content_length,
+            accept_ranges,
+            None,
+            recovery.clone(),
+            rt_handle,
+        );
         let pcm = Arc::new(BoundedPcmRingBuffer::new(
             config.max_pcm_frames,
             config.initial_prebuffer_frames,
@@ -614,6 +867,9 @@ impl ProgressiveStreamSession {
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(tokio::sync::Notify::new());
         let cache_committed = Arc::new(AtomicBool::new(false));
+        let retries_count = Arc::new(AtomicU64::new(0));
+        let format_meta = Arc::new(Mutex::new(None));
+        let seek_slot: Arc<Mutex<Option<SeekRequest>>> = Arc::new(Mutex::new(None));
 
         let session = Arc::new(Self {
             generation: config.generation,
@@ -622,6 +878,9 @@ impl ProgressiveStreamSession {
             cancelled: Arc::clone(&cancelled),
             cancel_notify: Arc::clone(&cancel_notify),
             cache_committed: Arc::clone(&cache_committed),
+            retries_count: Arc::clone(&retries_count),
+            format_meta: Arc::clone(&format_meta),
+            seek_slot: Arc::clone(&seek_slot),
         });
 
         let dec_source = byte_source.clone();
@@ -629,6 +888,9 @@ impl ProgressiveStreamSession {
         let dec_cancel = Arc::clone(&cancelled);
         let dec_gen = config.generation;
         let dec_active_gen = Arc::clone(&active_generation);
+        let dec_meta = Arc::clone(&format_meta);
+        let dec_seek = Arc::clone(&seek_slot);
+        let dec_content_len = content_length;
         std::thread::Builder::new()
             .name(format!("flowly-symphonia-{}", dec_gen))
             .spawn(move || {
@@ -639,6 +901,9 @@ impl ProgressiveStreamSession {
                     dec_cancel,
                     dec_gen,
                     dec_active_gen,
+                    dec_meta,
+                    dec_seek,
+                    dec_content_len,
                 );
             })
             .ok();
@@ -648,14 +913,24 @@ impl ProgressiveStreamSession {
         let prod_cancel = cancelled;
         let prod_notify = cancel_notify;
         let prod_committed = cache_committed;
+        let prod_retries = retries_count;
         let prod_gen = config.generation;
         tokio::spawn(async move {
             let mut writer = match (audio_cache.as_ref(), cache_key.as_deref()) {
                 (Some(cache), Some(key)) => cache.begin_stream_write(key).await.ok(),
                 _ => None,
             };
+            if let Some(ref w) = writer {
+                prod_source.set_tmp_path(w.tmp_path().to_path_buf());
+            }
 
             let mut resp = response;
+            let mut bytes_received: u64 = 0;
+            let mut skip_prefix_bytes: u64 = 0;
+            let mut retry_attempt: u32 = 0;
+            const MAX_RETRIES: u32 = 3;
+            let backoff_ms = [150u64, 400, 900];
+
             loop {
                 if prod_cancel.load(Ordering::Acquire)
                     || active_generation.load(Ordering::Acquire) != prod_gen
@@ -683,8 +958,24 @@ impl ProgressiveStreamSession {
 
                 match next_chunk {
                     Ok(Some(chunk)) => {
+                        let slice: &[u8] = if skip_prefix_bytes > 0 {
+                            let c_len = chunk.len() as u64;
+                            if skip_prefix_bytes >= c_len {
+                                skip_prefix_bytes -= c_len;
+                                continue;
+                            } else {
+                                let off = skip_prefix_bytes as usize;
+                                skip_prefix_bytes = 0;
+                                &chunk[off..]
+                            }
+                        } else {
+                            &chunk
+                        };
+                        if slice.is_empty() {
+                            continue;
+                        }
                         if let Some(ref mut w) = writer {
-                            if let Err(e) = w.write_chunk(&chunk).await {
+                            if let Err(e) = w.write_chunk(slice).await {
                                 let w_owned = writer.take().unwrap();
                                 w_owned.abort().await;
                                 prod_source.mark_error(e.clone());
@@ -692,7 +983,8 @@ impl ProgressiveStreamSession {
                                 return;
                             }
                         }
-                        if !prod_source.push_chunk(&chunk) {
+                        bytes_received = bytes_received.saturating_add(slice.len() as u64);
+                        if !prod_source.push_chunk(slice) {
                             if let Some(w) = writer.take() {
                                 w.abort().await;
                             }
@@ -700,15 +992,86 @@ impl ProgressiveStreamSession {
                         }
                     }
                     Ok(None) => {
-                        if let Some(w) = writer.take() {
-                            if w.commit().await.is_ok() {
-                                prod_committed.store(true, Ordering::Release);
+                        let truncated = content_length.is_some_and(|cl| bytes_received < cl);
+                        if truncated && retry_attempt < MAX_RETRIES && recovery.is_some() {
+                            // Treat truncated stream before Content-Length as recoverable network drop
+                        } else {
+                            if let Some(w) = writer.take() {
+                                if w.commit().await.is_ok() {
+                                    prod_committed.store(true, Ordering::Release);
+                                }
+                            }
+                            prod_source.mark_eof();
+                            return;
+                        }
+                        // Fall through to recovery below
+                        let Some(ref rec) = recovery else {
+                            if let Some(w) = writer.take() {
+                                w.abort().await;
+                            }
+                            prod_source.mark_eof();
+                            return;
+                        };
+                        let delay = backoff_ms[retry_attempt as usize];
+                        retry_attempt += 1;
+                        prod_retries.fetch_add(1, Ordering::Relaxed);
+                        tokio::select! {
+                            biased;
+                            _ = prod_notify.notified() => {
+                                if let Some(w) = writer.take() {
+                                    w.abort().await;
+                                }
+                                prod_source.cancel();
+                                prod_pcm.mark_cancelled();
+                                return;
+                            }
+                            _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                        }
+                        match reconnect_stream_response(rec.as_ref(), bytes_received).await {
+                            Ok((new_resp, is_partial)) => {
+                                resp = new_resp;
+                                skip_prefix_bytes = if is_partial { 0 } else { bytes_received };
+                                continue;
+                            }
+                            Err(err_msg) => {
+                                if retry_attempt >= MAX_RETRIES {
+                                    if let Some(w) = writer.take() {
+                                        w.abort().await;
+                                    }
+                                    prod_source.mark_error(err_msg.clone());
+                                    prod_pcm.mark_error(err_msg);
+                                    return;
+                                }
                             }
                         }
-                        prod_source.mark_eof();
-                        return;
                     }
                     Err(e) => {
+                        if retry_attempt < MAX_RETRIES {
+                            if let Some(ref rec) = recovery {
+                                let delay = backoff_ms[retry_attempt as usize];
+                                retry_attempt += 1;
+                                prod_retries.fetch_add(1, Ordering::Relaxed);
+                                tokio::select! {
+                                    biased;
+                                    _ = prod_notify.notified() => {
+                                        if let Some(w) = writer.take() {
+                                            w.abort().await;
+                                        }
+                                        prod_source.cancel();
+                                        prod_pcm.mark_cancelled();
+                                        return;
+                                    }
+                                    _ = tokio::time::sleep(std::time::Duration::from_millis(delay)) => {}
+                                }
+                                if let Ok((new_resp, is_partial)) =
+                                    reconnect_stream_response(rec.as_ref(), bytes_received).await
+                                {
+                                    resp = new_resp;
+                                    skip_prefix_bytes = if is_partial { 0 } else { bytes_received };
+                                    continue;
+                                }
+                            }
+                        }
                         let msg = format!("HTTP stream error: {e}");
                         if let Some(w) = writer.take() {
                             w.abort().await;
@@ -724,6 +1087,27 @@ impl ProgressiveStreamSession {
         session
     }
 
+    pub fn format_meta(&self) -> Option<AudioFormatMeta> {
+        self.format_meta.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn seek_to_sec(&self, target_sec: f64) -> Result<f64, String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("Stream cancelled".to_string());
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let mut slot = self.seek_slot.lock().unwrap_or_else(|e| e.into_inner());
+            *slot = Some(SeekRequest {
+                target_sec: target_sec.max(0.0),
+                reply: tx,
+            });
+        }
+        self.pcm.wake_backpressure();
+        rx.recv_timeout(std::time::Duration::from_secs(4))
+            .map_err(|_| "Progressive seek timed out".to_string())?
+    }
+
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
         self.cancel_notify.notify_waiters();
@@ -736,9 +1120,46 @@ impl ProgressiveStreamSession {
         let (bytes_received, peak_encoded_bytes) = self.byte_source.snapshot();
         m.bytes_received = bytes_received;
         m.peak_encoded_bytes = peak_encoded_bytes;
+        m.retries_count = self.retries_count.load(Ordering::Relaxed);
         m.cache_committed = self.cache_committed.load(Ordering::Acquire);
+        m.is_seekable = self.byte_source.can_seek();
         m
     }
+}
+
+async fn reconnect_stream_response(
+    rec: &dyn StreamRecoveryProvider,
+    offset: u64,
+) -> Result<(reqwest::Response, bool), String> {
+    let client = rec.http_client();
+    let mut url = rec.current_url();
+    for attempt in 0..2 {
+        let mut req = client.get(&url);
+        if offset > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("Network recovery send failed: {e}"))?;
+        let status = resp.status();
+        if (status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE)
+            && attempt == 0
+        {
+            if let Some(fresh) = rec.refresh_url().await {
+                url = fresh;
+                continue;
+            }
+        }
+        if status == reqwest::StatusCode::PARTIAL_CONTENT {
+            return Ok((resp, true));
+        }
+        if status.is_success() {
+            return Ok((resp, offset == 0));
+        }
+        return Err(format!("Network recovery HTTP {status}"));
+    }
+    Err("Network recovery failed".to_string())
 }
 
 /// Lock-free C ABI pull called directly from `AVAudioSourceNode` render block on iOS.
@@ -792,6 +1213,64 @@ pub unsafe extern "C" fn flowly_stream_pull_pcm(
     true
 }
 
+fn codec_info_from_params(
+    params: &symphonia::core::codecs::CodecParameters,
+    content_length: Option<u64>,
+) -> AudioFormatMeta {
+    let (codec_name, is_lossless) = match params.codec {
+        CODEC_TYPE_FLAC => ("FLAC".to_string(), true),
+        CODEC_TYPE_ALAC => ("ALAC".to_string(), true),
+        CODEC_TYPE_PCM_S16LE | CODEC_TYPE_PCM_S24LE | CODEC_TYPE_PCM_S32LE | CODEC_TYPE_PCM_F32LE => {
+            ("PCM".to_string(), true)
+        }
+        CODEC_TYPE_MP3 => ("MP3".to_string(), false),
+        CODEC_TYPE_AAC => ("AAC".to_string(), false),
+        CODEC_TYPE_VORBIS => ("Vorbis".to_string(), false),
+        CODEC_TYPE_OPUS => ("Opus".to_string(), false),
+        _ => ("Audio".to_string(), false),
+    };
+    let sample_rate = params.sample_rate.unwrap_or(0);
+    let channels = params.channels.map(|c| c.count()).unwrap_or(2);
+    let bit_depth = if is_lossless {
+        params.bits_per_sample
+    } else {
+        None
+    };
+    let mut bitrate_kbps: Option<u32> = None;
+    if !is_lossless {
+        if let (Some(bytes), Some(frames), true) = (content_length, params.n_frames, sample_rate > 0) {
+            let dur = frames as f64 / sample_rate as f64;
+            if dur > 5.0 {
+                let raw = ((bytes as f64 * 8.0 / dur) / 1000.0).round() as i32;
+                if (32..=512).contains(&raw) {
+                    let snapped = if (raw - 320).abs() <= 18 {
+                        320
+                    } else if (raw - 256).abs() <= 16 {
+                        256
+                    } else if (raw - 192).abs() <= 16 {
+                        192
+                    } else if (raw - 128).abs() <= 14 {
+                        128
+                    } else {
+                        raw
+                    };
+                    bitrate_kbps = Some(snapped as u32);
+                }
+            }
+        }
+    }
+    AudioFormatMeta {
+        codec_name,
+        sample_rate,
+        channels,
+        bit_depth,
+        bitrate_kbps,
+        is_lossless,
+        total_frames: params.n_frames,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_symphonia_incremental_decode(
     source: ProgressiveByteSource,
     pcm: Arc<BoundedPcmRingBuffer>,
@@ -799,7 +1278,11 @@ fn run_symphonia_incremental_decode(
     cancelled: Arc<AtomicBool>,
     expected_gen: u64,
     active_gen: Arc<AtomicU64>,
+    format_meta: Arc<Mutex<Option<AudioFormatMeta>>>,
+    seek_slot: Arc<Mutex<Option<SeekRequest>>>,
+    content_length: Option<u64>,
 ) {
+    let probe_source = source.clone();
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = ext_hint {
@@ -827,6 +1310,15 @@ fn run_symphonia_incremental_decode(
         return;
     };
     let track_id = track.id;
+    let time_base = track.codec_params.time_base;
+    let meta = codec_info_from_params(&track.codec_params, content_length);
+    if meta.sample_rate > 0 {
+        pcm.set_format(meta.sample_rate, meta.channels.max(1));
+    }
+    if let Ok(mut g) = format_meta.lock() {
+        *g = Some(meta);
+    }
+
     let mut decoder = match symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
     {
@@ -844,6 +1336,42 @@ fn run_symphonia_incremental_decode(
         if cancelled.load(Ordering::Acquire) || active_gen.load(Ordering::Acquire) != expected_gen {
             pcm.mark_cancelled();
             return;
+        }
+
+        if let Some(req) = seek_slot
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+        {
+            let secs = req.target_sec.max(0.0);
+            let whole = secs.trunc() as u64;
+            let frac = secs.fract();
+            probe_source.set_seek_probe_no_wait(true);
+            let seek_res = format.seek(
+                SeekMode::Accurate,
+                SeekTo::Time {
+                    time: Time::new(whole, frac),
+                    track_id: Some(track_id),
+                },
+            );
+            probe_source.set_seek_probe_no_wait(false);
+            match seek_res {
+                Ok(seeked_to) => {
+                    decoder.reset();
+                    pcm.reset_for_seek();
+                    let actual_sec = if let Some(tb) = time_base {
+                        let t = tb.calc_time(seeked_to.actual_ts);
+                        t.seconds as f64 + t.frac
+                    } else {
+                        secs
+                    };
+                    let _ = req.reply.send(Ok(actual_sec));
+                }
+                Err(e) => {
+                    let _ = req.reply.send(Err(format!("Seek unsupported or failed: {e}")));
+                }
+            }
+            continue;
         }
 
         let packet = match format.next_packet() {
@@ -883,6 +1411,14 @@ fn run_symphonia_incremental_decode(
                 let spec = *decoded.spec();
                 if !format_set {
                     pcm.set_format(spec.rate, spec.channels.count());
+                    if let Ok(mut g) = format_meta.lock() {
+                        if let Some(ref mut m) = *g {
+                            if m.sample_rate == 0 {
+                                m.sample_rate = spec.rate;
+                            }
+                            m.channels = spec.channels.count();
+                        }
+                    }
                     format_set = true;
                 }
                 let need_new = sample_buf
@@ -1085,6 +1621,241 @@ mod tests {
             .flatten()
             .any(|e| e.file_name().to_string_lossy().contains(".tmp."));
         assert!(!has_tmp);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    struct TestRecovery {
+        url: String,
+        client: reqwest::Client,
+    }
+
+    impl StreamRecoveryProvider for TestRecovery {
+        fn http_client(&self) -> reqwest::Client {
+            self.client.clone()
+        }
+        fn current_url(&self) -> String {
+            self.url.clone()
+        }
+        fn refresh_url<'a>(
+            &'a self,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<String>> + Send + 'a>> {
+            Box::pin(async move { None })
+        }
+    }
+
+    #[tokio::test]
+    async fn progressive_seek_before_eof_via_http_range_and_early_metadata() {
+        let payload = make_test_wav_bytes(44_100, 1.5);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = Arc::new(payload.clone());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&payload_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    if let Some(range_line) = req_str
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    {
+                        let spec = range_line.split('=').nth(1).unwrap_or("0-").trim();
+                        let mut parts = spec.split('-');
+                        let start: usize = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+                        let end: usize = parts
+                            .next()
+                            .and_then(|s| if s.is_empty() { None } else { s.parse().ok() })
+                            .unwrap_or(p.len().saturating_sub(1))
+                            .min(p.len().saturating_sub(1));
+                        if start <= end && start < p.len() {
+                            let slice = &p[start..=end];
+                            let hdr = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                p.len(),
+                                slice.len()
+                            );
+                            let _ = sock.write_all(hdr.as_bytes()).await;
+                            let _ = sock.write_all(slice).await;
+                        }
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            p.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        for chunk in p.chunks(16 * 1024) {
+                            if sock.write_all(chunk).await.is_err() {
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let url = format!("http://{addr}/seekable.wav");
+        let client = reqwest::Client::new();
+        let resp = client.get(&url).send().await.unwrap();
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let recovery: Arc<dyn StreamRecoveryProvider> = Arc::new(TestRecovery {
+            url,
+            client,
+        });
+        let session = ProgressiveStreamSession::start_with_recovery(
+            resp,
+            None,
+            None,
+            Some("wav".to_string()),
+            StreamConfig {
+                max_encoded_buffer_bytes: 256 * 1024,
+                max_pcm_frames: 44_100 * 2,
+                initial_prebuffer_frames: 2048,
+                generation: 1,
+            },
+            Arc::clone(&active_gen),
+            Some(recovery),
+        );
+
+        let t0 = Instant::now();
+        while !matches!(session.pcm.state(), StreamState::Ready | StreamState::Eof) {
+            assert!(t0.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let meta = session.format_meta().expect("early metadata should be populated");
+        assert!(meta.is_lossless);
+        assert_eq!(meta.codec_name, "PCM");
+        assert_eq!(meta.bit_depth, Some(16));
+        assert_eq!(meta.sample_rate, 44_100);
+
+        let m_before = session.metrics();
+        assert!(m_before.bytes_received < payload.len() as u64);
+        assert!(m_before.is_seekable);
+
+        let s_clone = Arc::clone(&session);
+        let actual_sec = tokio::task::spawn_blocking(move || s_clone.seek_to_sec(0.8))
+            .await
+            .unwrap()
+            .expect("progressive seek via HTTP Range should succeed before EOF");
+        assert!((actual_sec - 0.8).abs() < 0.05);
+
+        let t1 = Instant::now();
+        while !matches!(session.pcm.state(), StreamState::Ready | StreamState::Eof) {
+            assert!(t1.elapsed() < Duration::from_secs(2));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut left = vec![0.0f32; 1024];
+        let mut right = vec![0.0f32; 1024];
+        let mut written: u32 = 0;
+        let mut st: u8 = 0;
+        let ok = unsafe {
+            flowly_stream_pull_pcm(
+                Arc::as_ptr(&session) as u64,
+                1,
+                left.as_mut_ptr(),
+                right.as_mut_ptr(),
+                1024,
+                &mut written,
+                &mut st,
+            )
+        };
+        assert!(ok);
+        assert!(written > 0);
+        session.cancel();
+    }
+
+    #[tokio::test]
+    async fn network_drop_recovers_seamlessly_via_http_range_and_commits_cache() {
+        let payload = make_test_wav_bytes(44_100, 1.0);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload_srv = Arc::new(payload.clone());
+        let drop_once = Arc::new(AtomicBool::new(true));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let p = Arc::clone(&payload_srv);
+                let do_drop = Arc::clone(&drop_once);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let n = sock.read(&mut req_buf).await.unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                    if let Some(range_line) = req_str
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                    {
+                        let spec = range_line.split('=').nth(1).unwrap_or("0-").trim();
+                        let start: usize = spec
+                            .split('-')
+                            .next()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(0);
+                        let end = p.len().saturating_sub(1);
+                        let slice = &p[start..=end];
+                        let hdr = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            p.len(),
+                            slice.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(slice).await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            p.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        if do_drop.swap(false, Ordering::AcqRel) {
+                            let split = p.len() / 2;
+                            let _ = sock.write_all(&p[..split]).await;
+                            // Drop socket prematurely!
+                        } else {
+                            let _ = sock.write_all(&p).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let cache_dir = std::env::temp_dir().join(format!("flowly_prog_rec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+        let cache = Arc::new(AudioCacheV2::new(cache_dir.clone(), 50));
+        let url = format!("http://{addr}/recover.wav");
+        let client = reqwest::Client::new();
+        let resp = client.get(&url).send().await.unwrap();
+        let active_gen = Arc::new(AtomicU64::new(1));
+        let recovery: Arc<dyn StreamRecoveryProvider> = Arc::new(TestRecovery { url, client });
+        let session = ProgressiveStreamSession::start_with_recovery(
+            resp,
+            Some(Arc::clone(&cache)),
+            Some("ym_u1_q0_rec".to_string()),
+            Some("wav".to_string()),
+            StreamConfig {
+                max_encoded_buffer_bytes: 256 * 1024,
+                max_pcm_frames: 44_100 * 2,
+                initial_prebuffer_frames: 2048,
+                generation: 1,
+            },
+            Arc::clone(&active_gen),
+            Some(recovery),
+        );
+
+        let t0 = Instant::now();
+        while !session.metrics().cache_committed {
+            assert!(t0.elapsed() < Duration::from_secs(3));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let m = session.metrics();
+        assert!(m.retries_count >= 1);
+        assert_eq!(m.bytes_received, payload.len() as u64);
+        assert!(cache.lookup("ym_u1_q0_rec").is_some());
+        session.cancel();
         let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

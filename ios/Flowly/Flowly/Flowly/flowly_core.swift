@@ -821,6 +821,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func searchTracks(query: String) throws  -> [FfiTrack]
     
+    func seekProgressiveStream(streamId: UInt64, targetSec: Double)  -> FfiProgressiveSeekResult
+    
     func setAudioQuality(quality: UInt8) 
     
     func setListener(listener: FlowlyEventListener) 
@@ -1272,6 +1274,15 @@ open func searchTracks(query: String)throws  -> [FfiTrack] {
     return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_search_tracks(self.uniffiClonePointer(),
         FfiConverterString.lower(query),$0
+    )
+})
+}
+    
+open func seekProgressiveStream(streamId: UInt64, targetSec: Double) -> FfiProgressiveSeekResult {
+    return try!  FfiConverterTypeFfiProgressiveSeekResult.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_seek_progressive_stream(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(streamId),
+        FfiConverterDouble.lower(targetSec),$0
     )
 })
 }
@@ -3580,6 +3591,72 @@ public func FfiConverterTypeFfiPostReportResult_lower(_ value: FfiPostReportResu
 }
 
 
+public struct FfiProgressiveSeekResult {
+    public var accepted: Bool
+    public var actualSec: Double
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accepted: Bool, actualSec: Double) {
+        self.accepted = accepted
+        self.actualSec = actualSec
+    }
+}
+
+
+
+extension FfiProgressiveSeekResult: Equatable, Hashable {
+    public static func ==(lhs: FfiProgressiveSeekResult, rhs: FfiProgressiveSeekResult) -> Bool {
+        if lhs.accepted != rhs.accepted {
+            return false
+        }
+        if lhs.actualSec != rhs.actualSec {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(accepted)
+        hasher.combine(actualSec)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProgressiveSeekResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProgressiveSeekResult {
+        return
+            try FfiProgressiveSeekResult(
+                accepted: FfiConverterBool.read(from: &buf), 
+                actualSec: FfiConverterDouble.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProgressiveSeekResult, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.accepted, into: &buf)
+        FfiConverterDouble.write(value.actualSec, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProgressiveSeekResult_lift(_ buf: RustBuffer) throws -> FfiProgressiveSeekResult {
+    return try FfiConverterTypeFfiProgressiveSeekResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProgressiveSeekResult_lower(_ value: FfiProgressiveSeekResult) -> RustBuffer {
+    return FfiConverterTypeFfiProgressiveSeekResult.lower(value)
+}
+
+
 public struct FfiProgressiveStreamInfo {
     public var streamId: UInt64
     public var rawPtr: UInt64
@@ -3588,6 +3665,11 @@ public struct FfiProgressiveStreamInfo {
     public var cachedPath: String?
     public var sampleRate: UInt32
     public var channels: UInt32
+    public var codecName: String
+    public var bitDepth: UInt32?
+    public var bitrateKbps: UInt32?
+    public var isLossless: Bool
+    public var isSeekable: Bool
     public var endpointHost: String
     public var urlResolveMs: Double
     public var httpTtfbMs: Double
@@ -3595,7 +3677,7 @@ public struct FfiProgressiveStreamInfo {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(streamId: UInt64, rawPtr: UInt64, generation: UInt64, cacheKey: String, cachedPath: String?, sampleRate: UInt32, channels: UInt32, endpointHost: String, urlResolveMs: Double, httpTtfbMs: Double, initialBufferMs: Double) {
+    public init(streamId: UInt64, rawPtr: UInt64, generation: UInt64, cacheKey: String, cachedPath: String?, sampleRate: UInt32, channels: UInt32, codecName: String, bitDepth: UInt32?, bitrateKbps: UInt32?, isLossless: Bool, isSeekable: Bool, endpointHost: String, urlResolveMs: Double, httpTtfbMs: Double, initialBufferMs: Double) {
         self.streamId = streamId
         self.rawPtr = rawPtr
         self.generation = generation
@@ -3603,6 +3685,11 @@ public struct FfiProgressiveStreamInfo {
         self.cachedPath = cachedPath
         self.sampleRate = sampleRate
         self.channels = channels
+        self.codecName = codecName
+        self.bitDepth = bitDepth
+        self.bitrateKbps = bitrateKbps
+        self.isLossless = isLossless
+        self.isSeekable = isSeekable
         self.endpointHost = endpointHost
         self.urlResolveMs = urlResolveMs
         self.httpTtfbMs = httpTtfbMs
@@ -3635,6 +3722,21 @@ extension FfiProgressiveStreamInfo: Equatable, Hashable {
         if lhs.channels != rhs.channels {
             return false
         }
+        if lhs.codecName != rhs.codecName {
+            return false
+        }
+        if lhs.bitDepth != rhs.bitDepth {
+            return false
+        }
+        if lhs.bitrateKbps != rhs.bitrateKbps {
+            return false
+        }
+        if lhs.isLossless != rhs.isLossless {
+            return false
+        }
+        if lhs.isSeekable != rhs.isSeekable {
+            return false
+        }
         if lhs.endpointHost != rhs.endpointHost {
             return false
         }
@@ -3658,6 +3760,11 @@ extension FfiProgressiveStreamInfo: Equatable, Hashable {
         hasher.combine(cachedPath)
         hasher.combine(sampleRate)
         hasher.combine(channels)
+        hasher.combine(codecName)
+        hasher.combine(bitDepth)
+        hasher.combine(bitrateKbps)
+        hasher.combine(isLossless)
+        hasher.combine(isSeekable)
         hasher.combine(endpointHost)
         hasher.combine(urlResolveMs)
         hasher.combine(httpTtfbMs)
@@ -3680,6 +3787,11 @@ public struct FfiConverterTypeFfiProgressiveStreamInfo: FfiConverterRustBuffer {
                 cachedPath: FfiConverterOptionString.read(from: &buf), 
                 sampleRate: FfiConverterUInt32.read(from: &buf), 
                 channels: FfiConverterUInt32.read(from: &buf), 
+                codecName: FfiConverterString.read(from: &buf), 
+                bitDepth: FfiConverterOptionUInt32.read(from: &buf), 
+                bitrateKbps: FfiConverterOptionUInt32.read(from: &buf), 
+                isLossless: FfiConverterBool.read(from: &buf), 
+                isSeekable: FfiConverterBool.read(from: &buf), 
                 endpointHost: FfiConverterString.read(from: &buf), 
                 urlResolveMs: FfiConverterDouble.read(from: &buf), 
                 httpTtfbMs: FfiConverterDouble.read(from: &buf), 
@@ -3695,6 +3807,11 @@ public struct FfiConverterTypeFfiProgressiveStreamInfo: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.cachedPath, into: &buf)
         FfiConverterUInt32.write(value.sampleRate, into: &buf)
         FfiConverterUInt32.write(value.channels, into: &buf)
+        FfiConverterString.write(value.codecName, into: &buf)
+        FfiConverterOptionUInt32.write(value.bitDepth, into: &buf)
+        FfiConverterOptionUInt32.write(value.bitrateKbps, into: &buf)
+        FfiConverterBool.write(value.isLossless, into: &buf)
+        FfiConverterBool.write(value.isSeekable, into: &buf)
         FfiConverterString.write(value.endpointHost, into: &buf)
         FfiConverterDouble.write(value.urlResolveMs, into: &buf)
         FfiConverterDouble.write(value.httpTtfbMs, into: &buf)
@@ -3724,18 +3841,22 @@ public struct FfiProgressiveStreamMetrics {
     public var framesDecoded: UInt64
     public var framesConsumed: UInt64
     public var underrunCount: UInt64
+    public var retriesCount: UInt64
     public var cacheCommitted: Bool
+    public var isSeekable: Bool
     public var cachedPath: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(stateCode: UInt8, availableFrames: UInt64, framesDecoded: UInt64, framesConsumed: UInt64, underrunCount: UInt64, cacheCommitted: Bool, cachedPath: String?) {
+    public init(stateCode: UInt8, availableFrames: UInt64, framesDecoded: UInt64, framesConsumed: UInt64, underrunCount: UInt64, retriesCount: UInt64, cacheCommitted: Bool, isSeekable: Bool, cachedPath: String?) {
         self.stateCode = stateCode
         self.availableFrames = availableFrames
         self.framesDecoded = framesDecoded
         self.framesConsumed = framesConsumed
         self.underrunCount = underrunCount
+        self.retriesCount = retriesCount
         self.cacheCommitted = cacheCommitted
+        self.isSeekable = isSeekable
         self.cachedPath = cachedPath
     }
 }
@@ -3759,7 +3880,13 @@ extension FfiProgressiveStreamMetrics: Equatable, Hashable {
         if lhs.underrunCount != rhs.underrunCount {
             return false
         }
+        if lhs.retriesCount != rhs.retriesCount {
+            return false
+        }
         if lhs.cacheCommitted != rhs.cacheCommitted {
+            return false
+        }
+        if lhs.isSeekable != rhs.isSeekable {
             return false
         }
         if lhs.cachedPath != rhs.cachedPath {
@@ -3774,7 +3901,9 @@ extension FfiProgressiveStreamMetrics: Equatable, Hashable {
         hasher.combine(framesDecoded)
         hasher.combine(framesConsumed)
         hasher.combine(underrunCount)
+        hasher.combine(retriesCount)
         hasher.combine(cacheCommitted)
+        hasher.combine(isSeekable)
         hasher.combine(cachedPath)
     }
 }
@@ -3792,7 +3921,9 @@ public struct FfiConverterTypeFfiProgressiveStreamMetrics: FfiConverterRustBuffe
                 framesDecoded: FfiConverterUInt64.read(from: &buf), 
                 framesConsumed: FfiConverterUInt64.read(from: &buf), 
                 underrunCount: FfiConverterUInt64.read(from: &buf), 
+                retriesCount: FfiConverterUInt64.read(from: &buf), 
                 cacheCommitted: FfiConverterBool.read(from: &buf), 
+                isSeekable: FfiConverterBool.read(from: &buf), 
                 cachedPath: FfiConverterOptionString.read(from: &buf)
         )
     }
@@ -3803,7 +3934,9 @@ public struct FfiConverterTypeFfiProgressiveStreamMetrics: FfiConverterRustBuffe
         FfiConverterUInt64.write(value.framesDecoded, into: &buf)
         FfiConverterUInt64.write(value.framesConsumed, into: &buf)
         FfiConverterUInt64.write(value.underrunCount, into: &buf)
+        FfiConverterUInt64.write(value.retriesCount, into: &buf)
         FfiConverterBool.write(value.cacheCommitted, into: &buf)
+        FfiConverterBool.write(value.isSeekable, into: &buf)
         FfiConverterOptionString.write(value.cachedPath, into: &buf)
     }
 }
@@ -8413,6 +8546,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_search_tracks() != 63911) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_seek_progressive_stream() != 40239) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_set_audio_quality() != 698) {
