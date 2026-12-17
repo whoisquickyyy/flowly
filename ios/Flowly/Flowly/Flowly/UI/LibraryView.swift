@@ -7,34 +7,81 @@ private struct TransitionPair: Identifiable {
     let to: FfiTrack
 }
 
+private enum LibrarySectionKind: String, CaseIterable, Identifiable, Codable {
+    case recentlyAdded = "Недавно добавленные"
+    case artists = "Твои артисты"
+    case playlists = "Плейлисты"
+    case albums = "Альбомы"
+    var id: String { rawValue }
+
+    var icon: String {
+        switch self {
+        case .recentlyAdded: return "clock.badge.checkmark"
+        case .artists: return "person.2"
+        case .playlists: return "square.stack"
+        case .albums: return "opticaldisc"
+        }
+    }
+}
+
+private struct LocalCustomPlaylist: Identifiable, Codable, Hashable {
+    let id: String
+    var title: String
+    var trackIds: [String]
+}
+
 struct LibraryView: View {
     @Environment(AudioEngineManager.self) private var audioEngine
     @Environment(PlayerStore.self) private var playerStore
     @Binding var showLoginSheet: Bool
 
-    enum LibraryFilter: String, CaseIterable, Identifiable {
-        case all = "Все"
-        case playlists = "Плейлисты"
-        case tracks = "Треки"
-        case offline = "Офлайн"
-        var id: String { rawValue }
-    }
-
-    @State private var selectedFilter: LibraryFilter = .all
     @State private var showSearchField = false
     @State private var filterText = ""
-    @State private var offlineOnlyFilter = false
     @State private var selectedArtistNav: String?
     @State private var editingTransition: TransitionPair?
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
     @State private var scrollOffset: CGFloat = 0
+    @State private var showCustomizeSheet = false
+    @State private var showCreatePlaylistSheet = false
+    @State private var newPlaylistTitle = ""
+    @State private var sectionOrder: [LibrarySectionKind] = LibraryView.loadSectionOrder()
+    @State private var hiddenSections: Set<LibrarySectionKind> = LibraryView.loadHiddenSections()
+    @State private var customPlaylists: [LocalCustomPlaylist] = LibraryView.loadCustomPlaylists()
+
+    private static let orderKey = "flowly_library_section_order"
+    private static let hiddenKey = "flowly_library_section_hidden"
+    private static let customPlaylistsKey = "flowly_library_custom_playlists"
+
+    private static func loadSectionOrder() -> [LibrarySectionKind] {
+        if let raw = UserDefaults.standard.stringArray(forKey: orderKey) {
+            let parsed = raw.compactMap(LibrarySectionKind.init(rawValue:))
+            let missing = LibrarySectionKind.allCases.filter { !parsed.contains($0) }
+            if !parsed.isEmpty { return parsed + missing }
+        }
+        return LibrarySectionKind.allCases
+    }
+
+    private static func loadHiddenSections() -> Set<LibrarySectionKind> {
+        let raw = UserDefaults.standard.stringArray(forKey: hiddenKey) ?? []
+        return Set(raw.compactMap(LibrarySectionKind.init(rawValue:)))
+    }
+
+    private static func loadCustomPlaylists() -> [LocalCustomPlaylist] {
+        guard let data = UserDefaults.standard.data(forKey: customPlaylistsKey),
+              let decoded = try? JSONDecoder().decode([LocalCustomPlaylist].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    private func persistSectionSettings() {
+        UserDefaults.standard.set(sectionOrder.map(\.rawValue), forKey: Self.orderKey)
+        UserDefaults.standard.set(Array(hiddenSections).map(\.rawValue), forKey: Self.hiddenKey)
+    }
 
     private var filteredLikedTracks: [FfiTrack] {
-        var list = playerStore.likedTracks
-        if offlineOnlyFilter {
-            list = list.filter { playerStore.isDownloadedOffline($0.id) }
-        }
+        let list = playerStore.likedTracks
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return list }
         return list.filter {
@@ -43,8 +90,31 @@ struct LibraryView: View {
         }
     }
 
+    private var offlineTracks: [FfiTrack] {
+        var seen = Set<String>()
+        var out: [FfiTrack] = []
+        for t in playerStore.likedTracks + playerStore.history + playerStore.queue {
+            if playerStore.isDownloadedOffline(t.id), seen.insert(t.id).inserted {
+                out.append(t)
+            }
+        }
+        return out
+    }
+
     private var isPlayingLiked: Bool {
         audioEngine.isPlaying && playerStore.currentContextName == "Любимые треки"
+    }
+
+    private var historyArtists: [(name: String, artworkUrl: String)] {
+        playerStore.historyBasedArtists(limit: 12)
+    }
+
+    private var allDisplayPlaylists: [FfiPlaylist] {
+        let customFfi: [FfiPlaylist] = customPlaylists.map { cp in
+            let tracks = playerStore.likedTracks.filter { cp.trackIds.contains($0.id) }
+            return FfiPlaylist(id: cp.id, title: cp.title, description: nil, artworkUrl: tracks.first?.artworkUrl, tracks: tracks)
+        }
+        return customFfi + playerStore.playlists
     }
 
     var body: some View {
@@ -70,66 +140,11 @@ struct LibraryView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         ScrollView(showsIndicators: false) {
-                            VStack(alignment: .leading, spacing: AtmosphereSpacing.sectionGap) {
-                                HStack {
-                                    Text("Медиатека")
-                                        .font(AtmosphereTypography.pageTitle)
-                                        .foregroundStyle(AtmospherePalette.primaryText)
-
-                                    Spacer()
-
-                                    GlassControl(action: {
-                                        withAnimation(AtmosphereMotion.snappy) {
-                                            showSearchField.toggle()
-                                            if !showSearchField { filterText = "" }
-                                        }
-                                    }, size: 36) {
-                                        Image(systemName: showSearchField ? "xmark" : "magnifyingglass")
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(AtmospherePalette.primaryText)
-                                    }
-                                    .accessibilityLabel("Поиск в медиатеке")
-                                }
-                                .padding(.horizontal, AtmosphereSpacing.pageMargin)
-                                .padding(.top, 4)
-                                .atmosphereScrollAnchor()
-
-                                // Compact filter pills
-                                ScrollView(.horizontal, showsIndicators: false) {
-                                    HStack(spacing: 8) {
-                                        ForEach(LibraryFilter.allCases) { filter in
-                                            let active = selectedFilter == filter
-                                            Button {
-                                                Haptics.light()
-                                                withAnimation(AtmosphereMotion.snappy) {
-                                                    selectedFilter = filter
-                                                    offlineOnlyFilter = (filter == .offline)
-                                                }
-                                            } label: {
-                                                Text(filter.rawValue)
-                                                    .font(AtmosphereTypography.pill)
-                                                    .padding(.horizontal, 14)
-                                                    .padding(.vertical, 8)
-                                                    .background {
-                                                        if active {
-                                                            Capsule().fill(AtmospherePalette.primaryText)
-                                                        } else {
-                                                            Capsule().fill(.white.opacity(0.08))
-                                                        }
-                                                    }
-                                                    .overlay {
-                                                        if !active {
-                                                            Capsule().stroke(.white.opacity(0.14), lineWidth: 0.6)
-                                                        }
-                                                    }
-                                                    .foregroundStyle(active ? .black : AtmospherePalette.primaryText.opacity(0.86))
-                                            }
-                                            .buttonStyle(.plain)
-                                        }
-                                    }
+                            LazyVStack(alignment: .leading, spacing: AtmosphereSpacing.sectionGap) {
+                                headerBar
                                     .padding(.horizontal, AtmosphereSpacing.pageMargin)
-                                }
-                                .padding(.top, -12)
+                                    .padding(.top, 4)
+                                    .atmosphereScrollAnchor()
 
                                 if showSearchField {
                                     searchFilterBar
@@ -137,14 +152,23 @@ struct LibraryView: View {
                                         .transition(.opacity.combined(with: .move(edge: .top)))
                                 }
 
-                                // 2-Column Artwork Grid (Любимые + Playlists) matching Atmosphere reference
-                                if selectedFilter == .all || selectedFilter == .playlists {
-                                    playlistsGrid
-                                }
-
-                                // Track List (Любимые / Офлайн)
-                                if selectedFilter != .playlists {
+                                if showSearchField && !filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                                     likedTracksSection
+                                } else {
+                                    // 2. Hero «Всё, что любишь»
+                                    likedHeroCard
+                                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                                    // 3. Compact cards: История & Офлайн
+                                    compactQuickCards
+                                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                                    // 4-7. User-ordered editorial sections
+                                    ForEach(sectionOrder) { kind in
+                                        if !hiddenSections.contains(kind) {
+                                            sectionView(for: kind)
+                                        }
+                                    }
                                 }
                             }
                             .padding(.bottom, AtmosphereSpacing.dockClearance)
@@ -196,11 +220,383 @@ struct LibraryView: View {
             .sheet(item: $editingTransition) { pair in
                 TransitionEditorView(contextId: pair.contextId, fromTrack: pair.from, toTrack: pair.to)
             }
+            .sheet(isPresented: $showCustomizeSheet) {
+                LibraryCustomizeSheet(
+                    sectionOrder: $sectionOrder,
+                    hiddenSections: $hiddenSections,
+                    onSave: persistSectionSettings
+                )
+                .presentationDetents([.medium])
+            }
+            .alert("Новый плейлист", isPresented: $showCreatePlaylistSheet) {
+                TextField("Название плейлиста", text: $newPlaylistTitle)
+                Button("Создать") {
+                    let trimmed = newPlaylistTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !trimmed.isEmpty else { return }
+                    let created = LocalCustomPlaylist(
+                        id: "local_\(UUID().uuidString)",
+                        title: trimmed,
+                        trackIds: playerStore.currentTrack.map { [$0.id] } ?? []
+                    )
+                    customPlaylists.insert(created, at: 0)
+                    if let data = try? JSONEncoder().encode(customPlaylists) {
+                        UserDefaults.standard.set(data, forKey: Self.customPlaylistsKey)
+                    }
+                    newPlaylistTitle = ""
+                    showToast("Плейлист «\(trimmed)» создан")
+                }
+                Button("Отмена", role: .cancel) {
+                    newPlaylistTitle = ""
+                }
+            } message: {
+                Text("Создаст локальный плейлист в вашей медиатеке")
+            }
             .toolbar(.hidden, for: .navigationBar)
             .task(id: playerStore.isAuthorized) {
                 if playerStore.isAuthorized && (playerStore.likedTracks.isEmpty || playerStore.isLibraryPartialFromCache) {
                     await playerStore.loadLibrary()
                 }
+                playerStore.loadLazyReleasesIfNeeded()
+            }
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            Text("Медиатека")
+                .font(AtmosphereTypography.pageTitle)
+                .foregroundStyle(AtmospherePalette.primaryText)
+
+            Spacer()
+
+            GlassControl(action: {
+                withAnimation(AtmosphereMotion.snappy) {
+                    showSearchField.toggle()
+                    if !showSearchField { filterText = "" }
+                }
+            }, size: 36) {
+                Image(systemName: showSearchField ? "xmark" : "magnifyingglass")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+            }
+            .accessibilityLabel("Поиск в медиатеке")
+
+            GlassControl(action: {
+                showCreatePlaylistSheet = true
+            }, size: 36) {
+                Image(systemName: "plus")
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+            }
+            .accessibilityLabel("Создать плейлист")
+
+            GlassControl(action: {
+                showCustomizeSheet = true
+            }, size: 36) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+            }
+            .accessibilityLabel("Настроить разделы медиатеки")
+        }
+    }
+
+    private var compactQuickCards: some View {
+        HStack(spacing: 12) {
+            NavigationLink {
+                LibraryHistoryDetailView()
+            } label: {
+                quickNavCard(
+                    title: "История",
+                    subtitle: "\(playerStore.history.count) треков",
+                    icon: "clock.arrow.circlepath"
+                )
+            }
+            .buttonStyle(.plain)
+
+            NavigationLink {
+                LibraryOfflineDetailView()
+            } label: {
+                quickNavCard(
+                    title: "Офлайн",
+                    subtitle: "\(offlineTracks.count) треков",
+                    icon: "arrow.down.circle.fill"
+                )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    private func quickNavCard(title: String, subtitle: String, icon: String) -> some View {
+        HStack(spacing: 12) {
+            Image(systemName: icon)
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundStyle(playerStore.effectiveAccentColor)
+                .frame(width: 36, height: 36)
+                .background(playerStore.effectiveAccentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(AtmosphereTypography.ui(size: 15, weight: .semibold))
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                    .lineLimit(1)
+                Text(subtitle)
+                    .font(AtmosphereTypography.caption)
+                    .foregroundStyle(AtmospherePalette.secondaryText)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 0)
+
+            Image(systemName: "chevron.right")
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(AtmospherePalette.secondaryText)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 12)
+        .flowlySurface(in: RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous))
+        .overlay {
+            RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous)
+                .stroke(AtmospherePalette.subtleBorder, lineWidth: 0.6)
+        }
+    }
+
+    @ViewBuilder
+    private func sectionView(for kind: LibrarySectionKind) -> some View {
+        switch kind {
+        case .recentlyAdded:
+            if !playerStore.likedTracks.isEmpty {
+                recentlyAddedSection
+            }
+        case .artists:
+            if !historyArtists.isEmpty {
+                artistsCarouselSection
+            }
+        case .playlists:
+            if !allDisplayPlaylists.isEmpty {
+                playlistsCarouselSection
+            }
+        case .albums:
+            if !playerStore.recentArtistReleases.isEmpty {
+                albumsCarouselSection
+            }
+        }
+    }
+
+    private var recentlyAddedSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Text("Недавно добавленные")
+                    .font(AtmosphereTypography.sectionTitle)
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                Spacer()
+                NavigationLink {
+                    LikedTracksDetailView()
+                } label: {
+                    Text("Все")
+                        .font(AtmosphereTypography.caption.weight(.semibold))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+            LazyVStack(spacing: 4) {
+                ForEach(Array(playerStore.likedTracks.prefix(4)), id: \.id) { track in
+                    TrackRow(
+                        track: track,
+                        isCurrent: playerStore.currentTrack?.id == track.id,
+                        isPlaying: audioEngine.isPlaying,
+                        isLiked: playerStore.likedTrackIds.contains(track.id),
+                        accent: playerStore.effectiveAccentColor,
+                        onTap: {
+                            Task { await playerStore.playLikedTracks(startingAt: track, shuffled: false) }
+                        },
+                        onToggleLike: {
+                            Task { await playerStore.toggleLike(track: track) }
+                        },
+                        onQueueNext: {
+                            playerStore.playNextInQueue(track)
+                            showToast("Сыграет следующим")
+                        },
+                        onNavigateArtist: {
+                            selectedArtistNav = track.artist
+                        }
+                    )
+                }
+            }
+            .padding(.horizontal, AtmosphereSpacing.pageMargin)
+        }
+    }
+
+    private var artistsCarouselSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Твои артисты")
+                    .font(AtmosphereTypography.sectionTitle)
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                Spacer()
+                NavigationLink {
+                    LibraryArtistsDetailView()
+                } label: {
+                    Text("Все")
+                        .font(AtmosphereTypography.caption.weight(.semibold))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 16) {
+                    ForEach(historyArtists, id: \.name) { artist in
+                        NavigationLink {
+                            ArtistDetailView(artistName: artist.name)
+                        } label: {
+                            VStack(spacing: 8) {
+                                CachedAsyncImage(url: URL(string: artist.artworkUrl), targetSize: CGSize(width: 82, height: 82)) {
+                                    FlowlyTokens.surfaceLow
+                                        .overlay { Image(systemName: "person.fill").foregroundStyle(.secondary) }
+                                }
+                                .frame(width: 82, height: 82)
+                                .clipShape(Circle())
+                                .overlay {
+                                    Circle().stroke(AtmospherePalette.subtleBorder, lineWidth: 0.75)
+                                }
+
+                                Text(artist.name)
+                                    .font(AtmosphereTypography.caption.weight(.semibold))
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                                    .lineLimit(1)
+                                    .frame(width: 86)
+                            }
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+            }
+        }
+    }
+
+    private var playlistsCarouselSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Плейлисты")
+                    .font(AtmosphereTypography.sectionTitle)
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                Spacer()
+                NavigationLink {
+                    LibraryPlaylistsDetailView(playlists: allDisplayPlaylists)
+                } label: {
+                    Text("Все")
+                        .font(AtmosphereTypography.caption.weight(.semibold))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(allDisplayPlaylists, id: \.id) { playlist in
+                        NavigationLink {
+                            PlaylistDetailView(playlist: playlist)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                PlaylistArtworkView(
+                                    playlist: playlist,
+                                    size: 146,
+                                    cornerRadius: AtmosphereSpacing.radiusMd
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous)
+                                        .stroke(AtmospherePalette.subtleBorder, lineWidth: 0.5)
+                                }
+
+                                Text(playlist.title)
+                                    .font(AtmosphereTypography.cardTitle)
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                                    .lineLimit(1)
+                                Text("\(playlist.tracks.count) треков")
+                                    .font(AtmosphereTypography.metadata)
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 146, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu {
+                            if let first = playlist.tracks.first {
+                                Button {
+                                    Task { await playerStore.playTrack(first, queueContext: playlist.tracks, contextName: playlist.title) }
+                                } label: {
+                                    Label("Слушать", systemImage: "play.fill")
+                                }
+                                Button {
+                                    Task { await playerStore.playShuffled(tracks: playlist.tracks, contextName: playlist.title) }
+                                } label: {
+                                    Label("Перемешать", systemImage: "shuffle")
+                                }
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+            }
+        }
+    }
+
+    private var albumsCarouselSection: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Альбомы")
+                    .font(AtmosphereTypography.sectionTitle)
+                    .foregroundStyle(AtmospherePalette.primaryText)
+                Spacer()
+                NavigationLink {
+                    LibraryAlbumsDetailView(releases: playerStore.recentArtistReleases)
+                } label: {
+                    Text("Все")
+                        .font(AtmosphereTypography.caption.weight(.semibold))
+                        .foregroundStyle(AtmospherePalette.secondaryText)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 14) {
+                    ForEach(playerStore.recentArtistReleases) { rel in
+                        NavigationLink {
+                            ArtistDetailView(artistName: rel.artistName)
+                        } label: {
+                            VStack(alignment: .leading, spacing: 8) {
+                                CachedAsyncImage(url: URL(string: rel.artworkUrl), targetSize: CGSize(width: 140, height: 140)) {
+                                    Color.white.opacity(0.08)
+                                }
+                                .frame(width: 140, height: 140)
+                                .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous)
+                                        .stroke(AtmospherePalette.subtleBorder, lineWidth: 0.5)
+                                }
+
+                                Text(rel.title)
+                                    .font(AtmosphereTypography.cardTitle)
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                                    .lineLimit(1)
+                                Text("\(rel.artistName) · \(rel.year)")
+                                    .font(AtmosphereTypography.metadata)
+                                    .foregroundStyle(AtmospherePalette.secondaryText)
+                                    .lineLimit(1)
+                            }
+                            .frame(width: 140, alignment: .leading)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
             }
         }
     }
@@ -221,7 +617,8 @@ struct LibraryView: View {
                             .tracking(0.8)
                             .foregroundStyle(.white.opacity(0.65))
 
-                        Text("Любимые треки")
+                        Text("Всё, что любишь")
+                            .font(AtmosphereTypography.cardTitle)
                             .font(.title2.bold())
                             .foregroundStyle(.white)
 
@@ -499,7 +896,7 @@ struct LibraryView: View {
     private var likedTracksSection: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
-                Text(offlineOnlyFilter ? "Офлайн-треки" : "Любимые треки")
+                Text("Любимые треки")
                     .font(AtmosphereTypography.sectionTitle)
                     .foregroundStyle(AtmospherePalette.primaryText)
                 Spacer()
@@ -603,6 +1000,387 @@ struct LibraryView: View {
                 toastMessage = nil
             }
         }
+    }
+}
+
+private struct LibraryCustomizeSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @Binding var sectionOrder: [LibrarySectionKind]
+    @Binding var hiddenSections: Set<LibrarySectionKind>
+    let onSave: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("Порядок и видимость разделов") {
+                    ForEach(sectionOrder) { kind in
+                        HStack(spacing: 12) {
+                            Image(systemName: kind.icon)
+                                .foregroundStyle(.secondary)
+                            Text(kind.rawValue)
+                            Spacer()
+                            Toggle("", isOn: Binding(
+                                get: { !hiddenSections.contains(kind) },
+                                set: { visible in
+                                    if visible { hiddenSections.remove(kind) } else { hiddenSections.insert(kind) }
+                                    onSave()
+                                }
+                            ))
+                            .labelsHidden()
+                        }
+                    }
+                    .onMove { from, to in
+                        sectionOrder.move(fromOffsets: from, toOffset: to)
+                        onSave()
+                    }
+                }
+            }
+            .environment(\.editMode, .constant(.active))
+            .navigationTitle("Разделы")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Готово") { dismiss() }
+                }
+            }
+        }
+    }
+}
+
+private struct LibraryTrackCollectionDetailView: View {
+    @Environment(AudioEngineManager.self) private var audioEngine
+    @Environment(PlayerStore.self) private var playerStore
+    let title: String
+    let tracks: [FfiTrack]
+
+    enum SortKind: String, CaseIterable { case recent = "Недавние", title = "Название", artist = "Артист" }
+    @State private var search = ""
+    @State private var sort: SortKind = .recent
+    @State private var isGrid = false
+    @State private var selectedArtist: String?
+
+    private var displayed: [FfiTrack] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        var list = q.isEmpty ? tracks : tracks.filter {
+            $0.title.localizedCaseInsensitiveContains(q) || $0.artist.localizedCaseInsensitiveContains(q)
+        }
+        switch sort {
+        case .recent: break
+        case .title: list.sort { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
+        case .artist: list.sort { $0.artist.localizedCaseInsensitiveCompare($1.artist) == .orderedAscending }
+        }
+        return list
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    TextField("Поиск…", text: $search)
+                        .textFieldStyle(.roundedBorder)
+                    Menu {
+                        ForEach(SortKind.allCases, id: \.self) { s in
+                            Button { sort = s } label: {
+                                Label(s.rawValue, systemImage: sort == s ? "checkmark" : "arrow.up.arrow.down")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "arrow.up.arrow.down.circle")
+                            .font(.title3)
+                    }
+                    Button { isGrid.toggle() } label: {
+                        Image(systemName: isGrid ? "list.bullet" : "square.grid.2x2")
+                            .font(.title3)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                if displayed.isEmpty {
+                    ContentUnavailableView("Пусто", systemImage: "music.note", description: Text("Нет треков в этом разделе"))
+                        .padding(.top, 40)
+                } else if isGrid {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 16) {
+                        ForEach(displayed, id: \.id) { track in
+                            Button {
+                                Task { await playerStore.playTrack(track, queueContext: displayed, contextName: title) }
+                            } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    CachedAsyncImage(url: URL(string: track.artworkUrl), targetSize: CGSize(width: 160, height: 160)) {
+                                        Color.white.opacity(0.08)
+                                    }
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                    Text(track.title).font(AtmosphereTypography.cardTitle).foregroundStyle(AtmospherePalette.primaryText).lineLimit(1)
+                                    Text(track.artist).font(AtmosphereTypography.caption).foregroundStyle(AtmospherePalette.secondaryText).lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button { Task { await playerStore.playTrack(track, queueContext: displayed, contextName: title) } } label: { Label("Слушать", systemImage: "play.fill") }
+                                Button { playerStore.playNextInQueue(track) } label: { Label("Играть следующим", systemImage: "text.insert") }
+                                Button { selectedArtist = track.artist } label: { Label("К артисту", systemImage: "person") }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                } else {
+                    LazyVStack(spacing: 4) {
+                        ForEach(displayed, id: \.id) { track in
+                            TrackRow(
+                                track: track,
+                                isCurrent: playerStore.currentTrack?.id == track.id,
+                                isPlaying: audioEngine.isPlaying,
+                                isLiked: playerStore.likedTrackIds.contains(track.id),
+                                accent: playerStore.effectiveAccentColor,
+                                onTap: { Task { await playerStore.playTrack(track, queueContext: displayed, contextName: title) } },
+                                onToggleLike: { Task { await playerStore.toggleLike(track: track) } },
+                                onQueueNext: { playerStore.playNextInQueue(track) },
+                                onNavigateArtist: { selectedArtist = track.artist }
+                            )
+                        }
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                }
+            }
+            .padding(.bottom, AtmosphereSpacing.dockClearance)
+        }
+        .background(AtmospherePalette.oledBlack.ignoresSafeArea())
+        .navigationTitle(title)
+        .navigationDestination(item: $selectedArtist) { ArtistDetailView(artistName: $0) }
+    }
+}
+
+private struct LibraryHistoryDetailView: View {
+    @Environment(PlayerStore.self) private var playerStore
+    var body: some View {
+        LibraryTrackCollectionDetailView(title: "История", tracks: playerStore.history.reversed())
+    }
+}
+
+private struct LibraryOfflineDetailView: View {
+    @Environment(PlayerStore.self) private var playerStore
+    var body: some View {
+        let offline = (playerStore.likedTracks + playerStore.history).filter { playerStore.isDownloadedOffline($0.id) }
+        LibraryTrackCollectionDetailView(title: "Офлайн", tracks: offline)
+    }
+}
+
+private struct LibraryArtistsDetailView: View {
+    @Environment(PlayerStore.self) private var playerStore
+    @State private var search = ""
+    @State private var sortByName = false
+    @State private var isGrid = true
+
+    private var displayed: [(name: String, artworkUrl: String)] {
+        let base = playerStore.historyBasedArtists(limit: 40)
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = q.isEmpty ? base : base.filter { $0.name.localizedCaseInsensitiveContains(q) }
+        return sortByName ? filtered.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending } : filtered
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    TextField("Поиск артиста…", text: $search).textFieldStyle(.roundedBorder)
+                    Button { sortByName.toggle() } label: {
+                        Image(systemName: sortByName ? "textformat.abc" : "flame")
+                            .font(.title3)
+                    }
+                    Button { isGrid.toggle() } label: {
+                        Image(systemName: isGrid ? "list.bullet" : "square.grid.2x2")
+                            .font(.title3)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                if isGrid {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 18) {
+                        ForEach(displayed, id: \.name) { artist in
+                            NavigationLink { ArtistDetailView(artistName: artist.name) } label: {
+                                VStack(spacing: 8) {
+                                    CachedAsyncImage(url: URL(string: artist.artworkUrl), targetSize: CGSize(width: 90, height: 90)) {
+                                        Color.white.opacity(0.08)
+                                    }
+                                    .frame(width: 90, height: 90)
+                                    .clipShape(Circle())
+                                    Text(artist.name).font(AtmosphereTypography.caption.weight(.semibold)).foregroundStyle(AtmospherePalette.primaryText).lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                } else {
+                    LazyVStack(spacing: 10) {
+                        ForEach(displayed, id: \.name) { artist in
+                            NavigationLink { ArtistDetailView(artistName: artist.name) } label: {
+                                HStack(spacing: 12) {
+                                    CachedAsyncImage(url: URL(string: artist.artworkUrl), targetSize: CGSize(width: 48, height: 48)) {
+                                        Color.white.opacity(0.08)
+                                    }
+                                    .frame(width: 48, height: 48)
+                                    .clipShape(Circle())
+                                    Text(artist.name).font(AtmosphereTypography.body).foregroundStyle(AtmospherePalette.primaryText)
+                                    Spacer()
+                                    Image(systemName: "chevron.right").foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+                                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, AtmosphereSpacing.dockClearance)
+        }
+        .background(AtmospherePalette.oledBlack.ignoresSafeArea())
+        .navigationTitle("Твои артисты")
+    }
+}
+
+private struct LibraryPlaylistsDetailView: View {
+    @Environment(PlayerStore.self) private var playerStore
+    let playlists: [FfiPlaylist]
+    @State private var search = ""
+    @State private var sortByTitle = false
+    @State private var isGrid = true
+
+    private var displayed: [FfiPlaylist] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filtered = q.isEmpty ? playlists : playlists.filter { $0.title.localizedCaseInsensitiveContains(q) }
+        return sortByTitle ? filtered.sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending } : filtered
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    TextField("Поиск плейлиста…", text: $search).textFieldStyle(.roundedBorder)
+                    Button { sortByTitle.toggle() } label: {
+                        Image(systemName: sortByTitle ? "textformat.abc" : "arrow.up.arrow.down.circle").font(.title3)
+                    }
+                    Button { isGrid.toggle() } label: {
+                        Image(systemName: isGrid ? "list.bullet" : "square.grid.2x2").font(.title3)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                if isGrid {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
+                        ForEach(displayed, id: \.id) { playlist in
+                            NavigationLink { PlaylistDetailView(playlist: playlist) } label: {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    PlaylistArtworkView(playlist: playlist, size: 160, cornerRadius: AtmosphereSpacing.radiusMd)
+                                    Text(playlist.title).font(AtmosphereTypography.cardTitle).foregroundStyle(AtmospherePalette.primaryText).lineLimit(1)
+                                    Text("\(playlist.tracks.count) треков").font(AtmosphereTypography.metadata).foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                if let first = playlist.tracks.first {
+                                    Button { Task { await playerStore.playTrack(first, queueContext: playlist.tracks, contextName: playlist.title) } } label: { Label("Слушать", systemImage: "play.fill") }
+                                    Button { Task { await playerStore.playShuffled(tracks: playlist.tracks, contextName: playlist.title) } } label: { Label("Перемешать", systemImage: "shuffle") }
+                                }
+                            }
+                        }
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                } else {
+                    LazyVStack(spacing: 10) {
+                        ForEach(displayed, id: \.id) { playlist in
+                            NavigationLink { PlaylistDetailView(playlist: playlist) } label: {
+                                HStack(spacing: 12) {
+                                    PlaylistArtworkView(playlist: playlist, size: 52, cornerRadius: 10)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(playlist.title).font(AtmosphereTypography.cardTitle).foregroundStyle(AtmospherePalette.primaryText).lineLimit(1)
+                                        Text("\(playlist.tracks.count) треков").font(AtmosphereTypography.metadata).foregroundStyle(AtmospherePalette.secondaryText)
+                                    }
+                                    Spacer()
+                                    Image(systemName: "chevron.right").foregroundStyle(AtmospherePalette.secondaryText)
+                                }
+                                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, AtmosphereSpacing.dockClearance)
+        }
+        .background(AtmospherePalette.oledBlack.ignoresSafeArea())
+        .navigationTitle("Плейлисты")
+    }
+}
+
+private struct LibraryAlbumsDetailView: View {
+    let releases: [PlayerStore.HomeArtistReleaseItem]
+    @State private var search = ""
+    @State private var isGrid = true
+
+    private var displayed: [PlayerStore.HomeArtistReleaseItem] {
+        let q = search.trimmingCharacters(in: .whitespacesAndNewlines)
+        return q.isEmpty ? releases : releases.filter {
+            $0.title.localizedCaseInsensitiveContains(q) || $0.artistName.localizedCaseInsensitiveContains(q)
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    TextField("Поиск альбома…", text: $search).textFieldStyle(.roundedBorder)
+                    Button { isGrid.toggle() } label: {
+                        Image(systemName: isGrid ? "list.bullet" : "square.grid.2x2").font(.title3)
+                    }
+                }
+                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                if isGrid {
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)], spacing: 18) {
+                        ForEach(displayed) { rel in
+                            NavigationLink { ArtistDetailView(artistName: rel.artistName) } label: {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    CachedAsyncImage(url: URL(string: rel.artworkUrl), targetSize: CGSize(width: 160, height: 160)) {
+                                        Color.white.opacity(0.08)
+                                    }
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .clipShape(RoundedRectangle(cornerRadius: AtmosphereSpacing.radiusMd, style: .continuous))
+                                    Text(rel.title).font(AtmosphereTypography.cardTitle).foregroundStyle(AtmospherePalette.primaryText).lineLimit(1)
+                                    Text("\(rel.artistName) · \(rel.year)").font(AtmosphereTypography.metadata).foregroundStyle(AtmospherePalette.secondaryText).lineLimit(1)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                } else {
+                    LazyVStack(spacing: 10) {
+                        ForEach(displayed) { rel in
+                            NavigationLink { ArtistDetailView(artistName: rel.artistName) } label: {
+                                HStack(spacing: 12) {
+                                    CachedAsyncImage(url: URL(string: rel.artworkUrl), targetSize: CGSize(width: 52, height: 52)) {
+                                        Color.white.opacity(0.08)
+                                    }
+                                    .frame(width: 52, height: 52)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(rel.title).font(AtmosphereTypography.cardTitle).foregroundStyle(AtmospherePalette.primaryText).lineLimit(1)
+                                        Text("\(rel.artistName) · \(rel.year)").font(AtmosphereTypography.metadata).foregroundStyle(AtmospherePalette.secondaryText).lineLimit(1)
+                                    }
+                                    Spacer()
+                                }
+                                .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+            .padding(.bottom, AtmosphereSpacing.dockClearance)
+        }
+        .background(AtmospherePalette.oledBlack.ignoresSafeArea())
+        .navigationTitle("Альбомы")
     }
 }
 
@@ -820,6 +1598,51 @@ private struct PlaylistDetailView: View {
     @State private var toastMessage: String?
     @State private var toastTask: Task<Void, Never>?
     @State private var scrollOffset: CGFloat = 0
+    @State private var mixResult: PlaylistMixResult?
+    @State private var isOptimizingMix = false
+
+    private var mixOn: Bool {
+        TransitionStore.shared.isMixEnabled(contextId: playlist.title)
+    }
+
+    private var displayedTracks: [FfiTrack] {
+        guard mixOn else { return playlist.tracks }
+        let entryMap: [String: FfiTrack] = Dictionary(
+            uniqueKeysWithValues: playlist.tracks.enumerated().map { ("\($0.offset):\($0.element.id)", $0.element) }
+        )
+        let savedIds = mixResult?.reorderedEntryIds ?? TransitionStore.shared.savedMixEntryOrder(playlistId: playlist.id)
+        guard let savedIds, !savedIds.isEmpty else { return playlist.tracks }
+        var out: [FfiTrack] = []
+        var used = Set<String>()
+        out.reserveCapacity(playlist.tracks.count)
+        for eid in savedIds {
+            if let t = entryMap[eid], used.insert(eid).inserted {
+                out.append(t)
+            }
+        }
+        for (idx, t) in playlist.tracks.enumerated() {
+            let eid = "\(idx):\(t.id)"
+            if !used.contains(eid) {
+                out.append(t)
+            }
+        }
+        return out
+    }
+
+    private func runMixOptimization() {
+        guard !isOptimizingMix else { return }
+        isOptimizingMix = true
+        Task {
+            let res = await playerStore.optimizePlaylistMix(playlist: playlist)
+            await MainActor.run {
+                self.isOptimizingMix = false
+                if let res {
+                    self.mixResult = res
+                    TransitionStore.shared.saveMixEntryOrder(res.reorderedEntryIds, playlistId: playlist.id)
+                }
+            }
+        }
+    }
 
     var body: some View {
         ZStack(alignment: .top) {
@@ -845,8 +1668,12 @@ private struct PlaylistDetailView: View {
 
                     HStack(spacing: 10) {
                         Button {
-                            if let first = playlist.tracks.first {
-                                Task { await playerStore.playTrack(first, queueContext: playlist.tracks, contextName: playlist.title) }
+                            let tracksToPlay = displayedTracks
+                            if let first = tracksToPlay.first {
+                                if mixOn {
+                                    playerStore.setPlaybackOrderMode(.original)
+                                }
+                                Task { await playerStore.playTrack(first, queueContext: tracksToPlay, contextName: playlist.title) }
                             }
                         } label: {
                             Label("Слушать", systemImage: "play.fill")
@@ -875,18 +1702,27 @@ private struct PlaylistDetailView: View {
                         }
                         .buttonStyle(.plain)
 
-                        let mixOn = TransitionStore.shared.isMixEnabled(contextId: playlist.title)
                         Button {
                             Haptics.light()
+                            let turningOn = !mixOn
                             withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                                 TransitionStore.shared.toggleMix(contextId: playlist.title)
                             }
+                            if turningOn {
+                                runMixOptimization()
+                            }
                         } label: {
-                            Image(systemName: "slider.horizontal.2.square.on.square")
-                                .font(.subheadline.bold())
-                                .foregroundStyle(mixOn ? .black : .white)
-                                .frame(width: 42, height: 42)
-                                .background(mixOn ? Color.flowlySpotifyGreen : .white.opacity(0.14), in: Circle())
+                            Group {
+                                if isOptimizingMix {
+                                    ProgressView().tint(.black)
+                                } else {
+                                    Image(systemName: "slider.horizontal.2.square.on.square")
+                                        .font(.subheadline.bold())
+                                        .foregroundStyle(mixOn ? .black : .white)
+                                }
+                            }
+                            .frame(width: 42, height: 42)
+                            .background(mixOn ? playerStore.effectiveAccentColor : .white.opacity(0.14), in: Circle())
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("Режим Микс")
@@ -915,37 +1751,50 @@ private struct PlaylistDetailView: View {
                     }
                     .padding(.horizontal, FlowlyTokens.pageMargin)
 
-                    let mixOn = TransitionStore.shared.isMixEnabled(contextId: playlist.title)
-                    LazyVStack(spacing: 6) {
-                        ForEach(Array(playlist.tracks.enumerated()), id: \.offset) { idx, track in
-                            SwipeableTrackRow(
-                                track: track,
-                                queueContext: playlist.tracks,
-                                contextName: playlist.title,
-                                onNavigateArtist: { selectedArtistNav = $0 },
-                                onToast: showToast
-                            )
-                            .flowlyTrackSwipeActions(track: track, playerStore: playerStore, onToast: showToast)
-
-                            if mixOn && idx + 1 < playlist.tracks.count {
-                                let nextTrack = playlist.tracks[idx + 1]
-                                MixTransitionPill(
-                                    contextId: playlist.title,
-                                    fromTrack: track,
-                                    toTrack: nextTrack,
-                                    accent: playerStore.effectiveAccentColor
-                                ) {
-                                    editingTransition = TransitionPair(
-                                        id: "\(track.id)->\(nextTrack.id)",
-                                        contextId: playlist.title,
-                                        from: track,
-                                        to: nextTrack
-                                    )
+                    if mixOn {
+                        HStack(spacing: 10) {
+                            let analyzed = mixResult?.analyzedCount ?? 0
+                            let total = max(Int(mixResult?.totalCount ?? UInt32(playlist.tracks.count)), 1)
+                            let pct = Int((Double(analyzed) / Double(total) * 100.0).rounded())
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Mix активен • Проанализировано \(pct)% (\(analyzed)/\(total))")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(AtmospherePalette.primaryText)
+                                if analyzed < total {
+                                    Text("Ограниченное покрытие анализа — улучшается при прослушивании")
+                                        .font(.caption2)
+                                        .foregroundStyle(AtmospherePalette.secondaryText)
                                 }
                             }
+                            Spacer()
+                            Button {
+                                Haptics.light()
+                                runMixOptimization()
+                            } label: {
+                                Label("Пересобрать", systemImage: "arrow.trianglehead.2.clockwise")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(playerStore.effectiveAccentColor)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(playerStore.effectiveAccentColor.opacity(0.14), in: Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, FlowlyTokens.pageMargin)
+                    }
+
+                    let tracksList = displayedTracks
+                    LazyVStack(spacing: 6) {
+                        ForEach(Array(tracksList.enumerated()), id: \.offset) { idx, track in
+                            trackRowWithMix(idx: idx, track: track, tracksList: tracksList)
                         }
                     }
                     .padding(.horizontal, FlowlyTokens.pageMargin)
+                    .task(id: mixOn) {
+                        if mixOn && mixResult == nil {
+                            runMixOptimization()
+                        }
+                    }
                 }
                 .padding(.bottom, AtmosphereSpacing.dockClearance)
             }
@@ -988,6 +1837,35 @@ private struct PlaylistDetailView: View {
         }
         .navigationTitle(playlist.title)
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    @ViewBuilder
+    private func trackRowWithMix(idx: Int, track: FfiTrack, tracksList: [FfiTrack]) -> some View {
+        SwipeableTrackRow(
+            track: track,
+            queueContext: tracksList,
+            contextName: playlist.title,
+            onNavigateArtist: { selectedArtistNav = $0 },
+            onToast: showToast
+        )
+        .flowlyTrackSwipeActions(track: track, playerStore: playerStore, onToast: showToast)
+
+        if mixOn && idx + 1 < tracksList.count {
+            let nextTrack = tracksList[idx + 1]
+            MixTransitionPill(
+                contextId: playlist.title,
+                fromTrack: track,
+                toTrack: nextTrack,
+                accent: playerStore.effectiveAccentColor
+            ) {
+                editingTransition = TransitionPair(
+                    id: "\(track.id)->\(nextTrack.id)",
+                    contextId: playlist.title,
+                    from: track,
+                    to: nextTrack
+                )
+            }
+        }
     }
 
     private func showToast(_ message: String) {
