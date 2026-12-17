@@ -1785,13 +1785,25 @@ final class PlayerStore {
             let resolveStartTs = CFAbsoluteTimeGetCurrent()
             var localPath: String?
             var waitReason = "cache_hit"
+            var netMode = "cached"
+            var netHost = "cache://local"
+            var uncutMs: Double = 0
+            var urlMs: Double = 0
+            var ttfbMs: Double = 0
+            var dlMs: Double = 0
+            var netRetries: Int = 0
+            var netCacheHit = true
+            let tapToRustMs = (CFAbsoluteTimeGetCurrent() - resolveStartTs) * 1000.0
+
             if let offlinePath = offlineFilePath(for: track.id) {
                 localPath = offlinePath
+                netMode = "offline"
                 PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
             } else if let cached = resolvedPathCache[track.id] {
                 if FileManager.default.fileExists(atPath: cached.path) {
                     localPath = cached.path
                     uncutStatus = cached.isClean ? .confirmedUncut : .unknownOriginal
+                    netMode = cached.isClean ? "cached_uncut" : "cached"
                     PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
                 } else {
                     resolvedPathCache.removeValue(forKey: track.id)
@@ -1799,6 +1811,7 @@ final class PlayerStore {
             }
             if localPath == nil, let inflight = activePreloadTasks[track.id] {
                 waitReason = "in_flight_preload"
+                netMode = "preloaded"
                 if let preloadedPath = await inflight.value,
                    FileManager.default.fileExists(atPath: preloadedPath) {
                     localPath = preloadedPath
@@ -1810,20 +1823,37 @@ final class PlayerStore {
             }
             if localPath == nil {
                 waitReason = "network_download"
+                netMode = "network"
+                netCacheHit = false
                 PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheMissCount += 1
+                // Priority: Current Playback > Next Preload > Background Analysis
+                for (pid, pTask) in activePreloadTasks where pid != track.id {
+                    pTask.cancel()
+                }
+                await TrackAnalyzer.shared.cancelBackgroundAnalysis(except: track.id)
+
+                let uncutT0 = CFAbsoluteTimeGetCurrent()
                 let cleanId = await Task.detached(priority: .userInitiated) {
                     core.resolveCleanTrackId(trackId: track.id)
                 }.value
+                uncutMs = (CFAbsoluteTimeGetCurrent() - uncutT0) * 1000.0
                 guard trackLoadGeneration == myGen else { return }
 
                 if let cleanId {
                     if censorBypassEnabled {
-                        if let cleanPath = try? await Task.detached(priority: .userInitiated, operation: {
-                            try core.resolveAndCacheTrack(trackId: cleanId)
+                        if let res = try? await Task.detached(priority: .userInitiated, operation: {
+                            try core.resolveAndCacheTrackDetailed(trackId: cleanId)
                         }).value {
-                            localPath = cleanPath
+                            localPath = res.localPath
                             uncutStatus = .confirmedUncut
-                            cacheResolvedPath(cleanPath, isClean: true, for: track.id)
+                            netMode = res.cacheHit ? "cached_uncut" : "uncut"
+                            netHost = res.endpointHost
+                            urlMs = res.urlResolveMs
+                            ttfbMs = res.httpTtfbMs
+                            dlMs = res.downloadMs
+                            netRetries = Int(res.retries)
+                            netCacheHit = res.cacheHit
+                            cacheResolvedPath(res.localPath, isClean: true, for: track.id)
                         } else {
                             uncutStatus = .uncutUnavailable
                         }
@@ -1834,12 +1864,18 @@ final class PlayerStore {
 
                 guard trackLoadGeneration == myGen else { return }
                 if localPath == nil {
-                    localPath = try await Task.detached(priority: .userInitiated) {
-                        try core.resolveAndCacheTrack(trackId: track.id)
+                    let res = try await Task.detached(priority: .userInitiated) {
+                        try core.resolveAndCacheTrackDetailed(trackId: track.id)
                     }.value
-                    if let localPath {
-                        cacheResolvedPath(localPath, isClean: false, for: track.id)
-                    }
+                    localPath = res.localPath
+                    netMode = res.cacheHit ? "cached" : "network"
+                    netHost = res.endpointHost
+                    urlMs = res.urlResolveMs
+                    ttfbMs = res.httpTtfbMs
+                    dlMs = res.downloadMs
+                    netRetries = Int(res.retries)
+                    netCacheHit = res.cacheHit
+                    cacheResolvedPath(res.localPath, isClean: false, for: track.id)
                 }
             }
 
@@ -1936,6 +1972,19 @@ final class PlayerStore {
             }
             PerformanceCoordinator.shared.smartPreloadDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
             PerformanceCoordinator.shared.smartPreloadDiagnostics.lastSkipToAudioMs = skipToAudioElapsedMs
+            var nd = PerformanceCoordinator.shared.networkDiagnostics
+            nd.lastEndpointHost = netHost
+            nd.lastTrackMode = netMode
+            nd.lastTapToRustMs = tapToRustMs
+            nd.lastUncutResolveMs = uncutMs
+            nd.lastUrlResolveMs = urlMs
+            nd.lastHttpTtfbMs = ttfbMs
+            nd.lastDownloadMs = dlMs
+            nd.lastAudioPrepMs = audioPrepElapsedMs
+            nd.lastTimeToFirstAudioMs = skipToAudioElapsedMs
+            nd.retriesCount += netRetries
+            if netCacheHit { nd.cacheHits += 1 } else { nd.cacheMisses += 1 }
+            PerformanceCoordinator.shared.networkDiagnostics = nd
             if playbackContext.isWave {
                 PerformanceCoordinator.shared.waveDiagnostics.lastAudioPrepMs = audioPrepElapsedMs
             }

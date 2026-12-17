@@ -427,6 +427,17 @@ pub struct FfiWaveBatch {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiTrackResolveResult {
+    pub local_path: String,
+    pub cache_hit: bool,
+    pub endpoint_host: String,
+    pub url_resolve_ms: f64,
+    pub http_ttfb_ms: f64,
+    pub download_ms: f64,
+    pub retries: u32,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiPostReportResult {
     pub plays_ok: bool,
     pub plays_status: u16,
@@ -1274,6 +1285,13 @@ impl FlowlyCore {
     /// is already an `http(s)://` URL from FckCensorData), streams it atomically into the bounded
     /// LRU `AudioCacheV2` with per-key deduplication and account/quality isolation, and returns the local file path.
     pub fn resolve_and_cache_track(&self, track_id: String) -> Result<String, FlowlyError> {
+        Ok(self.resolve_and_cache_track_detailed(track_id)?.local_path)
+    }
+
+    pub fn resolve_and_cache_track_detailed(
+        &self,
+        track_id: String,
+    ) -> Result<FfiTrackResolveResult, FlowlyError> {
         self.rt.block_on(async {
             let is_direct_url = track_id.starts_with("http://") || track_id.starts_with("https://");
             let (start_epoch, account_scope, quality) = {
@@ -1304,11 +1322,26 @@ impl FlowlyCore {
             let _inflight_guard = key_mutex.lock().await;
 
             if let Some(hit) = self.ios_audio_cache.lookup(&cache_key) {
-                return Ok(hit.to_string_lossy().to_string());
+                return Ok(FfiTrackResolveResult {
+                    local_path: hit.to_string_lossy().to_string(),
+                    cache_hit: true,
+                    endpoint_host: "cache://AudioCacheV2".to_string(),
+                    url_resolve_ms: 0.0,
+                    http_ttfb_ms: 0.0,
+                    download_ms: 0.0,
+                    retries: 0,
+                });
             }
 
             let mut retried_expired = false;
+            let mut retries: u32 = 0;
+            let mut total_url_ms: f64 = 0.0;
+            let mut last_ttfb_ms: f64 = 0.0;
+            let mut last_dl_ms: f64 = 0.0;
+            let mut last_host = String::new();
+
             let out_path = loop {
+                let url_t0 = std::time::Instant::now();
                 let (url, client) = if is_direct_url {
                     (track_id.clone(), network::proxy::shared_direct_client())
                 } else {
@@ -1325,12 +1358,18 @@ impl FlowlyCore {
                     })?;
                     (url, ym.client().clone())
                 };
+                total_url_ms += url_t0.elapsed().as_secs_f64() * 1000.0;
+                if let Ok(parsed) = url::Url::parse(&url) {
+                    last_host = parsed.host_str().unwrap_or("cdn").to_string();
+                }
 
+                let ttfb_t0 = std::time::Instant::now();
                 let resp = client
                     .get(&url)
                     .send()
                     .await
                     .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
+                last_ttfb_ms = ttfb_t0.elapsed().as_secs_f64() * 1000.0;
 
                 let status = resp.status();
                 if !is_direct_url
@@ -1339,6 +1378,7 @@ impl FlowlyCore {
                         || status == reqwest::StatusCode::GONE)
                 {
                     retried_expired = true;
+                    retries += 1;
                     let ym = self.yandex.read().await;
                     ym.invalidate_resolved_url(&track_id);
                     continue;
@@ -1359,11 +1399,14 @@ impl FlowlyCore {
                     }
                 }
 
-                break self
+                let dl_t0 = std::time::Instant::now();
+                let path = self
                     .ios_audio_cache
                     .stream_response_to_cache(&cache_key, resp)
                     .await
                     .map_err(|msg| FlowlyError::Internal { msg })?;
+                last_dl_ms = dl_t0.elapsed().as_secs_f64() * 1000.0;
+                break path;
             };
 
             let path_str = out_path.to_string_lossy().to_string();
@@ -1371,7 +1414,15 @@ impl FlowlyCore {
                 listener.on_track_cached(track_id, path_str.clone());
             }
 
-            Ok(path_str)
+            Ok(FfiTrackResolveResult {
+                local_path: path_str,
+                cache_hit: false,
+                endpoint_host: last_host,
+                url_resolve_ms: total_url_ms,
+                http_ttfb_ms: last_ttfb_ms,
+                download_ms: last_dl_ms,
+                retries,
+            })
         })
     }
 

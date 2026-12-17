@@ -290,6 +290,25 @@ impl DohResolver {
             }
         }
 
+        // Prefer fast system DNS first (5–60ms on iOS/macOS), falling back to DoH
+        // only if system DNS fails or returns empty (e.g. ISP DNS-blocked domains).
+        // This avoids 1.2–1.5s DoH stalls on every cold Yandex/CDN host.
+        if let Ok(addrs_iter) = tokio::net::lookup_host((host, 0)).await {
+            let mut addrs: Vec<IpAddr> = addrs_iter.map(|sa| sa.ip()).collect();
+            addrs.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
+            if !addrs.is_empty() {
+                let mut cache = self.cache.write().await;
+                cache.insert(
+                    host.to_string(),
+                    CachedEntry {
+                        ips: addrs.clone(),
+                        expires_at: Instant::now() + Duration::from_secs(300),
+                    },
+                );
+                return Ok(addrs);
+            }
+        }
+
         let (doh_enabled, provider) = get_doh_config();
         if doh_enabled {
             let primary = endpoint_for_provider(&provider);
@@ -298,7 +317,6 @@ impl DohResolver {
             } else {
                 "https://8.8.8.8/dns-query"
             };
-            // Запускаем оба запроса одновременно и не перезапускаем второй при отказе первого
             let f1 = self.query_doh_endpoint(primary, host);
             let f2 = self.query_doh_endpoint(fallback, host);
             tokio::pin!(f1);
@@ -318,33 +336,14 @@ impl DohResolver {
                     host.to_string(),
                     CachedEntry {
                         ips: ips.clone(),
-                        expires_at: Instant::now() + Duration::from_secs(ttl),
+                        expires_at: Instant::now() + Duration::from_secs(ttl.max(120)),
                     },
                 );
                 return Ok(ips);
             }
         }
 
-        // Fallback на системный DNS (IPv4 ставим первыми, т.к. IPv6 под zapret часто висит до таймаута)
-        let mut addrs: Vec<IpAddr> = tokio::net::lookup_host((host, 0))
-            .await?
-            .map(|sa| sa.ip())
-            .collect();
-        addrs.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
-        if addrs.is_empty() {
-            return Err("DNS lookup returned no addresses".into());
-        }
-        {
-            let mut cache = self.cache.write().await;
-            cache.insert(
-                host.to_string(),
-                CachedEntry {
-                    ips: addrs.clone(),
-                    expires_at: Instant::now() + Duration::from_secs(120),
-                },
-            );
-        }
-        Ok(addrs)
+        Err("DNS lookup returned no addresses".into())
     }
 }
 
@@ -360,5 +359,24 @@ impl Resolve for DohResolver {
             let addrs: Addrs = Box::new(ips.into_iter().map(|ip| SocketAddr::new(ip, 0)));
             Ok(addrs)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn system_dns_resolves_fast_without_doh_delay() {
+        let resolver = DohResolver::new();
+        let t0 = Instant::now();
+        let ips = resolver.resolve_host("localhost").await.unwrap();
+        assert!(!ips.is_empty());
+        assert!(t0.elapsed() < Duration::from_millis(200));
+
+        // Even with DoH enabled, system DNS for a real domain (if online) or cached entry must not block for 1.5s
+        let t1 = Instant::now();
+        let _ = resolver.resolve_host("api.music.yandex.net").await;
+        assert!(t1.elapsed() < Duration::from_millis(1200));
     }
 }

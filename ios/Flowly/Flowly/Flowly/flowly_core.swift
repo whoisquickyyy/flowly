@@ -801,6 +801,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
      */
     func resolveAndCacheTrack(trackId: String) throws  -> String
     
+    func resolveAndCacheTrackDetailed(trackId: String) throws  -> FfiTrackResolveResult
+    
     /**
      * Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
      */
@@ -1199,6 +1201,14 @@ open func resolveAndCacheTrack(trackId: String)throws  -> String {
 })
 }
     
+open func resolveAndCacheTrackDetailed(trackId: String)throws  -> FfiTrackResolveResult {
+    return try  FfiConverterTypeFfiTrackResolveResult.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_resolve_and_cache_track_detailed(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
     /**
      * Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
      */
@@ -1509,6 +1519,72 @@ public func FfiConverterTypeFlowlyCore_lift(_ pointer: UnsafeMutableRawPointer) 
 #endif
 public func FfiConverterTypeFlowlyCore_lower(_ value: FlowlyCore) -> UnsafeMutableRawPointer {
     return FfiConverterTypeFlowlyCore.lower(value)
+}
+
+
+public struct AccountRecentHistory {
+    public var accountKey: String
+    public var entries: [RecentPlayEntry]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accountKey: String, entries: [RecentPlayEntry]) {
+        self.accountKey = accountKey
+        self.entries = entries
+    }
+}
+
+
+
+extension AccountRecentHistory: Equatable, Hashable {
+    public static func ==(lhs: AccountRecentHistory, rhs: AccountRecentHistory) -> Bool {
+        if lhs.accountKey != rhs.accountKey {
+            return false
+        }
+        if lhs.entries != rhs.entries {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(accountKey)
+        hasher.combine(entries)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAccountRecentHistory: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AccountRecentHistory {
+        return
+            try AccountRecentHistory(
+                accountKey: FfiConverterString.read(from: &buf), 
+                entries: FfiConverterSequenceTypeRecentPlayEntry.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: AccountRecentHistory, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.accountKey, into: &buf)
+        FfiConverterSequenceTypeRecentPlayEntry.write(value.entries, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountRecentHistory_lift(_ buf: RustBuffer) throws -> AccountRecentHistory {
+    return try FfiConverterTypeAccountRecentHistory.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAccountRecentHistory_lower(_ value: AccountRecentHistory) -> RustBuffer {
+    return FfiConverterTypeAccountRecentHistory.lower(value)
 }
 
 
@@ -3672,6 +3748,112 @@ public func FfiConverterTypeFfiTrack_lower(_ value: FfiTrack) -> RustBuffer {
 }
 
 
+public struct FfiTrackResolveResult {
+    public var localPath: String
+    public var cacheHit: Bool
+    public var endpointHost: String
+    public var urlResolveMs: Double
+    public var httpTtfbMs: Double
+    public var downloadMs: Double
+    public var retries: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(localPath: String, cacheHit: Bool, endpointHost: String, urlResolveMs: Double, httpTtfbMs: Double, downloadMs: Double, retries: UInt32) {
+        self.localPath = localPath
+        self.cacheHit = cacheHit
+        self.endpointHost = endpointHost
+        self.urlResolveMs = urlResolveMs
+        self.httpTtfbMs = httpTtfbMs
+        self.downloadMs = downloadMs
+        self.retries = retries
+    }
+}
+
+
+
+extension FfiTrackResolveResult: Equatable, Hashable {
+    public static func ==(lhs: FfiTrackResolveResult, rhs: FfiTrackResolveResult) -> Bool {
+        if lhs.localPath != rhs.localPath {
+            return false
+        }
+        if lhs.cacheHit != rhs.cacheHit {
+            return false
+        }
+        if lhs.endpointHost != rhs.endpointHost {
+            return false
+        }
+        if lhs.urlResolveMs != rhs.urlResolveMs {
+            return false
+        }
+        if lhs.httpTtfbMs != rhs.httpTtfbMs {
+            return false
+        }
+        if lhs.downloadMs != rhs.downloadMs {
+            return false
+        }
+        if lhs.retries != rhs.retries {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(localPath)
+        hasher.combine(cacheHit)
+        hasher.combine(endpointHost)
+        hasher.combine(urlResolveMs)
+        hasher.combine(httpTtfbMs)
+        hasher.combine(downloadMs)
+        hasher.combine(retries)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiTrackResolveResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiTrackResolveResult {
+        return
+            try FfiTrackResolveResult(
+                localPath: FfiConverterString.read(from: &buf), 
+                cacheHit: FfiConverterBool.read(from: &buf), 
+                endpointHost: FfiConverterString.read(from: &buf), 
+                urlResolveMs: FfiConverterDouble.read(from: &buf), 
+                httpTtfbMs: FfiConverterDouble.read(from: &buf), 
+                downloadMs: FfiConverterDouble.read(from: &buf), 
+                retries: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiTrackResolveResult, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.localPath, into: &buf)
+        FfiConverterBool.write(value.cacheHit, into: &buf)
+        FfiConverterString.write(value.endpointHost, into: &buf)
+        FfiConverterDouble.write(value.urlResolveMs, into: &buf)
+        FfiConverterDouble.write(value.httpTtfbMs, into: &buf)
+        FfiConverterDouble.write(value.downloadMs, into: &buf)
+        FfiConverterUInt32.write(value.retries, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTrackResolveResult_lift(_ buf: RustBuffer) throws -> FfiTrackResolveResult {
+    return try FfiConverterTypeFfiTrackResolveResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiTrackResolveResult_lower(_ value: FfiTrackResolveResult) -> RustBuffer {
+    return FfiConverterTypeFfiTrackResolveResult.lower(value)
+}
+
+
 public struct FfiWaveBatch {
     public var sessionId: String
     public var batchId: String?
@@ -4608,6 +4790,80 @@ public func FfiConverterTypePlaylistMixTransitionSummary_lower(_ value: Playlist
 }
 
 
+public struct RecentPlayEntry {
+    public var trackId: String
+    public var artist: String
+    public var playedAtEpochSec: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(trackId: String, artist: String, playedAtEpochSec: UInt64) {
+        self.trackId = trackId
+        self.artist = artist
+        self.playedAtEpochSec = playedAtEpochSec
+    }
+}
+
+
+
+extension RecentPlayEntry: Equatable, Hashable {
+    public static func ==(lhs: RecentPlayEntry, rhs: RecentPlayEntry) -> Bool {
+        if lhs.trackId != rhs.trackId {
+            return false
+        }
+        if lhs.artist != rhs.artist {
+            return false
+        }
+        if lhs.playedAtEpochSec != rhs.playedAtEpochSec {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(trackId)
+        hasher.combine(artist)
+        hasher.combine(playedAtEpochSec)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRecentPlayEntry: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RecentPlayEntry {
+        return
+            try RecentPlayEntry(
+                trackId: FfiConverterString.read(from: &buf), 
+                artist: FfiConverterString.read(from: &buf), 
+                playedAtEpochSec: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: RecentPlayEntry, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.trackId, into: &buf)
+        FfiConverterString.write(value.artist, into: &buf)
+        FfiConverterUInt64.write(value.playedAtEpochSec, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecentPlayEntry_lift(_ buf: RustBuffer) throws -> RecentPlayEntry {
+    return try FfiConverterTypeRecentPlayEntry.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRecentPlayEntry_lower(_ value: RecentPlayEntry) -> RustBuffer {
+    return FfiConverterTypeRecentPlayEntry.lower(value)
+}
+
+
 public struct SmartQueueDecision {
     public var selectedTrackId: String?
     public var selectedOriginalIndex: UInt32
@@ -4622,10 +4878,13 @@ public struct SmartQueueDecision {
     public var planningTimeUs: UInt64
     public var accountEpoch: UInt64
     public var queueGeneration: UInt64
+    public var nearTieCount: UInt32
+    public var nearTieSelected: Bool
+    public var selectedHistoryPenalty: Double
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(selectedTrackId: String?, selectedOriginalIndex: UInt32, reorderedTrackIds: [String], candidateCount: UInt32, analyzedCandidateCount: UInt32, compatibleCandidateCount: UInt32, selectedScore: MixCompatibilityScore?, originalNextScore: MixCompatibilityScore?, selectionReason: String, fallbackReason: String?, planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64) {
+    public init(selectedTrackId: String?, selectedOriginalIndex: UInt32, reorderedTrackIds: [String], candidateCount: UInt32, analyzedCandidateCount: UInt32, compatibleCandidateCount: UInt32, selectedScore: MixCompatibilityScore?, originalNextScore: MixCompatibilityScore?, selectionReason: String, fallbackReason: String?, planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, nearTieCount: UInt32, nearTieSelected: Bool, selectedHistoryPenalty: Double) {
         self.selectedTrackId = selectedTrackId
         self.selectedOriginalIndex = selectedOriginalIndex
         self.reorderedTrackIds = reorderedTrackIds
@@ -4639,6 +4898,9 @@ public struct SmartQueueDecision {
         self.planningTimeUs = planningTimeUs
         self.accountEpoch = accountEpoch
         self.queueGeneration = queueGeneration
+        self.nearTieCount = nearTieCount
+        self.nearTieSelected = nearTieSelected
+        self.selectedHistoryPenalty = selectedHistoryPenalty
     }
 }
 
@@ -4685,6 +4947,15 @@ extension SmartQueueDecision: Equatable, Hashable {
         if lhs.queueGeneration != rhs.queueGeneration {
             return false
         }
+        if lhs.nearTieCount != rhs.nearTieCount {
+            return false
+        }
+        if lhs.nearTieSelected != rhs.nearTieSelected {
+            return false
+        }
+        if lhs.selectedHistoryPenalty != rhs.selectedHistoryPenalty {
+            return false
+        }
         return true
     }
 
@@ -4702,6 +4973,9 @@ extension SmartQueueDecision: Equatable, Hashable {
         hasher.combine(planningTimeUs)
         hasher.combine(accountEpoch)
         hasher.combine(queueGeneration)
+        hasher.combine(nearTieCount)
+        hasher.combine(nearTieSelected)
+        hasher.combine(selectedHistoryPenalty)
     }
 }
 
@@ -4725,7 +4999,10 @@ public struct FfiConverterTypeSmartQueueDecision: FfiConverterRustBuffer {
                 fallbackReason: FfiConverterOptionString.read(from: &buf), 
                 planningTimeUs: FfiConverterUInt64.read(from: &buf), 
                 accountEpoch: FfiConverterUInt64.read(from: &buf), 
-                queueGeneration: FfiConverterUInt64.read(from: &buf)
+                queueGeneration: FfiConverterUInt64.read(from: &buf), 
+                nearTieCount: FfiConverterUInt32.read(from: &buf), 
+                nearTieSelected: FfiConverterBool.read(from: &buf), 
+                selectedHistoryPenalty: FfiConverterDouble.read(from: &buf)
         )
     }
 
@@ -4743,6 +5020,9 @@ public struct FfiConverterTypeSmartQueueDecision: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.planningTimeUs, into: &buf)
         FfiConverterUInt64.write(value.accountEpoch, into: &buf)
         FfiConverterUInt64.write(value.queueGeneration, into: &buf)
+        FfiConverterUInt32.write(value.nearTieCount, into: &buf)
+        FfiConverterBool.write(value.nearTieSelected, into: &buf)
+        FfiConverterDouble.write(value.selectedHistoryPenalty, into: &buf)
     }
 }
 
@@ -7616,6 +7896,31 @@ fileprivate struct FfiConverterSequenceTypePlaylistMixTransitionSummary: FfiConv
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeRecentPlayEntry: FfiConverterRustBuffer {
+    typealias SwiftType = [RecentPlayEntry]
+
+    public static func write(_ value: [RecentPlayEntry], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeRecentPlayEntry.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [RecentPlayEntry] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [RecentPlayEntry]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeRecentPlayEntry.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeTrackPhraseSegment: FfiConverterRustBuffer {
     typealias SwiftType = [TrackPhraseSegment]
 
@@ -7759,6 +8064,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track() != 54604) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track_detailed() != 53474) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_clean_track_id() != 54946) {

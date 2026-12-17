@@ -187,6 +187,15 @@ struct PerformanceLabView: View {
                     row("Audio Underruns", "Unavailable (no public API)")
                 }
 
+                Section("Network Diagnostics") {
+                    let nd = perf.networkDiagnostics
+                    row("Endpoint / Mode", "\(nd.lastEndpointHost) (\(nd.lastTrackMode))")
+                    row("Time to First Audio", formatMs(nd.lastTimeToFirstAudioMs))
+                    row("URL / TTFB / DL", "\(formatMs(nd.lastUrlResolveMs)) / \(formatMs(nd.lastHttpTtfbMs)) / \(formatMs(nd.lastDownloadMs))")
+                    row("UNCUT / AudioPrep", "\(formatMs(nd.lastUncutResolveMs)) / \(formatMs(nd.lastAudioPrepMs))")
+                    row("Cache Hit/Miss/Ret", "\(nd.cacheHits) / \(nd.cacheMisses) / \(nd.retriesCount)")
+                }
+
                 Section("AnalysisV2 & MusicIndex") {
                     let av2 = perf.analysisV2Diagnostics
                     let sq = perf.smartQueueDiagnostics

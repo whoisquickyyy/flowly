@@ -153,11 +153,11 @@ pub enum NetworkError {
 /// Например, Яндекс Музыка ходит напрямую (Direct), а SoundCloud — через SOCKS5.
 pub fn build_client(config: &ProxyConfig) -> Result<Client, NetworkError> {
     let mut builder = Client::builder()
-        .timeout(Duration::from_secs(20))
-        .connect_timeout(Duration::from_secs(10))
-        .http1_only()
+        .read_timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(5))
         .tcp_nodelay(true)
-        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(8)
+        .pool_idle_timeout(Duration::from_secs(60))
         .user_agent("FlowlyMusicPlayer/0.1.0");
 
     match config.mode {

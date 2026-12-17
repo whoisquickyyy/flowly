@@ -2792,6 +2792,19 @@ impl MusicProvider for YandexMusicProvider {
                 .or_else(|| best["downloadInfoUrl"].as_str())
                 .filter(|u| u.starts_with("http"))
             {
+                if self.auth_epoch() == start_epoch {
+                    let mut cache = self.resolve_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    cache.insert(
+                        raw_id.to_string(),
+                        CachedResolvedUrl {
+                            url: direct_url.to_string(),
+                            expires_at: std::time::Instant::now()
+                                + std::time::Duration::from_secs(RESOLVE_URL_TTL_SECS),
+                            quality,
+                            epoch: start_epoch,
+                        },
+                    );
+                }
                 return Ok(Some(direct_url.to_string()));
             }
         }

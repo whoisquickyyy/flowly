@@ -171,6 +171,21 @@ struct PlaybackStallDiagnosticsSnapshot: Codable {
     var engineRunning: Bool = false
 }
 
+struct NetworkDiagnosticsSnapshot: Codable {
+    var lastEndpointHost: String = "—"
+    var lastTrackMode: String = "—"
+    var lastTapToRustMs: Double = 0
+    var lastUncutResolveMs: Double = 0
+    var lastUrlResolveMs: Double = 0
+    var lastHttpTtfbMs: Double = 0
+    var lastDownloadMs: Double = 0
+    var lastAudioPrepMs: Double = 0
+    var lastTimeToFirstAudioMs: Double = 0
+    var retriesCount: Int = 0
+    var cacheHits: Int = 0
+    var cacheMisses: Int = 0
+}
+
 struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var transitionId: UUID?
     var plannedStrategy: String = "—"
@@ -388,6 +403,7 @@ final class PerformanceCoordinator {
     var smartQueueDiagnostics = SmartQueueDiagnosticsSnapshot()
     var analysisV2Diagnostics = AnalysisV2DiagnosticsSnapshot()
     var playbackStallDiagnostics = PlaybackStallDiagnosticsSnapshot()
+    var networkDiagnostics = NetworkDiagnosticsSnapshot()
     var shuffleDiagnostics = ShuffleDiagnosticsSnapshot()
     private(set) var transitionHistory: [TransitionHistoryEntry] = []
 
