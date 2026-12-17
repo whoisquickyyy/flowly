@@ -360,6 +360,25 @@ struct FullPlayerView: View {
             .padding(.horizontal, 20)
             .padding(.top, 10)
             .padding(.bottom, 8)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 14)
+                    .onChanged { val in
+                        guard !showLyrics, val.translation.height > 0 else { return }
+                        dismissDragY = min(max(val.translation.height, 0), 600)
+                    }
+                    .onEnded { val in
+                        guard !showLyrics else { return }
+                        if dismissDragY > 110 || val.predictedEndTranslation.height > 190 {
+                            Haptics.light()
+                            closePlayer()
+                        } else {
+                            withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.86)) {
+                                dismissDragY = 0
+                            }
+                        }
+                    }
+            )
             .opacity(hideChromeForVideo ? 0 : 1)
             .allowsHitTesting(!hideChromeForVideo)
 
@@ -371,7 +390,31 @@ struct FullPlayerView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 GeometryReader { geo in
-                    ScrollView(.vertical, showsIndicators: false) {
+                    PlayerVerticalScrollView(
+                        onStickyChanged: { sticky in
+                            guard sticky != showStickyControls else { return }
+                            if reduceMotion {
+                                showStickyControls = sticky
+                            } else {
+                                withAnimation(.easeOut(duration: 0.18)) {
+                                    showStickyControls = sticky
+                                }
+                            }
+                        },
+                        onDismissDrag: { dy in
+                            dismissDragY = min(max(dy, 0), 600)
+                        },
+                        onDismissEnded: { shouldDismiss in
+                            if shouldDismiss {
+                                Haptics.light()
+                                closePlayer()
+                            } else {
+                                withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.86)) {
+                                    dismissDragY = 0
+                                }
+                            }
+                        }
+                    ) {
                         VStack(spacing: 0) {
                             VStack(spacing: 0) {
                                 Spacer(minLength: 0)
@@ -402,6 +445,46 @@ struct FullPlayerView: View {
                                     }
                                     .frame(maxWidth: .infinity)
                                     .contentShape(Rectangle())
+                                    .gesture(
+                                        DragGesture(minimumDistance: 16)
+                                            .updating($isGestureActive) { _, state, _ in
+                                                state = true
+                                            }
+                                            .onChanged { val in
+                                                guard !showLyrics, gesturePhase != .committingTransition else { return }
+                                                let dx = val.translation.width
+                                                let dy = val.translation.height
+                                                if gesturePhase == .idle || gesturePhase == .returningToOrigin {
+                                                    gesturePhase = .undecided
+                                                }
+                                                if gesturePhase == .undecided {
+                                                    guard abs(dx) >= 12 || abs(dy) >= 12 else { return }
+                                                    if abs(dx) > abs(dy) * 1.25 {
+                                                        gesturePhase = .horizontalDragging
+                                                    } else {
+                                                        return
+                                                    }
+                                                }
+                                                if gesturePhase == .horizontalDragging {
+                                                    coverDragX = min(max(dx * 0.85, -340), 340)
+                                                }
+                                            }
+                                            .onEnded { val in
+                                                guard gesturePhase == .horizontalDragging else {
+                                                    resetGestureState(animated: true)
+                                                    return
+                                                }
+                                                let dx = val.translation.width
+                                                let predDx = val.predictedEndTranslation.width
+                                                if dx < -65 || predDx < -140 {
+                                                    commitHorizontalTrackTransition(direction: .next)
+                                                } else if dx > 65 || predDx > 140 {
+                                                    commitHorizontalTrackTransition(direction: .previous)
+                                                } else {
+                                                    resetGestureState(animated: true)
+                                                }
+                                            }
+                                    )
                                     .onTapGesture(count: 2) {
                                         Haptics.success()
                                         withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
@@ -515,7 +598,6 @@ struct FullPlayerView: View {
                                     .allowsHitTesting(!hideChromeForVideo)
                             }
                             .frame(minHeight: max(540, geo.size.height - 8))
-                            .atmosphereScrollAnchor()
 
                             if !hideChromeForVideo, let track = playerStore.currentTrack {
                                 let artistName = primaryArtistKey(for: track)
@@ -554,24 +636,9 @@ struct FullPlayerView: View {
                                 }
                             }
                         }
-                    }
-                    .scrollDisabled(gesturePhase == .horizontalDragging || gesturePhase == .verticalDismissing)
-                    .coordinateSpace(name: "atmosphereScroll")
-                    .onPreferenceChange(AtmosphereScrollOffsetKey.self) { minY in
-                        let atTop = minY >= -6
-                        if atTop != isAtTopOfScroll {
-                            isAtTopOfScroll = atTop
-                        }
-                        let sticky = (-minY) > 360
-                        if sticky != showStickyControls {
-                            if reduceMotion {
-                                showStickyControls = sticky
-                            } else {
-                                withAnimation(.easeOut(duration: 0.18)) {
-                                    showStickyControls = sticky
-                                }
-                            }
-                        }
+                        .environment(audioEngine)
+                        .environment(playerStore)
+                        .environment(\.flowlyVisualStyle, visualStyle)
                     }
                 }
             }
@@ -621,7 +688,7 @@ struct FullPlayerView: View {
                     artworkSource: playerStore.currentArtwork.map { .uiImage($0) } ?? .none,
                     oledEnabled: playerStore.oledModeEnabled,
                     grainEnabled: playerStore.atmosphereGrainEnabled,
-                    showWaves: gesturePhase == .idle
+                    showWaves: true
                 )
 
                 // Unified Atmosphere Motion Layer (muted looped video over Atmosphere base)
@@ -644,99 +711,9 @@ struct FullPlayerView: View {
             }
             .ignoresSafeArea()
         }
-        .modifier(InteractiveDismissClipModifier(
-            cornerRadius: (reduceMotion || visualStyle == .classic) ? 0 : min(max(dismissDragY / 320.0, 0), 1.0) * 36.0
-        ))
-        .scaleEffect(reduceMotion ? 1.0 : max(0.92, 1.0 - min(max(dismissDragY / 320.0, 0), 1.0) * 0.08))
         .offset(y: max(0, dismissDragY))
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 18)
-                .updating($isGestureActive) { _, state, _ in
-                    state = true
-                }
-                .onChanged { val in
-                    guard !showLyrics else { return }
-                    guard gesturePhase != .committingTransition else { return }
-                    let dx = val.translation.width
-                    let dy = val.translation.height
-
-                    if gesturePhase == .idle || gesturePhase == .returningToOrigin {
-                        gesturePhase = .undecided
-                    }
-
-                    if gesturePhase == .undecided {
-                        guard abs(dx) >= 14 || abs(dy) >= 14 else { return }
-                        if isAtTopOfScroll && !showStickyControls && val.startLocation.y < 440 && abs(dx) > abs(dy) * 1.3 {
-                            gesturePhase = .horizontalDragging
-                            PerformanceCoordinator.shared.recordEvent(
-                                category: "Gesture",
-                                message: "Swipe locked -> horizontal"
-                            )
-                        } else if isAtTopOfScroll && dy > 0 && dy > abs(dx) * 1.35 {
-                            gesturePhase = .verticalDismissing
-                            PerformanceCoordinator.shared.recordEvent(
-                                category: "Gesture",
-                                message: "Swipe locked -> vertical"
-                            )
-                        } else {
-                            return
-                        }
-                    }
-
-                    switch gesturePhase {
-                    case .horizontalDragging:
-                        coverDragX = min(max(dx * 0.85, -340), 340)
-                        dismissDragY = 0
-                    case .verticalDismissing:
-                        dismissDragY = min(max(dy, 0), 600)
-                        coverDragX = 0
-                    default:
-                        break
-                    }
-                }
-                .onEnded { val in
-                    let phase = gesturePhase
-                    guard !showLyrics else {
-                        resetGestureState(animated: true)
-                        return
-                    }
-
-                    switch phase {
-                    case .horizontalDragging:
-                        let dx = val.translation.width
-                        let predDx = val.predictedEndTranslation.width
-                        if dx < -65 || predDx < -140 {
-                            commitHorizontalTrackTransition(direction: .next)
-                        } else if dx > 65 || predDx > 140 {
-                            commitHorizontalTrackTransition(direction: .previous)
-                        } else {
-                            PerformanceCoordinator.shared.recordEvent(
-                                category: "Gesture",
-                                message: "Horizontal swipe cancelled -> return to origin"
-                            )
-                            resetGestureState(animated: true)
-                        }
-
-                    case .verticalDismissing:
-                        if dismissDragY > 110 || val.predictedEndTranslation.height > 190 {
-                            gesturePhase = .committingTransition
-                            PerformanceCoordinator.shared.recordEvent(
-                                category: "Gesture",
-                                message: "Vertical dismiss committed"
-                            )
-                            Haptics.light()
-                            closePlayer()
-                        } else {
-                            resetGestureState(animated: true)
-                        }
-
-                    default:
-                        resetGestureState(animated: true)
-                    }
-                }
-        )
         .onChange(of: isGestureActive) { _, active in
-            if !active && (gesturePhase == .undecided || gesturePhase == .horizontalDragging || gesturePhase == .verticalDismissing) {
+            if !active && (gesturePhase == .undecided || gesturePhase == .horizontalDragging) {
                 resetGestureState(animated: true)
             }
         }
@@ -2407,6 +2384,119 @@ private struct FullPlayerExtendedSection: View, Equatable {
                 .font(AtmosphereTypography.ui(size: 13, weight: .medium))
                 .foregroundStyle(AtmospherePalette.primaryText)
                 .multilineTextAlignment(.trailing)
+        }
+    }
+}
+
+private struct PlayerVerticalScrollView<Content: View>: UIViewRepresentable {
+    let onStickyChanged: (Bool) -> Void
+    let onDismissDrag: (CGFloat) -> Void
+    let onDismissEnded: (Bool) -> Void
+    @ViewBuilder let content: () -> Content
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(
+            hostController: UIHostingController(rootView: content()),
+            onStickyChanged: onStickyChanged,
+            onDismissDrag: onDismissDrag,
+            onDismissEnded: onDismissEnded
+        )
+    }
+
+    func makeUIView(context: Context) -> UIScrollView {
+        let sv = UIScrollView()
+        sv.showsVerticalScrollIndicator = false
+        sv.alwaysBounceVertical = true
+        sv.contentInsetAdjustmentBehavior = .never
+        sv.backgroundColor = .clear
+        sv.delegate = context.coordinator
+        context.coordinator.scrollView = sv
+
+        let hostView = context.coordinator.hostController.view!
+        hostView.backgroundColor = .clear
+        hostView.translatesAutoresizingMaskIntoConstraints = false
+        sv.addSubview(hostView)
+
+        NSLayoutConstraint.activate([
+            hostView.leadingAnchor.constraint(equalTo: sv.contentLayoutGuide.leadingAnchor),
+            hostView.trailingAnchor.constraint(equalTo: sv.contentLayoutGuide.trailingAnchor),
+            hostView.topAnchor.constraint(equalTo: sv.contentLayoutGuide.topAnchor),
+            hostView.bottomAnchor.constraint(equalTo: sv.contentLayoutGuide.bottomAnchor),
+            hostView.widthAnchor.constraint(equalTo: sv.frameLayoutGuide.widthAnchor)
+        ])
+
+        let dismissPan = UIPanGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleDismissPan(_:))
+        )
+        dismissPan.delegate = context.coordinator
+        dismissPan.cancelsTouchesInView = true
+        sv.addGestureRecognizer(dismissPan)
+        sv.panGestureRecognizer.require(toFail: dismissPan)
+        context.coordinator.dismissPan = dismissPan
+        return sv
+    }
+
+    func updateUIView(_ uiView: UIScrollView, context: Context) {
+        context.coordinator.onStickyChanged = onStickyChanged
+        context.coordinator.onDismissDrag = onDismissDrag
+        context.coordinator.onDismissEnded = onDismissEnded
+        context.coordinator.hostController.rootView = content()
+    }
+
+    final class Coordinator: NSObject, UIScrollViewDelegate, UIGestureRecognizerDelegate {
+        let hostController: UIHostingController<Content>
+        weak var scrollView: UIScrollView?
+        weak var dismissPan: UIPanGestureRecognizer?
+        var onStickyChanged: (Bool) -> Void
+        var onDismissDrag: (CGFloat) -> Void
+        var onDismissEnded: (Bool) -> Void
+        private var lastSticky = false
+
+        init(
+            hostController: UIHostingController<Content>,
+            onStickyChanged: @escaping (Bool) -> Void,
+            onDismissDrag: @escaping (CGFloat) -> Void,
+            onDismissEnded: @escaping (Bool) -> Void
+        ) {
+            self.hostController = hostController
+            self.onStickyChanged = onStickyChanged
+            self.onDismissDrag = onDismissDrag
+            self.onDismissEnded = onDismissEnded
+        }
+
+        func scrollViewDidScroll(_ scrollView: UIScrollView) {
+            let sticky = scrollView.contentOffset.y > 360
+            if sticky != lastSticky {
+                lastSticky = sticky
+                onStickyChanged(sticky)
+            }
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard gestureRecognizer === dismissPan,
+                  let pan = gestureRecognizer as? UIPanGestureRecognizer,
+                  let sv = scrollView else {
+                return true
+            }
+            // Capture scroll position AT gesture start: if inside Extended View, only scrollView owns the gesture.
+            guard sv.contentOffset.y <= 1.0 else { return false }
+            let vel = pan.velocity(in: sv)
+            return vel.y > 0 && vel.y > abs(vel.x) * 1.25
+        }
+
+        @objc func handleDismissPan(_ pan: UIPanGestureRecognizer) {
+            guard let sv = scrollView else { return }
+            let dy = pan.translation(in: sv.window ?? sv).y
+            switch pan.state {
+            case .began, .changed:
+                onDismissDrag(max(0, dy))
+            case .ended, .cancelled:
+                let velY = pan.velocity(in: sv.window ?? sv).y
+                onDismissEnded(dy > 110 || velY > 550)
+            default:
+                break
+            }
         }
     }
 }

@@ -86,7 +86,6 @@ struct ContentView: View {
                 }
             }
             .environment(\.atmosphereAnimationsPaused, showFullPlayer)
-            .opacity((showFullPlayer && fullPlayerDismissProgress <= 0.001) ? 0 : 1)
             .allowsHitTesting(!showFullPlayer)
             .accessibilityHidden(showFullPlayer)
 
@@ -94,13 +93,10 @@ struct ContentView: View {
                 FullPlayerView(
                     playerNamespace: playerTransition,
                     onDismiss: {
-                        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.36, dampingFraction: 0.88)) {
+                        withAnimation(reduceMotion ? .easeOut(duration: 0.2) : .spring(response: 0.34, dampingFraction: 0.88)) {
                             fullPlayerDismissProgress = 0
                             showFullPlayer = false
                         }
-                    },
-                    onDismissProgress: { progress in
-                        fullPlayerDismissProgress = progress
                     }
                 )
                 .transition(
