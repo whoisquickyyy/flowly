@@ -6,14 +6,16 @@
 - **Target Device:** Physical `iPhone 812` (iPhone 12, `arm64`, Wi-Fi). Simulator unused.
 
 ## Verified Baseline
+- **Physical Device Acceptance (`iPhone 812`, iPhone 12):** **iOS Playback Reliability ACCEPTED (6/6 manual checks passed)** — includes **Silent Handoff Fix** (`13a0d8d`) and **Network Performance Fix** (`7ac6014`, `4c30cfd`).
 - Rust unit & regression tests: **107/107 passing** (`cargo test --manifest-path crates/flowly-core/Cargo.toml -j 2 --lib`).
-- iOS consolidated build & install (`./scripts/dev-ios.sh -j 2`): `** BUILD SUCCEEDED **`, deployed to `iPhone 812` in 1m 26s (`Rust Core: 35s`, `Xcode: 41s`, `Install: 8s`, `Launch: 1s`).
+- iOS consolidated build & install (`./scripts/dev-ios.sh -j 2`): `** BUILD SUCCEEDED **`, deployed to `iPhone 812` in 23s (`Xcode: 18s`, `Install: 4s`, Rust Core cached).
 - **Silent Handoff After AutoMix Fix:**
   - `AudioEngineManager.swift`: uses `at: nil` immediate segment scheduling when lead time `<= 100ms` (prevents `AVAudioPlayerNode` silently dropping segments on tight `hostTime`), adds a 350ms post-handoff render watchdog (`sampleTime` progress check + automatic reschedule recovery), and adds a background-safe `DispatchSource`/GCD backup completion at `mixDur + 0.30s` so `incomingMixer.outputVolume` always reaches `inGain` even if `RunLoop.main` `Timer` is coalesced when locked.
 - **Network Baseline Verified (working network, no VPN issue):**
   - `api.music.yandex.net` (`h1`): `dns=4ms`, `connect=28ms`, `tls=69ms`, `ttfb=94ms`.
   - `storage.mds.yandex.net` (`h1`): `dns=54ms`, `connect=78ms`, `tls=102ms`, `ttfb=123ms`.
-- Accepted iOS subsystems preserved: Atmosphere Glass/Classic/Adaptive, Eco Mode, Lyrics V2, UNCUT, My Wave / Rotor 2.0, Smart Preload 2.0, Loudness Normalization, Smart Mix 2.0, Playlist Mix, AutoMix Live, Performance Lab.
+- Accepted iOS subsystems preserved: Atmosphere Glass/Classic/Adaptive, Eco Mode, Lyrics V2, UNCUT, My Wave / Rotor 2.0, Smart Preload 2.0, Loudness Normalization, Smart Mix 2.0, Playlist Mix, AutoMix Live, Performance Lab, Network Diagnostics.
+- **Next Planned Phase:** [IOS_PROGRESSIVE_STREAMING_PLAN.md](file:///Users/dmitrij/.gemini/antigravity/scratch/flowly/docs/plans/IOS_PROGRESSIVE_STREAMING_PLAN.md) (not started).
 
 ## Completed in Desktop v0.1.22 Sync
 - **Phase 0:** `.agents/rules/flowly-ios-efficiency.md` (`trigger: always_on`), `docs/PROJECT_MAP.md`, `docs/CURRENT_STATE.md`, `scripts/diag-summary.sh`.
