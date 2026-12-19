@@ -956,6 +956,49 @@ export async function nativeAudioSetVolume(volume: number): Promise<void> {
   return invoke<void>('native_audio_set_volume', { volume }).catch(() => {});
 }
 
+export async function nativeAudioPreload(url: string): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('native_audio_preload', { url }).catch(() => {});
+}
+
+export async function nativeAudioScheduleTransition(
+  preset: string,
+  curve: string,
+  delaySec: number,
+  durationSec: number,
+): Promise<number | null> {
+  if (!isTauri()) return null;
+  return invoke<number>('native_audio_schedule_transition', {
+    preset,
+    curve,
+    delaySec,
+    durationSec,
+  }).catch(() => null);
+}
+
+export async function nativeAudioSetEq(
+  enabled: boolean,
+  preampDb: number,
+  bandsDb: number[],
+  bassBoostDb: number,
+): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('native_audio_set_eq', {
+    enabled,
+    preampDb,
+    bandsDb,
+    bassBoostDb,
+  }).catch(() => {});
+}
+
+export async function nativeAudioSetNormalization(
+  deck: 'A' | 'B',
+  gainLinear: number,
+): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('native_audio_set_normalization', { deck, gainLinear }).catch(() => {});
+}
+
 export async function nativeAudioStop(): Promise<void> {
   if (!isTauri()) return;
   return invoke<void>('native_audio_stop').catch(() => {});

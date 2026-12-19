@@ -4966,9 +4966,70 @@ pub async fn native_audio_seek(
     state: State<'_, AppState>,
     position_sec: f64,
 ) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
+    let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
+    tokio::task::spawn_blocking(move || {
+        let mut ctrl = ctrl_arc.blocking_lock();
+        ctrl.seek(position_sec)?;
+        Ok(ctrl.diagnostics())
+    })
+    .await
+    .map_err(|e| format!("native audio seek join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_audio_preload(
+    state: State<'_, AppState>,
+    url: String,
+) -> Result<(), String> {
+    let rt = tokio::runtime::Handle::current();
+    let prepared = crate::native_audio::prepare_native_source(&url, rt).await?;
+    let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
+    tokio::task::spawn_blocking(move || {
+        let mut ctrl = ctrl_arc.blocking_lock();
+        ctrl.preload_prepared(prepared)
+    })
+    .await
+    .map_err(|e| format!("native audio preload join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn native_audio_schedule_transition(
+    state: State<'_, AppState>,
+    preset: String,
+    curve: String,
+    delay_sec: f64,
+    duration_sec: f64,
+) -> Result<u64, String> {
     let mut ctrl = state.native_audio.lock().await;
-    ctrl.seek(position_sec)?;
-    Ok(ctrl.diagnostics())
+    ctrl.schedule_fx_transition(&preset, &curve, delay_sec, duration_sec)
+}
+
+#[tauri::command]
+pub async fn native_audio_set_eq(
+    state: State<'_, AppState>,
+    enabled: bool,
+    preamp_db: f64,
+    bands_db: Vec<f64>,
+    bass_boost_db: f64,
+) -> Result<(), String> {
+    let mut bands = [0.0f64; 10];
+    for (i, v) in bands_db.iter().take(10).enumerate() {
+        bands[i] = *v;
+    }
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.set_master_eq(enabled, preamp_db, bands, bass_boost_db);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn native_audio_set_normalization(
+    state: State<'_, AppState>,
+    deck: String,
+    gain_linear: f32,
+) -> Result<(), String> {
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.set_deck_normalization(&deck, gain_linear);
+    Ok(())
 }
 
 #[tauri::command]

@@ -225,6 +225,14 @@
   let nativeClockPlaying = false;
   let nativeSeekInFlightCount = 0;
   let nativeConfirmedSeekSeq = 0;
+  let nativeSeekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let nativeLastSentPlaying: boolean | null = null;
+
+  function sendNativePlaying(playing: boolean) {
+    if (nativeLastSentPlaying === playing) return;
+    nativeLastSentPlaying = playing;
+    void api.nativeAudioSetPlaying(playing);
+  }
 
   function stopAndClearWebAudioDecks() {
     clearDeckTimers('A');
@@ -659,12 +667,19 @@
           nativeClockAnchorPosSec = resumeSec;
           nativeClockAnchorPerfMs = performance.now();
           nativeSeekInFlightCount += 1;
+          nativeLastSentPlaying = player.is_playing;
           await api
             .nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing)
             .then((d) => {
               if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
             })
             .catch(() => {});
+          void api.nativeAudioSetEq(
+            effects.eq_enabled,
+            effects.preamp_db ?? 0,
+            effects.bands ?? [],
+            effects.bass_boost ?? 0,
+          );
           if (seq === nativeLoadSeq && audioEngineBackend === 'native' && resumeSec > 1) {
             await api
               .nativeAudioSeek(resumeSec)
@@ -1197,6 +1212,14 @@
     }
     effects = next;
     audioEngine.applyEffects(next);
+    if (audioEngineBackend === 'native') {
+      void api.nativeAudioSetEq(
+        next.eq_enabled,
+        next.preamp_db ?? 0,
+        next.bands ?? [],
+        next.bass_boost ?? 0,
+      );
+    }
     if (effectsSaveTimer) clearTimeout(effectsSaveTimer);
     effectsSaveTimer = setTimeout(async () => {
       if (typeof localStorage !== 'undefined') {
@@ -2479,6 +2502,7 @@
           nativeClockAnchorPosSec = resumeAt > 3 ? resumeAt : 0;
           nativeClockAnchorPerfMs = performance.now();
           nativeClockPlaying = player.is_playing;
+          nativeLastSentPlaying = player.is_playing;
           nativeSeekInFlightCount += 1;
           void api
             .nativeAudioLoadAndPlay(url, player.volume, player.is_playing)
@@ -3055,7 +3079,7 @@
       if (audioEngineBackend === 'native') {
         nativeClockPlaying = player.is_playing;
         nativeClockAnchorPerfMs = performance.now();
-        void api.nativeAudioSetPlaying(player.is_playing);
+        sendNativePlaying(player.is_playing);
         return;
       }
       const cur = getActiveAudio();
@@ -3267,7 +3291,9 @@
       if (audioEngineBackend === 'native') {
         const next = await api.togglePlayback();
         applyStatePreservingPosition(next);
-        void api.nativeAudioSetPlaying(next.is_playing);
+        nativeClockPlaying = next.is_playing;
+        nativeClockAnchorPerfMs = performance.now();
+        sendNativePlaying(next.is_playing);
       } else {
         void audioEngine.resume();
         applyStatePreservingPosition(await api.togglePlayback());
@@ -3960,18 +3986,23 @@
       }
     }
     if (audioEngineBackend === 'native') {
-      nativeSeekInFlightCount += 1;
       nativeClockAnchorPosSec = val;
       nativeClockAnchorPerfMs = performance.now();
       player.position_sec = Math.max(0, val);
-      void api
-        .nativeAudioSeek(val)
-        .then((d) => {
-          if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
-        })
-        .finally(() => {
-          nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
-        });
+      if (nativeSeekDebounceTimer) clearTimeout(nativeSeekDebounceTimer);
+      nativeSeekDebounceTimer = setTimeout(() => {
+        nativeSeekDebounceTimer = null;
+        if (audioEngineBackend !== 'native') return;
+        nativeSeekInFlightCount += 1;
+        void api
+          .nativeAudioSeek(val)
+          .then((d) => {
+            if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+          })
+          .finally(() => {
+            nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+          });
+      }, 60);
     } else {
       const cur = getActiveAudio();
       if (cur && player.current_track?.playbackUrl) {

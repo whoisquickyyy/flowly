@@ -14,7 +14,7 @@ Updated: 2026-12-16
 - **Branch `desktop-native-audio` (PC 7.5.1)**: Prototype `crates/flowly-audio` (CPAL 0.17 + Symphonia 0.5 + bounded SPSC `ringbuf`, lock-free `AudioClock`, `TransitionFxStage` hook, play/pause/seek/stop, MP3/FLAC verified).
 - **Branch `desktop-native-audio` (PC 7.5.2)**: Streaming Dual Deck (`DeckId::A/B`), sample-based `AudioClock`, sample-accurate equal-power crossfade & gapless handoff, seek prebuffer gate (`0` underruns), `rubato` 0.16 sinc resampler, `AudioSourceKind` streaming abstraction, and `DeviceSupervisor`.
 - **Branch `desktop-native-audio` (PC 7.5.3)**: Legacy DSP migration in `crates/flowly-audio/src/dsp/` (RBJ `StereoBiquad`, 10-band `MasterEqChain` + 75 Hz bass boost with Unity Bypass, `MasterLimiter`, `LegacyFxPreset` `Fade`/`Rise`/`Muffle`/`BassSwap`/`BassCut`, `ManualSkipStyle` `VinylBrake`/`TapeWhoosh`/`CleanWhip`/`EchoTail`/`FilterCut`, per-deck normalization, pre-allocated zero-alloc callback).
-- **Branch `desktop-native-audio` (PC 7.5.4)**: Experimental `Native` Audio Engine backend in `src-tauri` (`native_audio.rs`, `HttpRangeMediaSource` 256 KB chunked streaming over `proxy_server`/`AudioCacheV2` with `open_async` + `spawn_blocking`), strict WebAudio/Native backend exclusivity (`stopAndClearWebAudioDecks`, `stallWatchdog`/deck handler guards, `nativeLoadSeq`), unified `PlaybackClock` + `rAF` interpolation for slider/Lyrics V2/word-sync/SMTC, `PREBUFFER_FRAMES = 8192` + `clear_ack_seq`, and Developer Settings **Показывать Debug HUD** toggle (default OFF).
+- **Branch `desktop-native-audio` (PC 7.5.4)**: Native Audio integration & stability: `NativeAudioController` (`native_audio.rs`, `open_async` + `spawn_blocking`, 256 KB `HttpRangeMediaSource`), `preload` / `schedule_fx_transition` / `set_master_eq` / `set_deck_normalization` IPC, `intended_playing` rapid-seek guard, 60 ms seek coalesce + `seekSeq`, `sendNativePlaying` dedup, throttled 2s WASAPI health check, strict WebAudio/Native exclusivity, unified `PlaybackClock` + `rAF`, `PREBUFFER_FRAMES = 8192` + `clear_ack_seq` (**`underruns=0`**, **`timing_err=0.000ms`**), and **Показывать Debug HUD** toggle (default OFF).
 
 ## Completed Phases
 - **PC 0 – PC 5.4.3**: Shared `flowly-core`, Yandex reliability, `AudioCacheV2`, Rotor Session 2.0, `PlaybackContext`, Lyrics V2, `AudioAnalysisV2` + `MusicIndex`.
@@ -32,8 +32,10 @@ Updated: 2026-12-16
 - `npm run check` (`svelte-check`): **0 errors**.
 - `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `npm run build` + `cargo build`: **0 errors**.
 - `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **5 passed, 0 failed**.
+- `cargo test --manifest-path src-tauri/Cargo.toml -p flowly-core -- --quiet`: **108 passed, 0 failed**.
 - `npm run check` (`svelte-check`): **0 errors**.
-- `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `cargo build --manifest-path src-tauri/Cargo.toml` (dev): **0 errors**.
+- `cargo build --manifest-path src-tauri/Cargo.toml` (dev): **0 errors** (`31.33s`).
+- `play_bench` (`MP3→FLAC` & `FLAC→MP3` `BassSwap` @ `48 kHz`): **`underruns=0`** (including after `seek`), **`timing_err=0.000ms`**, `WorkingSet=15.68–15.70 MB`, `PrivateMem=7.39–7.46 MB`.
 
 ## Known Notes
 - `cargo test --manifest-path src-tauri/Cargo.toml --lib` exits with `0xc0000139` (`STATUS_ENTRYPOINT_NOT_FOUND` for `WebView2Loader.dll` in test output dir); use `cargo check --tests` + `cargo test -p flowly-core` + `cargo build` + live runtime.

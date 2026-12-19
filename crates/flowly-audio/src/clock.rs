@@ -49,6 +49,7 @@ pub struct DeckClock {
     clear_ring_seq: AtomicU64,
     clear_ack_seq: AtomicU64,
     eof_flag: AtomicBool,
+    intended_playing: AtomicBool,
     underrun_count: AtomicU64,
     buffer_fill_bits: std::sync::atomic::AtomicU32,
 }
@@ -64,6 +65,7 @@ impl DeckClock {
             clear_ring_seq: AtomicU64::new(0),
             clear_ack_seq: AtomicU64::new(0),
             eof_flag: AtomicBool::new(false),
+            intended_playing: AtomicBool::new(false),
             underrun_count: AtomicU64::new(0),
             buffer_fill_bits: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
         }
@@ -143,6 +145,14 @@ impl DeckClock {
 
     pub fn is_eof(&self) -> bool {
         self.eof_flag.load(Ordering::Acquire)
+    }
+
+    pub fn set_intended_playing(&self, playing: bool) {
+        self.intended_playing.store(playing, Ordering::Release);
+    }
+
+    pub fn is_intended_playing(&self) -> bool {
+        self.intended_playing.load(Ordering::Acquire)
     }
 
     #[inline]

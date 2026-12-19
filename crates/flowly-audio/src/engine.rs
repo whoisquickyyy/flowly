@@ -189,6 +189,7 @@ impl NativeAudioEngine {
         let dc = self.clock.deck(deck);
         dc.reset_position(0);
         dc.reset_underruns();
+        dc.set_intended_playing(start_playing);
         let gen = dc.bump_generation();
 
         let (info, decoder) = spawn_source_decoder(
@@ -305,6 +306,7 @@ impl NativeAudioEngine {
 
     pub fn pause_deck(&self, deck: DeckId) {
         let dc = self.clock.deck(deck);
+        dc.set_intended_playing(false);
         if dc.state() == EngineState::Playing {
             dc.set_state(EngineState::Paused);
         }
@@ -316,6 +318,7 @@ impl NativeAudioEngine {
 
     pub fn resume_deck(&self, deck: DeckId) {
         let dc = self.clock.deck(deck);
+        dc.set_intended_playing(true);
         if matches!(dc.state(), EngineState::Paused | EngineState::Ready) {
             dc.set_state(EngineState::Playing);
         }
@@ -326,7 +329,10 @@ impl NativeAudioEngine {
     }
 
     pub fn seek_deck(&mut self, deck: DeckId, position_sec: f64) -> Result<(), EngineError> {
-        let was_playing = self.clock.deck(deck).state() == EngineState::Playing;
+        let dc = self.clock.deck(deck);
+        let cur_state = dc.state();
+        let was_playing = cur_state == EngineState::Playing
+            || (cur_state == EngineState::Buffering && dc.is_intended_playing());
         let duration = self
             .slot(deck)
             .media_info
@@ -341,10 +347,12 @@ impl NativeAudioEngine {
         } else {
             position_sec.max(0.0)
         };
-        self.clock.deck(deck).set_state(EngineState::Buffering);
-        self.clock.deck(deck).bump_seek_seq();
+        let dc = self.clock.deck(deck);
+        dc.set_intended_playing(was_playing);
+        dc.set_state(EngineState::Buffering);
+        dc.bump_seek_seq();
         decoder.request_seek(clamped, was_playing);
-        self.wait_until_deck_not_buffering(deck, 250);
+        self.wait_until_deck_not_buffering(deck, 150);
         Ok(())
     }
 

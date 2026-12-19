@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flowly_audio::{
-    AudioSourceKind, DeckId, EngineState, NativeAudioEngine, StreamReadiness,
-    StreamingMediaSource,
+    AudioSourceKind, DeckId, EngineState, FxVolumeCurve, LegacyFxPreset, MasterEqSettings,
+    NativeAudioEngine, StreamReadiness, StreamingMediaSource,
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::io::MediaSource;
@@ -342,6 +342,7 @@ pub struct NativeAudioController {
     engine: Option<NativeAudioEngine>,
     last_error: Option<String>,
     source_kind: String,
+    last_health_check: Option<std::time::Instant>,
 }
 
 impl NativeAudioController {
@@ -351,6 +352,7 @@ impl NativeAudioController {
             engine: None,
             last_error: None,
             source_kind: "none".to_string(),
+            last_health_check: None,
         }
     }
 
@@ -455,6 +457,93 @@ impl NativeAudioController {
         }
     }
 
+    pub fn preload_prepared(
+        &mut self,
+        prepared: PreparedNativeSource,
+    ) -> Result<(), String> {
+        let eng = self.ensure_engine();
+        let target_deck = eng.clock().active_deck().other();
+        match prepared {
+            PreparedNativeSource::Local(path) => eng
+                .load_deck_file(target_deck, &path, false)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            PreparedNativeSource::Http { source, ext_hint } => eng
+                .load_deck_source(
+                    target_deck,
+                    AudioSourceKind::Custom {
+                        extension_hint: ext_hint,
+                        source: Box::new(source),
+                    },
+                    None,
+                    false,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    pub fn schedule_fx_transition(
+        &mut self,
+        preset: &str,
+        curve: &str,
+        delay_sec: f64,
+        duration_sec: f64,
+    ) -> Result<u64, String> {
+        let Some(eng) = self.engine.as_mut() else {
+            return Err("Native audio engine is not initialized".to_string());
+        };
+        let from = eng.clock().active_deck();
+        let to = from.other();
+        let fx_preset = match preset.trim().to_ascii_lowercase().as_str() {
+            "rise" => LegacyFxPreset::Rise,
+            "muffle" => LegacyFxPreset::Muffle,
+            "bass-swap" | "bass_swap" | "bassswap" => LegacyFxPreset::BassSwap,
+            "bass-cut" | "bass_cut" | "basscut" => LegacyFxPreset::BassCut,
+            _ => LegacyFxPreset::Fade,
+        };
+        let fx_curve = match curve.trim().to_ascii_lowercase().as_str() {
+            "linear" => FxVolumeCurve::Linear,
+            "s-curve" | "s_curve" | "scurve" => FxVolumeCurve::SCurve,
+            _ => FxVolumeCurve::EqualPower,
+        };
+        if duration_sec <= 0.1 {
+            return eng
+                .schedule_gapless(from, to, delay_sec)
+                .map_err(|e| e.to_string());
+        }
+        eng.schedule_fx_transition(from, to, delay_sec, duration_sec, fx_preset, fx_curve)
+            .map_err(|e| e.to_string())
+    }
+
+    pub fn set_master_eq(
+        &mut self,
+        enabled: bool,
+        preamp_db: f64,
+        bands_db: [f64; 10],
+        bass_boost_db: f64,
+    ) {
+        if let Some(eng) = self.engine.as_mut() {
+            eng.set_master_eq(MasterEqSettings {
+                enabled,
+                preamp_db,
+                bands_db,
+                bass_boost_db,
+            });
+        }
+    }
+
+    pub fn set_deck_normalization(&mut self, deck: &str, gain_linear: f32) {
+        if let Some(eng) = self.engine.as_mut() {
+            let id = if deck.eq_ignore_ascii_case("B") {
+                DeckId::B
+            } else {
+                DeckId::A
+            };
+            eng.set_deck_normalization(id, gain_linear);
+        }
+    }
+
     pub fn stop(&mut self) {
         eprintln!("[native-audio] stop()");
         if let Some(eng) = self.engine.as_mut() {
@@ -466,7 +555,15 @@ impl NativeAudioController {
     pub fn diagnostics(&mut self) -> NativeAudioDiagnostics {
         let rss_mb = current_process_rss_mb();
         if let Some(eng) = self.engine.as_mut() {
-            let _ = eng.check_device_health();
+            let should_check = self
+                .last_health_check
+                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                .unwrap_or(true)
+                || eng.snapshot().device_lost;
+            if should_check {
+                let _ = eng.check_device_health();
+                self.last_health_check = Some(std::time::Instant::now());
+            }
             let snap = eng.snapshot();
             let state_str = match snap.state {
                 EngineState::Playing => "Playing",
