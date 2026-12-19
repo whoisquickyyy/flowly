@@ -176,7 +176,15 @@ impl NativeAudioEngine {
         let device_rate = self.ensure_output_open()?;
         self.stop_deck(deck);
 
-        // Recreate ring pair if producer was consumed by previous decoder.
+        // Wait briefly for the realtime callback to drain stale PCM before spawning.
+        let dc_pre = self.clock.deck(deck);
+        let clear_seq = dc_pre.clear_ring_seq();
+        let ack_start = std::time::Instant::now();
+        while dc_pre.clear_ack_seq() < clear_seq && ack_start.elapsed().as_millis() < 35 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+
+        // Recreate ring pair only if producer could not be reclaimed.
         if self.slot(deck).ring_producer.is_none() {
             self.reopen_output_preserving_other(deck)?;
         }
@@ -509,7 +517,9 @@ impl NativeAudioEngine {
         dc.bump_generation();
         dc.reset_position(0);
         if let Some(mut dec) = self.slot_mut(deck).decoder.take() {
-            dec.stop();
+            if let Some(prod) = dec.stop() {
+                self.slot_mut(deck).ring_producer = Some(prod);
+            }
         }
         self.slot_mut(deck).media_info = None;
         self.slot_mut(deck).local_path = None;

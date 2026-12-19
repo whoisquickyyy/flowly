@@ -33,7 +33,9 @@
   {disabled}
   {orientation}
   aria-label={ariaLabel}
-  onValueChange={onValueChange}
+  onValueChange={(v) => {
+    if (v !== value) onValueChange(v);
+  }}
   class={`rx-slider-root ${orientation === 'vertical' ? 'is-vertical' : 'is-horizontal'}`}
 >
   {#snippet children({ thumbs })}

@@ -151,7 +151,8 @@ mod tests {
         assert!(clock.deck(DeckId::A).generation() >= 2);
         assert_eq!(clock.deck(DeckId::A).state(), EngineState::Playing);
 
-        dec.stop();
+        let reclaimed = dec.stop();
+        assert!(reclaimed.is_some());
         let _ = std::fs::remove_file(&tmp);
     }
 
@@ -212,5 +213,40 @@ mod tests {
             assert!(s.is_finite() && s.abs() <= 1.0);
         }
         dsp.reset_all();
+    }
+
+    #[test]
+    fn resampler_44100_to_48000_and_active_eq_have_no_glitches() {
+        let mut resampler = AudioResampler::new(44_100, 48_000);
+        let total_in_frames = 4096;
+        let mut input = Vec::with_capacity(total_in_frames * 2);
+        for i in 0..total_in_frames {
+            let s = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 44_100.0).sin() * 0.5;
+            input.push(s);
+            input.push(s);
+        }
+        let mut out = Vec::new();
+        resampler.process(&input, &mut out);
+        assert!(out.len() > 2000);
+        for &s in &out {
+            assert!(s.is_finite());
+            assert!(s.abs() <= 0.65, "unexpected resampler overshoot: {s}");
+        }
+
+        let mut eq = MasterEqChain::new(48_000);
+        eq.apply_settings(&MasterEqSettings {
+            enabled: true,
+            preamp_db: -3.0,
+            bands_db: [4.0, 2.0, 0.0, -1.0, 0.0, 1.0, 2.0, 3.0, 2.0, 1.0],
+            bass_boost_db: 6.0,
+        });
+        assert!(!eq.is_unity_bypass());
+        eq.process_interleaved(&mut out);
+        let mut lim = MasterLimiter::new(48_000);
+        lim.process_interleaved(&mut out);
+        for &s in &out {
+            assert!(s.is_finite());
+            assert!(s.abs() <= 1.0);
+        }
     }
 }

@@ -76,6 +76,7 @@
   import type { FlowlyProfile, SupabaseSession } from './lib/supabase';
   import { createJamStore } from './lib/jamStore.svelte';
   import { audioEngine } from './lib/audioEngine';
+  import { getAudioEngineBackend, setAudioEngineBackendState } from './lib/audioBackend.svelte';
   import { getTrackAudioFeatures, getHarmonicCrossfadeSec, camelotCompatibility, LiveAudioAnalyzer } from './lib/camelot';
   import { behavior } from './lib/behavior.svelte';
   import { ensureCensorList, censorUrl, isCensored, prefersOriginal, censorVersion } from './lib/censor.svelte';
@@ -212,11 +213,8 @@
       ? 'hybrid'
       : 'legacy'
   );
-  let audioEngineBackend = $state<AudioEngineBackend>(
-    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_audio_engine_backend') === 'native'
-      ? 'native'
-      : 'webaudio'
-  );
+  const audioEngineBackend = $derived(getAudioEngineBackend());
+  let activeAppliedBackend: AudioEngineBackend = 'webaudio';
   let nativeEofAdvanceTrackId = '';
   let nativeLoadSeq = 0;
   let nativeClockTrackId = '';
@@ -227,6 +225,20 @@
   let nativeConfirmedSeekSeq = 0;
   let nativeSeekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let nativeLastSentPlaying: boolean | null = null;
+
+  function rollbackToWebAudio(reason: string) {
+    console.warn(`[audio-backend] rollback to webaudio (${reason})`);
+    activeAppliedBackend = 'webaudio';
+    setAudioEngineBackendState('webaudio');
+    nativeClockPlaying = false;
+    nativeSeekInFlightCount = 0;
+    void api.setAudioEngineBackend('webaudio');
+    void audioEngine.resume();
+    if (player.current_track?.playbackUrl && audioA && audioB) {
+      lastLoadedUrl = null;
+      resumeSeekArmed = (player.position_sec ?? 0) > 1;
+    }
+  }
 
   function sendNativePlaying(playing: boolean) {
     if (nativeLastSentPlaying === playing) return;
@@ -582,9 +594,9 @@
         nativeClockAnchorPosSec = Number.isFinite(diag.positionSec) ? Math.max(0, diag.positionSec) : 0;
         nativeClockAnchorPerfMs = nowMs;
         if (!diagPlaying) {
-          const rounded = Math.round(nativeClockAnchorPosSec * 20) / 20;
-          if (Math.abs(player.position_sec - rounded) >= 0.05) {
-            player.position_sec = rounded;
+          const sec = Math.max(0, Math.floor(nativeClockAnchorPosSec));
+          if (player.position_sec !== sec) {
+            player.position_sec = sec;
           }
         }
       }
@@ -606,9 +618,9 @@
         const dur = player.current_track?.duration ?? 0;
         const est = nativeClockAnchorPosSec + elapsed;
         const clamped = dur > 0 ? Math.min(dur, est) : est;
-        const rounded = Math.round(clamped * 20) / 20;
-        if (Math.abs(player.position_sec - rounded) >= 0.05) {
-          player.position_sec = rounded;
+        const sec = Math.max(0, Math.floor(clamped));
+        if (player.position_sec !== sec) {
+          player.position_sec = sec;
         }
       }
       rafId = requestAnimationFrame(tickRaf);
@@ -658,12 +670,17 @@
     const onBackendChange = async (ev: Event) => {
       const nextBackend: AudioEngineBackend =
         (ev as CustomEvent<AudioEngineBackend>).detail === 'native' ? 'native' : 'webaudio';
-      if (nextBackend === audioEngineBackend) return;
-      audioEngineBackend = nextBackend;
+      if (nextBackend === activeAppliedBackend) return;
+      activeAppliedBackend = nextBackend;
+      setAudioEngineBackendState(nextBackend);
       nativeLoadSeq += 1;
       if (nextBackend === 'native') {
         stopAndClearWebAudioDecks();
-        await api.setAudioEngineBackend('native');
+        const applied = await api.setAudioEngineBackend('native').catch(() => 'webaudio' as const);
+        if (applied !== 'native') {
+          rollbackToWebAudio('set_backend_rejected');
+          return;
+        }
         const tr = player.current_track;
         const rawUrl = tr?.playbackUrl;
         if (tr && rawUrl) {
@@ -681,12 +698,20 @@
           nativeClockAnchorPerfMs = performance.now();
           nativeSeekInFlightCount += 1;
           nativeLastSentPlaying = player.is_playing;
+          let loadOk = true;
           await api
             .nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing)
             .then((d) => {
               if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
             })
-            .catch(() => {});
+            .catch(() => {
+              loadOk = false;
+            });
+          if (!loadOk) {
+            nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+            rollbackToWebAudio('switch_load_failed');
+            return;
+          }
           syncNativeEffects(effects);
           syncDeckLoudness('A', tr);
           if (seq === nativeLoadSeq && audioEngineBackend === 'native' && resumeSec > 1) {
@@ -710,10 +735,6 @@
       }
     };
     window.addEventListener('flowly:audio-engine-backend-changed', onBackendChange);
-    if (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_audio_engine_backend') === 'native') {
-      stopAndClearWebAudioDecks();
-      void api.setAudioEngineBackend('native');
-    }
 
     let unlistenAnalysis: (() => void) | null = null;
     if (api.isTauri()) {
@@ -2526,7 +2547,11 @@
                 });
               }
             })
-            .catch(() => {})
+            .catch(() => {
+              if (seq === nativeLoadSeq && audioEngineBackend === 'native') {
+                rollbackToWebAudio('track_load_failed');
+              }
+            })
             .finally(() => {
               nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
             });
@@ -5461,7 +5486,7 @@
       <div class="seek-row">
         <span>{formatTime(player.position_sec)}</span>
         <RadixSlider
-          value={player.position_sec}
+          value={Math.floor(player.position_sec)}
           min={0}
           max={player.current_track?.duration ?? 100}
           step={1}

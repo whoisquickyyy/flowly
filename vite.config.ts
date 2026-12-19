@@ -9,6 +9,9 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(pkg.version),
   },
   plugins: [svelte()],
+  optimizeDeps: {
+    include: ['qrcode'],
+  },
   clearScreen: false,
   server: {
     port: 1420,

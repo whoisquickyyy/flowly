@@ -646,8 +646,10 @@ pub fn open_dual_deck_stream(
             move |output: &mut [i16], _| {
                 let mut f32_tmp = [0.0f32; 8192];
                 let mut offset = 0;
+                let ch = device_channels.max(1) as usize;
+                let max_chunk = (f32_tmp.len() / ch).max(1) * ch;
                 while offset < output.len() {
-                    let chunk = (output.len() - offset).min(f32_tmp.len());
+                    let chunk = (output.len() - offset).min(max_chunk);
                     state.process_output_f32(&mut f32_tmp[..chunk], device_channels, sample_rate);
                     for i in 0..chunk {
                         let clamped = f32_tmp[i].clamp(-1.0, 1.0);

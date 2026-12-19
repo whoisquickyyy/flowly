@@ -34,7 +34,7 @@ pub struct DecoderHandle {
     seek_ms: Arc<AtomicU64>,
     seek_resume_playing: Arc<AtomicBool>,
     target_sample_rate: Arc<AtomicU32>,
-    join: Option<JoinHandle<()>>,
+    join: Option<JoinHandle<PcmProducer>>,
 }
 
 impl DecoderHandle {
@@ -50,17 +50,15 @@ impl DecoderHandle {
             .store(sample_rate.max(1), Ordering::Release);
     }
 
-    pub fn stop(&mut self) {
+    pub fn stop(&mut self) -> Option<PcmProducer> {
         self.stop_flag.store(true, Ordering::Release);
-        if let Some(join) = self.join.take() {
-            let _ = join.join();
-        }
+        self.join.take().and_then(|j| j.join().ok())
     }
 }
 
 impl Drop for DecoderHandle {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 
@@ -331,6 +329,7 @@ pub fn spawn_source_decoder(
                     }
                 }
             }
+            producer
         })
         .map_err(|e| EngineError::Output(e.to_string()))?;
 

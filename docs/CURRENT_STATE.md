@@ -14,7 +14,7 @@ Updated: 2026-12-16
 - **Branch `desktop-native-audio` (PC 7.5.1)**: Prototype `crates/flowly-audio` (CPAL 0.17 + Symphonia 0.5 + bounded SPSC `ringbuf`, lock-free `AudioClock`, `TransitionFxStage` hook, play/pause/seek/stop, MP3/FLAC verified).
 - **Branch `desktop-native-audio` (PC 7.5.2)**: Streaming Dual Deck (`DeckId::A/B`), sample-based `AudioClock`, sample-accurate equal-power crossfade & gapless handoff, seek prebuffer gate (`0` underruns), `rubato` 0.16 sinc resampler, `AudioSourceKind` streaming abstraction, and `DeviceSupervisor`.
 - **Branch `desktop-native-audio` (PC 7.5.3)**: Legacy DSP migration in `crates/flowly-audio/src/dsp/` (RBJ `StereoBiquad`, 10-band `MasterEqChain` + 75 Hz bass boost with Unity Bypass, `MasterLimiter`, `LegacyFxPreset` `Fade`/`Rise`/`Muffle`/`BassSwap`/`BassCut`, `ManualSkipStyle` `VinylBrake`/`TapeWhoosh`/`CleanWhip`/`EchoTail`/`FilterCut`, per-deck normalization, pre-allocated zero-alloc callback).
-- **Branch `desktop-native-audio` (PC 7.5.4)**: Native Audio integration & acceptance-ready parity: `NativeAudioController` (`native_audio.rs`, `open_async` + `spawn_blocking`, 256 KB `HttpRangeMediaSource`), `preload` / `schedule_fx_transition` / `set_master_eq` / `set_deck_normalization` IPC, EQ + AutoEQ + Bass Boost (`(bass_boost / 100) * 10.5 dB`, independent of `eq_enabled`) + per-deck normalization parity, `intended_playing` rapid-seek guard, 60 ms seek coalesce + `seekSeq`, `sendNativePlaying` dedup, throttled 2s WASAPI health check, strict WebAudio/Native exclusivity, unified `PlaybackClock` + `rAF`, `PREBUFFER_FRAMES = 8192` + `clear_ack_seq` (**`underruns=0`**, **`timing_err=0.000ms`**), and **Показывать Debug HUD** toggle (default OFF).
+- **Branch `desktop-native-audio` (PC 7.5.4.1 — Recovery)**: Fixed `RadixSlider` fractional-value `seek(2.00s)` loop (`Math.floor` + value-change guard), Vite `qrcode` pre-bundle reload on Settings open, single `audioBackend.svelte.ts` source of truth (WebAudio default, explicit user switch, safe rollback), `PcmProducer` reclamation in `DecoderHandle::stop()` (eliminating WASAPI stream reopen on track switch and preserving `DualDeckDsp`), and `I16` multi-channel chunk alignment. Pending live manual acceptance.
 
 ## Completed Phases
 - **PC 0 – PC 5.4.3**: Shared `flowly-core`, Yandex reliability, `AudioCacheV2`, Rotor Session 2.0, `PlaybackContext`, Lyrics V2, `AudioAnalysisV2` + `MusicIndex`.
@@ -31,10 +31,10 @@ Updated: 2026-12-16
 - `node --test --experimental-strip-types src/lib/hybridTransitionAdapter.test.mjs src/lib/transitionFxPlan.test.mjs`: **5 passed, 0 failed**.
 - `npm run check` (`svelte-check`): **0 errors**.
 - `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `npm run build` + `cargo build`: **0 errors**.
-- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **5 passed, 0 failed**.
+- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **6 passed, 0 failed** (including `resampler_44100_to_48000_and_active_eq_have_no_glitches` & `PcmProducer` reclamation).
 - `cargo test --manifest-path src-tauri/Cargo.toml -p flowly-core -- --quiet`: **108 passed, 0 failed**.
 - `npm run check` (`svelte-check`): **0 errors**.
-- `cargo build --manifest-path src-tauri/Cargo.toml` (dev): **0 errors** (`31.33s`).
+- `cargo build --manifest-path src-tauri/Cargo.toml` (dev): **0 errors** (`3.49s`).
 - `play_bench` (`MP3→FLAC` & `FLAC→MP3` `BassSwap` @ `48 kHz`): **`underruns=0`** (including after `seek`), **`timing_err=0.000ms`**, `WorkingSet=15.68–15.70 MB`, `PrivateMem=7.39–7.46 MB`.
 
 ## Known Notes
