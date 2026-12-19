@@ -89,11 +89,7 @@ impl MasterEqChain {
             b.set_params(ty, EQ_FREQS[idx], 1.4, g);
         }
 
-        let bass_g = if settings.enabled {
-            settings.bass_boost_db.clamp(0.0, 12.0)
-        } else {
-            0.0
-        };
+        let bass_g = settings.bass_boost_db.clamp(0.0, 12.0);
         if bass_g.abs() > 1e-3 {
             any_active = true;
         }

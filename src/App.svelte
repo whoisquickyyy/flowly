@@ -82,7 +82,7 @@
   import { overrideUrl } from './lib/censorOverrides';
   import { ensureAiTracks, isAiTrack } from './lib/aiTag.svelte';
   import { extractCoverPalette, normalizeAccentHex, getOnAccentColor, getAccentTextColor, type CoverPalette } from './lib/colorExtract';
-  import { refreshActiveAutoEqForDevice } from './lib/autoeq';
+  import { getActiveAutoEq, refreshActiveAutoEqForDevice } from './lib/autoeq';
   import { planAutoTransition } from './lib/transitionPlanner';
   import {
     cancelPendingTransition,
@@ -232,6 +232,19 @@
     if (nativeLastSentPlaying === playing) return;
     nativeLastSentPlaying = playing;
     void api.nativeAudioSetPlaying(playing);
+  }
+
+  function syncNativeEffects(eff: AudioEffectsConfig) {
+    if (audioEngineBackend !== 'native') return;
+    const autoEq = getActiveAutoEq();
+    const autoPreamp = autoEq ? autoEq.preampDb : 0;
+    const preampDb = Math.max(-24, Math.min(6, (eff.preamp_db ?? 0) + autoPreamp));
+    const bands = Array.from({ length: 10 }, (_, idx) => {
+      const autoBand = autoEq ? (autoEq.bands[idx] ?? 0) : 0;
+      return Math.max(-18, Math.min(18, (eff.bands?.[idx] ?? 0) + autoBand));
+    });
+    const bassBoostDb = Math.max(0, Math.min(12, ((eff.bass_boost ?? 0) / 100) * 10.5));
+    void api.nativeAudioSetEq(eff.eq_enabled, preampDb, bands, bassBoostDb);
   }
 
   function stopAndClearWebAudioDecks() {
@@ -674,12 +687,8 @@
               if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
             })
             .catch(() => {});
-          void api.nativeAudioSetEq(
-            effects.eq_enabled,
-            effects.preamp_db ?? 0,
-            effects.bands ?? [],
-            effects.bass_boost ?? 0,
-          );
+          syncNativeEffects(effects);
+          syncDeckLoudness('A', tr);
           if (seq === nativeLoadSeq && audioEngineBackend === 'native' && resumeSec > 1) {
             await api
               .nativeAudioSeek(resumeSec)
@@ -1188,6 +1197,7 @@
           });
         } else {
           audioEngine.applyEffects(effects);
+          syncNativeEffects(effects);
         }
       } catch {
         // ignore
@@ -1212,14 +1222,7 @@
     }
     effects = next;
     audioEngine.applyEffects(next);
-    if (audioEngineBackend === 'native') {
-      void api.nativeAudioSetEq(
-        next.eq_enabled,
-        next.preamp_db ?? 0,
-        next.bands ?? [],
-        next.bass_boost ?? 0,
-      );
-    }
+    syncNativeEffects(next);
     if (effectsSaveTimer) clearTimeout(effectsSaveTimer);
     effectsSaveTimer = setTimeout(async () => {
       if (typeof localStorage !== 'undefined') {
@@ -2155,16 +2158,20 @@
     const targetLufs = effects.loudness_target_lufs ?? -14;
     if (!tr || !normOn) {
       audioEngine.setDeckNormalization(deck, null);
+      if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, 1.0);
       return;
     }
     const trackKey = `${tr.source}:${tr.id}`;
     const memLufs = loudnessMemoryCache.get(trackKey);
     if (typeof memLufs === 'number' && Number.isFinite(memLufs)) {
-      audioEngine.setDeckNormalization(deck, trackKey, calcGainLinearFromLufs(memLufs, targetLufs));
+      const g = calcGainLinearFromLufs(memLufs, targetLufs);
+      audioEngine.setDeckNormalization(deck, trackKey, g);
+      if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, g);
       return;
     }
     // Пока трек ещё анализируется, ставим нейтральное -5 дБ (0.562), чтобы не было громкого удара на первой секунде
     audioEngine.setDeckNormalization(deck, trackKey, 0.562);
+    if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, 0.562);
     const seq = ++loudnessSeq;
     api
       .getCachedTrackLoudness(tr, targetLufs)
@@ -2175,6 +2182,7 @@
           const deckEl = deck === 'A' ? audioA : audioB;
           const atStart = !deckEl || deckEl.paused || deckEl.currentTime < 0.08;
           audioEngine.applyDeckNormalizationGain(deck, trackKey, cached.gain_linear, atStart);
+          if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, cached.gain_linear);
           return null;
         }
         return api.analyzeTrackLoudness(withEffectiveAudio(tr), targetLufs);
@@ -2183,6 +2191,7 @@
         if (seq !== loudnessSeq || !analyzed) return;
         loudnessMemoryCache.set(trackKey, analyzed.integrated_lufs);
         audioEngine.applyDeckNormalizationGain(deck, trackKey, analyzed.gain_linear, false);
+        if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, analyzed.gain_linear);
       })
       .catch(() => {});
   }
@@ -2509,6 +2518,8 @@
             .then((d) => {
               if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
               if (seq !== nativeLoadSeq || audioEngineBackend !== 'native') return;
+              syncNativeEffects(effects);
+              syncDeckLoudness('A', player.current_track);
               if (resumeAt > 3) {
                 return api.nativeAudioSeek(resumeAt).then((sd) => {
                   if (sd) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, sd.seekSeq);
