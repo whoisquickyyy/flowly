@@ -550,10 +550,10 @@ final class PlayerStore {
     private(set) var cachedHistoryArtists: [(name: String, artworkUrl: String)] = []
     private(set) var cachedForgottenLikedTracks: [FfiTrack] = []
     private(set) var cachedOfflineTracks: [FfiTrack] = []
-    private var derivedStatsGeneration: UInt64 = 0
-    private var derivedStatsTask: Task<Void, Never>?
-    private var derivedStatsReady = false
-    private var loadedStatsAccountKey: String?
+    @ObservationIgnored private var derivedStatsGeneration: UInt64 = 0
+    @ObservationIgnored private var derivedStatsTask: Task<Void, Never>?
+    @ObservationIgnored private var derivedStatsReady = false
+    @ObservationIgnored private var loadedStatsAccountKey: String?
     private var releasesFetchTask: Task<Void, Never>?
     var useAutoMixV2Execution: Bool = true
     private var autoMixPrepTask: Task<Void, Never>?
@@ -738,6 +738,7 @@ final class PlayerStore {
         // completes (isRestoringOrCached remains true so guest/onboarding UI never flashes).
 
         self.isInitialRestoreReady = true
+        scheduleDerivedStatsRefresh()
     }
 
     private func setupCoreAsync(savedToken: String?) async {
@@ -4074,18 +4075,15 @@ final class PlayerStore {
     }
 
     func onRepeatTracks(limit: Int = 8) -> [(track: FfiTrack, count: Int)] {
-        if !derivedStatsReady { scheduleDerivedStatsRefresh() }
-        return Array(cachedOnRepeatTracks.prefix(limit))
+        Array(cachedOnRepeatTracks.prefix(limit))
     }
 
     func historyBasedArtists(limit: Int = 10) -> [(name: String, artworkUrl: String)] {
-        if !derivedStatsReady { scheduleDerivedStatsRefresh() }
-        return Array(cachedHistoryArtists.prefix(limit))
+        Array(cachedHistoryArtists.prefix(limit))
     }
 
     func forgottenLikedTracks(limit: Int = 6) -> [FfiTrack] {
-        if !derivedStatsReady { scheduleDerivedStatsRefresh() }
-        return Array(cachedForgottenLikedTracks.prefix(limit))
+        Array(cachedForgottenLikedTracks.prefix(limit))
     }
 
     func loadLazyReleasesIfNeeded() {
