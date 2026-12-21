@@ -243,7 +243,8 @@ struct ContentView: View {
 
     @ViewBuilder
     private var tabContent: some View {
-        ZStack {
+        switch selectedTab {
+        case .home:
             HomeView(
                 showConnectSheet: showConnectBinding,
                 showLoginSheet: showLoginBinding,
@@ -256,25 +257,13 @@ struct ContentView: View {
                     }
                 }
             )
-            .environment(\.atmosphereAnimationsPaused, showFullPlayer || selectedTab != .home)
-            .opacity(selectedTab == .home ? 1 : 0)
-            .allowsHitTesting(selectedTab == .home)
-            .accessibilityHidden(selectedTab != .home)
-
+            .environment(\.atmosphereAnimationsPaused, showFullPlayer)
+        case .trends:
             TrendsView()
-                .opacity(selectedTab == .trends ? 1 : 0)
-                .allowsHitTesting(selectedTab == .trends)
-                .accessibilityHidden(selectedTab != .trends)
-
+        case .search:
             SearchView()
-                .opacity(selectedTab == .search ? 1 : 0)
-                .allowsHitTesting(selectedTab == .search)
-                .accessibilityHidden(selectedTab != .search)
-
+        case .library:
             LibraryView(showLoginSheet: showLoginBinding)
-                .opacity(selectedTab == .library ? 1 : 0)
-                .allowsHitTesting(selectedTab == .library)
-                .accessibilityHidden(selectedTab != .library)
         }
     }
 }
@@ -718,7 +707,7 @@ private struct HomeView: View {
 
     private var scrollContent: some View {
         ScrollView(showsIndicators: false) {
-            VStack(alignment: .leading, spacing: AtmosphereSpacing.sectionGap) {
+            LazyVStack(alignment: .leading, spacing: AtmosphereSpacing.sectionGap) {
                 headerBar
                     .padding(.horizontal, AtmosphereSpacing.pageMargin)
                     .padding(.top, 2)

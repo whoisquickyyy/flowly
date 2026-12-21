@@ -97,6 +97,35 @@ private struct FlowlySheetBackgroundModifier: ViewModifier {
     }
 }
 
+@Observable
+private final class PlayerDismissController {
+    var dragY: CGFloat = 0
+}
+
+private struct PlayerDismissOffsetContainer<Content: View>: View {
+    let controller: PlayerDismissController
+    let onDismissProgress: ((CGFloat) -> Void)?
+    let content: Content
+
+    init(
+        controller: PlayerDismissController,
+        onDismissProgress: ((CGFloat) -> Void)?,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.controller = controller
+        self.onDismissProgress = onDismissProgress
+        self.content = content()
+    }
+
+    var body: some View {
+        content
+            .offset(y: max(0, controller.dragY))
+            .onChange(of: controller.dragY) { _, newY in
+                onDismissProgress?(min(max(newY / 320.0, 0), 1.0))
+            }
+    }
+}
+
 struct FullPlayerView: View {
     @Environment(AudioEngineManager.self) private var audioEngine
     @Environment(PlayerStore.self) private var playerStore
@@ -110,8 +139,6 @@ struct FullPlayerView: View {
     @State private var showQueueSheet = false
     @State private var showEQ = false
     @State private var showConnect = false
-    @State private var coverDragX: CGFloat = 0
-    @State private var showDoubleTapHeart = false
     @State private var hideChromeForVideo = false
     @State private var showSettings = false
     @State private var showArtistSheet = false
@@ -122,10 +149,7 @@ struct FullPlayerView: View {
     @State private var showMoreActionsSheet = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.flowlyVisualStyle) private var visualStyle
-    @State private var dismissDragY: CGFloat = 0
-    @State private var gesturePhase: PlayerGesturePhase = .idle
-    @State private var swipeGeneration: UInt64 = 0
-    @GestureState private var isGestureActive: Bool = false
+    @State private var dismissController = PlayerDismissController()
     @State private var isMotionVideoReady = false
     @State private var isAtTopOfScroll: Bool = true
     @State private var showStickyControls: Bool = false
@@ -134,79 +158,6 @@ struct FullPlayerView: View {
     @State private var artistInfoTask: Task<Void, Never>?
     @State private var artistInfoGen: UInt64 = 0
     @State private var extendedAppeared = false
-
-    private enum PlayerGesturePhase: Equatable {
-        case idle
-        case undecided
-        case horizontalDragging
-        case verticalDismissing
-        case committingTransition
-        case returningToOrigin
-    }
-
-    private enum HorizontalSwipeDirection {
-        case next
-        case previous
-    }
-
-    private func resetGestureState(animated: Bool) {
-        swipeGeneration &+= 1
-        let shouldAnimate = animated && !reduceMotion
-        gesturePhase = .returningToOrigin
-        if shouldAnimate {
-            withAnimation(AtmosphereMotion.snappy) {
-                coverDragX = 0
-                dismissDragY = 0
-            }
-        } else {
-            coverDragX = 0
-            dismissDragY = 0
-        }
-        gesturePhase = .idle
-    }
-
-    private func commitHorizontalTrackTransition(direction: HorizontalSwipeDirection) {
-        swipeGeneration &+= 1
-        let mySwipeGen = swipeGeneration
-        gesturePhase = .committingTransition
-        Haptics.medium()
-
-        // Fire track change independently so visual artwork recovery NEVER waits on network/audio loading.
-        Task { @MainActor in
-            switch direction {
-            case .next:
-                await playerStore.playNext(finished: false)
-            case .previous:
-                await playerStore.playPrevious()
-            }
-        }
-
-        PerformanceCoordinator.shared.recordEvent(
-            category: "Gesture",
-            message: "Horizontal swipe committed -> \(direction == .next ? "next" : "previous")"
-        )
-
-        if reduceMotion {
-            coverDragX = 0
-            dismissDragY = 0
-            gesturePhase = .idle
-            return
-        }
-
-        let targetOffset: CGFloat = (direction == .next) ? -320 : 320
-        withAnimation(.easeOut(duration: 0.14)) {
-            coverDragX = targetOffset
-        }
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(150))
-            guard swipeGeneration == mySwipeGen else { return }
-            withAnimation(AtmosphereMotion.snappy) {
-                coverDragX = 0
-                dismissDragY = 0
-            }
-            gesturePhase = .idle
-        }
-    }
 
     private func closePlayer() {
         if let onDismiss {
@@ -217,6 +168,7 @@ struct FullPlayerView: View {
     }
 
     var body: some View {
+        PlayerDismissOffsetContainer(controller: dismissController, onDismissProgress: onDismissProgress) {
         VStack(spacing: 0) {
             // Top Handle (always supports vertical dismiss)
             Capsule()
@@ -365,16 +317,16 @@ struct FullPlayerView: View {
                 DragGesture(minimumDistance: 14)
                     .onChanged { val in
                         guard !showLyrics, val.translation.height > 0 else { return }
-                        dismissDragY = min(max(val.translation.height, 0), 600)
+                        dismissController.dragY = min(max(val.translation.height, 0), 600)
                     }
                     .onEnded { val in
                         guard !showLyrics else { return }
-                        if dismissDragY > 110 || val.predictedEndTranslation.height > 190 {
+                        if dismissController.dragY > 110 || val.predictedEndTranslation.height > 190 {
                             Haptics.light()
                             closePlayer()
                         } else {
                             withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.86)) {
-                                dismissDragY = 0
+                                dismissController.dragY = 0
                             }
                         }
                     }
@@ -404,7 +356,7 @@ struct FullPlayerView: View {
                             }
                         },
                         onDismissDrag: { dy in
-                            dismissDragY = min(max(dy, 0), 600)
+                            dismissController.dragY = min(max(dy, 0), 600)
                         },
                         onDismissEnded: { shouldDismiss in
                             if shouldDismiss {
@@ -412,7 +364,7 @@ struct FullPlayerView: View {
                                 closePlayer()
                             } else {
                                 withAnimation(reduceMotion ? .easeOut(duration: 0.18) : .spring(response: 0.30, dampingFraction: 0.86)) {
-                                    dismissDragY = 0
+                                    dismissController.dragY = 0
                                 }
                             }
                         }
@@ -422,90 +374,17 @@ struct FullPlayerView: View {
                                 Spacer(minLength: 0)
 
                                 VStack(alignment: .leading, spacing: 0) {
-                                    let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
-                                    ZStack {
-                                        if !showingMotionVideo {
-                                            artworkCard
-                                                .padding(.horizontal, 28)
-                                                .offset(x: coverDragX)
-                                                .rotationEffect(.degrees(Double(coverDragX) / 28.0))
-                                                .opacity(1.0 - min(abs(Double(coverDragX)) / 360.0, 0.45))
-                                                .transition(.opacity)
-                                        } else {
-                                            Color.clear
-                                                .aspectRatio(1, contentMode: .fit)
-                                                .padding(.horizontal, 28)
-                                        }
-
-                                        if showDoubleTapHeart {
-                                            Image(systemName: playerStore.isCurrentLiked ? "heart.fill" : "heart.slash.fill")
-                                                .font(.system(size: 72, weight: .bold))
-                                                .foregroundStyle(.white)
-                                                .shadow(color: .black.opacity(0.45), radius: 18)
-                                                .transition(.scale(scale: 0.4).combined(with: .opacity))
-                                        }
-                                    }
-                                    .frame(maxWidth: .infinity)
-                                    .contentShape(Rectangle())
-                                    .gesture(
-                                        DragGesture(minimumDistance: 16)
-                                            .updating($isGestureActive) { _, state, _ in
-                                                state = true
-                                            }
-                                            .onChanged { val in
-                                                guard !showLyrics, gesturePhase != .committingTransition else { return }
-                                                let dx = val.translation.width
-                                                let dy = val.translation.height
-                                                if gesturePhase == .idle || gesturePhase == .returningToOrigin {
-                                                    gesturePhase = .undecided
-                                                }
-                                                if gesturePhase == .undecided {
-                                                    guard abs(dx) >= 12 || abs(dy) >= 12 else { return }
-                                                    if abs(dx) > abs(dy) * 1.25 {
-                                                        gesturePhase = .horizontalDragging
-                                                    } else {
-                                                        return
-                                                    }
-                                                }
-                                                if gesturePhase == .horizontalDragging {
-                                                    coverDragX = min(max(dx * 0.85, -340), 340)
-                                                }
-                                            }
-                                            .onEnded { val in
-                                                guard gesturePhase == .horizontalDragging else {
-                                                    resetGestureState(animated: true)
-                                                    return
-                                                }
-                                                let dx = val.translation.width
-                                                let predDx = val.predictedEndTranslation.width
-                                                if dx < -65 || predDx < -140 {
-                                                    commitHorizontalTrackTransition(direction: .next)
-                                                } else if dx > 65 || predDx > 140 {
-                                                    commitHorizontalTrackTransition(direction: .previous)
-                                                } else {
-                                                    resetGestureState(animated: true)
-                                                }
-                                            }
-                                    )
-                                    .onTapGesture(count: 2) {
-                                        Haptics.success()
-                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
-                                            showDoubleTapHeart = true
-                                        }
-                                        Task { await playerStore.toggleLikeCurrent() }
-                                        Task {
-                                            try? await Task.sleep(for: .milliseconds(750))
-                                            withAnimation(.easeOut(duration: 0.25)) {
-                                                showDoubleTapHeart = false
+                                    PlayerArtworkSwipeDeck(
+                                        showLyrics: showLyrics,
+                                        isMotionVideoReady: isMotionVideoReady,
+                                        onToggleChromeForVideo: {
+                                            Haptics.light()
+                                            withAnimation(.easeInOut(duration: 0.22)) {
+                                                hideChromeForVideo.toggle()
                                             }
                                         }
-                                    }
-                                    .onTapGesture(count: 1) {
-                                        guard !showLyrics, playerStore.videoshotsEnabled, playerStore.currentVideoshotURL != nil, isMotionVideoReady else { return }
-                                        Haptics.light()
-                                        withAnimation(.easeInOut(duration: 0.22)) {
-                                            hideChromeForVideo.toggle()
-                                        }
+                                    ) {
+                                        artworkCard
                                     }
 
                                     // Compact centered Audio Quality + confirmed UNCUT row directly under artwork (12 pt)
@@ -697,9 +576,6 @@ struct FullPlayerView: View {
                 isMotionVideoReady = false
             }
         }
-        .onChange(of: dismissDragY) { _, newY in
-            onDismissProgress?(min(max(newY / 320.0, 0), 1.0))
-        }
         .onChange(of: showLyrics) { _, isLyrics in
             if isLyrics { hideChromeForVideo = false }
         }
@@ -725,22 +601,6 @@ struct FullPlayerView: View {
             }
             .ignoresSafeArea()
         }
-        .offset(y: max(0, dismissDragY))
-        .onChange(of: isGestureActive) { _, active in
-            if !active && (gesturePhase == .undecided || gesturePhase == .horizontalDragging) {
-                resetGestureState(animated: true)
-            }
-        }
-        .onChange(of: playerStore.currentTrack?.id) { _, _ in
-            if gesturePhase != .committingTransition {
-                resetGestureState(animated: !reduceMotion)
-            }
-        }
-        .onChange(of: playerStore.isLoadingTrack) { _, loading in
-            if !loading && gesturePhase == .idle && (coverDragX != 0 || dismissDragY != 0) {
-                coverDragX = 0
-                dismissDragY = 0
-            }
         }
         .preferredColorScheme(.dark)
         .sheet(isPresented: $showQueueSheet) {
@@ -2530,6 +2390,183 @@ private struct PlayerVerticalScrollView<Content: View>: UIViewRepresentable {
                 onDismissEnded(dy > 110 || velY > 550)
             default:
                 break
+            }
+        }
+    }
+}
+
+private struct PlayerArtworkSwipeDeck<ArtworkContent: View>: View {
+    @Environment(PlayerStore.self) private var playerStore
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let showLyrics: Bool
+    let isMotionVideoReady: Bool
+    let onToggleChromeForVideo: () -> Void
+    @ViewBuilder let artworkContent: () -> ArtworkContent
+
+    @State private var coverDragX: CGFloat = 0
+    @State private var showDoubleTapHeart = false
+    @State private var gesturePhase: GesturePhase = .idle
+    @State private var swipeGeneration: UInt64 = 0
+    @GestureState private var isGestureActive: Bool = false
+
+    private enum GesturePhase: Equatable {
+        case idle, undecided, horizontalDragging, committingTransition, returningToOrigin
+    }
+
+    private enum SwipeDirection {
+        case next, previous
+    }
+
+    private func resetGestureState(animated: Bool) {
+        swipeGeneration &+= 1
+        gesturePhase = .returningToOrigin
+        if animated && !reduceMotion {
+            withAnimation(AtmosphereMotion.snappy) {
+                coverDragX = 0
+            }
+        } else {
+            coverDragX = 0
+        }
+        gesturePhase = .idle
+    }
+
+    private func commitTransition(direction: SwipeDirection) {
+        swipeGeneration &+= 1
+        let myGen = swipeGeneration
+        gesturePhase = .committingTransition
+        Haptics.medium()
+
+        Task { @MainActor in
+            switch direction {
+            case .next:
+                await playerStore.playNext(finished: false)
+            case .previous:
+                await playerStore.playPrevious()
+            }
+        }
+
+        PerformanceCoordinator.shared.recordEvent(
+            category: "Gesture",
+            message: "Horizontal swipe committed -> \(direction == .next ? "next" : "previous")"
+        )
+
+        if reduceMotion {
+            coverDragX = 0
+            gesturePhase = .idle
+            return
+        }
+
+        let targetOffset: CGFloat = (direction == .next) ? -320 : 320
+        withAnimation(.easeOut(duration: 0.14)) {
+            coverDragX = targetOffset
+        }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(150))
+            guard swipeGeneration == myGen else { return }
+            withAnimation(AtmosphereMotion.snappy) {
+                coverDragX = 0
+            }
+            gesturePhase = .idle
+        }
+    }
+
+    var body: some View {
+        let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
+        ZStack {
+            if !showingMotionVideo {
+                artworkContent()
+                    .padding(.horizontal, 28)
+                    .offset(x: coverDragX)
+                    .rotationEffect(.degrees(Double(coverDragX) / 28.0))
+                    .opacity(1.0 - min(abs(Double(coverDragX)) / 360.0, 0.45))
+                    .transition(.opacity)
+            } else {
+                Color.clear
+                    .aspectRatio(1, contentMode: .fit)
+                    .padding(.horizontal, 28)
+            }
+
+            if showDoubleTapHeart {
+                Image(systemName: playerStore.isCurrentLiked ? "heart.fill" : "heart.slash.fill")
+                    .font(.system(size: 72, weight: .bold))
+                    .foregroundStyle(.white)
+                    .shadow(color: .black.opacity(0.45), radius: 18)
+                    .transition(.scale(scale: 0.4).combined(with: .opacity))
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .contentShape(Rectangle())
+        .gesture(
+            DragGesture(minimumDistance: 16)
+                .updating($isGestureActive) { _, state, _ in
+                    state = true
+                }
+                .onChanged { val in
+                    guard !showLyrics, gesturePhase != .committingTransition else { return }
+                    let dx = val.translation.width
+                    let dy = val.translation.height
+                    if gesturePhase == .idle || gesturePhase == .returningToOrigin {
+                        gesturePhase = .undecided
+                    }
+                    if gesturePhase == .undecided {
+                        guard abs(dx) >= 12 || abs(dy) >= 12 else { return }
+                        if abs(dx) > abs(dy) * 1.25 {
+                            gesturePhase = .horizontalDragging
+                        } else {
+                            return
+                        }
+                    }
+                    if gesturePhase == .horizontalDragging {
+                        coverDragX = min(max(dx * 0.85, -340), 340)
+                    }
+                }
+                .onEnded { val in
+                    guard gesturePhase == .horizontalDragging else {
+                        resetGestureState(animated: true)
+                        return
+                    }
+                    let dx = val.translation.width
+                    let predDx = val.predictedEndTranslation.width
+                    if dx < -65 || predDx < -140 {
+                        commitTransition(direction: .next)
+                    } else if dx > 65 || predDx > 140 {
+                        commitTransition(direction: .previous)
+                    } else {
+                        resetGestureState(animated: true)
+                    }
+                }
+        )
+        .onTapGesture(count: 2) {
+            Haptics.success()
+            withAnimation(.spring(response: 0.28, dampingFraction: 0.65)) {
+                showDoubleTapHeart = true
+            }
+            Task { await playerStore.toggleLikeCurrent() }
+            Task {
+                try? await Task.sleep(for: .milliseconds(750))
+                withAnimation(.easeOut(duration: 0.25)) {
+                    showDoubleTapHeart = false
+                }
+            }
+        }
+        .onTapGesture(count: 1) {
+            guard !showLyrics, playerStore.videoshotsEnabled, playerStore.currentVideoshotURL != nil, isMotionVideoReady else { return }
+            onToggleChromeForVideo()
+        }
+        .onChange(of: isGestureActive) { _, active in
+            if !active && (gesturePhase == .undecided || gesturePhase == .horizontalDragging) {
+                resetGestureState(animated: true)
+            }
+        }
+        .onChange(of: playerStore.currentTrack?.id) { _, _ in
+            if gesturePhase != .committingTransition {
+                resetGestureState(animated: !reduceMotion)
+            }
+        }
+        .onChange(of: playerStore.isLoadingTrack) { _, loading in
+            if !loading && gesturePhase == .idle && coverDragX != 0 {
+                coverDragX = 0
             }
         }
     }

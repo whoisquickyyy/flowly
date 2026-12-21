@@ -336,8 +336,35 @@ enum FlowlyFormatters {
 @MainActor
 final class ArtistFramingStore {
     static let shared = ArtistFramingStore()
+    private static let cacheDefaultsKey = "flowly_artist_framing_v1"
     private var cache: [String: Alignment] = [:]
+    private var persistedRaw: [String: String] = [:]
     private var inflight: Set<String> = []
+
+    private init() {
+        if let saved = UserDefaults.standard.dictionary(forKey: Self.cacheDefaultsKey) as? [String: String] {
+            persistedRaw = saved
+            for (k, v) in saved {
+                cache[k] = Self.alignment(from: v)
+            }
+        }
+    }
+
+    private static func alignment(from raw: String) -> Alignment {
+        switch raw {
+        case "bottom": return .bottom
+        case "center": return .center
+        default: return .top
+        }
+    }
+
+    private static func rawValue(for alignment: Alignment) -> String {
+        switch alignment {
+        case .bottom: return "bottom"
+        case .center: return "center"
+        default: return "top"
+        }
+    }
 
     func cachedAlignment(for url: URL) -> Alignment {
         cache[url.absoluteString] ?? .top
@@ -346,6 +373,7 @@ final class ArtistFramingStore {
     func resolveAlignment(for url: URL) async -> Alignment {
         let key = url.absoluteString
         if let hit = cache[key] { return hit }
+        if PerformanceCoordinator.shared.shouldDeferHeavyAnalysis { return .top }
         guard !inflight.contains(key) else { return .top }
         inflight.insert(key)
         defer { inflight.remove(key) }
@@ -353,17 +381,17 @@ final class ArtistFramingStore {
         let detected: Alignment = await Task.detached(priority: .utility) {
             let req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 8)
             guard let (data, _) = try? await URLSession.shared.data(for: req),
-                  let uiImg = UIImage(data: data),
-                  let cgImg = uiImg.cgImage else {
+                  let rawImg = UIImage(data: data) else {
                 return .top
             }
+            let smallImg = await rawImg.byPreparingThumbnail(ofSize: CGSize(width: 160, height: 160)) ?? rawImg
+            guard let cgImg = smallImg.cgImage else { return .top }
             let request = VNDetectFaceRectanglesRequest()
             let handler = VNImageRequestHandler(cgImage: cgImg, options: [:])
             try? handler.perform([request])
             guard let faces = request.results, !faces.isEmpty else {
                 return .top
             }
-            // Vision coordinates: origin at bottom-left (maxY near 1.0 = top of image)
             let topMostY = faces.map { $0.boundingBox.maxY }.max() ?? 0.7
             let avgMidY = faces.map { $0.boundingBox.midY }.reduce(0, +) / CGFloat(faces.count)
             if topMostY >= 0.62 || avgMidY >= 0.55 {
@@ -376,6 +404,11 @@ final class ArtistFramingStore {
         }.value
 
         cache[key] = detected
+        persistedRaw[key] = Self.rawValue(for: detected)
+        if persistedRaw.count > 250 {
+            persistedRaw = Dictionary(persistedRaw.suffix(200), uniquingKeysWith: { first, _ in first })
+        }
+        UserDefaults.standard.set(persistedRaw, forKey: Self.cacheDefaultsKey)
         return detected
     }
 }

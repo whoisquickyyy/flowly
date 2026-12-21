@@ -91,14 +91,7 @@ struct LibraryView: View {
     }
 
     private var offlineTracks: [FfiTrack] {
-        var seen = Set<String>()
-        var out: [FfiTrack] = []
-        for t in playerStore.likedTracks + playerStore.history + playerStore.queue {
-            if playerStore.isDownloadedOffline(t.id), seen.insert(t.id).inserted {
-                out.append(t)
-            }
-        }
-        return out
+        playerStore.cachedOfflineTracks
     }
 
     private var isPlayingLiked: Bool {
@@ -110,8 +103,10 @@ struct LibraryView: View {
     }
 
     private var allDisplayPlaylists: [FfiPlaylist] {
+        guard !customPlaylists.isEmpty else { return playerStore.playlists }
+        let byId = Dictionary(playerStore.likedTracks.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let customFfi: [FfiPlaylist] = customPlaylists.map { cp in
-            let tracks = playerStore.likedTracks.filter { cp.trackIds.contains($0.id) }
+            let tracks = cp.trackIds.compactMap { byId[$0] }
             return FfiPlaylist(id: cp.id, title: cp.title, description: nil, artworkUrl: tracks.first?.artworkUrl, tracks: tracks)
         }
         return customFfi + playerStore.playlists

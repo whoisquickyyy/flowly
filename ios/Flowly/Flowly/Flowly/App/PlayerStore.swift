@@ -546,6 +546,13 @@ final class PlayerStore {
     private(set) var trackLastPlayedAt: [String: TimeInterval] = [:]
     private(set) var artistPlayCounts: [String: Int] = [:]
     private(set) var recentArtistReleases: [HomeArtistReleaseItem] = []
+    private(set) var cachedOnRepeatTracks: [(track: FfiTrack, count: Int)] = []
+    private(set) var cachedHistoryArtists: [(name: String, artworkUrl: String)] = []
+    private(set) var cachedForgottenLikedTracks: [FfiTrack] = []
+    private(set) var cachedOfflineTracks: [FfiTrack] = []
+    private var derivedStatsGeneration: UInt64 = 0
+    private var derivedStatsTask: Task<Void, Never>?
+    private var derivedStatsReady = false
     private var loadedStatsAccountKey: String?
     private var releasesFetchTask: Task<Void, Never>?
     var useAutoMixV2Execution: Bool = true
@@ -3110,6 +3117,7 @@ final class PlayerStore {
         if let likedTracks = fetchedLiked {
             self.likedTracks = likedTracks
             self.likedTracksById = Dictionary(uniqueKeysWithValues: likedTracks.map { ($0.id, $0) })
+            scheduleDerivedStatsRefresh()
             if self.orderedLikedTrackIds.isEmpty {
                 self.orderedLikedTrackIds = likedTracks.map(\.id)
             }
@@ -3342,6 +3350,7 @@ final class PlayerStore {
             }
         }
         offlineTrackPaths.removeValue(forKey: trackId)
+        scheduleDerivedStatsRefresh()
     }
 
     func downloadTrackOffline(_ track: FfiTrack) async -> Bool {
@@ -3936,81 +3945,147 @@ final class PlayerStore {
             defaults.set(tl, forKey: "flowly_track_last_\(acct)")
             defaults.set(ac, forKey: "flowly_artist_plays_\(acct)")
         }
+        scheduleDerivedStatsRefresh()
+    }
+
+    func scheduleDerivedStatsRefresh() {
+        ensureHomeStatsLoaded()
+        derivedStatsGeneration &+= 1
+        let gen = derivedStatsGeneration
+        derivedStatsTask?.cancel()
+
+        let historySnap = history
+        let likedSnap = likedTracks
+        let queueSnap = queue
+        let chartSnap = chartTracks
+        let countsSnap = trackPlayCounts
+        let lastPlayedSnap = trackLastPlayedAt
+        let artistCountsSnap = artistPlayCounts
+        let currentId = currentTrack?.id
+        let offlineIds = Set(offlineTrackPaths.keys)
+
+        derivedStatsTask = Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(for: .milliseconds(60))
+            guard !Task.isCancelled else { return }
+
+            var byId: [String: FfiTrack] = [:]
+            byId.reserveCapacity(historySnap.count + likedSnap.count)
+            for t in historySnap + likedSnap + queueSnap + chartSnap {
+                if byId[t.id] == nil { byId[t.id] = t }
+            }
+            let rankedRepeat = countsSnap.compactMap { (id, count) -> (track: FfiTrack, count: Int, last: TimeInterval)? in
+                guard count >= 2, let t = byId[id] else { return nil }
+                return (t, count, lastPlayedSnap[id] ?? 0)
+            }
+            .sorted {
+                if $0.count != $1.count { return $0.count > $1.count }
+                return $0.last > $1.last
+            }
+            let onRepeat: [(track: FfiTrack, count: Int)] = rankedRepeat.count >= 3
+                ? rankedRepeat.prefix(12).map { ($0.track, $0.count) }
+                : []
+
+            guard !Task.isCancelled else { return }
+
+            var scores: [String: (display: String, art: String, score: Int)] = [:]
+            for t in historySnap {
+                let primary = t.artist.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? t.artist
+                let key = primary.lowercased()
+                guard !key.isEmpty else { continue }
+                let existing = scores[key]
+                scores[key] = (
+                    display: existing?.display ?? primary,
+                    art: (existing?.art.isEmpty == false ? existing!.art : t.artworkUrl),
+                    score: (existing?.score ?? 0) + 2
+                )
+            }
+            if !artistCountsSnap.isEmpty {
+                var artistFirstTrack: [String: (display: String, art: String)] = [:]
+                for t in likedSnap + queueSnap {
+                    let primary = t.artist.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? t.artist
+                    let k = primary.lowercased()
+                    if !k.isEmpty && artistFirstTrack[k] == nil {
+                        artistFirstTrack[k] = (primary, t.artworkUrl)
+                    }
+                }
+                for (key, count) in artistCountsSnap where count > 0 {
+                    if let existing = scores[key] {
+                        scores[key] = (existing.display, existing.art, existing.score + count * 3)
+                    } else if let match = artistFirstTrack[key] {
+                        scores[key] = (match.display, match.art, count * 3)
+                    }
+                }
+            }
+            let sortedArtists = scores.values.sorted { $0.score > $1.score }
+            let historyArtists: [(name: String, artworkUrl: String)] = sortedArtists.count >= 3
+                ? sortedArtists.prefix(50).map { ($0.display, $0.art) }
+                : []
+
+            guard !Task.isCancelled else { return }
+
+            var forgotten: [FfiTrack] = []
+            if likedSnap.count >= 20 {
+                var recentIds = Set(historySnap.map(\.id))
+                if let currentId { recentIds.insert(currentId) }
+                let cutoff = Date().timeIntervalSince1970 - (14 * 24 * 3600)
+                let olderSlice = likedSnap.dropFirst(likedSnap.count / 2)
+                let candidates = olderSlice.filter { track in
+                    if recentIds.contains(track.id) { return false }
+                    if let last = lastPlayedSnap[track.id], last > cutoff { return false }
+                    return true
+                }
+                if candidates.count >= 4 {
+                    let limit = 8
+                    let dayIndex = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 0
+                    let strideStep = max(1, candidates.count / limit)
+                    let offset = (dayIndex * 3) % candidates.count
+                    var seen = Set<String>()
+                    for i in 0..<candidates.count {
+                        let idx = (offset + i * strideStep) % candidates.count
+                        let item = candidates[candidates.index(candidates.startIndex, offsetBy: idx)]
+                        if seen.insert(item.id).inserted {
+                            forgotten.append(item)
+                            if forgotten.count >= limit { break }
+                        }
+                    }
+                }
+            }
+
+            var seenOffline = Set<String>()
+            var offline: [FfiTrack] = []
+            if !offlineIds.isEmpty {
+                for t in likedSnap + historySnap + queueSnap {
+                    if offlineIds.contains(t.id), seenOffline.insert(t.id).inserted {
+                        offline.append(t)
+                    }
+                }
+            }
+
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.derivedStatsGeneration == gen else { return }
+                self.cachedOnRepeatTracks = onRepeat
+                self.cachedHistoryArtists = historyArtists
+                self.cachedForgottenLikedTracks = forgotten
+                self.cachedOfflineTracks = offline
+                self.derivedStatsReady = true
+            }
+        }
     }
 
     func onRepeatTracks(limit: Int = 8) -> [(track: FfiTrack, count: Int)] {
-        ensureHomeStatsLoaded()
-        var byId: [String: FfiTrack] = [:]
-        for t in history + likedTracks + queue + chartTracks {
-            if byId[t.id] == nil { byId[t.id] = t }
-        }
-        let ranked = trackPlayCounts.compactMap { (id, count) -> (track: FfiTrack, count: Int, last: TimeInterval)? in
-            guard count >= 2, let t = byId[id] else { return nil }
-            return (t, count, trackLastPlayedAt[id] ?? 0)
-        }
-        .sorted {
-            if $0.count != $1.count { return $0.count > $1.count }
-            return $0.last > $1.last
-        }
-        guard ranked.count >= 3 else { return [] }
-        return ranked.prefix(limit).map { ($0.track, $0.count) }
+        if !derivedStatsReady { scheduleDerivedStatsRefresh() }
+        return Array(cachedOnRepeatTracks.prefix(limit))
     }
 
     func historyBasedArtists(limit: Int = 10) -> [(name: String, artworkUrl: String)] {
-        ensureHomeStatsLoaded()
-        var scores: [String: (display: String, art: String, score: Int)] = [:]
-        for t in history {
-            let primary = t.artist.split(separator: ",").first.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } ?? t.artist
-            let key = primary.lowercased()
-            guard !key.isEmpty else { continue }
-            let existing = scores[key]
-            scores[key] = (
-                display: existing?.display ?? primary,
-                art: (existing?.art.isEmpty == false ? existing!.art : t.artworkUrl),
-                score: (existing?.score ?? 0) + 2
-            )
-        }
-        for (key, count) in artistPlayCounts where count > 0 {
-            if let existing = scores[key] {
-                scores[key] = (existing.display, existing.art, existing.score + count * 3)
-            } else if let match = (likedTracks + queue).first(where: {
-                ($0.artist.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines).lowercased() } ?? "") == key
-            }) {
-                let primary = match.artist.split(separator: ",").first.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? match.artist
-                scores[key] = (primary, match.artworkUrl, count * 3)
-            }
-        }
-        let sorted = scores.values.sorted { $0.score > $1.score }
-        guard sorted.count >= 3 else { return [] }
-        return sorted.prefix(limit).map { ($0.display, $0.art) }
+        if !derivedStatsReady { scheduleDerivedStatsRefresh() }
+        return Array(cachedHistoryArtists.prefix(limit))
     }
 
     func forgottenLikedTracks(limit: Int = 6) -> [FfiTrack] {
-        ensureHomeStatsLoaded()
-        guard likedTracks.count >= 20 else { return [] }
-        let recentIds = Set(history.map(\.id) + [currentTrack?.id].compactMap { $0 })
-        let cutoff = Date().timeIntervalSince1970 - (14 * 24 * 3600)
-        let olderSlice = likedTracks.dropFirst(likedTracks.count / 2)
-        let candidates = olderSlice.filter { track in
-            if recentIds.contains(track.id) { return false }
-            if let last = trackLastPlayedAt[track.id], last > cutoff { return false }
-            return true
-        }
-        guard candidates.count >= 4 else { return [] }
-        let dayIndex = Calendar.current.ordinality(of: .day, in: .year, for: Date()) ?? 0
-        let strideStep = max(1, candidates.count / limit)
-        let offset = (dayIndex * 3) % candidates.count
-        var picked: [FfiTrack] = []
-        var seen = Set<String>()
-        for i in 0..<candidates.count {
-            let idx = (offset + i * strideStep) % candidates.count
-            let item = candidates[candidates.index(candidates.startIndex, offsetBy: idx)]
-            if seen.insert(item.id).inserted {
-                picked.append(item)
-                if picked.count >= limit { break }
-            }
-        }
-        return picked
+        if !derivedStatsReady { scheduleDerivedStatsRefresh() }
+        return Array(cachedForgottenLikedTracks.prefix(limit))
     }
 
     func loadLazyReleasesIfNeeded() {
@@ -5162,19 +5237,20 @@ final class PlayerStore {
             let (data, _) = try await URLSession.shared.data(from: url)
             guard !Task.isCancelled,
                   artworkGeneration == generation,
-                  currentTrack?.id == track.id,
-                  let img = UIImage(data: data) else { return }
-            previousArtwork = currentArtwork
-            currentArtwork = img
-            let (accent, palette) = await Task.detached(priority: .utility) {
-                (
-                    ArtworkColorExtractor.extractAccentColor(from: img),
-                    ArtworkColorExtractor.extractPalette(from: img)
-                )
+                  currentTrack?.id == track.id else { return }
+            let decoded: (UIImage, Color, [Color])? = await Task.detached(priority: .userInitiated) {
+                guard let raw = UIImage(data: data) else { return nil }
+                let prepared = await raw.byPreparingForDisplay() ?? raw
+                let accent = ArtworkColorExtractor.extractAccentColor(from: prepared)
+                let palette = ArtworkColorExtractor.extractPalette(from: prepared)
+                return (prepared, accent, palette)
             }.value
             guard !Task.isCancelled,
                   artworkGeneration == generation,
-                  currentTrack?.id == track.id else { return }
+                  currentTrack?.id == track.id,
+                  let (img, accent, palette) = decoded else { return }
+            previousArtwork = currentArtwork
+            currentArtwork = img
             coverAccentColor = accent
             coverPalette = palette
 
