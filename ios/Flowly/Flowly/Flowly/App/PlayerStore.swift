@@ -2197,7 +2197,7 @@ final class PlayerStore {
             if useCrossfade,
                let prevTrackId,
                let customRule = TransitionStore.shared.rule(contextId: currentContextName, from: prevTrackId, to: track.id) {
-                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, effectiveKey: curEffKey, fileURL: url, priorityTrack: true)
+                let nextAnalysis = await TrackAnalyzer.shared.cached(track.id, effectiveKey: curEffKey)
                 guard trackLoadGeneration == myGen else { return }
                 let bpm = nextAnalysis?.bpm ?? currentBpm ?? 120
                 if currentTrack?.id == track.id {
@@ -2218,7 +2218,7 @@ final class PlayerStore {
                     }
                 }
             } else if useCrossfade && smartAutoMixEnabled {
-                let nextAnalysis = await TrackAnalyzer.shared.analyze(trackId: track.id, effectiveKey: curEffKey, fileURL: url, priorityTrack: true)
+                let nextAnalysis = await TrackAnalyzer.shared.cached(track.id, effectiveKey: curEffKey)
                 guard trackLoadGeneration == myGen else { return }
                 if currentTrack?.id == track.id {
                     currentBpm = nextAnalysis?.detectedBpm
@@ -2326,12 +2326,12 @@ final class PlayerStore {
             }
             isLoadingTrack = false
 
-            if !useCrossfade && !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
+            if currentBpm == nil && !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
                 let tid = track.id
                 analysisTask?.cancel()
-        autoMixPrepTask?.cancel()
+                autoMixPrepTask?.cancel()
                 analysisTask = Task { [weak self] in
-                    let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, fileURL: url, priorityTrack: true)
+                    let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, effectiveKey: curEffKey, fileURL: url, priorityTrack: true)
                     guard !Task.isCancelled else { return }
                     if self?.currentTrack?.id == tid {
                         self?.currentBpm = analysis?.detectedBpm
@@ -2642,6 +2642,7 @@ final class PlayerStore {
         if audioEngine.transitionState == .cancelled || audioEngine.transitionState == .idle {
             activeTransitionCue = nil
             scheduleShadowTransitionPlanIfPossible()
+            preloadNextTrack()
         }
         if let track = currentTrack {
             nowPlaying.update(

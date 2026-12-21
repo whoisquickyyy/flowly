@@ -388,7 +388,7 @@ final class AudioEngineManager {
         guard !isCrossfading, transitionState != .scheduled, transitionState != .mixing else { return }
         if preparedDeckURL == url && preparedDeckFile != nil { return }
         preparedDeckTask?.cancel()
-        preparedDeckTask = Task.detached(priority: .utility) { [weak self] in
+        preparedDeckTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard !Task.isCancelled,
                   let file = try? AVAudioFile(forReading: url),
                   file.processingFormat.sampleRate > 0 else { return }

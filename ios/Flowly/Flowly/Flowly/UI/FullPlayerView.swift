@@ -2463,8 +2463,6 @@ private struct PlayerVerticalScrollView<Content: View>: UIViewRepresentable {
         context.coordinator.onDismissDrag = onDismissDrag
         context.coordinator.onDismissEnded = onDismissEnded
         context.coordinator.hostController.rootView = content()
-        context.coordinator.hostController.view.invalidateIntrinsicContentSize()
-        uiView.setNeedsLayout()
 
         if context.coordinator.lastResetKey != resetScrollKey {
             context.coordinator.lastResetKey = resetScrollKey
