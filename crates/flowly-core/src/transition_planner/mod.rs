@@ -7,7 +7,8 @@ use std::sync::Mutex;
 
 pub use models::{
     AutoMixSettingsInput, KeyCompatibilityLevel, ManualTransitionInput, TransitionEqPlanMode,
-    TransitionFilterMode, TransitionPlan, TransitionPlanRequest, TransitionStrategy,
+    TransitionFilterMode, TransitionFxStyle, TransitionLoopMode, TransitionPlan,
+    TransitionPlanRequest, TransitionRecipe, TransitionStrategy, TransitionTimeStretchMode,
     TransitionVolumeProfile, TRANSITION_PLANNER_VERSION, TRANSITION_PLAN_SCHEMA_VERSION,
 };
 use planner::{build_transition_plan, compute_settings_fingerprint};
@@ -242,9 +243,9 @@ mod tests {
             head_vocal: 0.2,
             tail_vocal: 0.2,
             phrases: vec![
-                TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.4, label: "intro".into() },
-                TrackPhraseSegment { start_sec: 16.0, end_sec: 160.0, energy: 0.8, label: "chorus".into() },
-                TrackPhraseSegment { start_sec: 160.0, end_sec: duration, energy: 0.4, label: "outro".into() },
+                TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.4, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.0 },
+                TrackPhraseSegment { start_sec: 16.0, end_sec: 160.0, energy: 0.8, label: "chorus".into(), vocal_density: 0.4, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.7 },
+                TrackPhraseSegment { start_sec: 160.0, end_sec: duration, energy: 0.4, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.0 },
             ],
             head_cue_sec: 2.0,
             tail_cue_sec: (duration - 12.0).max(0.0),
@@ -556,16 +557,16 @@ mod tests {
         f.tail_vocal = 0.15;
         f.tail_cue_sec = 176.0;
         f.phrases = vec![
-            TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.4, label: "intro".into() },
-            TrackPhraseSegment { start_sec: 16.0, end_sec: 174.0, energy: 0.85, label: "chorus".into() },
-            TrackPhraseSegment { start_sec: 174.0, end_sec: 200.0, energy: 0.25, label: "outro".into() },
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.4, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 16.0, end_sec: 174.0, energy: 0.85, label: "chorus".into(), vocal_density: 0.4, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.7 },
+            TrackPhraseSegment { start_sec: 174.0, end_sec: 200.0, energy: 0.25, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.0 },
         ];
         let mut t = make_analysis("t2", Some(128.0), Some("8A"), Some(-14.0), 200.0);
         t.head_vocal = 0.15;
         t.head_cue_sec = 4.0;
         t.phrases = vec![
-            TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.30, label: "intro".into() },
-            TrackPhraseSegment { start_sec: 12.0, end_sec: 180.0, energy: 0.85, label: "chorus".into() },
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.30, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 12.0, end_sec: 180.0, energy: 0.85, label: "chorus".into(), vocal_density: 0.4, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.7 },
         ];
 
         let mut req = base_req(Some(f), Some(t));
@@ -585,13 +586,13 @@ mod tests {
         f.tail_vocal = 0.75;
         f.tail_cue_sec = 192.0;
         f.phrases = vec![
-            TrackPhraseSegment { start_sec: 170.0, end_sec: 200.0, energy: 0.90, label: "chorus".into() },
+            TrackPhraseSegment { start_sec: 170.0, end_sec: 200.0, energy: 0.90, label: "chorus".into(), vocal_density: 0.75, vocal_confidence: 0.65, confidence: 0.8, repetition_score: 0.6 },
         ];
         let mut t = make_analysis("t2", Some(128.0), Some("8A"), Some(-14.0), 200.0);
         t.head_vocal = 0.70;
         t.head_cue_sec = 0.5;
         t.phrases = vec![
-            TrackPhraseSegment { start_sec: 0.0, end_sec: 14.0, energy: 0.35, label: "intro".into() },
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 14.0, energy: 0.35, label: "intro".into(), vocal_density: 0.70, vocal_confidence: 0.65, confidence: 0.8, repetition_score: 0.0 },
         ];
 
         let mut req = base_req(Some(f), Some(t));
@@ -620,5 +621,127 @@ mod tests {
         let p_upgraded = engine.plan(&req_ready);
         assert_eq!(p_upgraded.strategy, TransitionStrategy::PhraseMix);
         assert_eq!(p_upgraded.duration_bars, Some(16));
+    }
+
+    #[test]
+    fn recipe_avoids_vocal_clash_with_vocal_pocket_and_bounded_loop() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f = make_analysis("v1", Some(126.0), Some("8A"), Some(-14.0), 190.0);
+        f.tail_vocal = 0.78;
+        f.tail_cue_sec = 184.0;
+        f.phrases = vec![
+            TrackPhraseSegment { start_sec: 165.0, end_sec: 190.0, energy: 0.72, label: "chorus".into(), vocal_density: 0.78, vocal_confidence: 0.68, confidence: 0.85, repetition_score: 0.7 },
+        ];
+        let mut t = make_analysis("v2", Some(126.0), Some("8A"), Some(-14.0), 190.0);
+        t.head_vocal = 0.76;
+        t.head_cue_sec = 1.0;
+        t.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 14.0, energy: 0.65, label: "verse".into(), vocal_density: 0.76, vocal_confidence: 0.68, confidence: 0.85, repetition_score: 0.2 },
+        ];
+
+        let mut req = base_req(Some(f), Some(t));
+        req.from_duration_sec = 190.0;
+        req.from_position_sec = 120.0;
+        req.to_duration_sec = 190.0;
+        let plan = engine.plan(&req);
+
+        assert!(plan.recipe.vocal_pocket_db <= -1.5, "expected vocal pocket ducking, got {}", plan.recipe.vocal_pocket_db);
+        assert!(plan.recipe.loop_duration_beats <= 16, "beat loop must be strictly bounded <= 16 beats");
+    }
+
+    #[test]
+    fn drop_swap_respects_skip_limit_and_never_cuts_huge_portion() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f = make_analysis("d1", Some(128.0), Some("8A"), Some(-14.0), 200.0);
+        f.tail_vocal = 0.15;
+        f.phrases = vec![
+            TrackPhraseSegment { start_sec: 168.0, end_sec: 184.0, energy: 0.80, label: "buildup".into(), vocal_density: 0.15, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.2 },
+            TrackPhraseSegment { start_sec: 184.0, end_sec: 200.0, energy: 0.35, label: "outro".into(), vocal_density: 0.10, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+        ];
+
+        // Case A: Drop is too deep into incoming track (75s) -> MUST NOT skip 75s
+        let mut t_far = make_analysis("d2_far", Some(128.0), Some("8A"), Some(-14.0), 200.0);
+        t_far.head_vocal = 0.15;
+        t_far.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 75.0, energy: 0.45, label: "verse".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.2 },
+            TrackPhraseSegment { start_sec: 75.0, end_sec: 110.0, energy: 0.92, label: "drop".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.7 },
+        ];
+        let mut req_far = base_req(Some(f.clone()), Some(t_far));
+        req_far.from_track_id = "d1".into();
+        req_far.to_track_id = "d2_far".into();
+        req_far.from_duration_sec = 200.0;
+        req_far.from_position_sec = 120.0;
+        req_far.to_duration_sec = 200.0;
+        let plan_far = engine.plan(&req_far);
+        assert!(!plan_far.recipe.drop_swap_active);
+        assert!(plan_far.skipped_intro_sec <= 28.0, "skipped too much intro: {}", plan_far.skipped_intro_sec);
+
+        // Case B: Early drop at 16s -> DropSwap allowed without cutting huge portion
+        let mut t_near = make_analysis("d2_near", Some(128.0), Some("8A"), Some(-14.0), 200.0);
+        t_near.head_vocal = 0.15;
+        t_near.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.40, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 16.0, end_sec: 48.0, energy: 0.92, label: "drop".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.7 },
+        ];
+        let mut req_near = base_req(Some(f), Some(t_near));
+        req_near.from_track_id = "d1".into();
+        req_near.to_track_id = "d2_near".into();
+        req_near.from_duration_sec = 200.0;
+        req_near.from_position_sec = 120.0;
+        req_near.to_duration_sec = 200.0;
+        let plan_near = engine.plan(&req_near);
+        assert!(
+            plan_near.recipe.drop_swap_active,
+            "expected DropSwap for early 16s drop, got recipe={:?}, in_start={}, strategy={:?}",
+            plan_near.recipe, plan_near.in_start_source_sec, plan_near.strategy
+        );
+        assert!(plan_near.skipped_intro_sec <= 28.0);
+    }
+
+    #[test]
+    fn harmony_and_phrase_aligned_pair_uses_minimal_clean_recipe() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f = make_analysis("c1", Some(124.0), Some("8A"), Some(-14.0), 200.0);
+        f.tail_vocal = 0.12;
+        f.average_energy = 0.58;
+        let mut t = make_analysis("c2", Some(124.0), Some("8A"), Some(-14.0), 200.0);
+        t.head_vocal = 0.12;
+        t.average_energy = 0.60;
+
+        let mut req = base_req(Some(f), Some(t));
+        req.from_duration_sec = 200.0;
+        req.from_position_sec = 120.0;
+        req.to_duration_sec = 200.0;
+        let plan = engine.plan(&req);
+
+        assert_eq!(plan.recipe.echo_tail_wet, 0.0);
+        assert_eq!(plan.recipe.reverb_wash_wet, 0.0);
+        assert_eq!(plan.recipe.loop_mode, TransitionLoopMode::None);
+        assert!(plan.recipe.suitability_score >= 0.75);
+    }
+
+    #[test]
+    fn manual_override_takes_priority_over_intelligent_recipe() {
+        let engine = TransitionPlannerEngine::new();
+        let f = make_analysis("m1", Some(124.0), Some("8A"), Some(-14.0), 200.0);
+        let t = make_analysis("m2", Some(124.0), Some("8A"), Some(-14.0), 200.0);
+        let mut req = base_req(Some(f), Some(t));
+        req.from_duration_sec = 200.0;
+        req.from_position_sec = 120.0;
+        req.to_duration_sec = 200.0;
+        req.manual_override = Some(ManualTransitionInput {
+            bars: 4,
+            out_shift_sec: 0.0,
+            in_shift_sec: 0.0,
+            volume_curve: TransitionVolumeProfile::Smooth,
+            bpm_sync_enabled: false,
+            fx_style: Some(TransitionFxStyle::VinylBrake),
+            eq_mode: TransitionEqPlanMode::None,
+            filter_mode: TransitionFilterMode::None,
+        });
+        let plan = engine.plan(&req);
+        assert_eq!(plan.strategy, TransitionStrategy::Manual);
+        assert_eq!(plan.recipe.recipe_name, "ManualCustom");
+        assert_eq!(plan.recipe.fx_style, TransitionFxStyle::VinylBrake);
     }
 }

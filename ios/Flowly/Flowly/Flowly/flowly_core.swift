@@ -6429,14 +6429,22 @@ public struct TrackPhraseSegment {
     public var endSec: Double
     public var energy: Float
     public var label: String
+    public var vocalDensity: Float
+    public var vocalConfidence: Float
+    public var confidence: Float
+    public var repetitionScore: Float
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(startSec: Double, endSec: Double, energy: Float, label: String) {
+    public init(startSec: Double, endSec: Double, energy: Float, label: String, vocalDensity: Float, vocalConfidence: Float, confidence: Float, repetitionScore: Float) {
         self.startSec = startSec
         self.endSec = endSec
         self.energy = energy
         self.label = label
+        self.vocalDensity = vocalDensity
+        self.vocalConfidence = vocalConfidence
+        self.confidence = confidence
+        self.repetitionScore = repetitionScore
     }
 }
 
@@ -6456,6 +6464,18 @@ extension TrackPhraseSegment: Equatable, Hashable {
         if lhs.label != rhs.label {
             return false
         }
+        if lhs.vocalDensity != rhs.vocalDensity {
+            return false
+        }
+        if lhs.vocalConfidence != rhs.vocalConfidence {
+            return false
+        }
+        if lhs.confidence != rhs.confidence {
+            return false
+        }
+        if lhs.repetitionScore != rhs.repetitionScore {
+            return false
+        }
         return true
     }
 
@@ -6464,6 +6484,10 @@ extension TrackPhraseSegment: Equatable, Hashable {
         hasher.combine(endSec)
         hasher.combine(energy)
         hasher.combine(label)
+        hasher.combine(vocalDensity)
+        hasher.combine(vocalConfidence)
+        hasher.combine(confidence)
+        hasher.combine(repetitionScore)
     }
 }
 
@@ -6478,7 +6502,11 @@ public struct FfiConverterTypeTrackPhraseSegment: FfiConverterRustBuffer {
                 startSec: FfiConverterDouble.read(from: &buf), 
                 endSec: FfiConverterDouble.read(from: &buf), 
                 energy: FfiConverterFloat.read(from: &buf), 
-                label: FfiConverterString.read(from: &buf)
+                label: FfiConverterString.read(from: &buf), 
+                vocalDensity: FfiConverterFloat.read(from: &buf), 
+                vocalConfidence: FfiConverterFloat.read(from: &buf), 
+                confidence: FfiConverterFloat.read(from: &buf), 
+                repetitionScore: FfiConverterFloat.read(from: &buf)
         )
     }
 
@@ -6487,6 +6515,10 @@ public struct FfiConverterTypeTrackPhraseSegment: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.endSec, into: &buf)
         FfiConverterFloat.write(value.energy, into: &buf)
         FfiConverterString.write(value.label, into: &buf)
+        FfiConverterFloat.write(value.vocalDensity, into: &buf)
+        FfiConverterFloat.write(value.vocalConfidence, into: &buf)
+        FfiConverterFloat.write(value.confidence, into: &buf)
+        FfiConverterFloat.write(value.repetitionScore, into: &buf)
     }
 }
 
@@ -6542,6 +6574,7 @@ public struct TransitionPlan {
     public var outgoingGainLinear: Double
     public var incomingGainLinear: Double
     public var headroomDb: Double
+    public var recipe: TransitionRecipe
     public var confidence: Double
     public var reasons: [String]
     public var fromGlobalTempoStability: Double?
@@ -6564,7 +6597,7 @@ public struct TransitionPlan {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, fxStyle: TransitionFxStyle, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, confidence: Double, reasons: [String], fromGlobalTempoStability: Double?, toGlobalTempoStability: Double?, fromLocalTempoStability: Double?, toLocalTempoStability: Double?, fromBpmConfidence: Double?, toBpmConfidence: Double?, fromBeatGridConfidence: Double?, toBeatGridConfidence: Double?, fromDownbeatConfidence: Double?, toDownbeatConfidence: Double?, halfDoubleInterpretation: String, failedConditionDetail: String?, rejectedStrategies: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
+    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, fxStyle: TransitionFxStyle, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, recipe: TransitionRecipe, confidence: Double, reasons: [String], fromGlobalTempoStability: Double?, toGlobalTempoStability: Double?, fromLocalTempoStability: Double?, toLocalTempoStability: Double?, fromBpmConfidence: Double?, toBpmConfidence: Double?, fromBeatGridConfidence: Double?, toBeatGridConfidence: Double?, fromDownbeatConfidence: Double?, toDownbeatConfidence: Double?, halfDoubleInterpretation: String, failedConditionDetail: String?, rejectedStrategies: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
         self.schemaVersion = schemaVersion
         self.plannerVersion = plannerVersion
         self.fromTrackId = fromTrackId
@@ -6600,6 +6633,7 @@ public struct TransitionPlan {
         self.outgoingGainLinear = outgoingGainLinear
         self.incomingGainLinear = incomingGainLinear
         self.headroomDb = headroomDb
+        self.recipe = recipe
         self.confidence = confidence
         self.reasons = reasons
         self.fromGlobalTempoStability = fromGlobalTempoStability
@@ -6731,6 +6765,9 @@ extension TransitionPlan: Equatable, Hashable {
         if lhs.headroomDb != rhs.headroomDb {
             return false
         }
+        if lhs.recipe != rhs.recipe {
+            return false
+        }
         if lhs.confidence != rhs.confidence {
             return false
         }
@@ -6827,6 +6864,7 @@ extension TransitionPlan: Equatable, Hashable {
         hasher.combine(outgoingGainLinear)
         hasher.combine(incomingGainLinear)
         hasher.combine(headroomDb)
+        hasher.combine(recipe)
         hasher.combine(confidence)
         hasher.combine(reasons)
         hasher.combine(fromGlobalTempoStability)
@@ -6892,6 +6930,7 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
                 outgoingGainLinear: FfiConverterDouble.read(from: &buf), 
                 incomingGainLinear: FfiConverterDouble.read(from: &buf), 
                 headroomDb: FfiConverterDouble.read(from: &buf), 
+                recipe: FfiConverterTypeTransitionRecipe.read(from: &buf), 
                 confidence: FfiConverterDouble.read(from: &buf), 
                 reasons: FfiConverterSequenceString.read(from: &buf), 
                 fromGlobalTempoStability: FfiConverterOptionDouble.read(from: &buf), 
@@ -6950,6 +6989,7 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.outgoingGainLinear, into: &buf)
         FfiConverterDouble.write(value.incomingGainLinear, into: &buf)
         FfiConverterDouble.write(value.headroomDb, into: &buf)
+        FfiConverterTypeTransitionRecipe.write(value.recipe, into: &buf)
         FfiConverterDouble.write(value.confidence, into: &buf)
         FfiConverterSequenceString.write(value.reasons, into: &buf)
         FfiConverterOptionDouble.write(value.fromGlobalTempoStability, into: &buf)
@@ -7123,6 +7163,168 @@ public func FfiConverterTypeTransitionPlanRequest_lift(_ buf: RustBuffer) throws
 #endif
 public func FfiConverterTypeTransitionPlanRequest_lower(_ value: TransitionPlanRequest) -> RustBuffer {
     return FfiConverterTypeTransitionPlanRequest.lower(value)
+}
+
+
+public struct TransitionRecipe {
+    public var recipeName: String
+    public var gainProfile: TransitionVolumeProfile
+    public var eqMode: TransitionEqPlanMode
+    public var filterMode: TransitionFilterMode
+    public var tempoMode: TransitionTimeStretchMode
+    public var loopMode: TransitionLoopMode
+    public var loopDurationBeats: UInt32
+    public var fxStyle: TransitionFxStyle
+    public var vocalPocketDb: Double
+    public var echoTailWet: Double
+    public var reverbWashWet: Double
+    public var dropSwapActive: Bool
+    public var suitabilityScore: Double
+    public var selectionReasons: [String]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(recipeName: String, gainProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, tempoMode: TransitionTimeStretchMode, loopMode: TransitionLoopMode, loopDurationBeats: UInt32, fxStyle: TransitionFxStyle, vocalPocketDb: Double, echoTailWet: Double, reverbWashWet: Double, dropSwapActive: Bool, suitabilityScore: Double, selectionReasons: [String]) {
+        self.recipeName = recipeName
+        self.gainProfile = gainProfile
+        self.eqMode = eqMode
+        self.filterMode = filterMode
+        self.tempoMode = tempoMode
+        self.loopMode = loopMode
+        self.loopDurationBeats = loopDurationBeats
+        self.fxStyle = fxStyle
+        self.vocalPocketDb = vocalPocketDb
+        self.echoTailWet = echoTailWet
+        self.reverbWashWet = reverbWashWet
+        self.dropSwapActive = dropSwapActive
+        self.suitabilityScore = suitabilityScore
+        self.selectionReasons = selectionReasons
+    }
+}
+
+
+
+extension TransitionRecipe: Equatable, Hashable {
+    public static func ==(lhs: TransitionRecipe, rhs: TransitionRecipe) -> Bool {
+        if lhs.recipeName != rhs.recipeName {
+            return false
+        }
+        if lhs.gainProfile != rhs.gainProfile {
+            return false
+        }
+        if lhs.eqMode != rhs.eqMode {
+            return false
+        }
+        if lhs.filterMode != rhs.filterMode {
+            return false
+        }
+        if lhs.tempoMode != rhs.tempoMode {
+            return false
+        }
+        if lhs.loopMode != rhs.loopMode {
+            return false
+        }
+        if lhs.loopDurationBeats != rhs.loopDurationBeats {
+            return false
+        }
+        if lhs.fxStyle != rhs.fxStyle {
+            return false
+        }
+        if lhs.vocalPocketDb != rhs.vocalPocketDb {
+            return false
+        }
+        if lhs.echoTailWet != rhs.echoTailWet {
+            return false
+        }
+        if lhs.reverbWashWet != rhs.reverbWashWet {
+            return false
+        }
+        if lhs.dropSwapActive != rhs.dropSwapActive {
+            return false
+        }
+        if lhs.suitabilityScore != rhs.suitabilityScore {
+            return false
+        }
+        if lhs.selectionReasons != rhs.selectionReasons {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(recipeName)
+        hasher.combine(gainProfile)
+        hasher.combine(eqMode)
+        hasher.combine(filterMode)
+        hasher.combine(tempoMode)
+        hasher.combine(loopMode)
+        hasher.combine(loopDurationBeats)
+        hasher.combine(fxStyle)
+        hasher.combine(vocalPocketDb)
+        hasher.combine(echoTailWet)
+        hasher.combine(reverbWashWet)
+        hasher.combine(dropSwapActive)
+        hasher.combine(suitabilityScore)
+        hasher.combine(selectionReasons)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionRecipe: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionRecipe {
+        return
+            try TransitionRecipe(
+                recipeName: FfiConverterString.read(from: &buf), 
+                gainProfile: FfiConverterTypeTransitionVolumeProfile.read(from: &buf), 
+                eqMode: FfiConverterTypeTransitionEqPlanMode.read(from: &buf), 
+                filterMode: FfiConverterTypeTransitionFilterMode.read(from: &buf), 
+                tempoMode: FfiConverterTypeTransitionTimeStretchMode.read(from: &buf), 
+                loopMode: FfiConverterTypeTransitionLoopMode.read(from: &buf), 
+                loopDurationBeats: FfiConverterUInt32.read(from: &buf), 
+                fxStyle: FfiConverterTypeTransitionFxStyle.read(from: &buf), 
+                vocalPocketDb: FfiConverterDouble.read(from: &buf), 
+                echoTailWet: FfiConverterDouble.read(from: &buf), 
+                reverbWashWet: FfiConverterDouble.read(from: &buf), 
+                dropSwapActive: FfiConverterBool.read(from: &buf), 
+                suitabilityScore: FfiConverterDouble.read(from: &buf), 
+                selectionReasons: FfiConverterSequenceString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: TransitionRecipe, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.recipeName, into: &buf)
+        FfiConverterTypeTransitionVolumeProfile.write(value.gainProfile, into: &buf)
+        FfiConverterTypeTransitionEqPlanMode.write(value.eqMode, into: &buf)
+        FfiConverterTypeTransitionFilterMode.write(value.filterMode, into: &buf)
+        FfiConverterTypeTransitionTimeStretchMode.write(value.tempoMode, into: &buf)
+        FfiConverterTypeTransitionLoopMode.write(value.loopMode, into: &buf)
+        FfiConverterUInt32.write(value.loopDurationBeats, into: &buf)
+        FfiConverterTypeTransitionFxStyle.write(value.fxStyle, into: &buf)
+        FfiConverterDouble.write(value.vocalPocketDb, into: &buf)
+        FfiConverterDouble.write(value.echoTailWet, into: &buf)
+        FfiConverterDouble.write(value.reverbWashWet, into: &buf)
+        FfiConverterBool.write(value.dropSwapActive, into: &buf)
+        FfiConverterDouble.write(value.suitabilityScore, into: &buf)
+        FfiConverterSequenceString.write(value.selectionReasons, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionRecipe_lift(_ buf: RustBuffer) throws -> TransitionRecipe {
+    return try FfiConverterTypeTransitionRecipe.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionRecipe_lower(_ value: TransitionRecipe) -> RustBuffer {
+    return FfiConverterTypeTransitionRecipe.lower(value)
 }
 
 
@@ -8126,6 +8328,84 @@ extension TransitionFxStyle: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum TransitionLoopMode {
+    
+    case none
+    case beatLoop1Bar
+    case beatLoop2Bar
+    case beatLoop4Bar
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionLoopMode: FfiConverterRustBuffer {
+    typealias SwiftType = TransitionLoopMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionLoopMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .none
+        
+        case 2: return .beatLoop1Bar
+        
+        case 3: return .beatLoop2Bar
+        
+        case 4: return .beatLoop4Bar
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TransitionLoopMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .none:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .beatLoop1Bar:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .beatLoop2Bar:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .beatLoop4Bar:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionLoopMode_lift(_ buf: RustBuffer) throws -> TransitionLoopMode {
+    return try FfiConverterTypeTransitionLoopMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionLoopMode_lower(_ value: TransitionLoopMode) -> RustBuffer {
+    return FfiConverterTypeTransitionLoopMode.lower(value)
+}
+
+
+
+extension TransitionLoopMode: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum TransitionStrategy {
     
     case beatBlend
@@ -8219,6 +8499,77 @@ public func FfiConverterTypeTransitionStrategy_lower(_ value: TransitionStrategy
 
 
 extension TransitionStrategy: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum TransitionTimeStretchMode {
+    
+    case none
+    case beatSyncRamp
+    case pitchLock
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionTimeStretchMode: FfiConverterRustBuffer {
+    typealias SwiftType = TransitionTimeStretchMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionTimeStretchMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .none
+        
+        case 2: return .beatSyncRamp
+        
+        case 3: return .pitchLock
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TransitionTimeStretchMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .none:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .beatSyncRamp:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .pitchLock:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionTimeStretchMode_lift(_ buf: RustBuffer) throws -> TransitionTimeStretchMode {
+    return try FfiConverterTypeTransitionTimeStretchMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionTimeStretchMode_lower(_ value: TransitionTimeStretchMode) -> RustBuffer {
+    return FfiConverterTypeTransitionTimeStretchMode.lower(value)
+}
+
+
+
+extension TransitionTimeStretchMode: Equatable, Hashable {}
 
 
 

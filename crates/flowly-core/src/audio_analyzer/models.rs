@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const AUDIO_ANALYSIS_SCHEMA_VERSION: u32 = 3;
+pub const AUDIO_ANALYSIS_SCHEMA_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum AnalysisReliability {
@@ -15,6 +15,14 @@ pub struct TrackPhraseSegment {
     pub end_sec: f64,
     pub energy: f32,
     pub label: String,
+    #[serde(default)]
+    pub vocal_density: f32,
+    #[serde(default)]
+    pub vocal_confidence: f32,
+    #[serde(default)]
+    pub confidence: f32,
+    #[serde(default)]
+    pub repetition_score: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]

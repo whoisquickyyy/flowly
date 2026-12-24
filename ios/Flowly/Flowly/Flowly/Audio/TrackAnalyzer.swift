@@ -28,6 +28,10 @@ struct TrackPhraseInfo: Codable, Sendable, Equatable {
     let endSec: Double
     let energy: Float
     let label: String
+    let vocalDensity: Float
+    let vocalConfidence: Float
+    let confidence: Float
+    let repetitionScore: Float
 }
 
 struct TrackAudioAnalysis: Codable, Sendable {
@@ -120,7 +124,16 @@ struct TrackAudioAnalysis: Codable, Sendable {
         self.headVocal = ffi.headVocal
         self.tailVocal = ffi.tailVocal
         self.phrases = ffi.phrases.map {
-            TrackPhraseInfo(startSec: $0.startSec, endSec: $0.endSec, energy: $0.energy, label: $0.label)
+            TrackPhraseInfo(
+                startSec: $0.startSec,
+                endSec: $0.endSec,
+                energy: $0.energy,
+                label: $0.label,
+                vocalDensity: $0.vocalDensity,
+                vocalConfidence: $0.vocalConfidence,
+                confidence: $0.confidence,
+                repetitionScore: $0.repetitionScore
+            )
         }
         self.headCueSec = ffi.headCueSec
         self.tailCueSec = ffi.tailCueSec

@@ -299,6 +299,12 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var retryCount: Int = 0
     var duplicateLoadCount: Int = 0
     var duplicateLoadPreventedCount: Int = 0
+    var recipeName: String = "—"
+    var recipeScore: Double = 0
+    var recipeReasons: [String] = []
+    var vocalPocketDb: Double = 0
+    var loopDurationBeats: UInt32 = 0
+    var dropSwapActive: Bool = false
 }
 
 struct TrackedTaskRecord: Codable, Identifiable {

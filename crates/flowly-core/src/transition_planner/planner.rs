@@ -4,9 +4,9 @@ use crate::audio_analyzer::{AnalysisReliability, AudioAnalysisV2};
 
 use super::models::{
     AutoMixSettingsInput, KeyCompatibilityLevel, TransitionEqPlanMode,
-    TransitionFilterMode, TransitionFxStyle, TransitionPlan, TransitionPlanRequest,
-    TransitionStrategy, TransitionVolumeProfile, TRANSITION_PLANNER_VERSION,
-    TRANSITION_PLAN_SCHEMA_VERSION,
+    TransitionFilterMode, TransitionFxStyle, TransitionLoopMode, TransitionPlan,
+    TransitionPlanRequest, TransitionRecipe, TransitionStrategy, TransitionTimeStretchMode,
+    TransitionVolumeProfile, TRANSITION_PLANNER_VERSION, TRANSITION_PLAN_SCHEMA_VERSION,
 };
 
 fn sanitize_finite(v: f64, fallback: f64) -> f64 {
@@ -203,7 +203,11 @@ fn select_musical_exit_end(
         let dist_from_end = from_dur - seg.start_sec;
         if (10.0..=32.0).contains(&dist_from_end) && seg.start_sec + duration_sec >= min_end {
             let cand_end = (seg.start_sec + duration_sec).clamp(min_end, from_dur);
-            if seg.label == "outro" || seg.label == "bridge" || seg.energy < 0.52 {
+            if seg.label == "outro"
+                || seg.label == "bridge"
+                || seg.label == "instrumental_pause"
+                || seg.energy < 0.52
+            {
                 let mut s = 0.70 + (1.0 - seg.energy as f64) * 0.4;
                 if fa.tail_vocal < 0.30 {
                     s += 0.15;
@@ -250,6 +254,18 @@ fn select_musical_entry_start(
             if entry >= 4.0 {
                 candidates.push((entry, 0.85));
             }
+        }
+    }
+
+    // Check for an early drop within strict skip limit (<= 28s, never cutting huge portions)
+    for seg in &ta.phrases {
+        if seg.label == "drop"
+            && seg.start_sec >= 4.0
+            && seg.start_sec <= max_in.min(28.0)
+            && seg.energy >= 0.72
+        {
+            candidates.push((seg.start_sec, 0.88));
+            break;
         }
     }
 
@@ -602,6 +618,30 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
     let dsp_latency_compensation_sec = 0.0; // Reserved for Phase 12C TimePitch/reverb compensation
     let out_start_render_sec = (out_start_source_sec - dsp_latency_compensation_sec).max(0.0);
 
+    let resolved_fx_style = if req.manual_override.is_some() {
+        fx_style
+    } else if strategy == TransitionStrategy::Gapless {
+        TransitionFxStyle::SmoothFade
+    } else {
+        recommend_dsp_preset(from_a, to_a, key_compat)
+    };
+
+    let recipe = compose_transition_recipe(
+        req,
+        from_a,
+        to_a,
+        strategy,
+        key_compat,
+        volume_profile,
+        eq_mode,
+        filter_mode,
+        resolved_fx_style,
+        target_tempo_ratio,
+        in_start_source_sec,
+        duration_sec,
+        confidence,
+    );
+
     TransitionPlan {
         schema_version: TRANSITION_PLAN_SCHEMA_VERSION,
         planner_version: TRANSITION_PLANNER_VERSION,
@@ -631,19 +671,14 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         to_camelot: to_cam,
         energy_delta,
         volume_profile,
-        eq_mode,
-        filter_mode,
-        fx_style: if req.manual_override.is_some() {
-            fx_style
-        } else if strategy == TransitionStrategy::Gapless {
-            TransitionFxStyle::SmoothFade
-        } else {
-            recommend_dsp_preset(from_a, to_a, key_compat)
-        },
+        eq_mode: recipe.eq_mode,
+        filter_mode: recipe.filter_mode,
+        fx_style: recipe.fx_style,
         bass_swap_midpoint_ratio,
         outgoing_gain_linear: out_gain,
         incoming_gain_linear: in_gain,
         headroom_db,
+        recipe,
         confidence: (sanitize_finite(confidence, 0.5).clamp(0.0, 1.0) * 100.0).round() / 100.0,
         reasons,
         from_global_tempo_stability,
@@ -722,4 +757,197 @@ pub fn recommend_dsp_preset(
     }
 
     TransitionFxStyle::SmoothFade
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_transition_recipe(
+    req: &TransitionPlanRequest,
+    from_a: Option<&AudioAnalysisV2>,
+    to_a: Option<&AudioAnalysisV2>,
+    strategy: TransitionStrategy,
+    key_compat: KeyCompatibilityLevel,
+    gain_profile: TransitionVolumeProfile,
+    eq_mode: TransitionEqPlanMode,
+    filter_mode: TransitionFilterMode,
+    fx_style: TransitionFxStyle,
+    target_tempo_ratio: f64,
+    in_start_source_sec: f64,
+    duration_sec: f64,
+    base_confidence: f64,
+) -> TransitionRecipe {
+    let tempo_mode = if (target_tempo_ratio - 1.0).abs() > 0.004 {
+        if req.settings.preserve_pitch_tempo_sync {
+            TransitionTimeStretchMode::PitchLock
+        } else {
+            TransitionTimeStretchMode::BeatSyncRamp
+        }
+    } else {
+        TransitionTimeStretchMode::None
+    };
+
+    if let Some(m) = &req.manual_override {
+        return TransitionRecipe {
+            recipe_name: "ManualCustom".to_string(),
+            gain_profile,
+            eq_mode: m.eq_mode,
+            filter_mode: m.filter_mode,
+            tempo_mode,
+            loop_mode: TransitionLoopMode::None,
+            loop_duration_beats: 0,
+            fx_style: m.fx_style.unwrap_or(fx_style),
+            vocal_pocket_db: 0.0,
+            echo_tail_wet: if m.fx_style == Some(TransitionFxStyle::EchoTail) { 0.40 } else { 0.0 },
+            reverb_wash_wet: 0.0,
+            drop_swap_active: false,
+            suitability_score: 1.0,
+            selection_reasons: vec!["Manual Mix Studio rule overrides AutoMix".to_string()],
+        };
+    }
+
+    if strategy == TransitionStrategy::Gapless {
+        return TransitionRecipe {
+            recipe_name: "Gapless".to_string(),
+            gain_profile,
+            eq_mode: TransitionEqPlanMode::None,
+            filter_mode: TransitionFilterMode::None,
+            tempo_mode: TransitionTimeStretchMode::None,
+            loop_mode: TransitionLoopMode::None,
+            loop_duration_beats: 0,
+            fx_style: TransitionFxStyle::SmoothFade,
+            vocal_pocket_db: 0.0,
+            echo_tail_wet: 0.0,
+            reverb_wash_wet: 0.0,
+            drop_swap_active: false,
+            suitability_score: base_confidence,
+            selection_reasons: vec!["Gapless continuity".to_string()],
+        };
+    }
+
+    let mut reasons = Vec::new();
+    let mut vocal_pocket_db = 0.0f64;
+    let mut loop_mode = TransitionLoopMode::None;
+    let mut loop_duration_beats = 0u32;
+    let mut echo_tail_wet = 0.0f64;
+    let mut reverb_wash_wet = 0.0f64;
+    let mut drop_swap_active = false;
+    let mut out_eq = eq_mode;
+    let mut out_filter = filter_mode;
+    let mut out_fx = fx_style;
+
+    let (Some(fa), Some(ta)) = (from_a, to_a) else {
+        return TransitionRecipe {
+            recipe_name: "SmoothFade".to_string(),
+            gain_profile,
+            eq_mode,
+            filter_mode,
+            tempo_mode,
+            loop_mode,
+            loop_duration_beats,
+            fx_style,
+            vocal_pocket_db,
+            echo_tail_wet,
+            reverb_wash_wet,
+            drop_swap_active,
+            suitability_score: 0.5,
+            selection_reasons: vec!["Fallback: incomplete track analysis".to_string()],
+        };
+    };
+
+    let reliable_grid = fa.beat_grid_reliability != AnalysisReliability::Unavailable
+        && ta.beat_grid_reliability != AnalysisReliability::Unavailable;
+
+    // 1. Vocal awareness: carve a subtle mid-band pocket if both edges have vocal energy
+    let vocal_clash = fa.tail_vocal >= 0.55 && ta.head_vocal >= 0.55;
+    if vocal_clash {
+        vocal_pocket_db = -3.5;
+        reasons.push(format!(
+            "Vocal pocket -3.5dB (tail_vocal={:.2}, head_vocal={:.2})",
+            fa.tail_vocal, ta.head_vocal
+        ));
+        if reliable_grid && duration_sec >= 6.0 && fa.tail_cue_sec > req.from_duration_sec - 8.0 {
+            loop_mode = TransitionLoopMode::BeatLoop2Bar;
+            loop_duration_beats = 8; // strictly bounded <= 16 beats
+            reasons.push("Bounded 2-bar BeatLoop to avoid vocal collision".to_string());
+        }
+    }
+
+    // 2. DropSwap: only if incoming has an early drop (<= 28s) and outgoing has buildup/chorus
+    let has_early_drop = ta.phrases.iter().any(|p| {
+        p.label == "drop"
+            && p.start_sec >= 4.0
+            && p.start_sec <= 28.0
+            && (in_start_source_sec - p.start_sec).abs() <= 2.5
+            && p.energy >= 0.72
+    });
+    let has_outgoing_buildup = fa.phrases.iter().any(|p| {
+        (p.label == "buildup" || p.label == "chorus") && p.end_sec >= req.from_duration_sec - 28.0
+    });
+    if has_early_drop
+        && has_outgoing_buildup
+        && reliable_grid
+        && key_compat != KeyCompatibilityLevel::Clash
+        && !vocal_clash
+    {
+        drop_swap_active = true;
+        out_eq = TransitionEqPlanMode::EarlyBassSwap;
+        out_fx = TransitionFxStyle::BassSwap;
+        reasons.push("DropSwap aligned to early incoming drop (<= 28s)".to_string());
+    }
+
+    // 3. Key clash / big energy drop -> EchoOut + subtle ReverbWash only when musically needed
+    let energy_delta = ta.average_energy - fa.average_energy;
+    if key_compat == KeyCompatibilityLevel::Clash || energy_delta < -0.22 {
+        echo_tail_wet = 0.38;
+        if key_compat == KeyCompatibilityLevel::Clash {
+            reverb_wash_wet = 0.25;
+            out_filter = TransitionFilterMode::HighPass;
+            reasons.push("Key clash: HighPass + EchoOut/ReverbWash separation".to_string());
+        } else {
+            reasons.push("Energy drop: EchoOut tail".to_string());
+        }
+        out_fx = TransitionFxStyle::EchoTail;
+    }
+
+    let recipe_name = if drop_swap_active {
+        "DropSwap".to_string()
+    } else if vocal_clash && loop_mode != TransitionLoopMode::None {
+        "VocalPocketLoop".to_string()
+    } else if echo_tail_wet > 0.0 {
+        "EchoOutWash".to_string()
+    } else if reliable_grid && (out_eq != TransitionEqPlanMode::None || out_fx == TransitionFxStyle::BassSwap) {
+        reasons.push("Clean phrase-aligned BassSwap (no unnecessary FX)".to_string());
+        "PhraseBassSwap".to_string()
+    } else {
+        reasons.push("Clean harmonic blend".to_string());
+        "HarmonicBlend".to_string()
+    };
+
+    let mut score = base_confidence * 0.65;
+    if reliable_grid {
+        score += 0.15;
+    }
+    if key_compat == KeyCompatibilityLevel::HarmonicMatch || key_compat == KeyCompatibilityLevel::Compatible {
+        score += 0.15;
+    }
+    if !vocal_clash {
+        score += 0.05;
+    }
+    let suitability_score = (score.clamp(0.1, 1.0) * 100.0).round() / 100.0;
+
+    TransitionRecipe {
+        recipe_name,
+        gain_profile,
+        eq_mode: out_eq,
+        filter_mode: out_filter,
+        tempo_mode,
+        loop_mode,
+        loop_duration_beats: loop_duration_beats.min(16),
+        fx_style: out_fx,
+        vocal_pocket_db,
+        echo_tail_wet,
+        reverb_wash_wet,
+        drop_swap_active,
+        suitability_score,
+        selection_reasons: reasons,
+    }
 }

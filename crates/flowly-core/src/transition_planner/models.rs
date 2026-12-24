@@ -71,6 +71,39 @@ pub enum TransitionFxStyle {
     EchoTail,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum TransitionLoopMode {
+    None,
+    BeatLoop1Bar,
+    BeatLoop2Bar,
+    BeatLoop4Bar,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum TransitionTimeStretchMode {
+    None,
+    BeatSyncRamp,
+    PitchLock,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct TransitionRecipe {
+    pub recipe_name: String,
+    pub gain_profile: TransitionVolumeProfile,
+    pub eq_mode: TransitionEqPlanMode,
+    pub filter_mode: TransitionFilterMode,
+    pub tempo_mode: TransitionTimeStretchMode,
+    pub loop_mode: TransitionLoopMode,
+    pub loop_duration_beats: u32,
+    pub fx_style: TransitionFxStyle,
+    pub vocal_pocket_db: f64,
+    pub echo_tail_wet: f64,
+    pub reverb_wash_wet: f64,
+    pub drop_swap_active: bool,
+    pub suitability_score: f64,
+    pub selection_reasons: Vec<String>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, uniffi::Record)]
 pub struct FfiDspFrame {
     pub out_gain: f32,
@@ -159,6 +192,7 @@ pub struct TransitionPlan {
     pub outgoing_gain_linear: f64,
     pub incoming_gain_linear: f64,
     pub headroom_db: f64,
+    pub recipe: TransitionRecipe,
 
     // Diagnostics
     pub confidence: f64,

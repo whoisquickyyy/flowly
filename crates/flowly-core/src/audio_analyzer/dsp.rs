@@ -65,6 +65,7 @@ pub struct StreamingAnalyzerState {
     // Accumulated 12-bin chromagram
     chroma_bins: [f64; 12],
     chroma_weight_sum: f64,
+    chroma_timeline: Vec<(f64, [f32; 12])>,
 
     // Reusable scratch buffers
     hann_onset: Vec<f32>,
@@ -111,6 +112,7 @@ impl StreamingAnalyzerState {
             frame_counter: 0,
             chroma_bins: [0.0; 12],
             chroma_weight_sum: 0.0,
+            chroma_timeline: Vec::new(),
             hann_onset: hann_window(ONSET_FFT_SIZE),
             hann_chroma: hann_window(CHROMA_FFT_SIZE),
         }
@@ -299,10 +301,16 @@ impl StreamingAnalyzerState {
         let sum: f64 = local_chroma.iter().sum();
         if sum > 1e-6 {
             let weight = rms as f64;
+            let mut norm_frame = [0.0f32; 12];
             for i in 0..12 {
-                self.chroma_bins[i] += (local_chroma[i] / sum) * weight;
+                let normalized = local_chroma[i] / sum;
+                self.chroma_bins[i] += normalized * weight;
+                norm_frame[i] = normalized as f32;
             }
             self.chroma_weight_sum += weight;
+            let frame_rate = TARGET_ANALYSIS_SR / ONSET_HOP_SAMPLES as f64;
+            let time_sec = self.onset_frames.len() as f64 / frame_rate;
+            self.chroma_timeline.push((time_sec, norm_frame));
         }
     }
 
@@ -384,15 +392,23 @@ impl StreamingAnalyzerState {
                 estimate_key(&self.chroma_bins, &mut limitations)
             };
 
-        // Cues & Structure
+        // Cues & Structure (Phase 18D: downbeat + chroma + spectral + rhythmic novelty & repetition)
         let (head_cue_sec, tail_cue_sec, cue_reliability, phrases) = compute_cues_and_phrases(
             &self.onset_frames,
             frame_rate,
             actual_duration_sec,
             &beat_grid_sec,
+            &downbeats_sec,
             beat_grid_reliability,
+            &self.chroma_timeline,
             is_silent,
         );
+        if !phrases.is_empty() {
+            limitations.push(
+                "Structure labels & vocal density are spectral/rhythmic heuristics (no Neural Stems)"
+                    .to_string(),
+            );
+        }
 
         Some(AudioAnalysisV2 {
             schema_version: AUDIO_ANALYSIS_SCHEMA_VERSION,
@@ -1184,12 +1200,46 @@ fn snap_to_nearest_beat(time_sec: f64, beats: &[f64], max_dist_sec: f64) -> f64 
     best
 }
 
+fn mean_chroma_in_range(chroma_timeline: &[(f64, [f32; 12])], start_sec: f64, end_sec: f64) -> [f32; 12] {
+    let mut acc = [0.0f32; 12];
+    let mut count = 0usize;
+    for &(t, ref c) in chroma_timeline {
+        if t >= start_sec && t <= end_sec {
+            for i in 0..12 {
+                acc[i] += c[i];
+            }
+            count += 1;
+        }
+    }
+    if count > 0 {
+        let norm: f32 = acc.iter().map(|v| v * v).sum::<f32>().sqrt();
+        if norm > 1e-6 {
+            for v in &mut acc {
+                *v /= norm;
+            }
+        }
+    }
+    acc
+}
+
+fn cosine_sim_12(a: &[f32; 12], b: &[f32; 12]) -> f32 {
+    let na: f32 = a.iter().map(|v| v * v).sum::<f32>().sqrt();
+    let nb: f32 = b.iter().map(|v| v * v).sum::<f32>().sqrt();
+    if na <= 1e-6 || nb <= 1e-6 {
+        return 0.0;
+    }
+    let dot: f32 = a.iter().zip(b.iter()).map(|(x, y)| x * y).sum();
+    (dot / (na * nb)).clamp(0.0, 1.0)
+}
+
 fn compute_cues_and_phrases(
     frames: &[OnsetFrame],
     frame_rate: f64,
     duration_sec: f64,
     beat_grid_sec: &[f64],
+    downbeats_sec: &[f64],
     beat_reliability: AnalysisReliability,
+    chroma_timeline: &[(f64, [f32; 12])],
     is_silent: bool,
 ) -> (f64, f64, AnalysisReliability, Vec<TrackPhraseSegment>) {
     if frames.is_empty() || is_silent {
@@ -1226,39 +1276,209 @@ fn compute_cues_and_phrases(
     head_cue_sec = (head_cue_sec * 100.0).round() / 100.0;
     tail_cue_sec = (tail_cue_sec.max(head_cue_sec) * 100.0).round() / 100.0;
 
-    // Structure / phrase segmentation into ~12s blocks
-    let seg_sec = 12.0;
-    let seg_count = ((duration_sec / seg_sec).ceil() as usize).clamp(1, 32);
-    let max_rms = frames.iter().map(|f| f.rms).fold(0.001f32, f32::max);
-    let mut phrases = Vec::with_capacity(seg_count);
+    // Phase 18D: Structural phrase segmentation using downbeats + energy/chroma/spectral/rhythmic novelty
+    let downbeat_aligned = beat_reliability != AnalysisReliability::Unavailable && downbeats_sec.len() >= 4;
+    let mut candidates: Vec<f64> = if downbeat_aligned {
+        // Use every 2nd downbeat (or every downbeat for shorter tracks) as candidate boundary
+        let step = if duration_sec > 90.0 { 2 } else { 1 };
+        let mut pts = vec![0.0];
+        for (idx, &db) in downbeats_sec.iter().enumerate() {
+            if idx % step == 0 && db > 2.5 && db < duration_sec - 2.5 {
+                pts.push(db);
+            }
+        }
+        pts.push(duration_sec);
+        pts
+    } else {
+        let step_sec = 4.0f64;
+        let count = ((duration_sec / step_sec).ceil() as usize).max(1);
+        let mut pts = Vec::with_capacity(count + 1);
+        for i in 0..=count {
+            pts.push(((i as f64) * step_sec).min(duration_sec));
+        }
+        pts
+    };
+    candidates.dedup_by(|a, b| (*a - *b).abs() < 0.25);
 
-    for s in 0..seg_count {
-        let start_f = s * frames.len() / seg_count;
-        let end_f = ((s + 1) * frames.len() / seg_count).min(frames.len());
-        let avg = if end_f > start_f {
-            frames[start_f..end_f].iter().map(|f| f.rms).sum::<f32>() / (end_f - start_f) as f32
-        } else {
+    let max_rms = frames.iter().map(|f| f.rms).fold(0.001f32, f32::max);
+    let max_flux = frames.iter().map(|f| f.flux).fold(0.001f32, f32::max);
+    let max_low_flux = frames.iter().map(|f| f.low_flux).fold(0.001f32, f32::max);
+
+    let window_stats = |t0: f64, t1: f64| -> (f32, f32, f32, f32, f32) {
+        let i0 = ((t0 * frame_rate).floor() as usize).min(frames.len());
+        let i1 = ((t1 * frame_rate).ceil() as usize).min(frames.len());
+        if i1 <= i0 {
+            return (0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let slice = &frames[i0..i1];
+        let n = slice.len() as f32;
+        let rms = slice.iter().map(|f| f.rms).sum::<f32>() / n;
+        let vocal_rms = slice.iter().map(|f| f.vocal_rms).sum::<f32>() / n;
+        let flux = slice.iter().map(|f| f.flux).sum::<f32>() / n;
+        let low_flux = slice.iter().map(|f| f.low_flux).sum::<f32>() / n;
+        let vocal_ratio = if rms > 1e-5 { (vocal_rms / rms).clamp(0.0, 1.5) } else { 0.0 };
+        (
+            (rms / max_rms).clamp(0.0, 1.0),
+            vocal_ratio,
+            (flux / max_flux).clamp(0.0, 1.0),
+            (low_flux / max_low_flux).clamp(0.0, 1.0),
+            rms,
+        )
+    };
+
+    // Select boundaries at novelty peaks (min segment ~5.0s, max 32 segments)
+    let mut boundaries: Vec<(f64, f32)> = vec![(0.0, 1.0)];
+    if candidates.len() > 2 {
+        let mut novelties: Vec<(usize, f32)> = Vec::new();
+        for idx in 1..(candidates.len() - 1) {
+            let t_prev = (candidates[idx] - 4.0).max(0.0);
+            let t_mid = candidates[idx];
+            let t_next = (candidates[idx] + 4.0).min(duration_sec);
+            let (e_b, v_b, f_b, lf_b, _) = window_stats(t_prev, t_mid);
+            let (e_a, v_a, f_a, lf_a, _) = window_stats(t_mid, t_next);
+            let c_b = mean_chroma_in_range(chroma_timeline, t_prev, t_mid);
+            let c_a = mean_chroma_in_range(chroma_timeline, t_mid, t_next);
+            let chroma_diff = 1.0 - cosine_sim_12(&c_b, &c_a);
+            let novelty = (e_a - e_b).abs() * 0.32
+                + (lf_a - lf_b).abs() * 0.25
+                + (f_a - f_b).abs() * 0.15
+                + chroma_diff * 0.20
+                + (v_a - v_b).abs().min(1.0) * 0.08;
+            novelties.push((idx, novelty));
+        }
+
+        let min_seg_sec = if duration_sec < 30.0 { 3.5 } else { 6.0 };
+        let max_seg_sec = 18.0;
+        let mut last_t = 0.0;
+        for (i, &(cand_idx, nov)) in novelties.iter().enumerate() {
+            let t = candidates[cand_idx];
+            if t - last_t < min_seg_sec || duration_sec - t < 3.0 {
+                continue;
+            }
+            let prev_nov = if i > 0 { novelties[i - 1].1 } else { 0.0 };
+            let next_nov = if i + 1 < novelties.len() { novelties[i + 1].1 } else { 0.0 };
+            let is_local_peak = nov >= prev_nov && nov >= next_nov && nov >= 0.14;
+            let force_split = t - last_t >= max_seg_sec;
+            if (is_local_peak || force_split) && boundaries.len() < 31 {
+                boundaries.push((t, nov.clamp(0.15, 1.0)));
+                last_t = t;
+            }
+        }
+    }
+    boundaries.push((duration_sec, 1.0));
+
+    struct RawPhrase {
+        start_sec: f64,
+        end_sec: f64,
+        energy: f32,
+        slope: f32,
+        low_flux_norm: f32,
+        vocal_density: f32,
+        vocal_confidence: f32,
+        confidence: f32,
+        chroma: [f32; 12],
+        repetition_score: f32,
+    }
+
+    let mut raw: Vec<RawPhrase> = Vec::with_capacity(boundaries.len().saturating_sub(1));
+    for w in 0..(boundaries.len() - 1) {
+        let s_t = boundaries[w].0;
+        let e_t = boundaries[w + 1].0;
+        let mid_t = (s_t + e_t) * 0.5;
+        let (norm_e, vocal_ratio, _flux_norm, low_flux_norm, avg_rms) = window_stats(s_t, e_t);
+        let (e_first, _, _, _, _) = window_stats(s_t, mid_t);
+        let (e_second, _, _, _, _) = window_stats(mid_t, e_t);
+        let slope = e_second - e_first;
+
+        // Heuristic vocal density: suppress when percussive low_flux dominates or energy is near silence
+        let transient_penalty = (low_flux_norm * 0.45).clamp(0.0, 0.40);
+        let vocal_density = if avg_rms < 0.015 {
             0.0
+        } else {
+            ((vocal_ratio * 0.85 - transient_penalty) / 0.85).clamp(0.0, 1.0)
         };
-        let norm_e = (avg / max_rms).clamp(0.0, 1.0);
-        let start_sec = ((s as f64 * duration_sec / seg_count as f64) * 10.0).round() / 10.0;
-        let end_sec = (((s + 1) as f64 * duration_sec / seg_count as f64) * 10.0).round() / 10.0;
-        let label = if s == 0 && norm_e < 0.65 {
+        // Honest cap without Neural Stems: <= 0.72
+        let vocal_confidence = if avg_rms < 0.012 {
+            0.25
+        } else {
+            (0.42 + (1.0 - transient_penalty) * 0.30).clamp(0.25, 0.72)
+        };
+
+        let boundary_conf = boundaries[w].1;
+        let grid_bonus = if downbeat_aligned { 0.25 } else { 0.05 };
+        let confidence = (0.45 + grid_bonus + boundary_conf * 0.30).clamp(0.25, 0.95);
+
+        raw.push(RawPhrase {
+            start_sec: (s_t * 100.0).round() / 100.0,
+            end_sec: (e_t * 100.0).round() / 100.0,
+            energy: (norm_e * 100.0).round() / 100.0,
+            slope,
+            low_flux_norm,
+            vocal_density: (vocal_density * 100.0).round() / 100.0,
+            vocal_confidence: (vocal_confidence * 100.0).round() / 100.0,
+            confidence: (confidence * 100.0).round() / 100.0,
+            chroma: mean_chroma_in_range(chroma_timeline, s_t, e_t),
+            repetition_score: 0.0,
+        });
+    }
+
+    // Repetition score across non-adjacent phrases (chroma + energy + rhythmic similarity)
+    for i in 0..raw.len() {
+        let mut best_sim = 0.0f32;
+        for j in 0..raw.len() {
+            if i == j || (i as isize - j as isize).abs() <= 1 {
+                continue;
+            }
+            let c_sim = cosine_sim_12(&raw[i].chroma, &raw[j].chroma);
+            let e_sim = 1.0 - (raw[i].energy - raw[j].energy).abs();
+            let lf_sim = 1.0 - (raw[i].low_flux_norm - raw[j].low_flux_norm).abs();
+            let combined = (c_sim * 0.55 + e_sim * 0.25 + lf_sim * 0.20).clamp(0.0, 1.0);
+            if combined > best_sim {
+                best_sim = combined;
+            }
+        }
+        raw[i].repetition_score = (best_sim * 100.0).round() / 100.0;
+    }
+
+    let mut phrases = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let cur = &raw[i];
+        let prev_e = if i > 0 { raw[i - 1].energy } else { cur.energy };
+        let next_e = if i + 1 < raw.len() { raw[i + 1].energy } else { cur.energy };
+        let prev_lf = if i > 0 { raw[i - 1].low_flux_norm } else { cur.low_flux_norm };
+
+        let label = if i == 0 && cur.energy < 0.62 {
             "intro"
-        } else if s == seg_count - 1 && norm_e < 0.65 {
+        } else if i == raw.len() - 1 && cur.energy < 0.62 {
             "outro"
-        } else if norm_e >= 0.72 {
+        } else if (cur.energy < 0.28 || (cur.low_flux_norm < 0.18 && cur.energy < 0.45))
+            && cur.vocal_density < 0.30
+        {
+            "instrumental_pause"
+        } else if cur.slope > 0.12 && next_e >= cur.energy + 0.10 && i + 1 < raw.len() {
+            "buildup"
+        } else if i > 0
+            && cur.energy >= 0.65
+            && (cur.energy - prev_e >= 0.18 || (cur.low_flux_norm - prev_lf >= 0.20 && prev_e < 0.55))
+        {
+            "drop"
+        } else if cur.energy >= 0.68 || (cur.repetition_score >= 0.72 && cur.energy >= 0.52) {
             "chorus"
-        } else if norm_e < 0.40 {
+        } else if cur.energy < 0.45 || (cur.repetition_score < 0.45 && i > 0 && i + 1 < raw.len()) {
             "bridge"
         } else {
             "verse"
         };
+
         phrases.push(TrackPhraseSegment {
-            start_sec,
-            end_sec,
-            energy: (norm_e * 100.0).round() / 100.0,
+            start_sec: cur.start_sec,
+            end_sec: cur.end_sec,
+            energy: cur.energy,
             label: label.to_string(),
+            vocal_density: cur.vocal_density,
+            vocal_confidence: cur.vocal_confidence,
+            confidence: cur.confidence,
+            repetition_score: cur.repetition_score,
         });
     }
 

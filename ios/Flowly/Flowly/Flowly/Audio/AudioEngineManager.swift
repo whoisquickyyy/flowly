@@ -149,8 +149,8 @@ final class AudioEngineManager {
     private let deckB = AVAudioPlayerNode()
     private let deckInputMixerA = AVAudioMixerNode()
     private let deckInputMixerB = AVAudioMixerNode()
-    private let deckEqA = AVAudioUnitEQ(numberOfBands: 2)
-    private let deckEqB = AVAudioUnitEQ(numberOfBands: 2)
+    private let deckEqA = AVAudioUnitEQ(numberOfBands: 3)
+    private let deckEqB = AVAudioUnitEQ(numberOfBands: 3)
     private let mixerA = AVAudioMixerNode()
     private let mixerB = AVAudioMixerNode()
     private let preamp = AVAudioMixerNode()
@@ -226,8 +226,8 @@ final class AudioEngineManager {
     private let previewDeckB = AVAudioPlayerNode()
     private let previewInputMixerA = AVAudioMixerNode()
     private let previewInputMixerB = AVAudioMixerNode()
-    private let previewEqA = AVAudioUnitEQ(numberOfBands: 2)
-    private let previewEqB = AVAudioUnitEQ(numberOfBands: 2)
+    private let previewEqA = AVAudioUnitEQ(numberOfBands: 3)
+    private let previewEqB = AVAudioUnitEQ(numberOfBands: 3)
     private let previewVarispeedA = AVAudioUnitVarispeed()
     private let previewVarispeedB = AVAudioUnitVarispeed()
     private let previewMixerA = AVAudioMixerNode()
@@ -369,6 +369,13 @@ final class AudioEngineManager {
             fx.bandwidth = 0.7
             fx.gain = 0
             fx.bypass = true
+
+            let vocalPocket = deckEq.bands[2]
+            vocalPocket.filterType = .parametric
+            vocalPocket.frequency = 1800
+            vocalPocket.bandwidth = 1.2
+            vocalPocket.gain = 0
+            vocalPocket.bypass = true
         }
 
         // Configure 10-band parametric EQ (AutoEQ compatible)
@@ -1082,6 +1089,8 @@ final class AudioEngineManager {
         eq.bands[0].gain = 0.0
         eq.bands[1].bypass = true
         eq.bands[1].frequency = 18000
+        eq.bands[2].gain = 0.0
+        eq.bands[2].bypass = true
         pitch.rate = 1.0
         pitch.bypass = abs(pitch.pitch) <= 1.0
         varispeed.rate = basePlaybackRate
@@ -1228,6 +1237,12 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.halfDoubleInterpretation = plan.halfDoubleInterpretation
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.failedConditionDetail = plan.failedConditionDetail
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.rejectedStrategies = plan.rejectedStrategies
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.recipeName = plan.recipe.recipeName
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.recipeScore = plan.recipe.suitabilityScore
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.recipeReasons = plan.recipe.selectionReasons
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.vocalPocketDb = plan.recipe.vocalPocketDb
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.loopDurationBeats = plan.recipe.loopDurationBeats
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.dropSwapActive = plan.recipe.dropSwapActive
 
         guard isPlaying else {
             transitionState = .fallback
@@ -1664,10 +1679,14 @@ final class AudioEngineManager {
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.mixing.rawValue
 
                 if !simplifyForThermal && legacyPresetName != "Smooth Fade" && legacyPresetName != "Gapless" {
-                    if plan.fxStyle == .echoTail {
+                    if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
                         let bpm = plan.fromBpm ?? 124.0
                         self.transitionDelay.delayTime = min(max(30.0 / max(bpm, 60.0), 0.12), 0.45)
                         self.transitionDelay.bypass = false
+                    }
+                    if plan.recipe.vocalPocketDb < -0.5 {
+                        outgoingEq.bands[2].gain = 0.0
+                        outgoingEq.bands[2].bypass = false
                     }
                     if legacyPresetName == "Muffle" || legacyPresetName == "Bass Swap" || legacyPresetName == "Bass Cut" || legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake" || legacyPresetName == "Echo Tail" {
                         outgoingEq.bands[1].filterType = .lowPass
@@ -1730,6 +1749,14 @@ final class AudioEngineManager {
                                 }
                                 if plan.fxStyle == .echoTail {
                                     self.transitionDelay.wetDryMix = baked.delayWetPct
+                                } else if plan.recipe.echoTailWet > 0.01 {
+                                    self.transitionDelay.wetDryMix = Float(plan.recipe.echoTailWet * 100.0 * sin(t * .pi))
+                                }
+                                if plan.recipe.vocalPocketDb < -0.5 {
+                                    outgoingEq.bands[2].gain = Float(plan.recipe.vocalPocketDb * sin(t * .pi))
+                                }
+                                if plan.recipe.reverbWashWet > 0.01 && !self.reverb.bypass {
+                                    self.reverb.wetDryMix = Float(min(40.0, plan.recipe.reverbWashWet * 100.0 * sin(t * .pi)))
                                 }
                                 if baked.triggerWhoosh && !whooshTriggered {
                                     whooshTriggered = true
@@ -1789,6 +1816,13 @@ final class AudioEngineManager {
                             incomingEq.bands[0].gain = 0.0
                             outgoingEq.bands[1].bypass = true
                             incomingEq.bands[1].bypass = true
+                            outgoingEq.bands[2].gain = 0.0
+                            outgoingEq.bands[2].bypass = true
+                            incomingEq.bands[2].gain = 0.0
+                            incomingEq.bands[2].bypass = true
+                            if plan.recipe.reverbWashWet > 0.01 && !self.reverb.bypass {
+                                self.reverb.wetDryMix = 0
+                            }
                             outgoingPitch.rate = 1.0
                             incomingPitch.rate = 1.0
                             let keepPitch = abs(incomingPitch.pitch) > 1.0
@@ -1890,6 +1924,10 @@ final class AudioEngineManager {
         deckEqB.bands[0].gain = 0.0
         deckEqA.bands[1].bypass = true
         deckEqB.bands[1].bypass = true
+        deckEqA.bands[2].gain = 0.0
+        deckEqB.bands[2].gain = 0.0
+        deckEqA.bands[2].bypass = true
+        deckEqB.bands[2].bypass = true
         let useVarispeed = abs(basePlaybackRate - 1.0) > 0.005
         varispeedA.rate = basePlaybackRate
         varispeedB.rate = basePlaybackRate
