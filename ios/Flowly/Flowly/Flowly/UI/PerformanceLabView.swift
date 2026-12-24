@@ -436,7 +436,7 @@ struct PerformanceLabView: View {
                 ))
                 .font(.caption.weight(.medium))
                 .tint(AtmospherePalette.primaryAccent)
-                metricRow("Режим / Рецепт", "\(pr.lastMode) • \(am.recipeName)", hint: nil)
+                metricRow("Рецепт (Req → Exec)", "\(am.requestedRecipe) → \(am.executedRecipe)", hint: pr.lastMode)
                 metricRow("Render / RTF", pr.renderTimeMs > 0 ? String(format: "%.1f ms • RTF %.3fx", pr.renderTimeMs, pr.rtf) : "—", hint: nil)
                 metricRow("Handoff RT vs PR", String(format: "%.2f ms vs %.2f ms", pr.realtimeHandoffGapMs, pr.prerenderHandoffGapMs), hint: nil)
                 metricRow("Кеш / Успех / Fallback", String(format: "%.1f MB (%d) • %d / %d", Double(pr.cacheBytes) / 1_048_576.0, pr.cacheEntries, pr.prerenderSuccessCount, pr.prerenderFallbackCount), hint: nil)

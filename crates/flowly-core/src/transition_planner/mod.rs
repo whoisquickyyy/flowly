@@ -914,4 +914,30 @@ mod tests {
         assert!(!p.alternative_in_cues_sec.is_empty(), "expected alternative cue fallbacks");
         assert_eq!(p.alternative_in_cues_sec.last().copied(), Some(0.0));
     }
+
+    #[test]
+    fn recommend_dsp_preset_selects_intelligent_presets_for_normal_energy_tracks() {
+        let mut f = make_analysis("r1", Some(124.0), Some("8A"), Some(-14.0), 180.0);
+        f.average_energy = 0.38;
+        let mut t = make_analysis("r2", Some(124.0), Some("9A"), Some(-14.0), 180.0);
+        t.average_energy = 0.40;
+        assert_eq!(
+            planner::recommend_dsp_preset(Some(&f), Some(&t), KeyCompatibilityLevel::HarmonicMatch),
+            crate::transition_planner::models::TransitionFxStyle::BassSwap
+        );
+        assert_eq!(
+            planner::recommend_dsp_preset(Some(&f), Some(&t), KeyCompatibilityLevel::Unknown),
+            crate::transition_planner::models::TransitionFxStyle::BassSwap
+        );
+        t.average_energy = 0.56; // +0.18 energy lift
+        assert_eq!(
+            planner::recommend_dsp_preset(Some(&f), Some(&t), KeyCompatibilityLevel::Compatible),
+            crate::transition_planner::models::TransitionFxStyle::Rise
+        );
+        t.average_energy = 0.20; // -0.18 energy drop
+        assert_eq!(
+            planner::recommend_dsp_preset(Some(&f), Some(&t), KeyCompatibilityLevel::Compatible),
+            crate::transition_planner::models::TransitionFxStyle::EchoTail
+        );
+    }
 }

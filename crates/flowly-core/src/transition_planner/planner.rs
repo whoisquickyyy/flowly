@@ -881,7 +881,7 @@ pub fn recommend_dsp_preset(
         && ta.beat_grid_reliability != AnalysisReliability::Unavailable;
 
     if key_compat == KeyCompatibilityLevel::Clash {
-        if energy_delta < -0.22 {
+        if energy_delta < -0.12 {
             return TransitionFxStyle::EchoTail;
         }
         return if reliable_grid {
@@ -891,7 +891,7 @@ pub fn recommend_dsp_preset(
         };
     }
 
-    if energy_delta > 0.24 {
+    if energy_delta > 0.14 {
         return if reliable_grid {
             TransitionFxStyle::Rise
         } else {
@@ -899,19 +899,14 @@ pub fn recommend_dsp_preset(
         };
     }
 
-    if energy_delta < -0.24 {
+    if energy_delta < -0.14 {
         return TransitionFxStyle::EchoTail;
     }
 
-    if reliable_grid
-        && (key_compat == KeyCompatibilityLevel::HarmonicMatch
-            || key_compat == KeyCompatibilityLevel::Compatible)
-    {
-        return if fa.average_energy >= 0.52 || ta.average_energy >= 0.52 {
-            TransitionFxStyle::BassSwap
-        } else {
-            TransitionFxStyle::SmoothFade
-        };
+    if reliable_grid {
+        if fa.average_energy >= 0.22 || ta.average_energy >= 0.22 {
+            return TransitionFxStyle::BassSwap;
+        }
     }
 
     TransitionFxStyle::SmoothFade

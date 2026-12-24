@@ -160,6 +160,10 @@
 - **P0 — Performance Mode Audio Independence (Implemented & Deployed to `iPhone 812`):**
   - **Audio / UI Decoupling (`AudioEngineManager.swift`, `PlayerStore.swift`):** Removed `simplifyForThermal` from `scheduleAutoMixTransition` (EQ, filters, Echo Tail, Reverb, BeatLoop, TimePitch/BeatSync, and baked DSP curves execute identically across `Normal`, `Eco`, `Thermal`, and `LPM`, even if profile changes mid-transition); removed `shouldDeferHeavyAnalysis` / `profile == .normal` gates from priority current/next track `AnalysisV2` and `maybeStartBackgroundPreRender`. Non-audio UI optimizations (animations, blur, video artwork, secondary prefetch `depth = 2`) remain active in `Eco`/`Thermal`/`LPM`.
   - **Verification:** `PerformanceModePlaybackTests` (**9/9 checks passed**); incremental `./scripts/dev-ios.sh -j 2` (`27s`) deployed to `iPhone 812`.
+
+- **P0 — SmoothFade Over-Fallback Fix (`planner.rs`, `PlayerStore.swift`, `AudioEngineManager.swift`):**
+  - **Root Causes:** (1) `prepareAndScheduleAutoMixV2()` looked up cached `AnalysisV2` using raw `fromId`/`toId` instead of `effectiveAnalysisKey(for:)` (so UNCUT/clean-resolved tracks missed cache and fell back to `SmoothFade`), (2) `recommend_dsp_preset` required `average_energy >= 0.52` and non-`Unknown` Camelot key to pick `BassSwap` (whereas real mastered tracks often have `0.25..0.48` mean RMS/max), and (3) `AudioEngineManager` skipped `transitionDelay`/`bands[2]` setup whenever `legacyPresetName == "Smooth Fade"`.
+  - **Fix:** Wired `effectiveAnalysisKey(for:)` into `prepareAndScheduleAutoMixV2()`, calibrated `recommend_dsp_preset` thresholds (`BassSwap` for reliable beatgrid `average_energy >= 0.22`, `Rise`/`EchoTail` at `±0.14` delta), decoupled `echoTailWet`/`vocalPocketDb` setup from `legacyPresetName != "Smooth Fade"`, and added `requestedRecipe` vs `executedRecipe` diagnostics in `AutoMixExecutionDiagnosticsSnapshot` & `PerformanceLabView`. Rust `transition_planner` tests **31/31 passing**; deployed to `iPhone 812` (`53s`).
   - **Next:** User acceptance on `iPhone 812`, then **Phase 18G**.
 
 ## Backlog (Do Not Expand Scope)

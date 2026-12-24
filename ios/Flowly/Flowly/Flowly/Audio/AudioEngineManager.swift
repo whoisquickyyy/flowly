@@ -1242,6 +1242,8 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.failedConditionDetail = plan.failedConditionDetail
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.rejectedStrategies = plan.rejectedStrategies
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.recipeName = plan.recipe.recipeName
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.requestedRecipe = "\(plan.recipe.recipeName) (\(String(describing: plan.fxStyle)))"
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedRecipe = "\(plan.recipe.recipeName) (\(String(describing: plan.fxStyle)))"
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.recipeScore = plan.recipe.suitabilityScore
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.recipeReasons = plan.recipe.selectionReasons
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.vocalPocketDb = plan.recipe.vocalPocketDb
@@ -1488,6 +1490,7 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixReadiness.mixReady = true
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = executedStrategyName
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedDspPreset = legacyPresetName
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedRecipe = "\(plan.recipe.recipeName) (\(legacyPresetName))"
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.scheduled.rawValue
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedLeadTimeSec = (rawDeltaSec * 1000.0).rounded() / 1000.0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.tempoRatio = Double(effectiveRatio)
@@ -1682,16 +1685,16 @@ final class AudioEngineManager {
                 self.isCrossfading = true
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.mixing.rawValue
 
+                if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
+                    let bpm = plan.fromBpm ?? 124.0
+                    self.transitionDelay.delayTime = min(max(30.0 / max(bpm, 60.0), 0.12), 0.45)
+                    self.transitionDelay.bypass = false
+                }
+                if plan.recipe.vocalPocketDb < -0.5 {
+                    outgoingEq.bands[2].gain = 0.0
+                    outgoingEq.bands[2].bypass = false
+                }
                 if legacyPresetName != "Smooth Fade" && legacyPresetName != "Gapless" {
-                    if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
-                        let bpm = plan.fromBpm ?? 124.0
-                        self.transitionDelay.delayTime = min(max(30.0 / max(bpm, 60.0), 0.12), 0.45)
-                        self.transitionDelay.bypass = false
-                    }
-                    if plan.recipe.vocalPocketDb < -0.5 {
-                        outgoingEq.bands[2].gain = 0.0
-                        outgoingEq.bands[2].bypass = false
-                    }
                     if legacyPresetName == "Muffle" || legacyPresetName == "Bass Swap" || legacyPresetName == "Bass Cut" || legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake" || legacyPresetName == "Echo Tail" {
                         outgoingEq.bands[1].filterType = .lowPass
                         outgoingEq.bands[1].frequency = (legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake" || legacyPresetName == "Echo Tail") ? 4500 : 18000

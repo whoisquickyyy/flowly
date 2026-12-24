@@ -5010,8 +5010,10 @@ final class PlayerStore {
             _ = self.autoMixCoordinator.markReady(transitionId: prepTransitionId, trackLoadGeneration: startGen, waitMs: prepWaitMs)
             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.prepWaitMs = prepWaitMs
 
-            let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromId)
-            let toAnalysis = core.getCachedAudioAnalysis(trackId: toId)
+            let fromEffKey = self.effectiveAnalysisKey(for: fromId)
+            let toEffKey = self.effectiveAnalysisKey(for: toId)
+            let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromEffKey)
+            let toAnalysis = core.getCachedAudioAnalysis(trackId: toEffKey)
             PerformanceCoordinator.shared.autoMixReadiness.audioReady = true
             PerformanceCoordinator.shared.autoMixReadiness.analysisReady = (fromAnalysis != nil && toAnalysis != nil)
             PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = true

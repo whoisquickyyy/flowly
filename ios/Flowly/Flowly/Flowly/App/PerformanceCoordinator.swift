@@ -305,6 +305,8 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var duplicateLoadCount: Int = 0
     var duplicateLoadPreventedCount: Int = 0
     var recipeName: String = "—"
+    var requestedRecipe: String = "—"
+    var executedRecipe: String = "—"
     var recipeScore: Double = 0
     var recipeReasons: [String] = []
     var vocalPocketDb: Double = 0
