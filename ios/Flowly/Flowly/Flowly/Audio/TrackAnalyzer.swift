@@ -381,7 +381,7 @@ actor TrackAnalyzer {
             durationSec: durationSec
         )
 
-        let chunkCapacity: AVAudioFrameCount = 65_536
+        let chunkCapacity: AVAudioFrameCount = 131_072
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: chunkCapacity) else {
             session.cancel()
             return nil
@@ -411,9 +411,7 @@ actor TrackAnalyzer {
                 session.pushPlanarF32(left: left, right: right)
             }
             chunkIndex += 1
-            if !isPriority && chunkIndex % 4 == 0 {
-                Thread.sleep(forTimeInterval: 0.004)
-            } else if isPriority && chunkIndex % 8 == 0 {
+            if !isPriority && chunkIndex % 8 == 0 {
                 Thread.sleep(forTimeInterval: 0.001)
             }
         }

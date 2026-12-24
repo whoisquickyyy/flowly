@@ -4624,9 +4624,10 @@ final class PlayerStore {
             try core.resolveAndCacheTrack(trackId: targetId)
         }).value else { return nil }
         let url = URL(fileURLWithPath: path)
+        let effKey = effectiveAnalysisKey(for: track.id)
         let analysis: TrackAudioAnalysis? = analyzeSynchronously
-            ? await TrackAnalyzer.shared.analyze(trackId: track.id, fileURL: url, priorityTrack: true)
-            : await TrackAnalyzer.shared.cached(track.id)
+            ? await TrackAnalyzer.shared.analyze(trackId: track.id, effectiveKey: effKey, fileURL: url, priorityTrack: true)
+            : await TrackAnalyzer.shared.cached(track.id, effectiveKey: effKey)
         return (url, analysis)
     }
 
@@ -4787,11 +4788,13 @@ final class PlayerStore {
                     PerformanceCoordinator.shared.autoMixReadiness.audioReady = true
                     audioEngine.prepareInactiveDeck(url: URL(fileURLWithPath: existingPath))
                     if shouldAnalyzeOnPreload {
+                        let effKey = effectiveAnalysisKey(for: id)
                         Task.detached(priority: .utility) { [weak self] in
-                            let cached = await TrackAnalyzer.shared.cached(id)
+                            let cached = await TrackAnalyzer.shared.cached(id, effectiveKey: effKey)
                             if cached == nil {
                                 _ = await TrackAnalyzer.shared.analyze(
                                     trackId: id,
+                                    effectiveKey: effKey,
                                     fileURL: URL(fileURLWithPath: existingPath)
                                 )
                             }
@@ -4918,8 +4921,17 @@ final class PlayerStore {
                 autoMixCoordinator.duplicateLoadPreventedCount
             return
         }
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionId = prepTransitionId
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = "Preparing"
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelReason = nil
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = nil
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.failedConditionDetail = nil
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.rejectedStrategies = []
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromAnalysisReady = false
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toAnalysisReady = false
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.requestedRecipe = "—"
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedRecipe = "—"
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.recipeReasons = []
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
@@ -4943,12 +4955,12 @@ final class PlayerStore {
                     nextProgressiveStream = prewarmed
                 }
             } else if let inflight = self.activePreloadTasks[toId] {
-                // Bounded wait (350 ms) so a large FLAC preload never blocks AutoMix indefinitely;
+                // Bounded wait (600 ms) so a large FLAC preload never blocks AutoMix indefinitely;
                 // do NOT cancel inflight preload — let it finish into AudioCacheV2 while streaming starts.
                 let fastPath: String? = await withTaskGroup(of: String?.self) { group in
                     group.addTask { await inflight.value }
                     group.addTask {
-                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        try? await Task.sleep(nanoseconds: 600_000_000)
                         return nil
                     }
                     let first = await group.next() ?? nil
@@ -4979,7 +4991,9 @@ final class PlayerStore {
                     }
                 }
             }
-            if nextURL == nil && nextProgressiveStream == nil,
+            let fromDurEarly = self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(fromTrack.durationSec)
+            let remainingEarly = max(0, fromDurEarly - self.audioEngine.liveCurrentTimeSec())
+            if nextURL == nil && nextProgressiveStream == nil && remainingEarly > 4.5,
                let resolved = await self.resolveTrackForTransition(nextTrack, analyzeSynchronously: false) {
                 nextURL = resolved.url
             }
@@ -5000,10 +5014,62 @@ final class PlayerStore {
             guard nextURL != nil || nextProgressiveStream != nil else {
                 prepStatus = "failed"
                 prepCancelReason = "incoming_resolution_failed"
+                let prepWaitMs = (CFAbsoluteTimeGetCurrent() - prepT0) * 1000.0
                 self.autoMixCoordinator.markFallback(transitionId: prepTransitionId, trackLoadGeneration: startGen, reason: "incoming_resolution_failed")
+                PerformanceCoordinator.shared.autoMixReadiness.audioReady = false
+                PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.prepWaitMs = prepWaitMs
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Incoming track resolution failed"
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelReason = "incoming_resolution_failed"
+                PerformanceCoordinator.shared.recordTransitionHistory(TransitionHistoryEntry(
+                    id: prepTransitionId,
+                    timestamp: ISO8601DateFormatter().string(from: Date()),
+                    plannedStrategy: "Fallback",
+                    executedStrategy: "Fallback",
+                    state: "Fallback",
+                    fromAnalysisReady: false,
+                    toAnalysisReady: false,
+                    fromBpm: nil,
+                    toBpm: nil,
+                    fromCamelot: nil,
+                    toCamelot: nil,
+                    confidence: 0.0,
+                    plannedStartSourceSec: nil,
+                    actualStartSourceSec: nil,
+                    durationSec: 0.0,
+                    skippedOutroSec: 0.0,
+                    skippedIntroSec: 0.0,
+                    tempoRatio: 1.0,
+                    plannedLeadTimeSec: nil,
+                    preparationLatencyMs: prepWaitMs,
+                    startTimingErrorMs: nil,
+                    beatAlignmentErrorMs: nil,
+                    outgoingGainLinear: 1.0,
+                    incomingGainLinear: 1.0,
+                    fallbackReason: "Incoming track resolution failed",
+                    fromGlobalTempoStability: nil,
+                    toGlobalTempoStability: nil,
+                    fromLocalTempoStability: nil,
+                    toLocalTempoStability: nil,
+                    fromBpmConfidence: nil,
+                    toBpmConfidence: nil,
+                    fromBeatGridConfidence: nil,
+                    toBeatGridConfidence: nil,
+                    fromDownbeatConfidence: nil,
+                    toDownbeatConfidence: nil,
+                    halfDoubleInterpretation: nil,
+                    failedConditionDetail: "incoming_resolution_failed",
+                    rejectedStrategies: nil,
+                    performanceProfile: PerformanceCoordinator.shared.profile.rawValue,
+                    requestedRecipe: nil,
+                    executedRecipe: nil,
+                    recipeScore: nil,
+                    recipeReasons: nil,
+                    inStartSourceSec: nil,
+                    outEndSourceSec: nil,
+                    cancelReason: "incoming_resolution_failed"
+                ))
                 return
             }
             let prepWaitMs = (CFAbsoluteTimeGetCurrent() - prepT0) * 1000.0
@@ -5012,13 +5078,42 @@ final class PlayerStore {
 
             let fromEffKey = self.effectiveAnalysisKey(for: fromId)
             let toEffKey = self.effectiveAnalysisKey(for: toId)
-            let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromEffKey)
-            let toAnalysis = core.getCachedAudioAnalysis(trackId: toEffKey)
+            let fromDur = self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(fromTrack.durationSec)
+            let fromPos = self.audioEngine.liveCurrentTimeSec()
+            let remainingNow = max(0, fromDur - fromPos)
+            let fromCachedLocalPath = self.resolvedPathCache[fromId]?.path ?? self.offlineFilePath(for: fromId)
+            let nextLocalUrlForAnalysis = nextURL
+
+            // Resolve AnalysisV2 off MainActor (RAM -> Disk -> optional fast local analysis)
+            var fromAnalysisObj = await TrackAnalyzer.shared.cached(fromId, effectiveKey: fromEffKey)
+            if fromAnalysisObj == nil, let p = fromCachedLocalPath, remainingNow >= 6.0, FileManager.default.fileExists(atPath: p) {
+                fromAnalysisObj = await TrackAnalyzer.shared.analyze(trackId: fromId, effectiveKey: fromEffKey, fileURL: URL(fileURLWithPath: p), priorityTrack: true)
+            }
+            var toAnalysisObj = await TrackAnalyzer.shared.cached(toId, effectiveKey: toEffKey)
+            if toAnalysisObj == nil, let u = nextLocalUrlForAnalysis, remainingNow >= 6.0 {
+                toAnalysisObj = await TrackAnalyzer.shared.analyze(trackId: toId, effectiveKey: toEffKey, fileURL: u, priorityTrack: true)
+            }
+            let fromAnalysis: AudioAnalysisV2? = await Task.detached(priority: .userInitiated) {
+                if fromAnalysisObj != nil {
+                    return core.getCachedAudioAnalysis(trackId: fromEffKey) ?? core.getCachedAudioAnalysis(trackId: fromId)
+                }
+                return core.getCachedAudioAnalysis(trackId: fromEffKey)
+            }.value
+            let toAnalysis: AudioAnalysisV2? = await Task.detached(priority: .userInitiated) {
+                if toAnalysisObj != nil {
+                    return core.getCachedAudioAnalysis(trackId: toEffKey) ?? core.getCachedAudioAnalysis(trackId: toId)
+                }
+                return core.getCachedAudioAnalysis(trackId: toEffKey)
+            }.value
+
+            guard !Task.isCancelled,
+                  self.autoMixCoordinator.isValid(transitionId: prepTransitionId, trackLoadGeneration: startGen),
+                  self.trackLoadGeneration == startGen,
+                  self.currentTrack?.id == fromId else { return }
+
             PerformanceCoordinator.shared.autoMixReadiness.audioReady = true
             PerformanceCoordinator.shared.autoMixReadiness.analysisReady = (fromAnalysis != nil && toAnalysis != nil)
             PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = true
-            let fromDur = self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(fromTrack.durationSec)
-            let fromPos = self.audioEngine.liveCurrentTimeSec()
             let toDur = toAnalysis?.durationSec ?? Double(nextTrack.durationSec)
 
             let manualInput = self.buildManualTransitionInput(fromId: fromId, toId: toId)
@@ -5031,7 +5126,7 @@ final class PlayerStore {
             let fallbackDecision = AutoMixFallbackPlanner.plan(
                 hasDspReady: (fromAnalysis != nil && toAnalysis != nil),
                 hasIncomingPcmReady: (nextURL != nil || nextProgressiveStream != nil),
-                remainingSec: max(0, fromDur - fromPos),
+                remainingSec: remainingNow,
                 requestedDurationSec: customRule?.durationSec(bpm: fromAnalysis?.bpm ?? 124) ?? max(self.crossfadeSec, 2.0)
             )
             if let reason = fallbackDecision.fallbackReason {
@@ -5061,7 +5156,9 @@ final class PlayerStore {
                 accountEpoch: UInt64(self.authGeneration),
                 queueGeneration: self.shadowQueueGeneration
             )
-            var plan = core.planTransition(req: req)
+            var plan = await Task.detached(priority: .userInitiated) {
+                core.planTransition(req: req)
+            }.value
             if let nextStream = nextProgressiveStream, plan.inStartSourceSec > 1.0 {
                 let requestedCue = plan.inStartSourceSec
                 if !nextStream.isSeekable {

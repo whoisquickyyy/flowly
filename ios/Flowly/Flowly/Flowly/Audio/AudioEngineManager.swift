@@ -1219,7 +1219,14 @@ final class AudioEngineManager {
             halfDoubleInterpretation: diag.halfDoubleInterpretation,
             failedConditionDetail: diag.failedConditionDetail,
             rejectedStrategies: diag.rejectedStrategies,
-            performanceProfile: PerformanceCoordinator.shared.profile.rawValue
+            performanceProfile: PerformanceCoordinator.shared.profile.rawValue,
+            requestedRecipe: diag.requestedRecipe,
+            executedRecipe: diag.executedRecipe,
+            recipeScore: diag.recipeScore,
+            recipeReasons: diag.recipeReasons,
+            inStartSourceSec: diag.inStartSourceSec,
+            outEndSourceSec: diag.outEndSourceSec,
+            cancelReason: diag.cancelReason
         )
         PerformanceCoordinator.shared.recordTransitionHistory(entry)
     }
@@ -1250,12 +1257,15 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.incomingBufferMs = incomingStream?.bufferReadyMs ?? 0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromAnalysisReady = plan.fromAnalysisVersion > 0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toAnalysisReady = plan.toAnalysisVersion > 0
+        PerformanceCoordinator.shared.autoMixReadiness.analysisReady = (plan.fromAnalysisVersion > 0 && plan.toAnalysisVersion > 0)
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromBpm = plan.fromBpm
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toBpm = plan.toBpm
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromCamelot = plan.fromCamelot
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toCamelot = plan.toCamelot
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.confidence = plan.confidence
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStartSourceSec = plan.outStartSourceSec
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.inStartSourceSec = plan.inStartSourceSec
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.outEndSourceSec = plan.outEndSourceSec
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.actualStartSourceSec = nil
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.startTimingErrorMs = nil
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.beatAlignmentErrorMs = nil

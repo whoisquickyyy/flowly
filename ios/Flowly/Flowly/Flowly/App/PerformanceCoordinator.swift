@@ -157,6 +157,13 @@ struct TransitionHistoryEntry: Codable, Identifiable {
     let failedConditionDetail: String?
     let rejectedStrategies: [String]?
     let performanceProfile: String
+    let requestedRecipe: String?
+    let executedRecipe: String?
+    let recipeScore: Double?
+    let recipeReasons: [String]?
+    let inStartSourceSec: Double?
+    let outEndSourceSec: Double?
+    let cancelReason: String?
 }
 
 struct AnalysisV2DiagnosticsSnapshot: Codable {
@@ -271,6 +278,8 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var confidence: Double = 0
     var plannedStartSourceSec: Double?
     var actualStartSourceSec: Double?
+    var inStartSourceSec: Double?
+    var outEndSourceSec: Double?
     var startTimingErrorMs: Double?
     var beatAlignmentErrorMs: Double?
     var plannedLeadTimeSec: Double?
@@ -565,8 +574,8 @@ final class PerformanceCoordinator {
     func recordTransitionHistory(_ entry: TransitionHistoryEntry) {
         if transitionHistory.contains(where: { $0.id == entry.id }) { return }
         transitionHistory.insert(entry, at: 0)
-        if transitionHistory.count > 20 {
-            transitionHistory.removeLast(transitionHistory.count - 20)
+        if transitionHistory.count > 30 {
+            transitionHistory.removeLast(transitionHistory.count - 30)
         }
     }
     var isAutoMixCriticalWindow: Bool = false

@@ -1044,7 +1044,7 @@ struct PerformanceLabView: View {
             generatedAt: ISO8601DateFormatter().string(from: Date()),
             appVersion: appVersion,
             appBuild: appBuild,
-            buildIdentifier: "\(appVersion) (\(appBuild)) • Phase 16C.7 • rust:\(playerStore.coreBuildId)",
+            buildIdentifier: "\(appVersion) (\(appBuild)) • Phase 18F.3 • rust:\(playerStore.coreBuildId)",
             deviceModel: deviceMachineId,
             osVersion: ProcessInfo.processInfo.operatingSystemVersionString,
             performanceProfile: perf.profile.rawValue,
