@@ -1581,7 +1581,12 @@ final class AudioEngineManager {
                 }
                 PerformanceCoordinator.shared.handoffAndSeekDiagnostics.lastHandoffMode = handoffModeLabel
                 if inStreamOpt == nil {
-                    PerformanceCoordinator.shared.handoffAndSeekDiagnostics.handoffGapMs = (CACurrentMediaTime() - handoffT0) * 1000.0
+                    let gapMs = (CACurrentMediaTime() - handoffT0) * 1000.0
+                    PerformanceCoordinator.shared.handoffAndSeekDiagnostics.handoffGapMs = gapMs
+                    PerformanceCoordinator.shared.preRenderBenchmark.lastMode = "Real-time"
+                    PerformanceCoordinator.shared.preRenderBenchmark.realtimeHandoffGapMs = gapMs
+                    PerformanceCoordinator.shared.preRenderBenchmark.cpuPct = PerformanceCoordinator.shared.latestCpuPct
+                    PerformanceCoordinator.shared.preRenderBenchmark.ramMb = PerformanceCoordinator.shared.latestRamMb
                 }
                 self.isBufferingSeek = false
                 self.activeDeck = incomingDeck
@@ -1910,6 +1915,199 @@ final class AudioEngineManager {
                     self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
                     self.activeTransitionId = nil
                 }
+            }
+        }
+        scheduledTransitionTimer = timer
+        timer.resume()
+        return true
+    }
+
+    /// Phase 18F: Experimental hybrid handoff `A -> pre-rendered transition WAV -> B` with zero double DSP.
+    /// Returns `false` if any precondition fails so caller can fall back immediately to Real-time AutoMix.
+    func scheduleHybridPreRenderedTransition(
+        rendered: FfiPreRenderedTransition,
+        toURL: URL,
+        plan: TransitionPlan,
+        applyLoudnessNormalization: Bool = true,
+        onTransitionStart: @escaping () -> Void
+    ) -> Bool {
+        ensureGraphConfigured()
+        guard isPlaying else { return false }
+
+        let renderedURL = URL(fileURLWithPath: rendered.wavPath)
+        guard let renderedFile = try? AVAudioFile(forReading: renderedURL),
+              let toFile = try? AVAudioFile(forReading: toURL),
+              renderedFile.processingFormat.sampleRate > 0,
+              toFile.processingFormat.sampleRate > 0,
+              renderedFile.length > 0,
+              toFile.length > 0 else {
+            return false
+        }
+
+        let inSR = toFile.processingFormat.sampleRate
+        let inResumeFrame = min(max(AVAudioFramePosition(rendered.inResumeSec * inSR), 0), toFile.length)
+        let inRemainingFrames = AVAudioFrameCount(max(toFile.length - inResumeFrame, 0))
+        guard inRemainingFrames > 0 else { return false }
+
+        let outgoingDeck = activeDeck
+        let outgoingNode = outgoingDeck == .a ? deckA : deckB
+        let outgoingStream = outgoingDeck == .a ? streamA : streamB
+        let outgoingFile = outgoingDeck == .a ? fileA : fileB
+        var outCurrentSecOpt: Double?
+        if let outgoingFile,
+           let rt = outgoingNode.lastRenderTime,
+           let pt = outgoingNode.playerTime(forNodeTime: rt),
+           outgoingFile.processingFormat.sampleRate > 0,
+           pt.sampleRate > 0 {
+            let startF = outgoingDeck == .a ? startFrameA : startFrameB
+            outCurrentSecOpt = Double(startF + pt.sampleTime) / outgoingFile.processingFormat.sampleRate
+        } else if let outgoingStream, outgoingStream.sampleRate > 0 {
+            outCurrentSecOpt = outgoingStream.seekBaseSec + Double(outgoingStream.renderedFramesPtr.pointee) / outgoingStream.sampleRate
+        }
+        guard let outCurrentSec = outCurrentSecOpt else { return false }
+
+        let rawDeltaSec = rendered.outStartSec - outCurrentSec
+        if rawDeltaSec < 0.03 { return false }
+
+        cancelScheduledTransition()
+        let newTransitionId = UUID()
+        activeTransitionId = newTransitionId
+        transitionState = .preparing
+        let transGen = transitionGeneration
+
+        let incomingDeck: Deck = (outgoingDeck == .a) ? .b : .a
+        let incomingNode = incomingDeck == .a ? deckA : deckB
+        let incomingEq = incomingDeck == .a ? deckEqA : deckEqB
+        let outgoingMixer = outgoingDeck == .a ? mixerA : mixerB
+        let incomingMixer = incomingDeck == .a ? mixerA : mixerB
+        let incomingPitch = incomingDeck == .a ? pitchA : pitchB
+        let incomingVarispeed = incomingDeck == .a ? varispeedA : varispeedB
+
+        // Zero double DSP: all EQ/FX/gain/tempo are already baked into `renderedFile`
+        incomingNode.stop()
+        detachProgressiveDeck(incomingDeck)
+        incomingMixer.outputVolume = 0.0
+        incomingEq.bands[0].gain = 0.0
+        incomingEq.bands[1].bypass = true
+        incomingEq.bands[2].gain = 0.0
+        incomingEq.bands[2].bypass = true
+        incomingPitch.rate = 1.0
+        incomingPitch.bypass = abs(incomingPitch.pitch) <= 1.0
+        incomingVarispeed.rate = basePlaybackRate
+        incomingVarispeed.bypass = abs(basePlaybackRate - 1.0) <= 0.004
+
+        let hostNow = mach_absolute_time()
+        let baseHostTime = outgoingNode.lastRenderTime?.hostTime ?? hostNow
+        let targetHostTime = max(baseHostTime + AVAudioTime.hostTime(forSeconds: rawDeltaSec),
+                                 hostNow + AVAudioTime.hostTime(forSeconds: 0.08))
+        let useImmediate = rawDeltaSec <= 0.10
+        let scheduledAudioTime: AVAudioTime? = useImmediate ? nil : AVAudioTime(hostTime: targetHostTime)
+
+        playbackGeneration += 1
+        let nextGen = playbackGeneration
+        if incomingDeck == .a {
+            fileA = toFile
+            startFrameA = inResumeFrame - renderedFile.length
+            streamA = nil
+        } else {
+            fileB = toFile
+            startFrameB = inResumeFrame - renderedFile.length
+            streamB = nil
+        }
+
+        let inGain: Float = applyLoudnessNormalization
+            ? Float(min(max(plan.incomingGainLinear, 0.25), 1.5))
+            : 1.0
+
+        incomingNode.scheduleSegment(
+            renderedFile,
+            startingFrame: 0,
+            frameCount: AVAudioFrameCount(renderedFile.length),
+            at: scheduledAudioTime,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.playbackGeneration == nextGen else { return }
+                incomingMixer.outputVolume = inGain
+            }
+        }
+        incomingNode.scheduleSegment(
+            toFile,
+            startingFrame: inResumeFrame,
+            frameCount: inRemainingFrames,
+            at: nil,
+            completionCallbackType: .dataPlayedBack
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self,
+                      !self.isRecoveringConfiguration,
+                      self.playbackGeneration == nextGen,
+                      self.isPlaying else { return }
+                self.isPlaying = false
+                self.stopPositionTimer()
+                self.onTrackFinished?()
+            }
+        }
+        incomingNode.play()
+
+        scheduledDeck = incomingDeck
+        transitionState = .scheduled
+        activeTransitionDurationSec = rendered.durationSec
+
+        let timerDeltaSec = useImmediate
+            ? 0.01
+            : max(0.01, AVAudioTime.seconds(forHostTime: targetHostTime) - AVAudioTime.seconds(forHostTime: mach_absolute_time()))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + timerDeltaSec, leeway: .milliseconds(2))
+        timer.setEventHandler { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self,
+                      self.transitionGeneration == transGen,
+                      self.transitionState == .scheduled else { return }
+                let handoffT0 = CACurrentMediaTime()
+                if !self.engine.isRunning {
+                    try? self.engine.start()
+                }
+                if !incomingNode.isPlaying {
+                    incomingNode.play()
+                }
+                // Seamless handoff: renderedFile already starts with exact outgoing audio at outStartSec
+                outgoingNode.stop()
+                self.detachProgressiveDeck(outgoingDeck)
+                outgoingMixer.outputVolume = 0.0
+                incomingMixer.outputVolume = 1.0
+                self.activeTrackNormalizationGain = inGain
+                self.activeDeck = incomingDeck
+                self.scheduledDeck = nil
+                self.durationSec = Double(toFile.length) / inSR
+                self.activeAudioDetails = AudioStreamDetails.inspect(url: toURL, file: toFile, durationSec: self.durationSec)
+                self.currentTimeSec = rendered.inResumeSec - rendered.durationSec
+                self.approachingEndFired = false
+                self.prepTransitionFired = false
+                self.startPositionTimer()
+
+                let gapMs = (CACurrentMediaTime() - handoffT0) * 1000.0
+                PerformanceCoordinator.shared.handoffAndSeekDiagnostics.lastHandoffMode = "PreRender(File→WAV→File)"
+                PerformanceCoordinator.shared.handoffAndSeekDiagnostics.handoffGapMs = gapMs
+                PerformanceCoordinator.shared.preRenderBenchmark.lastMode = "Pre-render"
+                PerformanceCoordinator.shared.preRenderBenchmark.renderTimeMs = rendered.renderTimeMs
+                PerformanceCoordinator.shared.preRenderBenchmark.rtf = rendered.rtf
+                PerformanceCoordinator.shared.preRenderBenchmark.cacheBytes = rendered.cacheBytes
+                PerformanceCoordinator.shared.preRenderBenchmark.prerenderHandoffGapMs = gapMs
+                PerformanceCoordinator.shared.preRenderBenchmark.prerenderSuccessCount += 1
+                PerformanceCoordinator.shared.preRenderBenchmark.peakDbfs = rendered.peakDbfs
+                PerformanceCoordinator.shared.preRenderBenchmark.maxStepDelta = rendered.maxStepDelta
+                PerformanceCoordinator.shared.preRenderBenchmark.cpuPct = PerformanceCoordinator.shared.latestCpuPct
+                PerformanceCoordinator.shared.preRenderBenchmark.ramMb = PerformanceCoordinator.shared.latestRamMb
+
+                self.transitionState = .completed
+                self.activeTransitionDurationSec = 0
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.completed.rawValue
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = "\(plan.recipe.recipeName) (Pre-render)"
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
+                self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
+                self.activeTransitionId = nil
+                onTransitionStart()
             }
         }
         scheduledTransitionTimer = timer

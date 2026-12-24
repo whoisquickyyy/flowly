@@ -756,6 +756,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func cancelProgressiveStream(streamId: UInt64) 
     
+    func cancelTransitionPrerender()  -> UInt64
+    
     func checkAiTracks(ids: [String])  -> [FfiAiResult]
     
     func clearAudioAnalysisCache() 
@@ -764,10 +766,14 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func clearTransitionPlans() 
     
+    func clearTransitionPrerenderCache() 
+    
     /**
      * Returns the Rust Core version and compiled Git SHA for build verification.
      */
     func coreBuildId()  -> String
+    
+    func currentPrerenderGeneration()  -> UInt64
     
     func dataDir()  -> String
     
@@ -813,6 +819,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func getLyricsUserOffsetMs(track: FfiTrack)  -> Int32
     
+    func getTransitionPrerenderStats()  -> FfiPreRenderCacheStats
+    
     func invalidateTransitionPlans(accountEpoch: UInt64, queueGeneration: UInt64) 
     
     func isAnalyzingAudio(trackId: String)  -> Bool
@@ -837,6 +845,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
      * long background suspension or network path change without resetting user auth.
      */
     func prepareNetworkForResume(idleSecs: UInt64, networkChanged: Bool)  -> FfiResumeRecoveryResult
+    
+    func prerenderTransition(fromPath: String, toPath: String, plan: TransitionPlan, expectedGeneration: UInt64)  -> FfiPreRenderedTransition?
     
     func progressiveStreamMetrics(streamId: UInt64)  -> FfiProgressiveStreamMetrics?
     
@@ -1110,6 +1120,13 @@ open func cancelProgressiveStream(streamId: UInt64) {try! rustCall() {
 }
 }
     
+open func cancelTransitionPrerender() -> UInt64 {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_cancel_transition_prerender(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func checkAiTracks(ids: [String]) -> [FfiAiResult] {
     return try!  FfiConverterSequenceTypeFfiAiResult.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_check_ai_tracks(self.uniffiClonePointer(),
@@ -1136,12 +1153,25 @@ open func clearTransitionPlans() {try! rustCall() {
 }
 }
     
+open func clearTransitionPrerenderCache() {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_clear_transition_prerender_cache(self.uniffiClonePointer(),$0
+    )
+}
+}
+    
     /**
      * Returns the Rust Core version and compiled Git SHA for build verification.
      */
 open func coreBuildId() -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_core_build_id(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func currentPrerenderGeneration() -> UInt64 {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_current_prerender_generation(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1314,6 +1344,13 @@ open func getLyricsUserOffsetMs(track: FfiTrack) -> Int32 {
 })
 }
     
+open func getTransitionPrerenderStats() -> FfiPreRenderCacheStats {
+    return try!  FfiConverterTypeFfiPreRenderCacheStats.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_get_transition_prerender_stats(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func invalidateTransitionPlans(accountEpoch: UInt64, queueGeneration: UInt64) {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_invalidate_transition_plans(self.uniffiClonePointer(),
         FfiConverterUInt64.lower(accountEpoch),
@@ -1390,6 +1427,17 @@ open func prepareNetworkForResume(idleSecs: UInt64, networkChanged: Bool) -> Ffi
     uniffi_flowly_core_fn_method_flowlycore_prepare_network_for_resume(self.uniffiClonePointer(),
         FfiConverterUInt64.lower(idleSecs),
         FfiConverterBool.lower(networkChanged),$0
+    )
+})
+}
+    
+open func prerenderTransition(fromPath: String, toPath: String, plan: TransitionPlan, expectedGeneration: UInt64) -> FfiPreRenderedTransition? {
+    return try!  FfiConverterOptionTypeFfiPreRenderedTransition.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_prerender_transition(self.uniffiClonePointer(),
+        FfiConverterString.lower(fromPath),
+        FfiConverterString.lower(toPath),
+        FfiConverterTypeTransitionPlan.lower(plan),
+        FfiConverterUInt64.lower(expectedGeneration),$0
     )
 })
 }
@@ -4249,6 +4297,258 @@ public func FfiConverterTypeFfiPostReportResult_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeFfiPostReportResult_lower(_ value: FfiPostReportResult) -> RustBuffer {
     return FfiConverterTypeFfiPostReportResult.lower(value)
+}
+
+
+public struct FfiPreRenderCacheStats {
+    public var entryCount: UInt32
+    public var totalBytes: UInt64
+    public var maxEntries: UInt32
+    public var maxBytes: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(entryCount: UInt32, totalBytes: UInt64, maxEntries: UInt32, maxBytes: UInt64) {
+        self.entryCount = entryCount
+        self.totalBytes = totalBytes
+        self.maxEntries = maxEntries
+        self.maxBytes = maxBytes
+    }
+}
+
+
+
+extension FfiPreRenderCacheStats: Equatable, Hashable {
+    public static func ==(lhs: FfiPreRenderCacheStats, rhs: FfiPreRenderCacheStats) -> Bool {
+        if lhs.entryCount != rhs.entryCount {
+            return false
+        }
+        if lhs.totalBytes != rhs.totalBytes {
+            return false
+        }
+        if lhs.maxEntries != rhs.maxEntries {
+            return false
+        }
+        if lhs.maxBytes != rhs.maxBytes {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(entryCount)
+        hasher.combine(totalBytes)
+        hasher.combine(maxEntries)
+        hasher.combine(maxBytes)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPreRenderCacheStats: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPreRenderCacheStats {
+        return
+            try FfiPreRenderCacheStats(
+                entryCount: FfiConverterUInt32.read(from: &buf), 
+                totalBytes: FfiConverterUInt64.read(from: &buf), 
+                maxEntries: FfiConverterUInt32.read(from: &buf), 
+                maxBytes: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPreRenderCacheStats, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.entryCount, into: &buf)
+        FfiConverterUInt64.write(value.totalBytes, into: &buf)
+        FfiConverterUInt32.write(value.maxEntries, into: &buf)
+        FfiConverterUInt64.write(value.maxBytes, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreRenderCacheStats_lift(_ buf: RustBuffer) throws -> FfiPreRenderCacheStats {
+    return try FfiConverterTypeFfiPreRenderCacheStats.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreRenderCacheStats_lower(_ value: FfiPreRenderCacheStats) -> RustBuffer {
+    return FfiConverterTypeFfiPreRenderCacheStats.lower(value)
+}
+
+
+public struct FfiPreRenderedTransition {
+    public var wavPath: String
+    public var cacheKey: String
+    public var outStartSec: Double
+    public var inResumeSec: Double
+    public var durationSec: Double
+    public var renderTimeMs: Double
+    public var rtf: Double
+    public var cacheBytes: UInt64
+    public var peakDbfs: Double
+    public var maxStepDelta: Float
+    public var beatLoopApplied: Bool
+    public var dropSwapApplied: Bool
+    public var vocalPocketApplied: Bool
+    public var echoTailApplied: Bool
+    public var reverbWashApplied: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(wavPath: String, cacheKey: String, outStartSec: Double, inResumeSec: Double, durationSec: Double, renderTimeMs: Double, rtf: Double, cacheBytes: UInt64, peakDbfs: Double, maxStepDelta: Float, beatLoopApplied: Bool, dropSwapApplied: Bool, vocalPocketApplied: Bool, echoTailApplied: Bool, reverbWashApplied: Bool) {
+        self.wavPath = wavPath
+        self.cacheKey = cacheKey
+        self.outStartSec = outStartSec
+        self.inResumeSec = inResumeSec
+        self.durationSec = durationSec
+        self.renderTimeMs = renderTimeMs
+        self.rtf = rtf
+        self.cacheBytes = cacheBytes
+        self.peakDbfs = peakDbfs
+        self.maxStepDelta = maxStepDelta
+        self.beatLoopApplied = beatLoopApplied
+        self.dropSwapApplied = dropSwapApplied
+        self.vocalPocketApplied = vocalPocketApplied
+        self.echoTailApplied = echoTailApplied
+        self.reverbWashApplied = reverbWashApplied
+    }
+}
+
+
+
+extension FfiPreRenderedTransition: Equatable, Hashable {
+    public static func ==(lhs: FfiPreRenderedTransition, rhs: FfiPreRenderedTransition) -> Bool {
+        if lhs.wavPath != rhs.wavPath {
+            return false
+        }
+        if lhs.cacheKey != rhs.cacheKey {
+            return false
+        }
+        if lhs.outStartSec != rhs.outStartSec {
+            return false
+        }
+        if lhs.inResumeSec != rhs.inResumeSec {
+            return false
+        }
+        if lhs.durationSec != rhs.durationSec {
+            return false
+        }
+        if lhs.renderTimeMs != rhs.renderTimeMs {
+            return false
+        }
+        if lhs.rtf != rhs.rtf {
+            return false
+        }
+        if lhs.cacheBytes != rhs.cacheBytes {
+            return false
+        }
+        if lhs.peakDbfs != rhs.peakDbfs {
+            return false
+        }
+        if lhs.maxStepDelta != rhs.maxStepDelta {
+            return false
+        }
+        if lhs.beatLoopApplied != rhs.beatLoopApplied {
+            return false
+        }
+        if lhs.dropSwapApplied != rhs.dropSwapApplied {
+            return false
+        }
+        if lhs.vocalPocketApplied != rhs.vocalPocketApplied {
+            return false
+        }
+        if lhs.echoTailApplied != rhs.echoTailApplied {
+            return false
+        }
+        if lhs.reverbWashApplied != rhs.reverbWashApplied {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(wavPath)
+        hasher.combine(cacheKey)
+        hasher.combine(outStartSec)
+        hasher.combine(inResumeSec)
+        hasher.combine(durationSec)
+        hasher.combine(renderTimeMs)
+        hasher.combine(rtf)
+        hasher.combine(cacheBytes)
+        hasher.combine(peakDbfs)
+        hasher.combine(maxStepDelta)
+        hasher.combine(beatLoopApplied)
+        hasher.combine(dropSwapApplied)
+        hasher.combine(vocalPocketApplied)
+        hasher.combine(echoTailApplied)
+        hasher.combine(reverbWashApplied)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiPreRenderedTransition: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiPreRenderedTransition {
+        return
+            try FfiPreRenderedTransition(
+                wavPath: FfiConverterString.read(from: &buf), 
+                cacheKey: FfiConverterString.read(from: &buf), 
+                outStartSec: FfiConverterDouble.read(from: &buf), 
+                inResumeSec: FfiConverterDouble.read(from: &buf), 
+                durationSec: FfiConverterDouble.read(from: &buf), 
+                renderTimeMs: FfiConverterDouble.read(from: &buf), 
+                rtf: FfiConverterDouble.read(from: &buf), 
+                cacheBytes: FfiConverterUInt64.read(from: &buf), 
+                peakDbfs: FfiConverterDouble.read(from: &buf), 
+                maxStepDelta: FfiConverterFloat.read(from: &buf), 
+                beatLoopApplied: FfiConverterBool.read(from: &buf), 
+                dropSwapApplied: FfiConverterBool.read(from: &buf), 
+                vocalPocketApplied: FfiConverterBool.read(from: &buf), 
+                echoTailApplied: FfiConverterBool.read(from: &buf), 
+                reverbWashApplied: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiPreRenderedTransition, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.wavPath, into: &buf)
+        FfiConverterString.write(value.cacheKey, into: &buf)
+        FfiConverterDouble.write(value.outStartSec, into: &buf)
+        FfiConverterDouble.write(value.inResumeSec, into: &buf)
+        FfiConverterDouble.write(value.durationSec, into: &buf)
+        FfiConverterDouble.write(value.renderTimeMs, into: &buf)
+        FfiConverterDouble.write(value.rtf, into: &buf)
+        FfiConverterUInt64.write(value.cacheBytes, into: &buf)
+        FfiConverterDouble.write(value.peakDbfs, into: &buf)
+        FfiConverterFloat.write(value.maxStepDelta, into: &buf)
+        FfiConverterBool.write(value.beatLoopApplied, into: &buf)
+        FfiConverterBool.write(value.dropSwapApplied, into: &buf)
+        FfiConverterBool.write(value.vocalPocketApplied, into: &buf)
+        FfiConverterBool.write(value.echoTailApplied, into: &buf)
+        FfiConverterBool.write(value.reverbWashApplied, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreRenderedTransition_lift(_ buf: RustBuffer) throws -> FfiPreRenderedTransition {
+    return try FfiConverterTypeFfiPreRenderedTransition.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiPreRenderedTransition_lower(_ value: FfiPreRenderedTransition) -> RustBuffer {
+    return FfiConverterTypeFfiPreRenderedTransition.lower(value)
 }
 
 
@@ -9173,6 +9473,30 @@ fileprivate struct FfiConverterOptionTypeFfiArtistRelease: FfiConverterRustBuffe
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiPreRenderedTransition: FfiConverterRustBuffer {
+    typealias SwiftType = FfiPreRenderedTransition?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiPreRenderedTransition.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiPreRenderedTransition.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiProgressiveStreamMetrics: FfiConverterRustBuffer {
     typealias SwiftType = FfiProgressiveStreamMetrics?
 
@@ -9845,6 +10169,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_cancel_progressive_stream() != 34878) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_cancel_transition_prerender() != 26391) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_check_ai_tracks() != 15354) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -9857,7 +10184,13 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_clear_transition_plans() != 61317) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_clear_transition_prerender_cache() != 31755) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_core_build_id() != 3369) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_current_prerender_generation() != 1874) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_data_dir() != 51278) {
@@ -9926,6 +10259,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_get_lyrics_user_offset_ms() != 18285) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_get_transition_prerender_stats() != 32429) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_invalidate_transition_plans() != 49472) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -9951,6 +10287,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_prepare_network_for_resume() != 48408) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_prerender_transition() != 4342) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_progressive_stream_metrics() != 40937) {

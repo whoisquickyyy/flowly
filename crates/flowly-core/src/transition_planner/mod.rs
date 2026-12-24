@@ -1,6 +1,7 @@
 pub mod models;
 pub mod offline_render;
 pub mod planner;
+pub mod prerender_cache;
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -743,5 +744,73 @@ mod tests {
         assert_eq!(plan.strategy, TransitionStrategy::Manual);
         assert_eq!(plan.recipe.recipe_name, "ManualCustom");
         assert_eq!(plan.recipe.fx_style, TransitionFxStyle::VinylBrake);
+    }
+
+    #[test]
+    fn composite_offline_render_executes_beatloop_vocal_pocket_echo_reverb_and_exact_resume() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f = make_analysis("pr1", Some(125.0), Some("8A"), Some(-14.0), 40.0);
+        f.tail_vocal = 0.78;
+        f.tail_cue_sec = 34.0;
+        let mut t = make_analysis("pr2", Some(120.0), Some("8A"), Some(-14.0), 40.0);
+        t.head_vocal = 0.76;
+        t.head_cue_sec = 1.0;
+
+        let mut req = base_req(Some(f), Some(t));
+        req.from_track_id = "pr1".into();
+        req.to_track_id = "pr2".into();
+        req.from_duration_sec = 40.0;
+        req.from_position_sec = 20.0;
+        req.to_duration_sec = 40.0;
+        let mut plan = engine.plan(&req);
+        plan.recipe.loop_mode = TransitionLoopMode::BeatLoop2Bar;
+        plan.recipe.loop_duration_beats = 8;
+        plan.recipe.vocal_pocket_db = -3.5;
+        plan.recipe.echo_tail_wet = 0.35;
+        plan.recipe.reverb_wash_wet = 0.20;
+
+        let sr = 44100u32;
+        let frames = sr as usize * 40;
+        let pcm_a: Vec<f32> = (0..frames * 2)
+            .map(|i| ((i / 2) as f32 * 0.05).sin() * 0.40)
+            .collect();
+        let pcm_b: Vec<f32> = (0..frames * 2)
+            .map(|i| ((i / 2) as f32 * 0.07).sin() * 0.40)
+            .collect();
+
+        let rendered = offline_render::render_composite_transition_stereo(&pcm_a, &pcm_b, sr, &plan);
+        assert!(rendered.report.total_frames > 0);
+        assert_eq!(rendered.report.clipped_samples, 0);
+        assert!(rendered.report.max_step_delta < 0.28, "click detected: {}", rendered.report.max_step_delta);
+        assert!(rendered.beat_loop_applied);
+        assert!(rendered.vocal_pocket_applied);
+        assert!(rendered.echo_tail_applied);
+        assert!(rendered.reverb_wash_applied);
+        assert!(rendered.in_resume_sec > plan.in_start_source_sec);
+    }
+
+    #[test]
+    fn prerender_cache_lru_evicts_oldest_and_respects_generation_cancel() {
+        use std::sync::atomic::AtomicU64;
+        let dir = std::env::temp_dir().join(format!("flowly_prerender_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = prerender_cache::TransitionPreRenderCache::new_with_limits(&dir, 2, 1024 * 1024);
+
+        let dummy_samples = vec![0.1f32; 44100 * 2]; // 1s stereo
+        cache.store_wav("k1", &dummy_samples, 44100).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        cache.store_wav("k2", &dummy_samples, 44100).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        cache.store_wav("k3", &dummy_samples, 44100).unwrap();
+
+        assert!(cache.get_wav_path("k1").is_none(), "oldest k1 should be evicted");
+        assert!(cache.get_wav_path("k2").is_some());
+        assert!(cache.get_wav_path("k3").is_some());
+
+        let active_gen = AtomicU64::new(5);
+        assert!(!prerender_cache::is_generation_current(&active_gen, 4));
+        assert!(prerender_cache::is_generation_current(&active_gen, 5));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

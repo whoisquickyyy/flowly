@@ -307,6 +307,23 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var dropSwapActive: Bool = false
 }
 
+struct PreRenderBenchmarkSnapshot: Codable {
+    var enabled: Bool = false
+    var lastMode: String = "Real-time"
+    var renderTimeMs: Double = 0
+    var rtf: Double = 0
+    var cacheBytes: UInt64 = 0
+    var cacheEntries: UInt32 = 0
+    var prerenderHandoffGapMs: Double = 0
+    var realtimeHandoffGapMs: Double = 0
+    var prerenderSuccessCount: Int = 0
+    var prerenderFallbackCount: Int = 0
+    var peakDbfs: Double = -120
+    var maxStepDelta: Float = 0
+    var cpuPct: Double = 0
+    var ramMb: Double = 0
+}
+
 struct TrackedTaskRecord: Codable, Identifiable {
     let id: UUID
     let category: String
@@ -476,6 +493,14 @@ final class PerformanceCoordinator {
     var waveDiagnostics = WaveDiagnosticsSnapshot()
     var shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
     var autoMixExecutionDiagnostics = AutoMixExecutionDiagnosticsSnapshot()
+    var preRenderBenchmark = PreRenderBenchmarkSnapshot()
+    var experimentalPreRenderAutoMixEnabled: Bool {
+        get { UserDefaults.standard.bool(forKey: "flowly_experimental_prerender_automix") }
+        set {
+            UserDefaults.standard.set(newValue, forKey: "flowly_experimental_prerender_automix")
+            preRenderBenchmark.enabled = newValue
+        }
+    }
     var autoMixReadiness = AutoMixReadinessSnapshot()
     var smartPreloadDiagnostics = SmartPreloadDiagnosticsSnapshot()
     var loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot()
@@ -538,6 +563,8 @@ final class PerformanceCoordinator {
     private var initialSessionThermal: String = "Nominal"
     private var cpuSamples: [Double] = []
     private var memorySamplesMB: [Double] = []
+    var latestCpuPct: Double { cpuSamples.last ?? 0 }
+    var latestRamMb: Double { memorySamplesMB.last ?? 0 }
     private var cadenceSamplesHz: [Double] = []
     private(set) var sessionTimeSeries: [DiagnosticSample] = []
     private var sessionDisplayLink: CADisplayLink?

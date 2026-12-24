@@ -419,11 +419,30 @@ struct PerformanceLabView: View {
         Group {
             let ps = perf.progressiveStreamDiagnostics
             let am = perf.autoMixExecutionDiagnostics
+            let pr = perf.preRenderBenchmark
             let rd = perf.autoMixReadiness
             let av2 = perf.analysisV2Diagnostics
             let ln = perf.loudnessDiagnostics
             let hs = perf.handoffAndSeekDiagnostics
             let curSec = audioEngine.liveCurrentTimeSec()
+
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Experimental: Pre-render AutoMix (A/B)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                Toggle("Pre-render сложных переходов", isOn: Binding(
+                    get: { perf.experimentalPreRenderAutoMixEnabled },
+                    set: { perf.experimentalPreRenderAutoMixEnabled = $0 }
+                ))
+                .font(.caption.weight(.medium))
+                .tint(AtmospherePalette.primaryAccent)
+                metricRow("Режим / Рецепт", "\(pr.lastMode) • \(am.recipeName)", hint: nil)
+                metricRow("Render / RTF", pr.renderTimeMs > 0 ? String(format: "%.1f ms • RTF %.3fx", pr.renderTimeMs, pr.rtf) : "—", hint: nil)
+                metricRow("Handoff RT vs PR", String(format: "%.2f ms vs %.2f ms", pr.realtimeHandoffGapMs, pr.prerenderHandoffGapMs), hint: nil)
+                metricRow("Кеш / Успех / Fallback", String(format: "%.1f MB (%d) • %d / %d", Double(pr.cacheBytes) / 1_048_576.0, pr.cacheEntries, pr.prerenderSuccessCount, pr.prerenderFallbackCount), hint: nil)
+            }
+            .padding(14)
+            .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                 kpiCard(

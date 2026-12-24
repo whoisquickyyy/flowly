@@ -237,6 +237,15 @@ final class PlayerStore {
         let incomingTrackId: String
     }
     private(set) var activeTransitionCue: AutoMixCueInfo?
+    private var prerenderTask: Task<Void, Never>?
+    private var cachedPreRenderedTransition: (key: String, rendered: FfiPreRenderedTransition)?
+
+    func cancelTransitionPreRender() {
+        prerenderTask?.cancel()
+        prerenderTask = nil
+        cachedPreRenderedTransition = nil
+        _ = core?.cancelTransitionPrerender()
+    }
 
     var nextUpcomingTrack: FfiTrack? {
         if let cue = activeTransitionCue,
@@ -1023,6 +1032,7 @@ final class PlayerStore {
         shadowQueueGeneration &+= 1
         PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
         core?.clearTransitionPlans()
+        cancelTransitionPreRender()
         lyricsTask?.cancel()
         lyricsTask = nil
 
@@ -2023,6 +2033,7 @@ final class PlayerStore {
                 for (pid, pTask) in activePreloadTasks where pid != track.id {
                     pTask.cancel()
                 }
+                cancelTransitionPreRender()
                 Task.detached(priority: .userInitiated) { [tid = track.id] in
                     core.cancelAllPreloadDownloads(exceptTrackId: tid)
                 }
@@ -2779,6 +2790,7 @@ final class PlayerStore {
     }
 
     func seek(to seconds: Double) {
+        cancelTransitionPreRender()
         audioEngine.seek(to: seconds)
         if audioEngine.transitionState == .cancelled || audioEngine.transitionState == .idle {
             activeTransitionCue = nil
@@ -5008,15 +5020,7 @@ final class PlayerStore {
                 incomingTrackId: toId
             )
             let bakedDsp = self.bakeDspCurve(for: plan.fxStyle, steps: 64)
-            let scheduled = self.audioEngine.scheduleAutoMixTransition(
-                url: nextURL,
-                incomingStream: nextProgressiveStream,
-                incomingDurationSec: Double(nextTrack.durationSec),
-                plan: plan,
-                bakedFrames: bakedDsp,
-                outgoingBeatGridSec: fromAnalysis?.beatGridSec ?? [],
-                applyLoudnessNormalization: self.loudnessNormalizationEnabled
-            ) { [weak self] in
+            let onHandoffStart: () -> Void = { [weak self] in
                 guard let self,
                       self.autoMixCoordinator.isValid(transitionId: prepTransitionId, trackLoadGeneration: startGen),
                       self.trackLoadGeneration == startGen,
@@ -5126,6 +5130,50 @@ final class PlayerStore {
                 if isWaveCtx, self.isWaveConfirmedActive, let toTrack = self.currentTrack {
                     self.sendWaveTrackStartedFeedback(core: core, track: toTrack)
                 }
+            }
+
+            var scheduled = false
+            let pairKey = "\(fromId)->\(toId)"
+            let isComplexRecipe = plan.recipe.loopMode != .none
+                || plan.recipe.echoTailWet > 0.01
+                || plan.recipe.reverbWashWet > 0.01
+                || plan.recipe.dropSwapActive
+                || plan.recipe.fxStyle == .vinylBrake
+                || abs(plan.targetTempoRatio - 1.0) > 0.004
+            if PerformanceCoordinator.shared.experimentalPreRenderAutoMixEnabled,
+               isComplexRecipe,
+               nextProgressiveStream == nil,
+               let nextURL,
+               let cached = self.cachedPreRenderedTransition,
+               cached.key == pairKey,
+               abs(cached.rendered.outStartSec - plan.outStartSourceSec) < 0.1 {
+                scheduled = self.audioEngine.scheduleHybridPreRenderedTransition(
+                    rendered: cached.rendered,
+                    toURL: nextURL,
+                    plan: plan,
+                    applyLoudnessNormalization: self.loudnessNormalizationEnabled,
+                    onTransitionStart: onHandoffStart
+                )
+                if !scheduled {
+                    PerformanceCoordinator.shared.preRenderBenchmark.prerenderFallbackCount += 1
+                    PerformanceCoordinator.shared.preRenderBenchmark.lastMode = "Fallback (Real-time)"
+                }
+            } else if PerformanceCoordinator.shared.experimentalPreRenderAutoMixEnabled, isComplexRecipe {
+                PerformanceCoordinator.shared.preRenderBenchmark.prerenderFallbackCount += 1
+                PerformanceCoordinator.shared.preRenderBenchmark.lastMode = "Fallback (Not ready)"
+            }
+
+            if !scheduled {
+                scheduled = self.audioEngine.scheduleAutoMixTransition(
+                    url: nextURL,
+                    incomingStream: nextProgressiveStream,
+                    incomingDurationSec: Double(nextTrack.durationSec),
+                    plan: plan,
+                    bakedFrames: bakedDsp,
+                    outgoingBeatGridSec: fromAnalysis?.beatGridSec ?? [],
+                    applyLoudnessNormalization: self.loudnessNormalizationEnabled,
+                    onTransitionStart: onHandoffStart
+                )
             }
 
             if scheduled {
@@ -5675,6 +5723,59 @@ final class PlayerStore {
                     fallbackReason: plan.fallbackReason,
                     planningTimeUs: plan.planningTimeUs
                 )
+                self.maybeStartBackgroundPreRender(fromId: fromId, toId: toId, plan: plan)
+            }
+        }
+    }
+
+    private func maybeStartBackgroundPreRender(fromId: String, toId: String, plan: TransitionPlan) {
+        let perf = PerformanceCoordinator.shared
+        guard perf.experimentalPreRenderAutoMixEnabled,
+              perf.profile == .normal,
+              !perf.isLowPowerMode,
+              let core else { return }
+
+        let isComplex = plan.recipe.loopMode != .none
+            || plan.recipe.echoTailWet > 0.01
+            || plan.recipe.reverbWashWet > 0.01
+            || plan.recipe.dropSwapActive
+            || plan.recipe.fxStyle == .vinylBrake
+            || abs(plan.targetTempoRatio - 1.0) > 0.004
+        guard isComplex, plan.durationSec > 0.25 else { return }
+
+        let fromPath = offlineFilePath(for: fromId) ?? resolvedPathCache[fromId]?.path
+        let toPath = offlineFilePath(for: toId) ?? resolvedPathCache[toId]?.path
+        guard let fromPath, let toPath else { return }
+
+        let pairKey = "\(fromId)->\(toId)"
+        if cachedPreRenderedTransition?.key == pairKey { return }
+
+        prerenderTask?.cancel()
+        let loadGen = trackLoadGeneration
+        let renderGen = core.currentPrerenderGeneration()
+        prerenderTask = Task.detached(priority: .background) { [weak self] in
+            guard !Task.isCancelled else { return }
+            let rendered = core.prerenderTransition(
+                fromPath: fromPath,
+                toPath: toPath,
+                plan: plan,
+                expectedGeneration: renderGen
+            )
+            let stats = core.getTransitionPrerenderStats()
+            await MainActor.run { [weak self] in
+                guard let self,
+                      !Task.isCancelled,
+                      self.trackLoadGeneration == loadGen,
+                      self.currentTrack?.id == fromId else { return }
+                PerformanceCoordinator.shared.preRenderBenchmark.cacheBytes = stats.totalBytes
+                PerformanceCoordinator.shared.preRenderBenchmark.cacheEntries = stats.entryCount
+                if let rendered {
+                    self.cachedPreRenderedTransition = (key: pairKey, rendered: rendered)
+                    PerformanceCoordinator.shared.preRenderBenchmark.renderTimeMs = rendered.renderTimeMs
+                    PerformanceCoordinator.shared.preRenderBenchmark.rtf = rendered.rtf
+                    PerformanceCoordinator.shared.preRenderBenchmark.peakDbfs = rendered.peakDbfs
+                    PerformanceCoordinator.shared.preRenderBenchmark.maxStepDelta = rendered.maxStepDelta
+                }
             }
         }
     }

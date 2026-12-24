@@ -580,6 +580,8 @@ pub struct FlowlyCore {
     >,
     progressive_gen: Arc<std::sync::atomic::AtomicU64>,
     preload_cancels: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    prerender_cache: Arc<transition_planner::prerender_cache::TransitionPreRenderCache>,
+    prerender_generation: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[uniffi::export]
@@ -629,6 +631,11 @@ impl FlowlyCore {
             ],
         ));
 
+        let prerender_cache = Arc::new(
+            transition_planner::prerender_cache::TransitionPreRenderCache::new(&cache_path),
+        );
+        let prerender_generation = Arc::new(std::sync::atomic::AtomicU64::new(1));
+
         Ok(Arc::new(Self {
             rt,
             data_dir: data_path,
@@ -648,6 +655,8 @@ impl FlowlyCore {
             progressive_streams,
             progressive_gen,
             preload_cancels,
+            prerender_cache,
+            prerender_generation,
         }))
     }
 
@@ -2188,6 +2197,43 @@ impl FlowlyCore {
         steps: u32,
     ) -> Vec<transition_planner::models::FfiDspFrame> {
         transition_planner::offline_render::bake_dsp_curve(style, steps)
+    }
+
+    pub fn current_prerender_generation(&self) -> u64 {
+        self.prerender_generation.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn cancel_transition_prerender(&self) -> u64 {
+        self.prerender_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1
+    }
+
+    pub fn prerender_transition(
+        &self,
+        from_path: String,
+        to_path: String,
+        plan: TransitionPlan,
+        expected_generation: u64,
+    ) -> Option<transition_planner::prerender_cache::FfiPreRenderedTransition> {
+        transition_planner::prerender_cache::prerender_transition_to_cache(
+            &self.prerender_cache,
+            &self.prerender_generation,
+            &from_path,
+            &to_path,
+            &plan,
+            expected_generation,
+        )
+    }
+
+    pub fn clear_transition_prerender_cache(&self) {
+        self.prerender_cache.clear();
+    }
+
+    pub fn get_transition_prerender_stats(
+        &self,
+    ) -> transition_planner::prerender_cache::FfiPreRenderCacheStats {
+        self.prerender_cache.stats()
     }
 
     pub fn recommend_dsp_preset(
