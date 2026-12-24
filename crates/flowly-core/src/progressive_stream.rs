@@ -13,7 +13,6 @@ use symphonia::core::codecs::{
 use symphonia::core::errors::Error as SymphoniaError;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
-use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 use symphonia::core::units::Time;
 
@@ -1335,10 +1334,18 @@ fn run_symphonia_incremental_decode(
     probe_ms_bits: Arc<AtomicU64>,
     first_pcm_ms_bits: Arc<AtomicU64>,
 ) {
-    let probe_source = source.clone();
+    let mut probe_source = source.clone();
+    let mut resolved_ext: Option<&str> = ext_hint;
+    let mut magic_buf = [0u8; 16];
+    if resolved_ext.is_none() {
+        if let Ok(n) = probe_source.read(&mut magic_buf) {
+            resolved_ext = crate::track_cache::detect_audio_ext(&magic_buf[..n]);
+        }
+        let _ = probe_source.seek(SeekFrom::Start(0));
+    }
     let mss = MediaSourceStream::new(Box::new(source), Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = ext_hint {
+    if let Some(ext) = resolved_ext {
         hint.with_extension(ext);
     }
 

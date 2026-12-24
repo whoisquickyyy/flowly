@@ -253,7 +253,9 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var transitionId: UUID?
     var plannedStrategy: String = "—"
     var executedStrategy: String = "—"
+    var requestedPreset: String = "—"
     var executedDspPreset: String = "—"
+    var incomingBufferMs: Double = 0
     var transitionState: String = "Idle"
     var fromAnalysisReady: Bool = false
     var toAnalysisReady: Bool = false
@@ -292,6 +294,11 @@ struct AutoMixExecutionDiagnosticsSnapshot: Codable {
     var rejectedStrategies: [String] = []
     var cancelledCount: Int = 0
     var completedCount: Int = 0
+    var cancelReason: String?
+    var prepWaitMs: Double?
+    var retryCount: Int = 0
+    var duplicateLoadCount: Int = 0
+    var duplicateLoadPreventedCount: Int = 0
 }
 
 struct TrackedTaskRecord: Codable, Identifiable {
@@ -318,6 +325,9 @@ struct SmartPreloadDiagnosticsSnapshot: Codable {
     var activeDownloadCount: Int = 0
     var isFrequentSkipMode: Bool = false
     var lastWaitReason: String?
+    var lastRetryCount: Int = 0
+    var lastCancelReason: String?
+    var duplicateLoadCount: Int = 0
 }
 
 struct LoudnessNormalizationDiagnosticsSnapshot: Codable {
@@ -564,7 +574,13 @@ final class PerformanceCoordinator {
     }
 
     var shouldAllowPrefetch: Bool {
-        profile == .normal && isForeground
+        // Priority next-track preload must remain enabled in Eco/Thermal/LPM/Background
+        // so playback and AutoMix transitions never stall on cold start.
+        true
+    }
+
+    var shouldAllowSecondaryPrefetch: Bool {
+        profile == .normal && !isLowPowerMode && isForeground && !isFrequentSkipMode
     }
 
     var shouldDeferHeavyAnalysis: Bool {

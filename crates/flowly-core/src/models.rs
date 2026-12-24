@@ -122,6 +122,34 @@ pub struct Playlist {
     pub is_local: bool,
     pub artwork: Option<String>,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub owner_name: Option<String>,
+    #[serde(default)]
+    pub owner_uid: Option<String>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub revision: Option<u32>,
+    #[serde(default)]
+    pub is_own: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AlbumDetails {
+    pub id: String,
+    pub title: String,
+    pub artist_name: String,
+    pub artwork: String,
+    pub release_type: Option<String>,
+    pub year: Option<u16>,
+    pub release_date: Option<String>,
+    pub genre: Option<String>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub discs: Vec<Vec<Track>>,
+    pub external_url: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -252,9 +280,15 @@ pub struct ArtistYandexInfo {
     #[serde(default)]
     pub singles: Vec<ArtistRelease>,
     #[serde(default)]
+    pub eps: Vec<ArtistRelease>,
+    #[serde(default)]
+    pub appearances: Vec<ArtistRelease>,
+    #[serde(default)]
     pub popular_tracks: Vec<Track>,
     #[serde(default)]
     pub all_tracks: Vec<Track>,
     #[serde(default)]
     pub genres: Vec<String>,
+    #[serde(default)]
+    pub bio: Option<String>,
 }

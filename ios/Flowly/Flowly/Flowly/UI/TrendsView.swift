@@ -462,13 +462,18 @@ struct TrackRowView: View {
     @Environment(PlayerStore.self) private var playerStore
     let track: FfiTrack
     var rank: Int? = nil
+    var accentColor: Color? = nil
+
+    private var activeAccent: Color {
+        accentColor ?? playerStore.effectiveAccentColor
+    }
 
     var body: some View {
         HStack(spacing: 12) {
             if let rank {
                 Text("\(rank)")
                     .font(.subheadline.weight(.bold).monospacedDigit())
-                    .foregroundStyle(rank <= 3 ? Color.flowlyAccent : .secondary)
+                    .foregroundStyle(rank <= 3 ? activeAccent : .secondary)
                     .frame(width: 26, alignment: .center)
             }
 
@@ -484,7 +489,7 @@ struct TrackRowView: View {
                     Text(track.title)
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(
-                            track.id == playerStore.currentTrack?.id ? Color.flowlyAccent : .primary
+                            track.id == playerStore.currentTrack?.id ? activeAccent : .primary
                         )
                         .lineLimit(1)
 
@@ -507,7 +512,7 @@ struct TrackRowView: View {
 
             if track.id == playerStore.currentTrack?.id {
                 Image(systemName: "waveform")
-                    .foregroundStyle(Color.flowlyAccent)
+                    .foregroundStyle(activeAccent)
             }
         }
         .contentShape(Rectangle())

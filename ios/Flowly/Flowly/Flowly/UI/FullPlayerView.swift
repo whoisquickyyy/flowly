@@ -154,7 +154,7 @@ struct FullPlayerView: View {
     @State private var isAtTopOfScroll: Bool = true
     @State private var showStickyControls: Bool = false
     @State private var cachedArtistInfos: [String: FfiArtistInfo] = [:]
-    @State private var cachedPersonalStats: [String: ExtendedArtistStats] = [:]
+    @State private var cachedPersonalStats: [String: ArtistPersonalStats] = [:]
     @State private var artistInfoTask: Task<Void, Never>?
     @State private var artistInfoGen: UInt64 = 0
     @State private var extendedAppeared = false
@@ -512,7 +512,7 @@ struct FullPlayerView: View {
                                 FullPlayerExtendedSection(
                                     track: track,
                                     artistName: artistName,
-                                    artistInfo: cachedArtistInfos[artistKey],
+                                    artistInfo: playerStore.artistProfileCache.cached(for: artistKey) ?? cachedArtistInfos[artistKey],
                                     stats: cachedPersonalStats[artistKey],
                                     audioCategory: playerStore.audioIdentityCategory,
                                     audioFormatSummary: audioEngine.activeAudioFormatSummary,
@@ -815,25 +815,18 @@ struct FullPlayerView: View {
         guard !key.isEmpty else { return }
 
         if cachedPersonalStats[key] == nil {
-            let plays = playerStore.artistPlayCounts[key] ?? 0
-            let likedSnapshot = playerStore.likedTracks
-            let topArtists = playerStore.historyBasedArtists(limit: 50)
-            let rankIdx = topArtists.firstIndex { $0.name.caseInsensitiveCompare(artistName) == .orderedSame }
-            Task.detached(priority: .utility) {
-                let likedCount = likedSnapshot.filter {
-                    splitArtists($0.artist).contains { $0.caseInsensitiveCompare(artistName) == .orderedSame }
-                }.count
-                let stats = ExtendedArtistStats(
-                    playsCount: plays,
-                    likedCount: likedCount,
-                    topRank: rankIdx.map { $0 + 1 }
-                )
+            Task {
+                let stats = await playerStore.personalStats(forArtistName: artistName)
                 await MainActor.run {
                     cachedPersonalStats[key] = stats
                 }
             }
         }
 
+        if let hit = playerStore.artistProfileCache.cached(for: artistName) {
+            cachedArtistInfos[key] = hit
+            return
+        }
         guard cachedArtistInfos[key] == nil else { return }
         artistInfoTask?.cancel()
         artistInfoGen &+= 1
@@ -841,6 +834,9 @@ struct FullPlayerView: View {
         artistInfoTask = Task {
             let info = await playerStore.loadArtistInfo(name: artistName)
             guard !Task.isCancelled, artistInfoGen == gen, let info else { return }
+            if cachedArtistInfos.count >= 36, let oldest = cachedArtistInfos.keys.first {
+                cachedArtistInfos.removeValue(forKey: oldest)
+            }
             cachedArtistInfos[key] = info
         }
     }
@@ -1996,12 +1992,6 @@ private struct AutoMixLiveSheet: View {
     }
 }
 
-private struct ExtendedArtistStats: Equatable {
-    let playsCount: Int
-    let likedCount: Int
-    let topRank: Int?
-}
-
 private struct FullPlayerExtendedSection: View, Equatable {
     static func == (lhs: FullPlayerExtendedSection, rhs: FullPlayerExtendedSection) -> Bool {
         lhs.track.id == rhs.track.id
@@ -2018,7 +2008,7 @@ private struct FullPlayerExtendedSection: View, Equatable {
     let track: FfiTrack
     let artistName: String
     let artistInfo: FfiArtistInfo?
-    let stats: ExtendedArtistStats?
+    let stats: ArtistPersonalStats?
     let audioCategory: String
     let audioFormatSummary: String
     let hasLoadedAudio: Bool
@@ -2090,7 +2080,7 @@ private struct FullPlayerExtendedSection: View, Equatable {
             }
 
             // 2. Твоя история с артистом
-            if let stats, (stats.playsCount > 0 || stats.likedCount > 0 || stats.topRank != nil) {
+            if let stats, stats.hasAnyStats {
                 VStack(alignment: .leading, spacing: 10) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Твоя история с артистом")
@@ -2104,6 +2094,9 @@ private struct FullPlayerExtendedSection: View, Equatable {
                     HStack(spacing: 10) {
                         if stats.playsCount > 0 {
                             statTile(title: "Прослушивания", value: FlowlyFormatters.grouped(stats.playsCount))
+                        }
+                        if stats.estimatedListeningMinutes > 0 {
+                            statTile(title: "Время (оценка)", value: "~\(stats.estimatedListeningMinutes) мин")
                         }
                         if stats.likedCount > 0 {
                             statTile(title: "Любимые", value: FlowlyFormatters.grouped(stats.likedCount))

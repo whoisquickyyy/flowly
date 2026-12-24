@@ -8,10 +8,17 @@ use reqwest::Client;
 use serde::Deserialize;
 use tokio::sync::RwLock;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DnsOrderMode {
+    SystemFirst,
+    DohFirst,
+}
+
 #[derive(Clone)]
 struct DohRuntimeConfig {
     enabled: bool,
     provider: String,
+    order_mode: DnsOrderMode,
 }
 
 static DOH_CONFIG: OnceLock<std::sync::RwLock<DohRuntimeConfig>> = OnceLock::new();
@@ -22,6 +29,7 @@ fn config_lock() -> &'static std::sync::RwLock<DohRuntimeConfig> {
         std::sync::RwLock::new(DohRuntimeConfig {
             enabled: true,
             provider: "cloudflare".to_string(),
+            order_mode: DnsOrderMode::SystemFirst,
         })
     })
 }
@@ -44,6 +52,20 @@ pub fn set_doh_config(enabled: bool, provider: &str) {
     if let Ok(mut cache) = shared_cache().try_write() {
         cache.clear();
     }
+}
+
+pub fn set_dns_order_mode(mode: DnsOrderMode) {
+    if let Ok(mut cfg) = config_lock().write() {
+        cfg.order_mode = mode;
+    }
+    clear_dns_cache();
+}
+
+pub fn get_dns_order_mode() -> DnsOrderMode {
+    config_lock()
+        .read()
+        .map(|c| c.order_mode)
+        .unwrap_or(DnsOrderMode::SystemFirst)
 }
 
 pub fn get_doh_config() -> (bool, String) {
@@ -279,6 +301,15 @@ impl DohResolver {
         &self,
         host: &str,
     ) -> Result<Vec<IpAddr>, Box<dyn std::error::Error + Send + Sync>> {
+        self.resolve_host_with_mode(host, get_dns_order_mode(), true).await
+    }
+
+    pub async fn resolve_host_with_mode(
+        &self,
+        host: &str,
+        mode: DnsOrderMode,
+        use_cache: bool,
+    ) -> Result<Vec<IpAddr>, Box<dyn std::error::Error + Send + Sync>> {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
@@ -287,7 +318,7 @@ impl DohResolver {
             return Ok(vec![IpAddr::from([127, 0, 0, 1])]);
         }
 
-        {
+        if use_cache {
             let cache = self.cache.read().await;
             if let Some(entry) = cache.get(host) {
                 if SystemTime::now() < entry.expires_at {
@@ -296,27 +327,22 @@ impl DohResolver {
             }
         }
 
-        // Prefer fast system DNS first (5–60ms on iOS/macOS), falling back to DoH
-        // only if system DNS fails or returns empty (e.g. ISP DNS-blocked domains).
-        // This avoids 1.2–1.5s DoH stalls on every cold Yandex/CDN host.
-        if let Ok(addrs_iter) = tokio::net::lookup_host((host, 0)).await {
-            let mut addrs: Vec<IpAddr> = addrs_iter.map(|sa| sa.ip()).collect();
-            addrs.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
-            if !addrs.is_empty() {
-                let mut cache = self.cache.write().await;
-                cache.insert(
-                    host.to_string(),
-                    CachedEntry {
-                        ips: addrs.clone(),
-                        expires_at: SystemTime::now() + Duration::from_secs(300),
-                    },
-                );
-                return Ok(addrs);
+        let try_system = || async {
+            if let Ok(addrs_iter) = tokio::net::lookup_host((host, 0)).await {
+                let mut addrs: Vec<IpAddr> = addrs_iter.map(|sa| sa.ip()).collect();
+                addrs.sort_by_key(|ip| if ip.is_ipv4() { 0 } else { 1 });
+                if !addrs.is_empty() {
+                    return Some(addrs);
+                }
             }
-        }
+            None
+        };
 
-        let (doh_enabled, provider) = get_doh_config();
-        if doh_enabled {
+        let try_doh = || async {
+            let (doh_enabled, provider) = get_doh_config();
+            if !doh_enabled {
+                return None;
+            }
             let primary = endpoint_for_provider(&provider);
             let fallback = if primary == "https://8.8.8.8/dns-query" {
                 "https://1.1.1.1/dns-query"
@@ -327,26 +353,45 @@ impl DohResolver {
             let f2 = self.query_doh_endpoint(fallback, host);
             tokio::pin!(f1);
             tokio::pin!(f2);
-            let doh_res = tokio::select! {
+            tokio::select! {
                 res = &mut f1 => {
                     if res.is_some() { res } else { f2.await }
                 }
                 res = &mut f2 => {
                     if res.is_some() { res } else { f1.await }
                 }
-            };
+            }
+        };
 
-            if let Some((ips, ttl)) = doh_res {
+        let resolved: Option<(Vec<IpAddr>, u64)> = match mode {
+            DnsOrderMode::SystemFirst => {
+                if let Some(addrs) = try_system().await {
+                    Some((addrs, 300))
+                } else {
+                    try_doh().await
+                }
+            }
+            DnsOrderMode::DohFirst => {
+                if let Some((ips, ttl)) = try_doh().await {
+                    Some((ips, ttl.max(120)))
+                } else {
+                    try_system().await.map(|addrs| (addrs, 120))
+                }
+            }
+        };
+
+        if let Some((ips, ttl)) = resolved {
+            if use_cache {
                 let mut cache = self.cache.write().await;
                 cache.insert(
                     host.to_string(),
                     CachedEntry {
                         ips: ips.clone(),
-                        expires_at: SystemTime::now() + Duration::from_secs(ttl.max(120)),
+                        expires_at: SystemTime::now() + Duration::from_secs(ttl),
                     },
                 );
-                return Ok(ips);
             }
+            return Ok(ips);
         }
 
         Err("DNS lookup returned no addresses".into())

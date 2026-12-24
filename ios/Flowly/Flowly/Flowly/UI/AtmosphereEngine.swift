@@ -368,6 +368,7 @@ struct AtmosphereLightWaves: View {
                 .blur(radius: 13)
                 .blendMode(.plusLighter)
             }
+            .drawingGroup(opaque: false)
         }
         .allowsHitTesting(false)
     }

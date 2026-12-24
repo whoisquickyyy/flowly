@@ -298,6 +298,17 @@ enum FlowlyFormatters {
         String(year)
     }
 
+    static func duration(_ totalSeconds: Int) -> String {
+        let clamped = max(0, totalSeconds)
+        let hours = clamped / 3600
+        let mins = (clamped % 3600) / 60
+        let secs = clamped % 60
+        if hours > 0 {
+            return "\(hours) ч \(mins) мин"
+        }
+        return String(format: "%d:%02d", mins, secs)
+    }
+
     static func localizedGenre(_ raw: String) -> String {
         let key = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let map: [String: String] = [

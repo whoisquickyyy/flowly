@@ -50,11 +50,11 @@ pub fn parse_retry_after_secs(headers: &reqwest::header::HeaderMap) -> Option<u6
 
 /// Executes an idempotent request closure with bounded retries on transport errors,
 /// HTTP 429 (honoring `Retry-After` up to 5s; returning 429 immediately if > 5s),
-/// and transient 502/503/504 responses.
-pub async fn send_idempotent_with_retry<F, Fut>(
+/// and transient 502/503/504 responses, returning both the result and retry count.
+pub async fn send_idempotent_with_retry_counted<F, Fut>(
     max_retries: usize,
     mut make_request: F,
-) -> Result<reqwest::Response, reqwest::Error>
+) -> (Result<reqwest::Response, reqwest::Error>, usize)
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
@@ -67,7 +67,7 @@ where
                 if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     if let Some(secs) = parse_raw_retry_after_secs(resp.headers()) {
                         if secs > 5 {
-                            return Ok(resp);
+                            return (Ok(resp), attempt);
                         }
                     }
                 }
@@ -87,7 +87,7 @@ where
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     continue;
                 }
-                return Ok(resp);
+                return (Ok(resp), attempt);
             }
             Err(err) => {
                 if attempt < max_retries && (err.is_timeout() || err.is_connect()) {
@@ -96,10 +96,24 @@ where
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                     continue;
                 }
-                return Err(err);
+                return (Err(err), attempt);
             }
         }
     }
+}
+
+/// Executes an idempotent request closure with bounded retries on transport errors,
+/// HTTP 429 (honoring `Retry-After` up to 5s; returning 429 immediately if > 5s),
+/// and transient 502/503/504 responses.
+pub async fn send_idempotent_with_retry<F, Fut>(
+    max_retries: usize,
+    make_request: F,
+) -> Result<reqwest::Response, reqwest::Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<reqwest::Response, reqwest::Error>>,
+{
+    send_idempotent_with_retry_counted(max_retries, make_request).await.0
 }
 
 #[cfg(test)]
@@ -170,7 +184,7 @@ pub fn build_client(config: &ProxyConfig) -> Result<Client, NetworkError> {
         .http1_only()
         .tcp_nodelay(true)
         .tcp_keepalive(Duration::from_secs(15))
-        .pool_idle_timeout(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(90))
         .user_agent("FlowlyMusicPlayer/0.1.0");
 
     match config.mode {

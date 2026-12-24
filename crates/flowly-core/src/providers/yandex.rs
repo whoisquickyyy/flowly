@@ -10,8 +10,8 @@ const DESKTOP_CLIENT: &str = "YandexMusicDesktopAppWindows/5.126.1";
 const SIGN_KEY: &str = "p93jhgh689SBReK6ghtw62";
 
 use crate::models::{
-    ArtistRelease, ArtistYandexInfo, AuthStatus, Playlist, ProviderCapabilities, ProxyConfig,
-    SourceKind, Track,
+    AlbumDetails, ArtistRelease, ArtistYandexInfo, AuthStatus, Playlist, ProviderCapabilities,
+    ProxyConfig, SourceKind, Track,
 };
 use crate::network::proxy::{build_client, send_idempotent_with_retry};
 use crate::providers::{MusicProvider, ProviderError};
@@ -205,6 +205,7 @@ pub struct YandexMusicProvider {
     auth_epoch: std::sync::atomic::AtomicU64,
     liked_cache: std::sync::Mutex<Option<(std::time::SystemTime, u64, Vec<Track>)>>,
     liked_ids_cache: std::sync::Mutex<Option<(std::time::SystemTime, u64, Vec<String>)>>,
+    liked_artists_cache: std::sync::Mutex<Option<(std::time::SystemTime, u64, Vec<String>)>>,
     disliked_ids: std::sync::Mutex<std::collections::HashSet<String>>,
     data_dir: Option<std::path::PathBuf>,
     /// Живая ротор-сессия волны (radioSessionId): держим между пакетами
@@ -270,6 +271,7 @@ impl YandexMusicProvider {
             auth_epoch: std::sync::atomic::AtomicU64::new(1),
             liked_cache: std::sync::Mutex::new(None),
             liked_ids_cache: std::sync::Mutex::new(None),
+            liked_artists_cache: std::sync::Mutex::new(None),
             disliked_ids: std::sync::Mutex::new(std::collections::HashSet::new()),
             data_dir: None,
         }
@@ -546,6 +548,7 @@ impl YandexMusicProvider {
         *self.uid.lock().unwrap_or_else(|e| e.into_inner()) = uid;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.liked_artists_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         if let Ok(mut d) = self.disliked_ids.lock() {
             d.clear();
         }
@@ -706,6 +709,7 @@ impl YandexMusicProvider {
         }
         Ok(tracks)
     }
+
 
     pub fn parse_track(t: &Value) -> Option<Track> {
         let id = t["id"]
@@ -2211,6 +2215,7 @@ impl YandexMusicProvider {
         Ok(tracks)
     }
 
+
     pub async fn set_track_dislike_with_context(
         &self,
         track_id: &str,
@@ -2220,6 +2225,7 @@ impl YandexMusicProvider {
         let uid = self.ensure_uid().await?;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.liked_artists_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let canon = canonical_yandex_track_id(track_id);
         if let Ok(mut g) = self.disliked_ids.lock() {
             g.insert(canon);
@@ -2330,6 +2336,7 @@ impl YandexMusicProvider {
         if resp.status().is_success() {
             *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.liked_artists_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Ok(());
         }
 
@@ -2353,6 +2360,7 @@ impl YandexMusicProvider {
             .error_for_status()?;
         *self.liked_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.liked_ids_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.liked_artists_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
         Ok(())
     }
 
@@ -2396,6 +2404,19 @@ impl YandexMusicProvider {
                         let cover = pl["cover"]["uri"]
                             .as_str()
                             .map(|u| format!("https://{}", u.replace("%%", "400x400")));
+                        let owner_uid = pl["owner"]["uid"]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| pl["owner"]["uid"].as_str().map(String::from));
+                        let owner_name = pl["owner"]["name"]
+                            .as_str()
+                            .or_else(|| pl["owner"]["login"].as_str())
+                            .map(String::from);
+                        let is_own = owner_uid
+                            .as_deref()
+                            .map(|o| o == uid.to_string())
+                            .unwrap_or(true);
+                        let revision = pl["revision"].as_u64().map(|r| r as u32);
                         Some(Playlist {
                             id: format!("ym-pl:{}", kind),
                             title,
@@ -2404,6 +2425,11 @@ impl YandexMusicProvider {
                             is_local: false,
                             artwork: cover,
                             tracks: Vec::new(),
+                            owner_name,
+                            owner_uid,
+                            kind: Some(kind.to_string()),
+                            revision,
+                            is_own,
                         })
                     })
                     .collect()
@@ -2488,15 +2514,19 @@ impl YandexMusicProvider {
                         }
                     }
 
-                    Some((format!("ym-pl:{}", kind), tracks))
+                    let revision = json["result"]["revision"].as_u64().map(|r| r as u32);
+                    Some((format!("ym-pl:{}", kind), tracks, revision))
                 });
             }
 
             while let Some(res) = set.join_next().await {
                 match res {
-                    Ok(Some((pl_id, tracks))) => {
+                    Ok(Some((pl_id, tracks, rev))) => {
                         if let Some(target) = playlists.iter_mut().find(|pl| pl.id == pl_id) {
                             target.tracks = tracks;
+                            if rev.is_some() {
+                                target.revision = rev;
+                            }
                         }
                     }
                     _ => {
@@ -2512,6 +2542,228 @@ impl YandexMusicProvider {
             total_expected: Some(total_expected),
         })
     }
+
+    pub fn parse_artist_release(r: &Value, fallback_artwork: Option<&str>) -> Option<ArtistRelease> {
+        let rid = r["id"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| r["id"].as_str().map(String::from))?;
+        let r_title = r["title"].as_str().unwrap_or("Релиз").to_string();
+        let r_cover = r["coverUri"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(|u| format!("https://{}", u.replace("%%", "400x400")))
+            .unwrap_or_else(|| {
+                fallback_artwork
+                    .map(String::from)
+                    .unwrap_or_else(|| crate::models::DEFAULT_ARTWORK_SVG.to_string())
+            });
+        let r_type = r["type"]
+            .as_str()
+            .or_else(|| r["metaType"].as_str())
+            .map(String::from);
+        Some(ArtistRelease {
+            external_url: format!("https://music.yandex.ru/album/{}", rid),
+            id: rid,
+            title: r_title,
+            artwork: r_cover,
+            year: r["year"].as_u64().map(|y| y as u16),
+            release_type: r_type,
+            release_date: r["releaseDate"].as_str().map(String::from),
+            track_count: r["trackCount"].as_u64().map(|c| c as u32),
+        })
+    }
+
+    pub fn is_collaboration_release(r: &Value, target_artist_id: &str) -> bool {
+        let Some(artists) = r["artists"].as_array() else {
+            return false;
+        };
+        if artists.is_empty() {
+            return false;
+        }
+        let ids: Vec<String> = artists
+            .iter()
+            .filter_map(|a| {
+                a["id"]
+                    .as_u64()
+                    .map(|n| n.to_string())
+                    .or_else(|| a["id"].as_str().map(String::from))
+            })
+            .collect();
+        if ids.len() > 1 {
+            return true;
+        }
+        ids.iter().any(|id| id != target_artist_id)
+    }
+
+    pub fn parse_artist_bio(res: &Value) -> Option<String> {
+        let raw = res["artist"]["description"]["text"]
+            .as_str()
+            .or_else(|| res["artist"]["description"].as_str())
+            .or_else(|| res["description"]["text"].as_str())?;
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    pub fn parse_liked_artist_ids(json: &Value) -> Vec<String> {
+        json["result"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item["id"]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| item["id"].as_str().map(String::from))
+                            .or_else(|| {
+                                item["artist"]["id"]
+                                    .as_u64()
+                                    .map(|n| n.to_string())
+                                    .or_else(|| item["artist"]["id"].as_str().map(String::from))
+                            })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub async fn fetch_liked_artist_ids(&self) -> Result<Vec<String>, ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let epoch = self.auth_epoch();
+        {
+            let guard = self
+                .liked_artists_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((ts, cached_epoch, ref ids)) = *guard {
+                if cached_epoch == epoch && ts.elapsed().unwrap_or_default().as_secs() < 60 {
+                    return Ok(ids.clone());
+                }
+            }
+        }
+        let uid = self.ensure_uid().await?;
+        let url = format!("https://api.music.yandex.net/users/{}/likes/artists", uid);
+        let resp = self
+            .client
+            .get(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .send()
+            .await?
+            .error_for_status()?;
+        let json: Value = resp.json().await?;
+        let ids = Self::parse_liked_artist_ids(&json);
+        *self
+            .liked_artists_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((std::time::SystemTime::now(), epoch, ids.clone()));
+        Ok(ids)
+    }
+
+    pub async fn set_artist_like(&self, artist_id: &str, liked: bool) -> Result<(), ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let raw_id = artist_id.strip_prefix("ym:").unwrap_or(artist_id).trim();
+        if raw_id.is_empty() {
+            return Err(ProviderError::Api("Empty artist id".into()));
+        }
+        let url = if liked {
+            format!(
+                "https://api.music.yandex.net/users/{}/likes/artists/add",
+                uid
+            )
+        } else {
+            format!(
+                "https://api.music.yandex.net/users/{}/likes/artists/remove",
+                uid
+            )
+        };
+
+        let resp = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .form(&[("artist-ids", raw_id)])
+            .send()
+            .await?;
+
+        if resp.status().is_success() {
+            *self
+                .liked_artists_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            return Ok(());
+        }
+
+        if liked {
+            let fallback_url = format!(
+                "https://api.music.yandex.net/users/{}/likes/artists/add-multiple",
+                uid
+            );
+            self.client
+                .post(&fallback_url)
+                .header("Authorization", format!("OAuth {}", token))
+                .header("User-Agent", "Yandex-Music-API")
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                .form(&[("artist-ids", raw_id)])
+                .send()
+                .await?
+                .error_for_status()?;
+        } else {
+            resp.error_for_status()?;
+        }
+        *self
+            .liked_artists_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        Ok(())
+    }
+
+    pub async fn fetch_artist_tracks(
+        &self,
+        artist_id: &str,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<Track>, ProviderError> {
+        let raw_id = artist_id.strip_prefix("ym:").unwrap_or(artist_id).trim();
+        if raw_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clamped_size = page_size.clamp(1, 100);
+        let page_str = page.to_string();
+        let size_str = clamped_size.to_string();
+        let mut req = self
+            .client
+            .get(format!(
+                "https://api.music.yandex.net/artists/{}/tracks",
+                raw_id
+            ))
+            .query(&[("page", page_str.as_str()), ("page-size", size_str.as_str())])
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621");
+        if let Some(ref token) = self.token {
+            req = req.header("Authorization", format!("OAuth {}", token));
+        }
+        let resp = req.send().await?.error_for_status()?;
+        let json: Value = resp.json().await?;
+        let mut tracks = Vec::new();
+        if let Some(arr) = json["result"]["tracks"].as_array() {
+            for item in arr {
+                if let Some(tr) = Self::parse_track(item) {
+                    tracks.push(tr);
+                }
+            }
+        }
+        Ok(tracks)
+    }
+
 
     pub async fn fetch_artist_info(
         &self,
@@ -2618,8 +2870,11 @@ impl YandexMusicProvider {
         let mut similar_artists: Vec<crate::models::SimilarArtist> = Vec::new();
         let mut albums: Vec<ArtistRelease> = Vec::new();
         let mut singles: Vec<ArtistRelease> = Vec::new();
+        let mut eps: Vec<ArtistRelease> = Vec::new();
+        let mut appearances: Vec<ArtistRelease> = Vec::new();
         let mut popular_tracks: Vec<Track> = Vec::new();
         let mut genres: Vec<String> = Vec::new();
+        let mut bio: Option<String> = None;
 
         if let Ok(resp) = req.send().await {
             if let Ok(ok_r) = resp.error_for_status() {
@@ -2632,8 +2887,9 @@ impl YandexMusicProvider {
                             .filter(|u| !u.is_empty())
                             .map(|u| format!("https://{}", u.replace("%%", "1000x1000")));
                     }
+                    bio = Self::parse_artist_bio(res);
                     if let Some(g_arr) = res["artist"]["genres"].as_array() {
-                        for g in g_arr.iter().take(4) {
+                        for g in g_arr.iter().take(6) {
                             if let Some(gs) = g.as_str().filter(|s| !s.is_empty()) {
                                 genres.push(gs.to_string());
                             }
@@ -2644,75 +2900,60 @@ impl YandexMusicProvider {
                         .or_else(|| res["artist"]["stats"]["lastMonthListeners"].as_u64())
                         .or_else(|| res["lastMonthListeners"].as_u64());
 
-                    let parse_release = |r: &Value| -> Option<ArtistRelease> {
-                        let rid = r["id"]
-                            .as_u64()
-                            .map(|n| n.to_string())
-                            .or_else(|| r["id"].as_str().map(String::from))?;
-                        let r_title = r["title"].as_str().unwrap_or("Релиз").to_string();
-                        let r_cover = r["coverUri"]
-                            .as_str()
-                            .filter(|u| !u.is_empty())
-                            .map(|u| format!("https://{}", u.replace("%%", "400x400")))
-                            .unwrap_or_else(|| {
-                                artwork.clone().unwrap_or_else(|| {
-                                    crate::models::DEFAULT_ARTWORK_SVG.to_string()
-                                })
-                            });
-                        Some(ArtistRelease {
-                            external_url: format!("https://music.yandex.ru/album/{}", rid),
-                            id: rid,
-                            title: r_title,
-                            artwork: r_cover,
-                            year: r["year"].as_u64().map(|y| y as u16),
-                            release_type: r["type"].as_str().map(String::from),
-                            release_date: r["releaseDate"].as_str().map(String::from),
-                            track_count: r["trackCount"].as_u64().map(|c| c as u32),
-                        })
-                    };
-
+                    let fallback_art = artwork.as_deref();
                     let rel_val = res["lastReleases"]
                         .as_array()
                         .and_then(|a| a.first())
                         .or_else(|| res["albums"].as_array().and_then(|a| a.first()));
 
                     if let Some(r) = rel_val {
-                        latest_release = parse_release(r);
+                        latest_release = Self::parse_artist_release(r, fallback_art);
                     }
 
                     let mut seen_rel_ids = std::collections::HashSet::new();
-                    if let Some(alb_arr) = res["albums"].as_array() {
-                        for r in alb_arr.iter().take(40) {
-                            if let Some(rel) = parse_release(r) {
-                                if !seen_rel_ids.insert(rel.id.clone()) {
-                                    continue;
-                                }
-                                let rtype =
-                                    rel.release_type.as_deref().unwrap_or("").to_lowercase();
-                                if rtype == "single" || rtype == "ep" {
-                                    if singles.len() < 24 {
-                                        singles.push(rel);
-                                    }
-                                } else if albums.len() < 24 {
-                                    albums.push(rel);
-                                }
+                    let mut seen_app_ids = std::collections::HashSet::new();
+                    let mut classify_release = |r: &Value| {
+                        let Some(rel) = Self::parse_artist_release(r, fallback_art) else {
+                            return;
+                        };
+                        if Self::is_collaboration_release(r, &artist_id)
+                            && seen_app_ids.insert(rel.id.clone())
+                            && appearances.len() < 24
+                        {
+                            appearances.push(rel.clone());
+                        }
+                        if !seen_rel_ids.insert(rel.id.clone()) {
+                            return;
+                        }
+                        let rtype = rel.release_type.as_deref().unwrap_or("").to_lowercase();
+                        if rtype == "ep" {
+                            if eps.len() < 24 {
+                                eps.push(rel);
                             }
+                        } else if rtype == "single" {
+                            if singles.len() < 24 {
+                                singles.push(rel);
+                            }
+                        } else if albums.len() < 24 {
+                            albums.push(rel);
+                        }
+                    };
+
+                    if let Some(alb_arr) = res["albums"].as_array() {
+                        for r in alb_arr.iter().take(48) {
+                            classify_release(r);
                         }
                     }
                     if let Some(last_arr) = res["lastReleases"].as_array() {
                         for r in last_arr.iter().take(24) {
-                            if let Some(rel) = parse_release(r) {
-                                if !seen_rel_ids.insert(rel.id.clone()) {
-                                    continue;
-                                }
-                                let rtype =
-                                    rel.release_type.as_deref().unwrap_or("").to_lowercase();
-                                if rtype == "single" || rtype == "ep" {
-                                    if singles.len() < 24 {
-                                        singles.push(rel);
-                                    }
-                                } else if albums.len() < 24 {
-                                    albums.push(rel);
+                            classify_release(r);
+                        }
+                    }
+                    if let Some(also_arr) = res["alsoInAlbums"].as_array() {
+                        for r in also_arr.iter().take(24) {
+                            if let Some(rel) = Self::parse_artist_release(r, fallback_art) {
+                                if seen_app_ids.insert(rel.id.clone()) && appearances.len() < 24 {
+                                    appearances.push(rel);
                                 }
                             }
                         }
@@ -2726,7 +2967,7 @@ impl YandexMusicProvider {
                     }
 
                     if let Some(sim_arr) = res["similarArtists"].as_array() {
-                        for sa in sim_arr.iter().take(6) {
+                        for sa in sim_arr.iter().take(12) {
                             let sid = sa["id"]
                                 .as_u64()
                                 .map(|n| n.to_string())
@@ -2776,46 +3017,6 @@ impl YandexMusicProvider {
             }
         }
 
-        let mut all_tracks: Vec<Track> = Vec::new();
-        let mut seen_track_ids: std::collections::HashSet<String> =
-            std::collections::HashSet::new();
-        for page in 0..2 {
-            let page_str = page.to_string();
-            let mut req = self
-                .client
-                .get(format!(
-                    "https://api.music.yandex.net/artists/{}/tracks",
-                    artist_id
-                ))
-                .query(&[("page", page_str.as_str()), ("page-size", "100")])
-                .header("User-Agent", "Yandex-Music-API")
-                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621");
-            if let Some(ref token) = self.token {
-                req = req.header("Authorization", format!("OAuth {}", token));
-            }
-            let Ok(resp) = req.send().await else { break };
-            let Ok(ok_r) = resp.error_for_status() else {
-                break;
-            };
-            let Ok(json) = ok_r.json::<Value>().await else {
-                break;
-            };
-            let Some(arr) = json["result"]["tracks"].as_array() else {
-                break;
-            };
-            let count = arr.len();
-            for item in arr {
-                if let Some(tr) = Self::parse_track(item) {
-                    if seen_track_ids.insert(tr.id.clone()) {
-                        all_tracks.push(tr);
-                    }
-                }
-            }
-            if count < 100 {
-                break;
-            }
-        }
-
         Ok(Some(ArtistYandexInfo {
             external_url: format!("https://music.yandex.ru/artist/{}", artist_id),
             id: artist_id,
@@ -2826,9 +3027,12 @@ impl YandexMusicProvider {
             similar_artists,
             albums,
             singles,
+            eps,
+            appearances,
             popular_tracks,
-            all_tracks,
+            all_tracks: Vec::new(),
             genres,
+            bio,
         }))
     }
 
@@ -2936,6 +3140,314 @@ impl YandexMusicProvider {
             }
         }
         Ok(tracks)
+    }
+
+    pub fn parse_album_details(res: &Value, album_id: &str) -> Option<AlbumDetails> {
+        let id = res["id"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| res["id"].as_str().map(String::from))
+            .unwrap_or_else(|| album_id.to_string());
+        let title = res["title"].as_str()?.to_string();
+        let artist_name = res["artists"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a["name"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Unknown Artist".to_string());
+        let cover_uri = res["coverUri"].as_str().unwrap_or("");
+        let artwork = if cover_uri.is_empty() {
+            crate::models::DEFAULT_ARTWORK_SVG.to_string()
+        } else {
+            format!("https://{}", cover_uri.replace("%%", "1000x1000"))
+        };
+        let release_type = res["type"]
+            .as_str()
+            .or_else(|| res["metaType"].as_str())
+            .map(String::from);
+        let year = res["year"].as_u64().map(|y| y as u16);
+        let release_date = res["releaseDate"].as_str().map(String::from);
+        let genre = res["genre"].as_str().map(String::from);
+        let labels = res["labels"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| l["name"].as_str().or_else(|| l.as_str()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut discs: Vec<Vec<Track>> = Vec::new();
+        if let Some(volumes) = res["volumes"].as_array() {
+            for vol in volumes {
+                if let Some(arr) = vol.as_array() {
+                    let parsed_disc: Vec<Track> = arr.iter().filter_map(Self::parse_track).collect();
+                    if !parsed_disc.is_empty() {
+                        discs.push(parsed_disc);
+                    }
+                }
+            }
+        }
+
+        Some(AlbumDetails {
+            external_url: format!("https://music.yandex.ru/album/{}", id),
+            id,
+            title,
+            artist_name,
+            artwork,
+            release_type,
+            year,
+            release_date,
+            genre,
+            labels,
+            discs,
+            })
+    }
+
+    pub async fn fetch_album_details(
+        &self,
+        album_id: &str,
+    ) -> Result<Option<AlbumDetails>, ProviderError> {
+        let clean_id = album_id.trim();
+        if clean_id.is_empty() {
+            return Ok(None);
+        }
+        let mut req = self
+            .client
+            .get(format!(
+                "https://api.music.yandex.net/albums/{}/with-tracks",
+                clean_id
+            ))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621");
+        if let Some(ref token) = self.token {
+            req = req.header("Authorization", format!("OAuth {}", token));
+        }
+        let resp = req.send().await?.error_for_status()?;
+        let json: Value = resp.json().await?;
+        Ok(Self::parse_album_details(&json["result"], clean_id))
+    }
+
+    pub async fn fetch_liked_album_ids(&self) -> Result<Vec<String>, ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let resp = self
+            .client
+            .get(format!(
+                "https://api.music.yandex.net/users/{}/likes/albums",
+                uid
+            ))
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .send()
+            .await?
+            .error_for_status()?;
+        let json: Value = resp.json().await?;
+        let ids = json["result"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item["id"]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| item["id"].as_str().map(String::from))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ids)
+    }
+
+    pub async fn set_album_like(&self, album_id: &str, liked: bool) -> Result<(), ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let clean = album_id.trim();
+        let url = if liked {
+            format!(
+                "https://api.music.yandex.net/users/{}/likes/albums/add",
+                uid
+            )
+        } else {
+            format!(
+                "https://api.music.yandex.net/users/{}/likes/albums/remove",
+                uid
+            )
+        };
+        self.client
+            .post(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .form(&[("album-ids", clean)])
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn fetch_liked_playlist_ids(&self) -> Result<Vec<String>, ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let resp = self
+            .client
+            .get(format!(
+                "https://api.music.yandex.net/users/{}/likes/playlists",
+                uid
+            ))
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .send()
+            .await?
+            .error_for_status()?;
+        let json: Value = resp.json().await?;
+        let ids = json["result"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let pl = if item["playlist"].is_object() {
+                            &item["playlist"]
+                        } else {
+                            item
+                        };
+                        let kind = pl["kind"]
+                            .as_u64()
+                            .map(|n| n.to_string())
+                            .or_else(|| pl["kind"].as_str().map(String::from))?;
+                        Some(format!("ym-pl:{}", kind))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(ids)
+    }
+
+    pub async fn set_playlist_like(
+        &self,
+        owner_uid: &str,
+        kind: &str,
+        liked: bool,
+    ) -> Result<(), ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let url = if liked {
+            format!(
+                "https://api.music.yandex.net/users/{}/likes/playlists/add",
+                uid
+            )
+        } else {
+            format!(
+                "https://api.music.yandex.net/users/{}/likes/playlists/remove",
+                uid
+            )
+        };
+        let pid = format!("{}:{}", owner_uid.trim(), kind.trim());
+        self.client
+            .post(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .form(&[("playlist-ids", pid.as_str())])
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub fn parse_playlist_change_response(json: &Value) -> Result<u32, ProviderError> {
+        if let Some(err_name) = json["error"]["name"].as_str() {
+            let msg = json["error"]["message"]
+                .as_str()
+                .unwrap_or(err_name)
+                .to_string();
+            return Err(ProviderError::Api(format!("{}: {}", err_name, msg)));
+        }
+        if let Some(rev) = json["result"]["revision"].as_u64() {
+            return Ok(rev as u32);
+        }
+        Err(ProviderError::InvalidResponse(
+            "Missing playlist revision in response".into(),
+        ))
+    }
+
+    pub async fn rename_yandex_playlist(
+        &self,
+        kind: &str,
+        new_title: &str,
+    ) -> Result<(), ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let url = format!(
+            "https://api.music.yandex.net/users/{}/playlists/{}/name",
+            uid,
+            kind.trim()
+        );
+        // Non-idempotent mutation: single POST without automatic retry
+        self.client
+            .post(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .form(&[("value", new_title.trim())])
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    pub async fn remove_track_from_yandex_playlist(
+        &self,
+        kind: &str,
+        revision: u32,
+        from_index: u32,
+        to_index: u32,
+    ) -> Result<u32, ProviderError> {
+        let token = self.token.clone().ok_or(ProviderError::Unauthorized)?;
+        let uid = self.ensure_uid().await?;
+        let diff = serde_json::json!([{
+            "op": "delete",
+            "from": from_index,
+            "to": to_index
+        }])
+        .to_string();
+        let rev_str = revision.to_string();
+        let url = format!(
+            "https://api.music.yandex.net/users/{}/playlists/{}/change",
+            uid,
+            kind.trim()
+        );
+        // Non-idempotent playlist diff: NEVER auto-retry POST /change to prevent duplicate deletes
+        let resp = self
+            .client
+            .post(&url)
+            .header("Authorization", format!("OAuth {}", token))
+            .header("User-Agent", "Yandex-Music-API")
+            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+            .form(&[
+                ("kind", kind.trim()),
+                ("revision", rev_str.as_str()),
+                ("diff", diff.as_str()),
+            ])
+            .send()
+            .await?;
+        let status = resp.status();
+        let json: Value = resp
+            .json()
+            .await
+            .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
+        if !status.is_success() {
+            return Self::parse_playlist_change_response(&json)
+                .and_then(|_| Err(ProviderError::Api(format!("HTTP {}", status))));
+        }
+        Self::parse_playlist_change_response(&json)
     }
 }
 
@@ -3189,23 +3701,24 @@ impl YandexMusicProvider {
         let mut sg = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
         sg.pop();
 
-        let resp = self
-            .client
-            .get("https://api.music.yandex.net/get-file-info")
-            .header("Authorization", format!("OAuth {}", token))
-            .header("User-Agent", "Yandex-Music-API")
-            .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
-            .query(&[
-                ("ts", ts.as_str()),
-                ("trackId", track_id),
-                ("quality", quality),
-                ("codecs", codecs),
-                ("transports", transports),
-                ("sign", sg.as_str()),
-            ])
-            .send()
-            .await?
-            .error_for_status()?;
+        let resp = send_idempotent_with_retry(2, || {
+            self.client
+                .get("https://api.music.yandex.net/get-file-info")
+                .header("Authorization", format!("OAuth {}", token))
+                .header("User-Agent", "Yandex-Music-API")
+                .header("X-Yandex-Music-Client", "YandexMusicAndroid/24023621")
+                .query(&[
+                    ("ts", ts.as_str()),
+                    ("trackId", track_id),
+                    ("quality", quality),
+                    ("codecs", codecs),
+                    ("transports", transports),
+                    ("sign", sg.as_str()),
+                ])
+                .send()
+        })
+        .await?
+        .error_for_status()?;
         let v: Value = resp.json().await?;
         let di = &v["result"]["downloadInfo"];
         let codec = di["codec"].as_str().unwrap_or("");
@@ -4068,5 +4581,120 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn artist_release_and_bio_parsing_uses_ids_not_string_matching() {
+        let solo_album = serde_json::json!({
+            "id": 1001,
+            "title": "Solo LP & Friends",
+            "type": "album",
+            "year": 2024,
+            "trackCount": 12,
+            "artists": [{"id": 42, "name": "Target Artist"}]
+        });
+        let ep_release = serde_json::json!({
+            "id": 1002,
+            "title": "Autumn EP",
+            "type": "ep",
+            "year": 2025,
+            "trackCount": 5,
+            "artists": [{"id": 42, "name": "Target Artist"}]
+        });
+        let collab_by_id = serde_json::json!({
+            "id": 1003,
+            "title": "Joint Project",
+            "type": "album",
+            "year": 2025,
+            "trackCount": 8,
+            "artists": [
+                {"id": 99, "name": "Other Artist"},
+                {"id": 42, "name": "Target Artist"}
+            ]
+        });
+
+        assert!(!YandexMusicProvider::is_collaboration_release(&solo_album, "42"));
+        assert!(!YandexMusicProvider::is_collaboration_release(&ep_release, "42"));
+        assert!(YandexMusicProvider::is_collaboration_release(&collab_by_id, "42"));
+
+        let parsed_ep = YandexMusicProvider::parse_artist_release(&ep_release, None).unwrap();
+        assert_eq!(parsed_ep.id, "1002");
+        assert_eq!(parsed_ep.release_type.as_deref(), Some("ep"));
+
+        let bio_obj = serde_json::json!({
+            "artist": {
+                "description": { "text": "  Electronic duo from Moscow.  " }
+            }
+        });
+        assert_eq!(
+            YandexMusicProvider::parse_artist_bio(&bio_obj).as_deref(),
+            Some("Electronic duo from Moscow.")
+        );
+
+        let empty_bio = serde_json::json!({
+            "artist": {
+                "description": { "text": "   " }
+            }
+        });
+        assert_eq!(YandexMusicProvider::parse_artist_bio(&empty_bio), None);
+    }
+
+    #[test]
+    fn liked_artist_ids_json_parses_both_shapes() {
+        let payload = serde_json::json!({
+            "result": [
+                {"id": 42, "name": "A"},
+                {"artist": {"id": "99", "name": "B"}}
+            ]
+        });
+        let ids = YandexMusicProvider::parse_liked_artist_ids(&payload);
+        assert_eq!(ids, vec!["42".to_string(), "99".to_string()]);
+    }
+
+    #[test]
+    fn album_details_parses_multidisc_volumes_labels_and_date() {
+        let json = serde_json::json!({
+            "result": {
+                "id": 555,
+                "title": "Double LP",
+                "type": "album",
+                "year": 2024,
+                "releaseDate": "2024-05-10T00:00:00+03:00",
+                "genre": "electronic",
+                "coverUri": "avatars.yandex.net/get-music-content/1/%%",
+                "artists": [{"id": 10, "name": "Artist One"}],
+                "labels": [{"name": "Warp Records"}],
+                "volumes": [
+                    [{"id": 1, "title": "Disc 1 Track", "durationMs": 180000, "artists": [{"name": "Artist One"}]}],
+                    [{"id": 2, "title": "Disc 2 Track", "durationMs": 200000, "artists": [{"name": "Artist One"}]}]
+                ]
+            }
+        });
+        let details = YandexMusicProvider::parse_album_details(&json["result"], "555").unwrap();
+        assert_eq!(details.id, "555");
+        assert_eq!(details.title, "Double LP");
+        assert_eq!(details.artist_name, "Artist One");
+        assert_eq!(details.labels, vec!["Warp Records".to_string()]);
+        assert_eq!(details.discs.len(), 2);
+        assert_eq!(details.discs[0].len(), 1);
+        assert_eq!(details.discs[1].len(), 1);
+        assert_eq!(details.release_date.as_deref(), Some("2024-05-10T00:00:00+03:00"));
+    }
+
+    #[test]
+    fn playlist_change_detects_revision_conflict_and_parses_revision() {
+        let conflict_json = serde_json::json!({
+            "error": { "name": "wrong-revision", "message": "revision mismatch" }
+        });
+        let err = YandexMusicProvider::parse_playlist_change_response(&conflict_json);
+        assert!(matches!(err, Err(ProviderError::Api(_))));
+
+        let ok_json = serde_json::json!({
+            "result": { "revision": 17 }
+        });
+        assert_eq!(
+            YandexMusicProvider::parse_playlist_change_response(&ok_json).unwrap(),
+            17
+        );
     }
 }

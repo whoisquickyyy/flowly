@@ -214,6 +214,9 @@ struct PerformanceLabView: View {
         }
     }
 
+    @State private var dnsAbResult: String = ""
+    @State private var isRunningDnsAb = false
+
     private var thermalColor: Color {
         switch perf.thermalState {
         case .nominal: return .green
@@ -541,6 +544,32 @@ struct PerformanceLabView: View {
         Group {
             let nd = perf.networkDiagnostics
             let ps = perf.progressiveStreamDiagnostics
+
+            HStack {
+                Button {
+                    guard !isRunningDnsAb else { return }
+                    isRunningDnsAb = true
+                    Task {
+                        dnsAbResult = await playerStore.runDnsAbBenchmark()
+                        isRunningDnsAb = false
+                    }
+                } label: {
+                    Label(isRunningDnsAb ? "Замер DNS A/B..." : "DNS A/B тест (System vs DoH)", systemImage: "network")
+                        .font(.caption.weight(.semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(AtmospherePalette.primaryAccent)
+                .disabled(isRunningDnsAb)
+                Spacer()
+            }
+            if !dnsAbResult.isEmpty {
+                Text(dnsAbResult)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(10)
+                    .background(Color.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+            }
 
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                 kpiCard(

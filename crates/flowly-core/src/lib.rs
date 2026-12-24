@@ -31,10 +31,11 @@ use lyrics_v2::providers_impl::{
     BetterLyricsProvider, BiniLyricsProvider, KugouProvider, LrcRedProvider, LrclibProvider,
     LyricsPlusProvider, YandexLyricsProvider,
 };
-use models::{ArtistRelease, ArtistYandexInfo, ProxyConfig, SimilarArtist, SourceKind, Track};
+use models::{
+    AlbumDetails, ArtistRelease, ArtistYandexInfo, ProxyConfig, SimilarArtist, SourceKind, Track,
+};
 use providers::yandex::YandexMusicProvider;
 use providers::{MusicProvider, ProviderError};
-use track_cache::TrackCache;
 use wave_recorder::{WaveRecordedEvent, WaveRecorderSummary, WaveSessionRecorder};
 
 uniffi::setup_scaffolding!();
@@ -291,6 +292,48 @@ pub struct FfiPlaylist {
     pub description: Option<String>,
     pub artwork_url: Option<String>,
     pub tracks: Vec<FfiTrack>,
+    pub owner_name: Option<String>,
+    pub owner_uid: Option<String>,
+    pub kind: Option<String>,
+    pub revision: Option<u32>,
+    pub is_own: bool,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiAlbumDetails {
+    pub id: String,
+    pub title: String,
+    pub artist_name: String,
+    pub artwork_url: String,
+    pub release_type: Option<String>,
+    pub year: Option<u16>,
+    pub release_date: Option<String>,
+    pub genre: Option<String>,
+    pub labels: Vec<String>,
+    pub discs: Vec<Vec<FfiTrack>>,
+    pub external_url: String,
+}
+
+impl From<AlbumDetails> for FfiAlbumDetails {
+    fn from(d: AlbumDetails) -> Self {
+        Self {
+            id: d.id,
+            title: d.title,
+            artist_name: d.artist_name,
+            artwork_url: d.artwork,
+            release_type: d.release_type,
+            year: d.year,
+            release_date: d.release_date,
+            genre: d.genre,
+            labels: d.labels,
+            discs: d
+                .discs
+                .into_iter()
+                .map(|disc| disc.into_iter().map(FfiTrack::from).collect())
+                .collect(),
+            external_url: d.external_url,
+        }
+    }
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -300,7 +343,9 @@ pub struct FfiArtistRelease {
     pub artwork_url: String,
     pub year: Option<u16>,
     pub release_type: Option<String>,
+    pub release_date: Option<String>,
     pub track_count: Option<u32>,
+    pub external_url: String,
 }
 
 impl From<ArtistRelease> for FfiArtistRelease {
@@ -311,7 +356,9 @@ impl From<ArtistRelease> for FfiArtistRelease {
             artwork_url: r.artwork,
             year: r.year,
             release_type: r.release_type,
+            release_date: r.release_date,
             track_count: r.track_count,
+            external_url: r.external_url,
         }
     }
 }
@@ -338,12 +385,17 @@ pub struct FfiArtistInfo {
     pub id: String,
     pub name: String,
     pub artwork_url: Option<String>,
+    pub external_url: String,
     pub monthly_listeners: Option<u64>,
+    pub latest_release: Option<FfiArtistRelease>,
     pub popular_tracks: Vec<FfiTrack>,
     pub albums: Vec<FfiArtistRelease>,
     pub singles: Vec<FfiArtistRelease>,
+    pub eps: Vec<FfiArtistRelease>,
+    pub appearances: Vec<FfiArtistRelease>,
     pub similar_artists: Vec<FfiSimilarArtist>,
     pub genres: Vec<String>,
+    pub bio: Option<String>,
 }
 
 impl From<ArtistYandexInfo> for FfiArtistInfo {
@@ -352,16 +404,21 @@ impl From<ArtistYandexInfo> for FfiArtistInfo {
             id: a.id,
             name: a.name,
             artwork_url: a.artwork,
+            external_url: a.external_url,
             monthly_listeners: a.monthly_listeners,
+            latest_release: a.latest_release.map(FfiArtistRelease::from),
             popular_tracks: a.popular_tracks.into_iter().map(FfiTrack::from).collect(),
             albums: a.albums.into_iter().map(FfiArtistRelease::from).collect(),
             singles: a.singles.into_iter().map(FfiArtistRelease::from).collect(),
+            eps: a.eps.into_iter().map(FfiArtistRelease::from).collect(),
+            appearances: a.appearances.into_iter().map(FfiArtistRelease::from).collect(),
             similar_artists: a
                 .similar_artists
                 .into_iter()
                 .map(FfiSimilarArtist::from)
                 .collect(),
             genres: a.genres,
+            bio: a.bio,
         }
     }
 }
@@ -462,6 +519,7 @@ pub struct FfiProgressiveStreamInfo {
     pub probe_ms: f64,
     pub first_pcm_ms: f64,
     pub buffer_ready_ms: f64,
+    pub retries_count: u32,
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
@@ -507,8 +565,8 @@ pub struct FlowlyCore {
     cache_dir: PathBuf,
     yandex: Arc<RwLock<YandexMusicProvider>>,
     wave_fetch_lock: Arc<tokio::sync::Mutex<()>>,
-    #[allow(dead_code)]
-    track_cache: TrackCache,
+    cached_quality: std::sync::atomic::AtomicU8,
+    cached_scope: std::sync::RwLock<String>,
     ios_audio_cache: Arc<track_cache::AudioCacheV2>,
     censor_map: Arc<RwLock<Option<HashMap<String, String>>>>,
     listener: Arc<RwLock<Option<Box<dyn FlowlyEventListener>>>>,
@@ -536,7 +594,6 @@ impl FlowlyCore {
         let _ = std::fs::create_dir_all(&data_path);
         let _ = std::fs::create_dir_all(&cache_path);
 
-        let track_cache = TrackCache::new_with_dir(&data_path, Some(&cache_path));
         let ios_audio_cache = Arc::new(track_cache::AudioCacheV2::new(
             cache_path.join("ios_audio"),
             1024,
@@ -545,8 +602,10 @@ impl FlowlyCore {
         yandex.set_data_dir(&data_path);
         yandex.set_device_id(providers::yandex::load_or_create_device_id(&data_path));
         yandex.set_device_os("iOS");
-        // Use 320kbps MP3 on iOS for universal AVAudioFile compatibility & fast mobile caching
-        yandex.set_quality(1);
+        // Default to Lossless (FLAC when available, matching Desktop)
+        yandex.set_quality(0);
+        let initial_quality = yandex.quality();
+        let initial_scope = yandex.account_scope();
 
         let lyrics_token = Arc::new(RwLock::new(None));
         let audio_analyzer = Arc::new(AudioAnalyzerEngine::new(&cache_path));
@@ -576,7 +635,8 @@ impl FlowlyCore {
             cache_dir: cache_path,
             yandex: Arc::new(RwLock::new(yandex)),
             wave_fetch_lock: Arc::new(tokio::sync::Mutex::new(())),
-            track_cache,
+            cached_quality: std::sync::atomic::AtomicU8::new(initial_quality),
+            cached_scope: std::sync::RwLock::new(initial_scope),
             ios_audio_cache,
             censor_map: Arc::new(RwLock::new(None)),
             listener: Arc::new(RwLock::new(None)),
@@ -611,12 +671,15 @@ impl FlowlyCore {
         uid: Option<u64>,
     ) {
         *self.lyrics_token.blocking_write() = token.clone();
-        let prev_scope = {
+        let (prev_scope, new_scope) = {
             let mut ym = self.yandex.blocking_write();
             let old_scope = ym.account_scope();
             ym.set_credentials(token.clone(), account_name, uid);
-            old_scope
+            (old_scope, ym.account_scope())
         };
+        if let Ok(mut g) = self.cached_scope.write() {
+            *g = new_scope;
+        }
         if token.is_none()
             || (uid.is_some() && prev_scope != format!("ym_uid_{}", uid.unwrap_or(0)))
         {
@@ -625,8 +688,10 @@ impl FlowlyCore {
     }
 
     pub fn set_audio_quality(&self, quality: u8) {
+        let q = quality.min(2);
+        self.cached_quality.store(q, std::sync::atomic::Ordering::Release);
         let mut ym = self.yandex.blocking_write();
-        ym.set_quality(quality);
+        ym.set_quality(q);
     }
 
     pub fn set_wave_seeds(&self, seeds: Vec<String>) {
@@ -662,9 +727,13 @@ impl FlowlyCore {
         if token.trim().is_empty() {
             return;
         }
-        {
+        let new_scope = {
             let mut ym = self.yandex.blocking_write();
             ym.set_credentials(Some(token.clone()), account_name, None);
+            ym.account_scope()
+        };
+        if let Ok(mut g) = self.cached_scope.write() {
+            *g = new_scope;
         }
         *self.lyrics_token.blocking_write() = Some(token);
     }
@@ -677,11 +746,15 @@ impl FlowlyCore {
             };
             let (account_name, uid) =
                 YandexMusicProvider::fetch_account_status_with_client(&client, &token).await?;
-            {
+            let updated_scope = {
                 let mut ym = self.yandex.write().await;
                 if ym.auth_epoch() == start_epoch {
                     ym.set_credentials(Some(token.clone()), Some(account_name.clone()), Some(uid));
                 }
+                ym.account_scope()
+            };
+            if let Ok(mut g) = self.cached_scope.write() {
+                *g = updated_scope;
             }
             *self.lyrics_token.write().await = Some(token);
             let new_scope = format!("ym_uid_{uid}");
@@ -990,8 +1063,26 @@ impl FlowlyCore {
 
     pub fn wave_report_play(&self, track_id: String, played_sec: f64, finished: bool) {
         self.rt.block_on(async {
-            let mut ym = self.yandex.write().await;
-            ym.rotor_report_play(&track_id, played_sec, finished).await;
+            let prepared = {
+                let mut ym = self.yandex.write().await;
+                ym.record_wave_history(&track_id);
+                ym.prepare_play_report_request_full(
+                    &track_id,
+                    played_sec,
+                    None,
+                    None,
+                    finished,
+                    "radio",
+                    "user:onyourwave",
+                    true,
+                )
+            };
+            if let Some((client, url, token, dev_hdr, body)) = prepared {
+                let _ = providers::yandex::YandexMusicProvider::send_prepared_post(
+                    client, url, token, dev_hdr, body,
+                )
+                .await;
+            }
         });
     }
 
@@ -1114,6 +1205,11 @@ impl FlowlyCore {
                     description: p.description,
                     artwork_url: p.artwork,
                     tracks: p.tracks.into_iter().map(FfiTrack::from).collect(),
+                    owner_name: p.owner_name,
+                    owner_uid: p.owner_uid,
+                    kind: p.kind,
+                    revision: p.revision,
+                    is_own: p.is_own,
                 })
                 .collect())
         })
@@ -1275,11 +1371,108 @@ impl FlowlyCore {
         })
     }
 
+    pub fn fetch_artist_tracks(
+        &self,
+        artist_id: String,
+        page: u32,
+        page_size: u32,
+    ) -> Result<Vec<FfiTrack>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let tracks = ym.fetch_artist_tracks(&artist_id, page, page_size).await?;
+            Ok(tracks.into_iter().map(FfiTrack::from).collect())
+        })
+    }
+
+    pub fn fetch_liked_artist_ids(&self) -> Result<Vec<String>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            Ok(ym.fetch_liked_artist_ids().await?)
+        })
+    }
+
+    pub fn set_artist_like(&self, artist_id: String, liked: bool) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            Ok(ym.set_artist_like(&artist_id, liked).await?)
+        })
+    }
+
     pub fn fetch_album_tracks(&self, album_id: String) -> Result<Vec<FfiTrack>, FlowlyError> {
         self.rt.block_on(async {
             let ym = self.yandex.read().await;
             let tracks = ym.fetch_album_tracks(&album_id).await?;
             Ok(tracks.into_iter().map(FfiTrack::from).collect())
+        })
+    }
+
+    pub fn fetch_album_details(
+        &self,
+        album_id: String,
+    ) -> Result<Option<FfiAlbumDetails>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            let details = ym.fetch_album_details(&album_id).await?;
+            Ok(details.map(FfiAlbumDetails::from))
+        })
+    }
+
+    pub fn fetch_liked_album_ids(&self) -> Result<Vec<String>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            Ok(ym.fetch_liked_album_ids().await?)
+        })
+    }
+
+    pub fn set_album_like(&self, album_id: String, liked: bool) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            Ok(ym.set_album_like(&album_id, liked).await?)
+        })
+    }
+
+    pub fn fetch_liked_playlist_ids(&self) -> Result<Vec<String>, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            Ok(ym.fetch_liked_playlist_ids().await?)
+        })
+    }
+
+    pub fn set_playlist_like(
+        &self,
+        owner_uid: String,
+        kind: String,
+        liked: bool,
+    ) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            Ok(ym.set_playlist_like(&owner_uid, &kind, liked).await?)
+        })
+    }
+
+    pub fn rename_yandex_playlist(
+        &self,
+        kind: String,
+        new_title: String,
+    ) -> Result<(), FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            Ok(ym.rename_yandex_playlist(&kind, &new_title).await?)
+        })
+    }
+
+    pub fn remove_track_from_yandex_playlist(
+        &self,
+        kind: String,
+        revision: u32,
+        from_index: u32,
+        to_index: u32,
+    ) -> Result<u32, FlowlyError> {
+        self.rt.block_on(async {
+            let ym = self.yandex.read().await;
+            Ok(ym
+                .remove_track_from_yandex_playlist(&kind, revision, from_index, to_index)
+                .await?)
         })
     }
 
@@ -1389,6 +1582,115 @@ impl FlowlyCore {
         });
     }
 
+    /// Non-blocking check whether `track_id` already has a valid cached file in `AudioCacheV2`.
+    pub fn is_track_cached(&self, track_id: String) -> bool {
+        let is_direct_url = track_id.starts_with("http://") || track_id.starts_with("https://");
+        let cache_key: String = if is_direct_url {
+            use md5::{Digest, Md5};
+            let mut h = Md5::new();
+            h.update(track_id.as_bytes());
+            format!("public_direct_{:x}", h.finalize())
+        } else {
+            let quality = self.cached_quality.load(std::sync::atomic::Ordering::Acquire);
+            let account_scope = self
+                .cached_scope
+                .read()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| "ym_anon".to_string());
+            let safe_id: String = track_id
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            format!("{account_scope}_ym_q{quality}_{safe_id}")
+        };
+        self.ios_audio_cache.lookup(&cache_key).is_some()
+    }
+
+    /// Sets DNS resolution order (`doh_first = true` tries DoH before System DNS).
+    pub fn set_dns_order_mode(&self, doh_first: bool) {
+        network::doh::set_dns_order_mode(if doh_first {
+            network::doh::DnsOrderMode::DohFirst
+        } else {
+            network::doh::DnsOrderMode::SystemFirst
+        });
+        network::proxy::refresh_direct_client();
+        self.rt.block_on(async {
+            let mut ym = self.yandex.write().await;
+            ym.refresh_http_client();
+        });
+    }
+
+    /// Runs an isolated side-by-side DNS + Cold/Warm HTTPS TTFB A/B benchmark (SystemFirst vs DohFirst)
+    /// without mutating global DNS mode or active HTTP client pools.
+    pub fn benchmark_dns_ab(&self) -> String {
+        struct ModeResolver {
+            inner: Arc<network::doh::DohResolver>,
+            mode: network::doh::DnsOrderMode,
+        }
+        impl reqwest::dns::Resolve for ModeResolver {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let host = name.as_str().to_string();
+                let inner = Arc::clone(&self.inner);
+                let mode = self.mode;
+                Box::pin(async move {
+                    let ips = inner.resolve_host_with_mode(&host, mode, false).await?;
+                    let addrs: reqwest::dns::Addrs =
+                        Box::new(ips.into_iter().map(|ip| std::net::SocketAddr::new(ip, 0)));
+                    Ok(addrs)
+                })
+            }
+        }
+
+        self.rt.block_on(async {
+            let resolver = network::proxy::shared_doh();
+            let mut lines = Vec::new();
+            for (label, mode) in [
+                ("SystemFirst", network::doh::DnsOrderMode::SystemFirst),
+                ("DohFirst", network::doh::DnsOrderMode::DohFirst),
+            ] {
+                for host in ["api.music.yandex.net", "storage.mds.yandex.net"] {
+                    let dns_t0 = std::time::Instant::now();
+                    let dns_res = resolver.resolve_host_with_mode(host, mode, false).await;
+                    let dns_ms = dns_t0.elapsed().as_secs_f64() * 1000.0;
+                    let ip_str = match &dns_res {
+                        Ok(ips) => ips.first().map(|i| i.to_string()).unwrap_or_else(|| "none".into()),
+                        Err(e) => format!("err:{e}"),
+                    };
+                    let cold_client = reqwest::Client::builder()
+                        .read_timeout(std::time::Duration::from_secs(10))
+                        .connect_timeout(std::time::Duration::from_secs(8))
+                        .http1_only()
+                        .no_proxy()
+                        .dns_resolver(Arc::new(ModeResolver {
+                            inner: Arc::clone(&resolver),
+                            mode,
+                        }))
+                        .build()
+                        .unwrap_or_else(|_| reqwest::Client::new());
+                    let url = format!("https://{host}/");
+                    let c_t0 = std::time::Instant::now();
+                    let c_ok = cold_client.head(&url).send().await.is_ok();
+                    let cold_ms = c_t0.elapsed().as_secs_f64() * 1000.0;
+
+                    let w_t0 = std::time::Instant::now();
+                    let w_ok = cold_client.head(&url).send().await.is_ok();
+                    let warm_ms = w_t0.elapsed().as_secs_f64() * 1000.0;
+
+                    lines.push(format!(
+                        "{label} {host}: dns={dns_ms:.1}ms ({ip_str}) cold_ttfb={cold_ms:.1}ms(ok={c_ok}) warm_ttfb={warm_ms:.1}ms(ok={w_ok})"
+                    ));
+                }
+            }
+            lines.join("\n")
+        })
+    }
+
     /// Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
     pub fn resolve_clean_track_id(&self, track_id: String) -> Option<String> {
         let guard = self.censor_map.blocking_read();
@@ -1459,7 +1761,17 @@ impl FlowlyCore {
         &self,
         track_id: String,
     ) -> Result<FfiProgressiveStreamInfo, FlowlyError> {
+        self.start_progressive_stream_with_prebuffer(track_id, 6_144)
+    }
+
+    /// Starts progressive HTTP + Symphonia streaming with a caller-specified initial PCM prebuffer (in frames).
+    pub fn start_progressive_stream_with_prebuffer(
+        &self,
+        track_id: String,
+        initial_prebuffer_frames: u32,
+    ) -> Result<FfiProgressiveStreamInfo, FlowlyError> {
         use std::sync::atomic::Ordering;
+        let prebuffer_frames = (initial_prebuffer_frames as usize).clamp(4_096, 88_200);
         self.rt.block_on(async {
             let is_direct_url =
                 track_id.starts_with("http://") || track_id.starts_with("https://");
@@ -1508,11 +1820,13 @@ impl FlowlyCore {
                     probe_ms: 0.0,
                     first_pcm_ms: 0.0,
                     buffer_ready_ms: 0.0,
+                    retries_count: 0,
                 });
             }
 
             let mut retried_expired = false;
             let mut total_url_ms: f64 = 0.0;
+            let mut total_retries: u32 = 0;
             let mut last_host = String::new();
             let (resp, ttfb_ms, active_url, active_client) = loop {
                 let url_t0 = std::time::Instant::now();
@@ -1538,11 +1852,10 @@ impl FlowlyCore {
                 }
 
                 let ttfb_t0 = std::time::Instant::now();
-                let resp = client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
+                let (resp_res, attempt_retries) =
+                    network::proxy::send_idempotent_with_retry_counted(2, || client.get(&url).send()).await;
+                total_retries = total_retries.saturating_add(attempt_retries as u32);
+                let resp = resp_res.map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
                 let ttfb_ms = ttfb_t0.elapsed().as_secs_f64() * 1000.0;
 
                 let status = resp.status();
@@ -1552,6 +1865,7 @@ impl FlowlyCore {
                         || status == reqwest::StatusCode::GONE)
                 {
                     retried_expired = true;
+                    total_retries = total_retries.saturating_add(1);
                     let ym = self.yandex.read().await;
                     ym.invalidate_resolved_url(&track_id);
                     continue;
@@ -1590,7 +1904,7 @@ impl FlowlyCore {
             // BoundedPcmRingBuffer adaptively increases recovery prebuffer if an underrun occurs.
             let cfg = progressive_stream::StreamConfig {
                 generation: stream_id,
-                initial_prebuffer_frames: 6_144,
+                initial_prebuffer_frames: prebuffer_frames,
                 ..Default::default()
             };
 
@@ -1671,7 +1985,7 @@ impl FlowlyCore {
                         });
                     }
                     _ => {
-                        if buf_t0.elapsed() > std::time::Duration::from_secs(3) {
+                        if buf_t0.elapsed() > std::time::Duration::from_secs(8) {
                             session.cancel();
                             return Err(FlowlyError::Network {
                                 msg: "Timed out buffering initial PCM frames".to_string(),
@@ -1714,6 +2028,7 @@ impl FlowlyCore {
                 probe_ms: breakdown.probe_ms,
                 first_pcm_ms: breakdown.first_pcm_ms,
                 buffer_ready_ms: breakdown.buffer_ready_ms,
+                retries_count: total_retries,
             })
         })
     }
@@ -1967,11 +2282,10 @@ impl FlowlyCore {
                 }
 
                 let ttfb_t0 = std::time::Instant::now();
-                let resp = client
-                    .get(&url)
-                    .send()
-                    .await
-                    .map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
+                let (resp_res, attempt_retries) =
+                    network::proxy::send_idempotent_with_retry_counted(2, || client.get(&url).send()).await;
+                retries = retries.saturating_add(attempt_retries as u32);
+                let resp = resp_res.map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
                 last_ttfb_ms = ttfb_t0.elapsed().as_secs_f64() * 1000.0;
 
                 let status = resp.status();
@@ -2127,6 +2441,131 @@ mod core_phase11c_tests {
         let net_rec = core.prepare_network_for_resume(5, true);
         assert!(net_rec.did_refresh);
         assert_eq!(net_rec.reason, "network_recovered");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn make_test_wav_bytes(duration_frames: u32) -> Vec<u8> {
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let bits_per_sample: u16 = 16;
+        let data_bytes = duration_frames * channels as u32 * (bits_per_sample as u32 / 8);
+        let mut wav = Vec::with_capacity(44 + data_bytes as usize);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        wav.extend_from_slice(b"WAVE");
+        wav.extend_from_slice(b"fmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes());
+        wav.extend_from_slice(&1u16.to_le_bytes());
+        wav.extend_from_slice(&channels.to_le_bytes());
+        wav.extend_from_slice(&sample_rate.to_le_bytes());
+        let byte_rate = sample_rate * channels as u32 * (bits_per_sample as u32 / 8);
+        wav.extend_from_slice(&byte_rate.to_le_bytes());
+        let block_align = channels * (bits_per_sample / 8);
+        wav.extend_from_slice(&block_align.to_le_bytes());
+        wav.extend_from_slice(&bits_per_sample.to_le_bytes());
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&data_bytes.to_le_bytes());
+        wav.resize(44 + data_bytes as usize, 0);
+        wav
+    }
+
+    #[test]
+    fn start_progressive_stream_retries_transient_503_and_preserves_on_network_change() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let base = std::env::temp_dir().join(format!("flowly_retry_stream_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let core = FlowlyCore::new(
+            base.to_string_lossy().to_string(),
+            base.join("cache").to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        let wav = make_test_wav_bytes(22_050);
+        let wav_clone = wav.clone();
+        let addr: std::net::SocketAddr = core.rt.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                for attempt in 0..2 {
+                    let (mut sock, _) = listener.accept().await.unwrap();
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    if attempt == 0 {
+                        let _ = sock
+                            .write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                    } else {
+                        let hdr = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            wav_clone.len()
+                        );
+                        let _ = sock.write_all(hdr.as_bytes()).await;
+                        let _ = sock.write_all(&wav_clone).await;
+                    }
+                }
+            });
+            addr
+        });
+
+        let url = format!("http://{addr}/stream.wav");
+        let info = core
+            .start_progressive_stream_with_prebuffer(url, 12_000)
+            .expect("progressive stream should succeed after 503 retry");
+        assert!(info.retries_count >= 1, "expected retries_count >= 1, got {}", info.retries_count);
+        assert_ne!(info.raw_ptr, 0);
+
+        // Simulate Wi-Fi <-> Cellular interface switch: must refresh pool without cancelling active stream
+        let rec = core.prepare_network_for_resume(0, true);
+        assert!(rec.did_refresh);
+        let metrics = core
+            .progressive_stream_metrics(info.stream_id)
+            .expect("metrics present");
+        assert_ne!(
+            metrics.state_code,
+            progressive_stream::STREAM_STATE_CANCELLED,
+            "active progressive stream must not be cancelled on interface switch"
+        );
+
+        core.release_progressive_stream(info.stream_id);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn audio_cache_v2_prefers_flac_over_m4a_and_is_track_cached_works() {
+        let base = std::env::temp_dir().join(format!("flowly_flac_pref_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let core = FlowlyCore::new(
+            base.to_string_lossy().to_string(),
+            base.join("cache").to_string_lossy().to_string(),
+        )
+        .unwrap();
+
+        assert!(!core.is_track_cached("12345".into()));
+        let scope = core.rt.block_on(async { core.yandex.read().await.account_scope() });
+        let cache_key = format!("{scope}_ym_q0_12345");
+        let cache_dir = base.join("cache").join("ios_audio");
+        let _ = std::fs::create_dir_all(&cache_dir);
+        // Write valid m4a (ftyp) and valid flac (fLaC) headers (>= 256 bytes) for same key
+        let mut m4a = b"\x00\x00\x00\x18ftypM4A ".to_vec();
+        m4a.resize(256, 0);
+        let mut flac = b"fLaC\x00\x00\x00\x22".to_vec();
+        flac.resize(256, 0);
+        let _ = std::fs::write(cache_dir.join(format!("{cache_key}.m4a")), &m4a);
+        let _ = std::fs::write(cache_dir.join(format!("{cache_key}.flac")), &flac);
+
+        let hit = core.ios_audio_cache.lookup(&cache_key).expect("cache hit");
+        assert_eq!(hit.extension().and_then(|e| e.to_str()), Some("flac"));
+        assert!(core.is_track_cached("12345".into()));
+
+        // Consistency check: set_audio_quality & set_yandex_credentials keep lock-free cached_quality/scope in sync
+        core.set_audio_quality(1);
+        assert!(!core.is_track_cached("12345".into()), "q1 must not hit q0 cache");
+        core.set_audio_quality(0);
+        assert!(core.is_track_cached("12345".into()), "q0 must hit q0 cache");
+        core.set_yandex_credentials(Some("tok".into()), Some("User".into()), Some(777));
+        assert!(!core.is_track_cached("12345".into()), "new uid scope must isolate cache");
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -161,8 +161,9 @@ impl AudioCacheV2 {
     }
 
     /// Looks up a valid cached audio file by `cache_key`, touching `mtime` for LRU.
+    /// Prefers lossless extensions (`flac`, `wav`) before lossy (`m4a`, `mp3`, `ogg`).
     pub fn lookup(&self, cache_key: &str) -> Option<PathBuf> {
-        for ext in ["mp3", "m4a", "flac", "ogg", "wav"] {
+        for ext in ["flac", "wav", "m4a", "mp3", "ogg"] {
             let candidate = self.dir.join(format!("{cache_key}.{ext}"));
             if !candidate.exists() {
                 continue;

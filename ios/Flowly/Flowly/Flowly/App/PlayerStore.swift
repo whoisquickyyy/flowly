@@ -119,10 +119,14 @@ final class PlayerStore {
     var aiTagsEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_ai_tags") as? Bool ?? true {
         didSet { UserDefaults.standard.set(aiTagsEnabled, forKey: "flowly_ai_tags") }
     }
-    var audioQuality: UInt8 = UInt8(UserDefaults.standard.object(forKey: "flowly_quality") as? Int ?? 1) {
+    var audioQuality: UInt8 = UInt8(UserDefaults.standard.object(forKey: "flowly_quality") as? Int ?? 0) {
         didSet {
             UserDefaults.standard.set(Int(audioQuality), forKey: "flowly_quality")
-            core?.setAudioQuality(quality: audioQuality)
+            let q = audioQuality
+            let c = core
+            Task.detached(priority: .userInitiated) {
+                c?.setAudioQuality(quality: q)
+            }
         }
     }
     var preferredBackdropStyle: String = {
@@ -243,7 +247,21 @@ final class PlayerStore {
         return queue[idx + 1]
     }
     private var networkMonitor: NWPathMonitor?
+    @ObservationIgnored private var saveStateTask: Task<Void, Never>?
+    @ObservationIgnored private var saveStateGeneration: UInt64 = 0
+
+    func runDnsAbBenchmark() async -> String {
+        guard let core else { return "Core not ready" }
+        let report = await Task.detached(priority: .userInitiated) {
+            core.benchmarkDnsAb()
+        }.value
+        PerformanceCoordinator.shared.recordEvent(category: "DNS_AB", message: report)
+        return report
+    }
     private var wasNetworkSatisfied = true
+    @ObservationIgnored private var lastNetworkInterfaceKind: String?
+    @ObservationIgnored private let autoMixCoordinator = AutoMixTransitionCoordinator()
+    @ObservationIgnored private var prewarmedStreams: [String: FfiProgressiveStreamInfo] = [:]
     private var pendingWavePlayIntent = false
     private var userManuallyPausedWave = false
 
@@ -378,6 +396,18 @@ final class PlayerStore {
     private var likedTracksById: [String: FfiTrack] = [:]
     private(set) var likedTrackIds: Set<String> = []
     private(set) var dislikedTrackIds: Set<String> = []
+    private(set) var likedArtistIds: Set<String> = []
+    private(set) var likedArtistsSyncError: String? = nil
+    private var hasSyncedLikedArtists = false
+    private(set) var likedAlbumIds: Set<String> = []
+    private(set) var likedPlaylistIds: Set<String> = []
+    private(set) var collectionSyncError: String? = nil
+    private var hasSyncedLikedAlbums = false
+    private var hasSyncedLikedPlaylists = false
+    private var offlineDownloadTask: Task<Void, Never>?
+    private(set) var offlineDownloadCompletedCount: Int = 0
+    private(set) var offlineDownloadTotalCount: Int = 0
+    let artistProfileCache = ArtistProfileCache<FfiArtistInfo>(maxEntries: 36, ttlSeconds: 1800)
     private(set) var totalLikedCount: Int = 0
     private(set) var isLibraryPartialFromCache: Bool = false
     var displayedLikedCount: Int { max(likedTracks.count, orderedLikedTrackIds.count, totalLikedCount) }
@@ -641,13 +671,25 @@ final class PlayerStore {
         audioEngine.onApproachingEnd = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                // Legacy rollback OR fallback if AutoMix 2.0 did not schedule
-                if !self.useAutoMixV2Execution
-                    || self.audioEngine.transitionState == .fallback
-                    || self.audioEngine.transitionState == .idle
-                    || self.audioEngine.transitionState == .cancelled {
-                    self.audioEngine.markApproachingTransitionStarted()
-                    await self.playNext(finished: true, useCrossfade: true)
+                let action = self.autoMixCoordinator.handleApproachingEnd(
+                    trackLoadGeneration: self.trackLoadGeneration,
+                    fromTrackId: self.currentTrack?.id,
+                    autoMixV2Enabled: self.useAutoMixV2Execution
+                )
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.duplicateLoadPreventedCount =
+                    self.autoMixCoordinator.duplicateLoadPreventedCount
+                switch action {
+                case .waitForActivePreparation, .ignore:
+                    return
+                case .triggerFallback(let reason):
+                    if !self.useAutoMixV2Execution
+                        || self.audioEngine.transitionState == .fallback
+                        || self.audioEngine.transitionState == .idle
+                        || self.audioEngine.transitionState == .cancelled {
+                        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelReason = reason
+                        self.audioEngine.markApproachingTransitionStarted()
+                        await self.playNext(finished: true, useCrossfade: true)
+                    }
                 }
             }
         }
@@ -686,6 +728,12 @@ final class PlayerStore {
         if let launchSignpost {
             StartupTelemetry.endInterval("AppLaunchToFirstHomeRender", launchSignpost)
             self.launchSignpost = nil
+        }
+        audioEngine.prewarmGraphIfNeeded()
+        Task.detached(priority: .utility) { [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            let c = await MainActor.run { self?.core }
+            c?.warmCensorCache()
         }
     }
 
@@ -760,8 +808,10 @@ final class PlayerStore {
             instance.setAudioQuality(quality: audioQuality)
             self.core = instance
             Task { await TrackAnalyzer.shared.configure(core: instance) }
-            Task.detached(priority: .utility) {
-                instance.warmCensorCache()
+            if firstHomeRendered {
+                Task.detached(priority: .utility) {
+                    instance.warmCensorCache()
+                }
             }
 
             let tokenToVerify = savedToken ?? KeychainHelper.load(key: Self.tokenKey)
@@ -1007,6 +1057,19 @@ final class PlayerStore {
         likedTracksById = [:]
         likedTrackIds = []
         dislikedTrackIds = []
+        likedArtistIds = []
+        likedArtistsSyncError = nil
+        hasSyncedLikedArtists = false
+        likedAlbumIds = []
+        likedPlaylistIds = []
+        collectionSyncError = nil
+        hasSyncedLikedAlbums = false
+        hasSyncedLikedPlaylists = false
+        offlineDownloadTask?.cancel()
+        offlineDownloadTask = nil
+        offlineDownloadCompletedCount = 0
+        offlineDownloadTotalCount = 0
+        artistProfileCache.clear()
         totalLikedCount = 0
         isLibraryPartialFromCache = false
         lastQueueSource = "—"
@@ -1834,10 +1897,18 @@ final class PlayerStore {
         let prevTrackId = currentTrack?.id
         trackLoadGeneration += 1
         let myGen = trackLoadGeneration
+        autoMixCoordinator.resetForTrackSwitch(newTrackLoadGeneration: myGen, reason: "track_switch")
         artworkTask?.cancel()
         videoshotTask?.cancel()
         analysisTask?.cancel()
         autoMixPrepTask?.cancel()
+        for (pid, pStream) in prewarmedStreams where pid != track.id {
+            let sid = pStream.streamId
+            if sid > 0, let core = self.core {
+                Task.detached(priority: .utility) { core.releaseProgressiveStream(streamId: sid) }
+            }
+            prewarmedStreams.removeValue(forKey: pid)
+        }
         artworkGeneration &+= 1
         let myArtGen = artworkGeneration
 
@@ -1909,7 +1980,7 @@ final class PlayerStore {
                     let fastResult: String? = await withTaskGroup(of: String?.self) { group in
                         group.addTask { await inflight.value }
                         group.addTask {
-                            try? await Task.sleep(nanoseconds: 120_000_000)
+                            try? await Task.sleep(nanoseconds: 250_000_000)
                             return nil
                         }
                         let first = await group.next() ?? nil
@@ -1926,11 +1997,8 @@ final class PlayerStore {
                         }
                         PerformanceCoordinator.shared.smartPreloadDiagnostics.cacheHitCount += 1
                     } else {
-                        inflight.cancel()
-                        activePreloadTasks.removeValue(forKey: track.id)
-                        Task.detached(priority: .userInitiated) {
-                            core.cancelPreloadDownload(trackId: track.id)
-                        }
+                        // Do NOT cancel in-flight preload if it's still downloading; let it finish into AudioCacheV2
+                        // while progressive streaming starts immediately without throwing away downloaded bytes.
                         progressiveFallbackReason = nil
                     }
                 } else {
@@ -1974,13 +2042,42 @@ final class PlayerStore {
                     var streamIsClean = false
                     if let cleanId {
                         if censorBypassEnabled {
+                            let cleanCached = await Task.detached(priority: .userInitiated) {
+                                core.isTrackCached(trackId: cleanId)
+                            }.value
+                            let origCached = cleanCached ? false : await Task.detached(priority: .userInitiated) {
+                                core.isTrackCached(trackId: track.id)
+                            }.value
                             do {
-                                let info = try await Task.detached(priority: .userInitiated) {
-                                    try core.startProgressiveStream(trackId: cleanId)
-                                }.value
-                                streamInfo = info
-                                streamIsClean = true
-                                uncutStatus = .confirmedUncut
+                                let info: FfiProgressiveStreamInfo?
+                                if cleanCached || !origCached {
+                                    info = try await Task.detached(priority: .userInitiated) {
+                                        try core.startProgressiveStream(trackId: cleanId)
+                                    }.value
+                                } else {
+                                    // Original is cached locally; bound UNCUT network probe to 1.5s so unreachable cleanId cannot stall cached playback
+                                    info = await withTaskGroup(of: FfiProgressiveStreamInfo?.self) { group in
+                                        group.addTask {
+                                            try? await Task.detached(priority: .userInitiated) {
+                                                try core.startProgressiveStream(trackId: cleanId)
+                                            }.value
+                                        }
+                                        group.addTask {
+                                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                                            return nil
+                                        }
+                                        let first = await group.next() ?? nil
+                                        group.cancelAll()
+                                        return first
+                                    }
+                                }
+                                if let info {
+                                    streamInfo = info
+                                    streamIsClean = true
+                                    uncutStatus = .confirmedUncut
+                                } else {
+                                    uncutStatus = .uncutUnavailable
+                                }
                             } catch {
                                 uncutStatus = .uncutUnavailable
                             }
@@ -1994,11 +2091,16 @@ final class PlayerStore {
                         }
                         return
                     }
+                    if streamInfo == nil, let prewarmed = prewarmedStreams.removeValue(forKey: track.id) {
+                        streamInfo = prewarmed
+                    }
                     if streamInfo == nil {
                         do {
-                            streamInfo = try await Task.detached(priority: .userInitiated) {
+                            let info = try await Task.detached(priority: .userInitiated) {
                                 try core.startProgressiveStream(trackId: track.id)
                             }.value
+                            streamInfo = info
+                            PerformanceCoordinator.shared.smartPreloadDiagnostics.lastRetryCount = Int(info.retriesCount)
                         } catch {
                             progressiveFallbackReason = error.localizedDescription
                         }
@@ -2248,6 +2350,20 @@ final class PlayerStore {
 
             let normGain = await resolveCachedNormalizationGain(for: track.id, effectiveKey: curEffKey)
 
+            var preopenedFile: AVAudioFile? = nil
+            var preopenedDetails: AudioStreamDetails? = nil
+            if audioEngine.preparedDeckURL != url {
+                let opened = await Task.detached(priority: .userInitiated) { () -> (AVAudioFile, AudioStreamDetails)? in
+                    guard let f = try? AVAudioFile(forReading: url), f.processingFormat.sampleRate > 0 else { return nil }
+                    let dur = Double(f.length) / f.processingFormat.sampleRate
+                    let det = AudioStreamDetails.inspect(url: url, file: f, durationSec: dur)
+                    return (f, det)
+                }.value
+                guard trackLoadGeneration == myGen else { return }
+                preopenedFile = opened?.0
+                preopenedDetails = opened?.1
+            }
+
             try audioEngine.playLocalFile(
                 url: url,
                 startAtSec: startAtSec,
@@ -2258,7 +2374,9 @@ final class PlayerStore {
                 outgoingRampRate: outgoingRampRate,
                 volumeCurve: volumeCurve,
                 eqMode: eqMode,
-                effectMode: effectMode
+                effectMode: effectMode,
+                preopenedFile: preopenedFile,
+                preopenedDetails: preopenedDetails
             )
             let audioPrepElapsedMs = (CFAbsoluteTimeGetCurrent() - prepStartTs) * 1000.0
             let skipToAudioElapsedMs = (CFAbsoluteTimeGetCurrent() - resolveStartTs) * 1000.0
@@ -2606,17 +2724,32 @@ final class PlayerStore {
         let monitor = NWPathMonitor()
         monitor.pathUpdateHandler = { [weak self] path in
             let satisfied = path.status == .satisfied
+            let interfaceKind: String = if path.usesInterfaceType(.wifi) {
+                "wifi"
+            } else if path.usesInterfaceType(.cellular) {
+                "cellular"
+            } else if path.usesInterfaceType(.wiredEthernet) {
+                "wired"
+            } else {
+                "other"
+            }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let recovered = !self.wasNetworkSatisfied && satisfied
+                let interfaceChanged = satisfied
+                    && self.lastNetworkInterfaceKind != nil
+                    && self.lastNetworkInterfaceKind != interfaceKind
                 self.wasNetworkSatisfied = satisfied
-                if recovered {
+                if satisfied {
+                    self.lastNetworkInterfaceKind = interfaceKind
+                }
+                if recovered || interfaceChanged {
                     if let core = self.core {
                         let res = await Task.detached(priority: .userInitiated) {
                             core.prepareNetworkForResume(idleSecs: 0, networkChanged: true)
                         }.value
                         var rd = PerformanceCoordinator.shared.resumeDiagnostics
-                        rd.lastReconnectReason = res.reason
+                        rd.lastReconnectReason = interfaceChanged && !recovered ? "interface_\(interfaceKind)" : res.reason
                         if res.didRefresh {
                             rd.staleConnectionRecoveries += 1
                         }
@@ -3386,6 +3519,19 @@ final class PlayerStore {
         }
     }
 
+    func offlineAvailability(for tracks: [FfiTrack]) -> OfflineAvailabilityState {
+        OfflineAvailabilityState.compute(trackIds: tracks.map(\.id)) { isDownloadedOffline($0) }
+    }
+
+    func cancelOfflineDownload() {
+        offlineDownloadTask?.cancel()
+        offlineDownloadTask = nil
+        isDownloadingOffline = false
+        offlineDownloadProgress = nil
+        offlineDownloadCompletedCount = 0
+        offlineDownloadTotalCount = 0
+    }
+
     func downloadTracksOffline(_ tracks: [FfiTrack]) async {
         guard !isDownloadingOffline, !tracks.isEmpty else { return }
         isDownloadingOffline = true
@@ -3393,18 +3539,34 @@ final class PlayerStore {
         if pending.isEmpty {
             isDownloadingOffline = false
             offlineDownloadProgress = nil
+            offlineDownloadCompletedCount = 0
+            offlineDownloadTotalCount = 0
             Haptics.success()
             return
         }
-        var doneCount = 0
-        for track in pending {
-            offlineDownloadProgress = "\(doneCount) / \(pending.count)"
-            _ = await downloadTrackOffline(track)
-            doneCount += 1
+        offlineDownloadCompletedCount = 0
+        offlineDownloadTotalCount = pending.count
+        let task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            var doneCount = 0
+            for track in pending {
+                if Task.isCancelled { break }
+                self.offlineDownloadCompletedCount = doneCount
+                self.offlineDownloadProgress = "\(doneCount) / \(pending.count)"
+                _ = await self.downloadTrackOffline(track)
+                doneCount += 1
+            }
+            self.offlineDownloadCompletedCount = doneCount
+            self.offlineDownloadProgress = nil
+            self.offlineDownloadTotalCount = 0
+            self.isDownloadingOffline = false
+            self.offlineDownloadTask = nil
+            if !Task.isCancelled {
+                Haptics.success()
+            }
         }
-        offlineDownloadProgress = nil
-        isDownloadingOffline = false
-        Haptics.success()
+        offlineDownloadTask = task
+        await task.value
     }
 
     func clearQueue() {
@@ -4138,8 +4300,87 @@ final class PlayerStore {
 
     func loadArtistInfo(name: String) async -> FfiArtistInfo? {
         guard let core else { return nil }
-        return try? await Task.detached {
-            try core.fetchArtistInfo(artistName: name)
+        return await artistProfileCache.getOrLoad(artistName: name) {
+            try? await Task.detached {
+                try core.fetchArtistInfo(artistName: name)
+            }.value
+        }
+    }
+
+    func loadArtistTracks(artistId: String, page: Int = 0, pageSize: Int = 100) async -> [FfiTrack] {
+        guard let core else { return [] }
+        let p = UInt32(max(0, page))
+        let s = UInt32(max(1, min(100, pageSize)))
+        return (try? await Task.detached {
+            try core.fetchArtistTracks(artistId: artistId, page: p, pageSize: s)
+        }.value) ?? []
+    }
+
+    func isArtistLiked(artistId: String) -> Bool {
+        let raw = artistId.hasPrefix("ym:") ? String(artistId.dropFirst(3)) : artistId
+        return likedArtistIds.contains(raw)
+    }
+
+    func syncLikedArtists(force: Bool = false) async {
+        guard isAuthorized, let core else { return }
+        guard force || !hasSyncedLikedArtists else { return }
+        if let ids = try? await Task.detached(priority: .utility, operation: {
+            try core.fetchLikedArtistIds()
+        }).value {
+            likedArtistIds = Set(ids)
+            hasSyncedLikedArtists = true
+            likedArtistsSyncError = nil
+        }
+    }
+
+    @discardableResult
+    func toggleArtistFollow(artistId: String) async -> Bool {
+        guard isAuthorized, let core else {
+            likedArtistsSyncError = "Войдите в аккаунт Яндекс Музыки для подписки"
+            return false
+        }
+        let raw = artistId.hasPrefix("ym:") ? String(artistId.dropFirst(3)) : artistId
+        guard !raw.isEmpty else { return false }
+        let targetLiked = !likedArtistIds.contains(raw)
+        if targetLiked {
+            likedArtistIds.insert(raw)
+        } else {
+            likedArtistIds.remove(raw)
+        }
+        likedArtistsSyncError = nil
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try core.setArtistLike(artistId: raw, liked: targetLiked)
+            }.value
+            hasSyncedLikedArtists = true
+            return true
+        } catch {
+            // Revert optimistic update on real API failure (never fake local-only follow)
+            if targetLiked {
+                likedArtistIds.remove(raw)
+            } else {
+                likedArtistIds.insert(raw)
+            }
+            likedArtistsSyncError = "Не удалось синхронизировать подписку с Яндексом"
+            return false
+        }
+    }
+
+    func personalStats(forArtistName artistName: String) async -> ArtistPersonalStats {
+        let trimmed = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let key = trimmed.lowercased()
+        let plays = artistPlayCounts[key] ?? 0
+        let likedSnapshot = likedTracks.map(\.artist)
+        let historySnapshot = history.map { (artist: $0.artist, durationSec: Int($0.durationSec)) }
+        let topNames = historyBasedArtists(limit: 50).map(\.name)
+        return await Task.detached(priority: .utility) {
+            ArtistPersonalStatsCalculator.compute(
+                artistName: trimmed,
+                playsCount: plays,
+                likedArtists: likedSnapshot,
+                historyEntries: historySnapshot,
+                topArtistNames: topNames
+            )
         }.value
     }
 
@@ -4148,6 +4389,158 @@ final class PlayerStore {
         return (try? await Task.detached {
             try core.fetchAlbumTracks(albumId: albumId)
         }.value) ?? []
+    }
+
+    func loadAlbumDetails(albumId: String) async -> FfiAlbumDetails? {
+        guard let core else { return nil }
+        return try? await Task.detached {
+            try core.fetchAlbumDetails(albumId: albumId)
+        }.value
+    }
+
+    func syncLikedAlbums(force: Bool = false) async {
+        guard isAuthorized, let core else { return }
+        guard force || !hasSyncedLikedAlbums else { return }
+        if let ids = try? await Task.detached(priority: .utility, operation: {
+            try core.fetchLikedAlbumIds()
+        }).value {
+            likedAlbumIds = Set(ids)
+            hasSyncedLikedAlbums = true
+            collectionSyncError = nil
+        }
+    }
+
+    @discardableResult
+    func toggleAlbumLike(albumId: String) async -> Bool {
+        guard isAuthorized, let core else {
+            collectionSyncError = "Войдите в аккаунт Яндекс Музыки"
+            return false
+        }
+        let target = !likedAlbumIds.contains(albumId)
+        if target { likedAlbumIds.insert(albumId) } else { likedAlbumIds.remove(albumId) }
+        collectionSyncError = nil
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try core.setAlbumLike(albumId: albumId, liked: target)
+            }.value
+            hasSyncedLikedAlbums = true
+            return true
+        } catch {
+            if target { likedAlbumIds.remove(albumId) } else { likedAlbumIds.insert(albumId) }
+            collectionSyncError = "Не удалось сохранить альбом в Яндексе"
+            return false
+        }
+    }
+
+    func syncLikedPlaylists(force: Bool = false) async {
+        guard isAuthorized, let core else { return }
+        guard force || !hasSyncedLikedPlaylists else { return }
+        if let ids = try? await Task.detached(priority: .utility, operation: {
+            try core.fetchLikedPlaylistIds()
+        }).value {
+            likedPlaylistIds = Set(ids)
+            hasSyncedLikedPlaylists = true
+            collectionSyncError = nil
+        }
+    }
+
+    @discardableResult
+    func togglePlaylistLike(_ playlist: FfiPlaylist) async -> Bool {
+        guard isAuthorized, let core,
+              let ownerUid = playlist.ownerUid,
+              let kind = playlist.kind else {
+            collectionSyncError = "Синхронизация доступна только для плейлистов Яндекс Музыки"
+            return false
+        }
+        let target = !likedPlaylistIds.contains(playlist.id)
+        if target { likedPlaylistIds.insert(playlist.id) } else { likedPlaylistIds.remove(playlist.id) }
+        collectionSyncError = nil
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try core.setPlaylistLike(ownerUid: ownerUid, kind: kind, liked: target)
+            }.value
+            hasSyncedLikedPlaylists = true
+            return true
+        } catch {
+            if target { likedPlaylistIds.remove(playlist.id) } else { likedPlaylistIds.insert(playlist.id) }
+            collectionSyncError = "Не удалось обновить лайк плейлиста"
+            return false
+        }
+    }
+
+    @discardableResult
+    func renamePlaylist(_ playlist: FfiPlaylist, newTitle: String) async -> FfiPlaylist? {
+        let trimmed = newTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, isAuthorized, let core, playlist.isOwn, let kind = playlist.kind else {
+            collectionSyncError = "Можно переименовывать только свои плейлисты"
+            return nil
+        }
+        let oldTitle = playlist.title
+        var updated = playlist
+        updated.title = trimmed
+        if let idx = playlists.firstIndex(where: { $0.id == playlist.id }) {
+            playlists[idx] = updated
+        }
+        collectionSyncError = nil
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try core.renameYandexPlaylist(kind: kind, newTitle: trimmed)
+            }.value
+            return updated
+        } catch {
+            if let idx = playlists.firstIndex(where: { $0.id == playlist.id }) {
+                var reverted = playlists[idx]
+                reverted.title = oldTitle
+                playlists[idx] = reverted
+            }
+            collectionSyncError = "Не удалось переименовать плейлист"
+            return nil
+        }
+    }
+
+    func removeTrackFromPlaylist(_ playlist: FfiPlaylist, at index: Int) async -> FfiPlaylist? {
+        guard isAuthorized, let core, playlist.isOwn,
+              let kind = playlist.kind,
+              let revision = playlist.revision,
+              playlist.tracks.indices.contains(index) else {
+            collectionSyncError = "Редактирование доступно только для ваших плейлистов"
+            return nil
+        }
+        let previous = playlist
+        var updated = playlist
+        updated.tracks.remove(at: index)
+        if let idx = playlists.firstIndex(where: { $0.id == playlist.id }) {
+            playlists[idx] = updated
+        }
+        collectionSyncError = nil
+        do {
+            let newRev = try await Task.detached(priority: .userInitiated) {
+                try core.removeTrackFromYandexPlaylist(
+                    kind: kind,
+                    revision: revision,
+                    fromIndex: UInt32(index),
+                    toIndex: UInt32(index + 1)
+                )
+            }.value
+            updated.revision = newRev
+            if let idx = playlists.firstIndex(where: { $0.id == playlist.id }) {
+                playlists[idx] = updated
+            }
+            return updated
+        } catch {
+            // Roll back optimistic removal and refresh authoritative playlists on revision conflict
+            if let idx = playlists.firstIndex(where: { $0.id == playlist.id }) {
+                playlists[idx] = previous
+            }
+            collectionSyncError = "Конфликт версии плейлиста или ошибка сети — изменения отменены"
+            if let fresh = try? await Task.detached(priority: .utility, operation: {
+                try core.fetchPlaylists()
+            }).value {
+                self.playlists = fresh
+                return fresh.first { $0.id == playlist.id }
+            }
+            return previous
+        }
     }
 
     func resolveTrackForTransition(_ track: FfiTrack, analyzeSynchronously: Bool = true) async -> (url: URL, analysis: TrackAudioAnalysis?)? {
@@ -4248,15 +4641,17 @@ final class PlayerStore {
 
     private func adaptivePreloadDepth() -> Int {
         let perf = PerformanceCoordinator.shared
-        if perf.profile != .normal || perf.isLowPowerMode {
+        // Priority: 1 next track in all modes (Normal/Eco/Thermal/LPM/Background).
+        // Secondary preloads (depth 2) only when Normal + foreground + resources free.
+        if !perf.shouldAllowSecondaryPrefetch || !activePreloadTasks.isEmpty {
             return 1
         }
         if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: NSHomeDirectory()),
            let freeBytes = attrs[.systemFreeSize] as? NSNumber,
            freeBytes.uint64Value < 2 * 1024 * 1024 * 1024 {
-            return 2
+            return 1
         }
-        return perf.isFrequentSkipMode ? 4 : 3
+        return 2
     }
 
     private func preloadNextTrack() {
@@ -4445,9 +4840,25 @@ final class PlayerStore {
         let toId = nextTrack.id
         let ctx = playbackContext.apiContext
         let isWaveCtx = playbackContext.isWave
+        let prepTransitionId = UUID()
+        let prepDeadlineSec = max(audioEngine.transitionPrepLeadSec - 0.5, 4.0)
+        guard autoMixCoordinator.beginPreparation(
+            transitionId: prepTransitionId,
+            trackLoadGeneration: startGen,
+            fromTrackId: fromId,
+            toTrackId: toId,
+            deadlineSec: prepDeadlineSec
+        ) else {
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.duplicateLoadPreventedCount =
+                autoMixCoordinator.duplicateLoadPreventedCount
+            return
+        }
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = "Preparing"
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelReason = nil
 
         let task = Task { @MainActor [weak self] in
             guard let self else { return }
+            let prepT0 = CFAbsoluteTimeGetCurrent()
             let prepTaskId = PerformanceCoordinator.shared.beginTrackedTask(category: "AutoMixPrep", reason: "prepare_next_deck")
             var prepStatus = "completed"
             var prepCancelReason: String? = nil
@@ -4460,18 +4871,42 @@ final class PlayerStore {
                 nextURL = URL(fileURLWithPath: offlinePath)
             } else if let cached = self.resolvedPathCache[toId], FileManager.default.fileExists(atPath: cached.path) {
                 nextURL = URL(fileURLWithPath: cached.path)
-            } else if let inflight = self.activePreloadTasks[toId], let path = await inflight.value {
-                nextURL = URL(fileURLWithPath: path)
-            } else if self.progressiveStreamingEnabled {
+            } else if let prewarmed = self.prewarmedStreams.removeValue(forKey: toId) {
+                if let hitPath = prewarmed.cachedPath, prewarmed.rawPtr == 0 {
+                    nextURL = URL(fileURLWithPath: hitPath)
+                } else if prewarmed.rawPtr != 0 {
+                    nextProgressiveStream = prewarmed
+                }
+            } else if let inflight = self.activePreloadTasks[toId] {
+                // Bounded wait (350 ms) so a large FLAC preload never blocks AutoMix indefinitely;
+                // do NOT cancel inflight preload — let it finish into AudioCacheV2 while streaming starts.
+                let fastPath: String? = await withTaskGroup(of: String?.self) { group in
+                    group.addTask { await inflight.value }
+                    group.addTask {
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        return nil
+                    }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first
+                }
+                if let fastPath, FileManager.default.fileExists(atPath: fastPath) {
+                    nextURL = URL(fileURLWithPath: fastPath)
+                }
+            }
+            if nextURL == nil && nextProgressiveStream == nil && self.progressiveStreamingEnabled {
                 let targetId: String = await Task.detached(priority: .userInitiated) { [censorBypassEnabled = self.censorBypassEnabled] in
                     if censorBypassEnabled, let cid = core.resolveCleanTrackId(trackId: toId) {
                         return cid
                     }
                     return toId
                 }.value
+                let adaptivePrebufferFrames: UInt32 = self.lastNetworkInterfaceKind == "cellular" ? 16_384 : 12_288
                 if let info = try? await Task.detached(priority: .userInitiated, operation: {
-                    try core.startProgressiveStream(trackId: targetId)
+                    try core.startProgressiveStreamWithPrebuffer(trackId: targetId, initialPrebufferFrames: adaptivePrebufferFrames)
                 }).value {
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.retryCount += Int(info.retriesCount)
+                    PerformanceCoordinator.shared.smartPreloadDiagnostics.lastRetryCount = Int(info.retriesCount)
                     if let hitPath = info.cachedPath, info.rawPtr == 0 {
                         nextURL = URL(fileURLWithPath: hitPath)
                     } else if info.rawPtr != 0 {
@@ -4484,6 +4919,7 @@ final class PlayerStore {
                 nextURL = resolved.url
             }
             guard !Task.isCancelled,
+                  self.autoMixCoordinator.isValid(transitionId: prepTransitionId, trackLoadGeneration: startGen),
                   self.trackLoadGeneration == startGen,
                   self.currentTrack?.id == fromId,
                   self.audioEngine.isPlaying else {
@@ -4492,15 +4928,22 @@ final class PlayerStore {
                 }
                 prepStatus = "cancelled"
                 prepCancelReason = "track_changed_or_stopped"
+                self.autoMixCoordinator.markFallback(transitionId: prepTransitionId, trackLoadGeneration: startGen, reason: "track_changed_or_stopped")
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelReason = "track_changed_or_stopped"
                 return
             }
             guard nextURL != nil || nextProgressiveStream != nil else {
                 prepStatus = "failed"
                 prepCancelReason = "incoming_resolution_failed"
+                self.autoMixCoordinator.markFallback(transitionId: prepTransitionId, trackLoadGeneration: startGen, reason: "incoming_resolution_failed")
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.fallback.rawValue
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = "Incoming track resolution failed"
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelReason = "incoming_resolution_failed"
                 return
             }
+            let prepWaitMs = (CFAbsoluteTimeGetCurrent() - prepT0) * 1000.0
+            _ = self.autoMixCoordinator.markReady(transitionId: prepTransitionId, trackLoadGeneration: startGen, waitMs: prepWaitMs)
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.prepWaitMs = prepWaitMs
 
             let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromId)
             let toAnalysis = core.getCachedAudioAnalysis(trackId: toId)
@@ -4512,13 +4955,29 @@ final class PlayerStore {
             let toDur = toAnalysis?.durationSec ?? Double(nextTrack.durationSec)
 
             let manualInput = self.buildManualTransitionInput(fromId: fromId, toId: toId)
+            let customRule = TransitionStore.shared.rule(contextId: self.currentContextName, from: fromId, to: toId)
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.requestedPreset =
+                customRule?.preset.rawValue ?? (self.smartAutoMixEnabled ? "AutoMix" : "EqualPowerCrossfade")
+            PerformanceCoordinator.shared.autoMixExecutionDiagnostics.incomingBufferMs =
+                nextProgressiveStream?.bufferReadyMs ?? 0
+
+            let fallbackDecision = AutoMixFallbackPlanner.plan(
+                hasDspReady: (fromAnalysis != nil && toAnalysis != nil),
+                hasIncomingPcmReady: (nextURL != nil || nextProgressiveStream != nil),
+                remainingSec: max(0, fromDur - fromPos),
+                requestedDurationSec: customRule?.durationSec(bpm: fromAnalysis?.bpm ?? 124) ?? max(self.crossfadeSec, 2.0)
+            )
+            if let reason = fallbackDecision.fallbackReason {
+                PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason = reason
+            }
+
             let settings = AutoMixSettingsInput(
                 enabled: self.crossfadeSec > 0 || self.smartAutoMixEnabled,
                 smartAutomixEnabled: self.smartAutoMixEnabled,
-                preferredCrossfadeSec: max(self.crossfadeSec, 2.0),
+                preferredCrossfadeSec: max(fallbackDecision.durationSec, 1.5),
                 targetLufs: self.loudnessNormalizationMode.targetLufs,
                 preservePitchTempoSync: true,
-                maxTempoShiftRatio: 0.06
+                maxTempoShiftRatio: 0.08
             )
 
             let req = TransitionPlanRequest(
@@ -4557,9 +5016,12 @@ final class PlayerStore {
                 applyLoudnessNormalization: self.loudnessNormalizationEnabled
             ) { [weak self] in
                 guard let self,
+                      self.autoMixCoordinator.isValid(transitionId: prepTransitionId, trackLoadGeneration: startGen),
                       self.trackLoadGeneration == startGen,
                       self.currentTrack?.id == fromId else { return }
 
+                _ = self.autoMixCoordinator.markMixing(transitionId: prepTransitionId, trackLoadGeneration: startGen)
+                _ = self.autoMixCoordinator.markCompleted(transitionId: prepTransitionId, trackLoadGeneration: startGen)
                 self.trackLoadGeneration += 1
                 let playedSec = max(fromPos, plan.outStartSourceSec)
                 if playedSec > 1.0 {
@@ -4664,6 +5126,10 @@ final class PlayerStore {
                 }
             }
 
+            if scheduled {
+                _ = self.autoMixCoordinator.markScheduled(transitionId: prepTransitionId, trackLoadGeneration: startGen)
+            }
+
             if !scheduled {
                 var recoveredSchedule = false
                 if nextProgressiveStream != nil || nextURL != nil {
@@ -4685,8 +5151,11 @@ final class PlayerStore {
                             applyLoudnessNormalization: self.loudnessNormalizationEnabled
                         ) { [weak self] in
                             guard let self,
+                                  self.autoMixCoordinator.isValid(transitionId: prepTransitionId, trackLoadGeneration: startGen),
                                   self.trackLoadGeneration == startGen,
                                   self.currentTrack?.id == fromId else { return }
+                            _ = self.autoMixCoordinator.markMixing(transitionId: prepTransitionId, trackLoadGeneration: startGen)
+                            _ = self.autoMixCoordinator.markCompleted(transitionId: prepTransitionId, trackLoadGeneration: startGen)
                             self.trackLoadGeneration += 1
                             if let nextIdx = self.queue.firstIndex(where: { $0.id == toId }) {
                                 self.currentQueueIndex = nextIdx
@@ -4713,12 +5182,21 @@ final class PlayerStore {
                         }
                     }
                 }
+                if recoveredSchedule {
+                    _ = self.autoMixCoordinator.markScheduled(transitionId: prepTransitionId, trackLoadGeneration: startGen)
+                }
                 if !recoveredSchedule {
                     if let sid = nextProgressiveStream?.streamId, sid > 0 {
                         Task.detached(priority: .utility) { core.releaseProgressiveStream(streamId: sid) }
                     }
                     prepStatus = "fallback"
-                    prepCancelReason = PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason
+                    prepCancelReason = PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fallbackReason ?? "schedule_failed"
+                    PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelReason = prepCancelReason
+                    _ = self.autoMixCoordinator.markFallback(
+                        transitionId: prepTransitionId,
+                        trackLoadGeneration: startGen,
+                        reason: prepCancelReason ?? "schedule_failed"
+                    )
                     // Safe legacy rollback only if we are already inside crossfadeLeadSec; otherwise onApproachingEnd will handle
                     if (fromDur - self.audioEngine.liveCurrentTimeSec()) <= self.audioEngine.crossfadeLeadSec {
                         self.audioEngine.markApproachingTransitionStarted()
@@ -5126,8 +5604,10 @@ final class PlayerStore {
                     fallbackReason: plan.fallbackReason,
                     incomingTrackId: toId
                 )
-                let idealLead = max((fromDur - plan.outStartSourceSec) + 3.5, 8.0)
-                self.audioEngine.transitionPrepLeadSec = min(idealLead, max(fromDur - 6.0, 8.0))
+                let isNextCached = self.offlineFilePath(for: toId) != nil || self.resolvedPathCache[toId] != nil
+                let minLeadSec: Double = isNextCached ? 8.0 : 15.0
+                let idealLead = max((fromDur - plan.outStartSourceSec) + (isNextCached ? 3.5 : 8.0), minLeadSec)
+                self.audioEngine.transitionPrepLeadSec = min(idealLead, max(fromDur - 4.0, 8.0))
                 PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot(
                     fromTrackId: plan.fromTrackId,
                     toTrackId: plan.toTrackId,
@@ -5311,36 +5791,71 @@ final class PlayerStore {
     }
 
     func saveState() {
+        saveStateGeneration &+= 1
+        let gen = saveStateGeneration
+        saveStateTask?.cancel()
+        saveStateTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 450_000_000)
+            guard !Task.isCancelled, let self, self.saveStateGeneration == gen else { return }
+            self.flushSaveState(expectedGen: gen)
+        }
+    }
+
+    func saveStateNow() {
+        saveStateGeneration &+= 1
+        saveStateTask?.cancel()
+        flushSaveState(expectedGen: saveStateGeneration)
+    }
+
+    private func flushSaveState(expectedGen: UInt64) {
         syncQueueEntryIdsIfNeeded()
         let curIdx = resolvedCurrentQueueIndex ?? 0
         let windowStart = max(0, curIdx - 50)
         let windowEnd = min(queue.count, windowStart + 200)
-        let savedQueue = Array(queue[windowStart..<windowEnd]).map(PersistedTrack.init)
+        let savedQueueSlice = Array(queue[windowStart..<windowEnd])
         let savedEntryIds = Array(queueEntryIds[windowStart..<windowEnd])
-        let relativeCurIdx = queue.isEmpty ? nil : max(0, min(curIdx - windowStart, savedQueue.count - 1))
-        let relativeFrontier = queue.isEmpty ? 0 : max(0, min(committedFrontierIndex - windowStart, savedQueue.count - 1))
-
-        let state = PersistedPlayerState(
-            accountKey: activeAccountHash,
-            currentTrack: currentTrack.map(PersistedTrack.init),
-            currentTimeSec: audioEngine.currentTimeSec,
-            queue: savedQueue,
-            queueEntryIds: savedEntryIds,
-            currentQueueIndex: relativeCurIdx,
-            committedFrontierIndex: relativeFrontier,
-            history: Array(history.suffix(50)).map(PersistedTrack.init),
-            currentContextName: currentContextName,
-            selectedWaveSeed: selectedWaveSeed,
-            shuffleEnabled: shuffleEnabled,
-            playbackOrderModeRaw: playbackOrderMode.rawValue,
-            repeatMode: repeatMode.rawValue,
-            eqEnabled: eqEnabled,
-            activeEqPresetName: activeEqPresetName,
-            eqBands: eqBands,
-            censorBypassEnabled: censorBypassEnabled
-        )
+        let relativeCurIdx = queue.isEmpty ? nil : max(0, min(curIdx - windowStart, savedQueueSlice.count - 1))
+        let relativeFrontier = queue.isEmpty ? 0 : max(0, min(committedFrontierIndex - windowStart, savedQueueSlice.count - 1))
+        let accountKey = activeAccountHash
+        let curTrack = currentTrack
+        let curTime = audioEngine.currentTimeSec
+        let histSlice = Array(history.suffix(50))
+        let ctxName = currentContextName
+        let waveSeed = selectedWaveSeed
+        let shuf = shuffleEnabled
+        let orderRaw = playbackOrderMode.rawValue
+        let repRaw = repeatMode.rawValue
+        let eqOn = eqEnabled
+        let eqPreset = activeEqPresetName
+        let bands = eqBands
+        let censor = censorBypassEnabled
         let url = stateFileURL
-        Task.detached(priority: .utility) {
+
+        Task.detached(priority: .utility) { [weak self] in
+            let state = PersistedPlayerState(
+                accountKey: accountKey,
+                currentTrack: curTrack.map(PersistedTrack.init),
+                currentTimeSec: curTime,
+                queue: savedQueueSlice.map(PersistedTrack.init),
+                queueEntryIds: savedEntryIds,
+                currentQueueIndex: relativeCurIdx,
+                committedFrontierIndex: relativeFrontier,
+                history: histSlice.map(PersistedTrack.init),
+                currentContextName: ctxName,
+                selectedWaveSeed: waveSeed,
+                shuffleEnabled: shuf,
+                playbackOrderModeRaw: orderRaw,
+                repeatMode: repRaw,
+                eqEnabled: eqOn,
+                activeEqPresetName: eqPreset,
+                eqBands: bands,
+                censorBypassEnabled: censor
+            )
+            let isLatest = await MainActor.run { [weak self] in
+                guard let self else { return false }
+                return self.saveStateGeneration == expectedGen
+            }
+            guard isLatest else { return }
             if let data = try? JSONEncoder().encode(state) {
                 try? data.write(to: url, options: .atomic)
             }

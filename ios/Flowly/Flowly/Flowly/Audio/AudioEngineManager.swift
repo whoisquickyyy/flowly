@@ -91,7 +91,10 @@ struct AudioStreamDetails: Equatable {
             codec = ext.uppercased()
             isLossless = true
         case "m4a":
-            if formatId == kAudioFormatAppleLossless {
+            if formatId == kAudioFormatFLAC {
+                codec = "FLAC"
+                isLossless = true
+            } else if formatId == kAudioFormatAppleLossless {
                 codec = "ALAC"
                 isLossless = true
             } else {
@@ -212,6 +215,20 @@ final class AudioEngineManager {
         }
     }
 
+    private var isPreviewSessionActive = false
+    private var previewSavedWasPlaying = false
+    private var previewCurveTimer: DispatchSourceTimer?
+    private let previewDeckA = AVAudioPlayerNode()
+    private let previewDeckB = AVAudioPlayerNode()
+    private let previewInputMixerA = AVAudioMixerNode()
+    private let previewInputMixerB = AVAudioMixerNode()
+    private let previewEqA = AVAudioUnitEQ(numberOfBands: 2)
+    private let previewEqB = AVAudioUnitEQ(numberOfBands: 2)
+    private let previewVarispeedA = AVAudioUnitVarispeed()
+    private let previewVarispeedB = AVAudioUnitVarispeed()
+    private let previewMixerA = AVAudioMixerNode()
+    private let previewMixerB = AVAudioMixerNode()
+
     private var streamA: ProgressiveDeckStream?
     private var streamB: ProgressiveDeckStream?
     var onReleaseProgressiveStream: ((UInt64) -> Void)?
@@ -219,7 +236,7 @@ final class AudioEngineManager {
     var onSeekProgressiveStream: ((UInt64, Double) async -> FfiProgressiveSeekResult)?
     var onProgressiveSeekCompleted: ((Double, Bool) -> Void)?
     private(set) var isBufferingSeek: Bool = false
-    private var preparedDeckURL: URL?
+    private(set) var preparedDeckURL: URL?
     private var preparedDeckFile: AVAudioFile?
     private var preparedDeckDetails: AudioStreamDetails?
     private var preparedDeckTask: Task<Void, Never>?
@@ -309,6 +326,11 @@ final class AudioEngineManager {
         updateCurrentOutputDevice()
     }
 
+    /// Pre-warms the AVAudioEngine graph once on MainActor so first playback avoids AU setup latency.
+    func prewarmGraphIfNeeded() {
+        ensureGraphConfigured()
+    }
+
     private func ensureGraphConfigured() {
         guard !graphConfigured else { return }
         graphConfigured = true
@@ -316,11 +338,13 @@ final class AudioEngineManager {
     }
 
     private func setupGraph() {
-        [deckA, deckB, deckInputMixerA, deckInputMixerB, deckEqA, deckEqB, varispeedA, varispeedB, pitchA, pitchB, mixerA, mixerB, preamp, eq, reverb, limiter].forEach {
+        [deckA, deckB, deckInputMixerA, deckInputMixerB, deckEqA, deckEqB, varispeedA, varispeedB, pitchA, pitchB, mixerA, mixerB,
+         previewDeckA, previewDeckB, previewInputMixerA, previewInputMixerB, previewEqA, previewEqB, previewVarispeedA, previewVarispeedB, previewMixerA, previewMixerB,
+         preamp, eq, reverb, limiter].forEach {
             engine.attach($0)
         }
 
-        for deckEq in [deckEqA, deckEqB] {
+        for deckEq in [deckEqA, deckEqB, previewEqA, previewEqB] {
             let band = deckEq.bands[0]
             band.filterType = .lowShelf
             band.frequency = 120
@@ -375,6 +399,16 @@ final class AudioEngineManager {
         engine.connect(pitchB, to: mixerB, format: nil)
         engine.connect(mixerA, to: preamp, format: nil)
         engine.connect(mixerB, to: preamp, format: nil)
+        engine.connect(previewDeckA, to: previewInputMixerA, format: nil)
+        engine.connect(previewInputMixerA, to: previewEqA, format: nil)
+        engine.connect(previewEqA, to: previewVarispeedA, format: nil)
+        engine.connect(previewVarispeedA, to: previewMixerA, format: nil)
+        engine.connect(previewDeckB, to: previewInputMixerB, format: nil)
+        engine.connect(previewInputMixerB, to: previewEqB, format: nil)
+        engine.connect(previewEqB, to: previewVarispeedB, format: nil)
+        engine.connect(previewVarispeedB, to: previewMixerB, format: nil)
+        engine.connect(previewMixerA, to: preamp, format: nil)
+        engine.connect(previewMixerB, to: preamp, format: nil)
         engine.connect(preamp, to: eq, format: nil)
         engine.connect(eq, to: reverb, format: nil)
         engine.connect(reverb, to: limiter, format: nil)
@@ -382,6 +416,8 @@ final class AudioEngineManager {
 
         mixerA.outputVolume = 1.0
         mixerB.outputVolume = 0.0
+        previewMixerA.outputVolume = 0.0
+        previewMixerB.outputVolume = 0.0
     }
 
     func prepareInactiveDeck(url: URL) {
@@ -547,8 +583,8 @@ final class AudioEngineManager {
         volumeCurve: TransitionVolumeCurve = .smooth
     ) throws {
         ensureGraphConfigured()
-        try? AVAudioSession.sharedInstance().setActive(true)
         if !engine.isRunning {
+            try? AVAudioSession.sharedInstance().setActive(true)
             try engine.start()
         }
 
@@ -688,11 +724,13 @@ final class AudioEngineManager {
         outgoingRampRate: Float = 1.0,
         volumeCurve: TransitionVolumeCurve = .smooth,
         eqMode: TransitionEqMode = .centerBassSwap,
-        effectMode: TransitionEffectMode = .none
+        effectMode: TransitionEffectMode = .none,
+        preopenedFile: AVAudioFile? = nil,
+        preopenedDetails: AudioStreamDetails? = nil
     ) throws {
         ensureGraphConfigured()
-        try? AVAudioSession.sharedInstance().setActive(true)
         if !engine.isRunning {
+            try? AVAudioSession.sharedInstance().setActive(true)
             try engine.start()
         }
 
@@ -702,6 +740,11 @@ final class AudioEngineManager {
             file = preFile
             inspectedDetails = preDetails
             lastPlayWasPreparedDeckHit = true
+            clearPreparedDeck()
+        } else if let preopenedFile, let preopenedDetails {
+            file = preopenedFile
+            inspectedDetails = preopenedDetails
+            lastPlayWasPreparedDeckHit = false
             clearPreparedDeck()
         } else {
             file = try AVAudioFile(forReading: url)
@@ -1064,6 +1107,7 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionId = newTransitionId
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.plannedStrategy = Self.strategyDisplayName(plan.strategy)
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.executedStrategy = Self.strategyDisplayName(plan.strategy)
+        PerformanceCoordinator.shared.autoMixExecutionDiagnostics.incomingBufferMs = incomingStream?.bufferReadyMs ?? 0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromAnalysisReady = plan.fromAnalysisVersion > 0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.toAnalysisReady = plan.toAnalysisVersion > 0
         PerformanceCoordinator.shared.autoMixExecutionDiagnostics.fromBpm = plan.fromBpm
@@ -1406,7 +1450,7 @@ final class AudioEngineManager {
                 let handoffT0 = CACurrentMediaTime()
                 if let inStream = inStreamOpt {
                     let st = inStream.stateCodePtr.pointee
-                    if st == 2 || st == 4 || st == 5 {
+                    if st == 4 || st == 5 {
                         // Incoming progressive stream errored or was cancelled; NEVER silence outgoing deck prematurely.
                         self.cancelScheduledTransition(reason: "Incoming progressive stream unavailable (state=\(st))")
                         PerformanceCoordinator.shared.handoffAndSeekDiagnostics.lastHandoffMode = "\(handoffModeLabel) (deferred)"
@@ -2084,6 +2128,7 @@ final class AudioEngineManager {
             }
         }
 
+        guard !isPreviewSessionActive else { return }
         if isPlaying,
            !prepTransitionFired,
            transitionState == .idle || transitionState == .completed || transitionState == .cancelled || transitionState == .fallback,
@@ -2308,5 +2353,171 @@ final class AudioEngineManager {
         default:
             currentOutputDeviceIcon = "speaker.wave.2.fill"
         }
+    }
+
+    // MARK: - Isolated Mix Studio Preview (Non-Destructive)
+
+    func beginIsolatedPreviewSession() {
+        ensureGraphConfigured()
+        guard !isPreviewSessionActive else { return }
+        previewSavedWasPlaying = isPlaying
+        isPreviewSessionActive = true
+        if isPlaying {
+            (activeDeck == .a ? deckA : deckB).pause()
+            if isCrossfading {
+                (activeDeck == .a ? deckB : deckA).pause()
+            }
+            isPlaying = false
+        }
+    }
+
+    func playIsolatedTransitionPreview(
+        fromURL: URL,
+        toURL: URL,
+        outStartSec: Double,
+        inStartSec: Double,
+        preRollSec: Double,
+        fadeSec: Double,
+        postRollSec: Double,
+        tempoRate: Float,
+        outRampRate: Float,
+        volumeCurve: TransitionVolumeCurve,
+        eqMode: TransitionEqMode,
+        effectMode: TransitionEffectMode
+    ) throws {
+        beginIsolatedPreviewSession()
+        stopIsolatedPreviewNodesOnly()
+
+        if !engine.isRunning {
+            try AVAudioSession.sharedInstance().setActive(true)
+            try engine.start()
+        }
+
+        let fileOut = try AVAudioFile(forReading: fromURL)
+        let fileIn = try AVAudioFile(forReading: toURL)
+        let srOut = max(fileOut.processingFormat.sampleRate, 1)
+        let srIn = max(fileIn.processingFormat.sampleRate, 1)
+
+        let outDurTotal = preRollSec + fadeSec
+        let outFrameStart = AVAudioFramePosition(max(0, outStartSec) * srOut)
+        let outMaxFrames = max(0, fileOut.length - outFrameStart)
+        let outFrameCount = AVAudioFrameCount(min(Double(outMaxFrames), outDurTotal * srOut))
+
+        let inDurTotal = fadeSec + postRollSec
+        let inFrameStart = AVAudioFramePosition(max(0, inStartSec) * srIn)
+        let inMaxFrames = max(0, fileIn.length - inFrameStart)
+        let inFrameCount = AVAudioFrameCount(min(Double(inMaxFrames), inDurTotal * srIn))
+
+        previewEqA.bands[0].gain = 0
+        previewEqA.bands[1].bypass = true
+        previewEqB.bands[0].gain = 0
+        previewEqB.bands[1].bypass = true
+        previewVarispeedA.rate = outRampRate
+        previewVarispeedB.rate = tempoRate
+        previewMixerA.outputVolume = 1.0
+        previewMixerB.outputVolume = 0.0
+
+        if outFrameCount > 0 {
+            previewDeckA.scheduleSegment(
+                fileOut,
+                startingFrame: outFrameStart,
+                frameCount: outFrameCount,
+                at: nil
+            )
+            previewDeckA.play()
+        }
+
+        let startDate = Date()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now(), repeating: .milliseconds(33))
+        var startedB = false
+
+        timer.setEventHandler { [weak self] in
+            guard let self, self.isPreviewSessionActive else { return }
+            let elapsed = Date().timeIntervalSince(startDate)
+            if elapsed >= preRollSec && !startedB {
+                startedB = true
+                if inFrameCount > 0 {
+                    self.previewDeckB.scheduleSegment(
+                        fileIn,
+                        startingFrame: inFrameStart,
+                        frameCount: inFrameCount,
+                        at: nil
+                    )
+                    self.previewDeckB.play()
+                }
+            }
+
+            if elapsed >= preRollSec {
+                let t = min(max((elapsed - preRollSec) / max(fadeSec, 0.2), 0.0), 1.0)
+                let (outVol, inVol): (Float, Float)
+                switch volumeCurve {
+                case .overlap:
+                    outVol = t < 0.72 ? 1.0 : Float(max(0, (1.0 - t) / 0.28))
+                    inVol = t > 0.25 ? 1.0 : Float(min(1, t / 0.25))
+                case .fade:
+                    outVol = Float(max(0, 1.0 - t * 1.85))
+                    inVol = Float(max(0, (t - 0.45) / 0.55))
+                case .smooth:
+                    outVol = Float(cos(t * .pi * 0.5))
+                    inVol = Float(sin(t * .pi * 0.5))
+                }
+                self.previewMixerA.outputVolume = outVol
+                self.previewMixerB.outputVolume = inVol
+
+                switch eqMode {
+                case .centerBassSwap:
+                    self.previewEqA.bands[0].gain = Float(-18.0 * min(1.0, t * 2.2))
+                    self.previewEqB.bands[0].gain = Float(-18.0 * (1.0 - min(max((t - 0.35) / 0.65, 0.0), 1.0)))
+                case .earlyBassSwap:
+                    self.previewEqA.bands[0].gain = Float(-18.0 * min(1.0, t * 3.5))
+                    self.previewEqB.bands[0].gain = Float(-18.0 * (1.0 - min(max((t - 0.12) / 0.50, 0.0), 1.0)))
+                case .lateBassSwap:
+                    self.previewEqA.bands[0].gain = Float(-18.0 * min(max((t - 0.35) / 0.50, 0.0), 1.0))
+                    self.previewEqB.bands[0].gain = Float(-18.0 * (1.0 - min(max((t - 0.58) / 0.42, 0.0), 1.0)))
+                case .none:
+                    self.previewEqA.bands[0].gain = 0
+                    self.previewEqB.bands[0].gain = 0
+                }
+
+                switch effectMode {
+                case .lowPass:
+                    self.previewEqA.bands[1].filterType = .lowPass
+                    self.previewEqA.bands[1].bypass = false
+                    self.previewEqA.bands[1].frequency = Float(20000.0 * pow(0.03, t))
+                case .highPass:
+                    self.previewEqA.bands[1].filterType = .highPass
+                    self.previewEqA.bands[1].bypass = false
+                    self.previewEqA.bands[1].frequency = Float(40.0 * pow(75.0, t))
+                case .none:
+                    self.previewEqA.bands[1].bypass = true
+                }
+            }
+        }
+        previewCurveTimer = timer
+        timer.resume()
+    }
+
+    private func stopIsolatedPreviewNodesOnly() {
+        previewCurveTimer?.cancel()
+        previewCurveTimer = nil
+        previewDeckA.stop()
+        previewDeckB.stop()
+        previewMixerA.outputVolume = 0.0
+        previewMixerB.outputVolume = 0.0
+    }
+
+    func endIsolatedPreviewSession(restorePlayback: Bool) {
+        stopIsolatedPreviewNodesOnly()
+        guard isPreviewSessionActive else { return }
+        isPreviewSessionActive = false
+        if restorePlayback && previewSavedWasPlaying {
+            (activeDeck == .a ? deckA : deckB).play()
+            if isCrossfading {
+                (activeDeck == .a ? deckB : deckA).play()
+            }
+            isPlaying = true
+        }
+        previewSavedWasPlaying = false
     }
 }

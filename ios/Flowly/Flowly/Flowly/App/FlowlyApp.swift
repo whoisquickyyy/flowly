@@ -47,15 +47,18 @@ struct FlowlyApp: App {
             .environment(flowlyAccount)
             .preferredColorScheme(.dark)
             .task(id: playerStore.isInitialRestoreReady) {
-                if playerStore.isInitialRestoreReady && showSplash {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        showSplash = false
+                if playerStore.isInitialRestoreReady {
+                    if showSplash {
+                        withAnimation(.easeOut(duration: 0.2)) {
+                            showSplash = false
+                        }
                     }
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    connectService.startBrowsing()
                 }
             }
             .onAppear {
                 configureAudioSession()
-                connectService.startBrowsing()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 PerformanceCoordinator.shared.updateScenePhase(newPhase == .active)
@@ -63,9 +66,10 @@ struct FlowlyApp: App {
                     connectService.resyncIfNeeded()
                     playerStore.handleScenePhaseDidBecomeActive()
                 } else if newPhase == .background {
+                    playerStore.saveStateNow()
                     playerStore.handleScenePhaseDidEnterBackground()
                 } else if newPhase == .inactive {
-                    playerStore.saveState()
+                    playerStore.saveStateNow()
                 }
             }
         }

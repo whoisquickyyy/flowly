@@ -8,6 +8,8 @@ struct TransitionEditorView: View {
     let contextId: String
     let fromTrack: FfiTrack
     let toTrack: FfiTrack
+    let fromEntryId: String?
+    let toEntryId: String?
 
     @State private var rule: TransitionRule
     @State private var fromAnalysis: TrackAudioAnalysis?
@@ -16,21 +18,44 @@ struct TransitionEditorView: View {
     @State private var toURL: URL?
     @State private var isLoadingAudio = true
     @State private var isPreviewing = false
+    @State private var loopPreview = false
+    @State private var zoomLevel: CGFloat = 1.0
+    @State private var useSecondsDuration = false
+    @State private var snapToBeat = true
     @State private var previewStartDate: Date?
     @State private var previewTotalDuration: Double = 8.0
     @State private var previewTask: Task<Void, Never>?
     @State private var dragStartOutShift: Double?
     @State private var dragStartInShift: Double?
-    @State private var resumeTrack: FfiTrack?
-    @State private var resumeTimeSec: Double = 0
-    @State private var resumeWasPlaying: Bool = false
 
-    init(contextId: String, fromTrack: FfiTrack, toTrack: FfiTrack) {
+    init(
+        contextId: String,
+        fromTrack: FfiTrack,
+        toTrack: FfiTrack,
+        fromEntryId: String? = nil,
+        toEntryId: String? = nil
+    ) {
         self.contextId = contextId
         self.fromTrack = fromTrack
         self.toTrack = toTrack
-        let existing = TransitionStore.shared.rule(contextId: contextId, from: fromTrack.id, to: toTrack.id)
-        _rule = State(initialValue: existing ?? TransitionRule.defaultRule(contextId: contextId, from: fromTrack.id, to: toTrack.id))
+        self.fromEntryId = fromEntryId
+        self.toEntryId = toEntryId
+        let existing = TransitionStore.shared.rule(
+            contextId: contextId,
+            from: fromTrack.id,
+            to: toTrack.id,
+            fromEntryId: fromEntryId,
+            toEntryId: toEntryId
+        )
+        let initial = existing ?? TransitionRule.defaultRule(
+            contextId: contextId,
+            from: fromTrack.id,
+            to: toTrack.id,
+            fromEntryId: fromEntryId,
+            toEntryId: toEntryId
+        )
+        _rule = State(initialValue: initial)
+        _useSecondsDuration = State(initialValue: initial.durationOverrideSec != nil)
     }
 
     private var avgBpm: Double {
@@ -45,6 +70,23 @@ struct TransitionEditorView: View {
         return max(0, dur - fade + rule.outShiftSec)
     }
 
+    private var keyCompatibility: MixKeyCompatibility {
+        MixCompatibilityAnalyzer.camelotCompatibility(
+            from: fromAnalysis?.camelotKey,
+            to: toAnalysis?.camelotKey
+        )
+    }
+
+    private var effectiveTempoRatio: Float {
+        guard rule.effectiveBpmMode != .off else { return 1.0 }
+        return MixCompatibilityAnalyzer.safeBeatmatchRatio(
+            fromBpm: fromAnalysis?.bpm,
+            toBpm: toAnalysis?.bpm,
+            fromConfidence: fromAnalysis?.beatGridConfidence ?? 0,
+            toConfidence: toAnalysis?.beatGridConfidence ?? 0
+        )
+    }
+
     var body: some View {
         NavigationStack {
             ZStack {
@@ -52,126 +94,202 @@ struct TransitionEditorView: View {
                     mode: playerStore.atmosphereMode,
                     intensity: .low,
                     coverPalette: playerStore.coverPalette,
-                    accent: playerStore.brandAccentColor,
+                    accent: playerStore.effectiveAccentColor,
                     oledEnabled: true,
                     grainEnabled: playerStore.atmosphereGrainEnabled,
                     showWaves: false
                 )
 
-                VStack(spacing: 14) {
-                    // Track A (Outgoing)
-                    trackHeaderRow(
-                        track: fromTrack,
-                        bpm: fromAnalysis?.bpm,
-                        cueLabel: "Выход \(formatSec(outCueSec))",
-                        badgeColor: Color.flowlySpotifyGreen
-                    )
-                    .padding(.horizontal, FlowlyTokens.pageMargin)
+                ScrollView(showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        // Deck A (Outgoing)
+                        trackHeaderRow(
+                            deckLabel: "DECK A",
+                            track: fromTrack,
+                            analysis: fromAnalysis,
+                            cueLabel: "Выход \(formatSec(outCueSec))",
+                            badgeColor: Color.flowlySpotifyGreen
+                        )
+                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-                    // Dual Waveform & Automation Curves Editor
-                    waveformEditorCard
-                        .padding(.horizontal, 14)
+                        // Compatibility & Zoom Bar
+                        compatibilityAndZoomBar
+                            .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-                    // Track B (Incoming)
-                    trackHeaderRow(
-                        track: toTrack,
-                        bpm: toAnalysis?.bpm,
-                        cueLabel: "Вход \(formatSec(rule.inShiftSec))",
-                        badgeColor: playerStore.effectiveAccentColor
-                    )
-                    .padding(.horizontal, FlowlyTokens.pageMargin)
+                        // Dual Waveform & Beat Grid Editor
+                        waveformEditorCard
+                            .padding(.horizontal, 14)
 
-                    Spacer(minLength: 4)
+                        // Deck B (Incoming)
+                        trackHeaderRow(
+                            deckLabel: "DECK B",
+                            track: toTrack,
+                            analysis: toAnalysis,
+                            cueLabel: "Вход \(formatSec(rule.inShiftSec))",
+                            badgeColor: playerStore.effectiveAccentColor
+                        )
+                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-                    // Bottom Controls: Volume / EQ / Effects
-                    HStack(spacing: 10) {
-                        controlMenu(
-                            label: "Громкость",
-                            value: rule.volumeCurve.rawValue,
-                            color: Color(red: 0.42, green: 0.72, blue: 0.96)
-                        ) {
-                            ForEach(TransitionVolumeCurve.allCases) { curve in
-                                Button(curve.rawValue) {
-                                    rule.volumeCurve = curve
-                                    restartPreviewIfActive()
-                                }
-                            }
-                        }
+                        // Mode (Auto vs Manual) & Duration (Bars vs Seconds)
+                        modeAndDurationSection
+                            .padding(.horizontal, AtmosphereSpacing.pageMargin)
 
-                        controlMenu(
-                            label: "EQ",
-                            value: rule.eqMode.rawValue,
-                            color: Color(red: 0.95, green: 0.78, blue: 0.30)
-                        ) {
-                            ForEach(TransitionEqMode.allCases) { mode in
-                                Button(mode.rawValue) {
-                                    rule.eqMode = mode
-                                    restartPreviewIfActive()
-                                }
-                            }
-                        }
-
-                        controlMenu(
-                            label: "Эффект",
-                            value: rule.effectMode.rawValue,
-                            color: Color(red: 0.85, green: 0.45, blue: 0.95)
-                        ) {
-                            ForEach(TransitionEffectMode.allCases) { fx in
-                                Button(fx.rawValue) {
-                                    rule.effectMode = fx
-                                    restartPreviewIfActive()
-                                }
-                            }
-                        }
-
-                        controlMenu(
-                            label: "BPM",
-                            value: rule.effectiveBpmMode.rawValue,
-                            color: Color.flowlySpotifyGreen
-                        ) {
-                            ForEach(TransitionBpmMode.allCases) { mode in
-                                Button(mode.rawValue) {
-                                    rule.bpmMode = mode
-                                    restartPreviewIfActive()
-                                }
-                            }
-                        }
-                    }
-                    .padding(.horizontal, FlowlyTokens.pageMargin)
-
-                    // Bottom Presets: Auto, Fade, Rise, Blend
-                    HStack(spacing: 8) {
-                        ForEach(TransitionPreset.allCases) { preset in
-                            let selected = rule.preset == preset
-                            Button {
-                                Haptics.light()
-                                withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
-                                    rule.applyPreset(preset)
-                                }
-                                restartPreviewIfActive()
-                            } label: {
-                                HStack(spacing: 5) {
-                                    if preset == .auto {
-                                        Image(systemName: "sparkles")
-                                            .font(.caption2.bold())
+                        // Fine DSP Controls: Volume / EQ / Effects / BPM
+                        HStack(spacing: 8) {
+                            controlMenu(
+                                label: "Громкость",
+                                value: rule.volumeCurve.rawValue,
+                                color: Color(red: 0.42, green: 0.72, blue: 0.96)
+                            ) {
+                                ForEach(TransitionVolumeCurve.allCases) { curve in
+                                    Button(curve.rawValue) {
+                                        rule.volumeCurve = curve
+                                        rule.isManualOverride = true
+                                        restartPreviewIfActive()
                                     }
-                                    Text(preset.rawValue)
-                                        .font(.subheadline.weight(.bold))
-                                        .lineLimit(1)
                                 }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 12)
-                                .background(
-                                    selected ? .white : .white.opacity(0.10),
-                                    in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            }
+
+                            controlMenu(
+                                label: "EQ",
+                                value: rule.eqMode.rawValue,
+                                color: Color(red: 0.95, green: 0.78, blue: 0.30)
+                            ) {
+                                ForEach(TransitionEqMode.allCases) { mode in
+                                    Button(mode.rawValue) {
+                                        rule.eqMode = mode
+                                        rule.isManualOverride = true
+                                        restartPreviewIfActive()
+                                    }
+                                }
+                            }
+
+                            controlMenu(
+                                label: "Эффект",
+                                value: rule.effectMode.rawValue,
+                                color: Color(red: 0.85, green: 0.45, blue: 0.95)
+                            ) {
+                                ForEach(TransitionEffectMode.allCases) { fx in
+                                    Button(fx.rawValue) {
+                                        rule.effectMode = fx
+                                        rule.isManualOverride = true
+                                        restartPreviewIfActive()
+                                    }
+                                }
+                            }
+
+                            controlMenu(
+                                label: "Beat Sync",
+                                value: rule.effectiveBpmMode.rawValue,
+                                color: Color.flowlySpotifyGreen
+                            ) {
+                                ForEach(TransitionBpmMode.allCases) { mode in
+                                    Button(mode.rawValue) {
+                                        rule.bpmMode = mode
+                                        rule.isManualOverride = true
+                                        restartPreviewIfActive()
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
+
+                        // All DSP Presets
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(TransitionPreset.allCases) { preset in
+                                    let selected = rule.preset == preset
+                                    Button {
+                                        Haptics.light()
+                                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                                            rule.applyPreset(preset)
+                                            rule.isManualOverride = (preset != .auto)
+                                        }
+                                        restartPreviewIfActive()
+                                    } label: {
+                                        HStack(spacing: 5) {
+                                            if preset == .auto {
+                                                Image(systemName: "sparkles")
+                                                    .font(.caption2.bold())
+                                            }
+                                            Text(preset.rawValue)
+                                                .font(.caption.weight(.bold))
+                                                .lineLimit(1)
+                                                .fixedSize(horizontal: true, vertical: false)
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .frame(height: 36)
+                                        .background(
+                                            selected ? playerStore.effectiveAccentColor : Color.white.opacity(0.09),
+                                            in: Capsule()
+                                        )
+                                        .foregroundStyle(selected ? .black : .white)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                        }
+
+                        // Preview + Loop + Reset to AutoMix
+                        HStack(spacing: 10) {
+                            Button {
+                                Haptics.medium()
+                                if isPreviewing {
+                                    stopPreview(restorePlayback: true)
+                                } else {
+                                    startPreview()
+                                }
+                            } label: {
+                                Label(
+                                    isPreviewing ? "Стоп" : "Preview",
+                                    systemImage: isPreviewing ? "stop.fill" : "play.fill"
                                 )
-                                .foregroundStyle(selected ? .black : .white)
+                                .font(.subheadline.weight(.bold))
+                                .lineLimit(1)
+                                .foregroundStyle(.black)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 44)
+                                .background(playerStore.effectiveAccentColor, in: Capsule())
                             }
                             .buttonStyle(.plain)
+                            .disabled(isLoadingAudio || fromURL == nil || toURL == nil)
+
+                            Button {
+                                Haptics.light()
+                                loopPreview.toggle()
+                            } label: {
+                                Label("Loop", systemImage: "repeat")
+                                    .font(.subheadline.weight(.semibold))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                    .foregroundStyle(loopPreview ? .black : .white)
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 44)
+                                    .background(
+                                        loopPreview ? Color.flowlySpotifyGreen : Color.white.opacity(0.10),
+                                        in: Capsule()
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                Haptics.light()
+                                resetToAutoMix()
+                            } label: {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.white.opacity(0.85))
+                                    .frame(width: 44, height: 44)
+                                    .background(Color.white.opacity(0.10), in: Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel("Сбросить к рекомендациям AutoMix")
                         }
+                        .padding(.horizontal, AtmosphereSpacing.pageMargin)
+                        .padding(.bottom, 16)
                     }
-                    .padding(.horizontal, FlowlyTokens.pageMargin)
-                    .padding(.bottom, 12)
+                    .padding(.top, 8)
                 }
             }
             .navigationBarTitleDisplayMode(.inline)
@@ -184,14 +302,14 @@ struct TransitionEditorView: View {
                 }
                 ToolbarItem(placement: .principal) {
                     HStack(spacing: 6) {
-                        Text("Переход")
+                        Text("Mix Studio")
                             .font(.subheadline.bold())
                             .foregroundStyle(.white)
-                        Text("MIX")
+                        Text("2.0")
                             .font(.system(size: 9, weight: .black))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(Color.flowlySpotifyGreen, in: RoundedRectangle(cornerRadius: 4))
+                            .background(playerStore.effectiveAccentColor, in: RoundedRectangle(cornerRadius: 4))
                             .foregroundStyle(.black)
                     }
                 }
@@ -203,7 +321,7 @@ struct TransitionEditorView: View {
                         dismiss()
                     }
                     .font(.subheadline.bold())
-                    .foregroundStyle(Color.flowlySpotifyGreen)
+                    .foregroundStyle(playerStore.effectiveAccentColor)
                 }
             }
             .task {
@@ -222,9 +340,15 @@ struct TransitionEditorView: View {
         }
     }
 
-    // MARK: - Track Header Row
+    // MARK: - Subviews
 
-    private func trackHeaderRow(track: FfiTrack, bpm: Double?, cueLabel: String, badgeColor: Color) -> some View {
+    private func trackHeaderRow(
+        deckLabel: String,
+        track: FfiTrack,
+        analysis: TrackAudioAnalysis?,
+        cueLabel: String,
+        badgeColor: Color
+    ) -> some View {
         HStack(spacing: 12) {
             CachedAsyncImage(url: URL(string: track.artworkUrl), targetSize: CGSize(width: 44, height: 44)) {
                 Color.white.opacity(0.1)
@@ -233,22 +357,43 @@ struct TransitionEditorView: View {
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(track.title)
-                    .font(.subheadline.weight(.bold))
-                    .foregroundStyle(.white)
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(deckLabel)
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(badgeColor)
+                    Text(track.title)
+                        .font(.subheadline.weight(.bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                }
                 Text(track.artist)
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.62))
                     .lineLimit(1)
             }
 
-            Spacer()
+            Spacer(minLength: 8)
 
             VStack(alignment: .trailing, spacing: 3) {
-                Text("\(Int((bpm ?? 124).rounded())) bpm")
-                    .font(.caption.weight(.semibold).monospacedDigit())
-                    .foregroundStyle(.white.opacity(0.85))
+                HStack(spacing: 6) {
+                    if let camelot = analysis?.camelotKey, !camelot.isEmpty {
+                        Text(camelot)
+                            .font(.caption2.weight(.bold))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.10), in: Capsule())
+                            .foregroundStyle(.white.opacity(0.85))
+                    }
+                    if let bpm = analysis?.bpm {
+                        Text("\(Int(bpm.rounded())) BPM")
+                            .font(.caption.weight(.semibold).monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.85))
+                    } else {
+                        Text("— BPM")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
+                }
                 HStack(spacing: 5) {
                     Text(cueLabel)
                         .font(.caption2.monospacedDigit())
@@ -261,37 +406,213 @@ struct TransitionEditorView: View {
         }
     }
 
-    // MARK: - Dual Waveform Editor
+    private var compatibilityAndZoomBar: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(compatibilityColor)
+                    .frame(width: 7, height: 7)
+                Text(keyCompatibility.rawValue)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.85))
+                if effectiveTempoRatio != 1.0 {
+                    let pct = Int(((effectiveTempoRatio - 1.0) * 100.0).rounded())
+                    Text("• Sync \(pct >= 0 ? "+" : "")\(pct)%")
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(Color.flowlySpotifyGreen)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(Color.white.opacity(0.07), in: Capsule())
+
+            Spacer()
+
+            Button {
+                Haptics.light()
+                snapToBeat.toggle()
+            } label: {
+                Image(systemName: "metronome")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(snapToBeat ? .black : .white.opacity(0.75))
+                    .frame(width: 32, height: 28)
+                    .background(snapToBeat ? Color.flowlySpotifyGreen : Color.white.opacity(0.08), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Привязка к сетке битов")
+
+            HStack(spacing: 2) {
+                ForEach([CGFloat(1.0), 2.0, 4.0], id: \.self) { z in
+                    Button {
+                        Haptics.light()
+                        zoomLevel = z
+                    } label: {
+                        Text("\(Int(z))x")
+                            .font(.caption2.weight(.bold))
+                            .foregroundStyle(zoomLevel == z ? .black : .white.opacity(0.75))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(zoomLevel == z ? Color.white : Color.clear, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(Color.white.opacity(0.08), in: Capsule())
+        }
+    }
+
+    private var compatibilityColor: Color {
+        switch keyCompatibility {
+        case .harmonicMatch: return .flowlySpotifyGreen
+        case .energyBoost: return Color(red: 0.42, green: 0.72, blue: 0.96)
+        case .compatible: return .yellow
+        case .clash: return .orange
+        case .unknown: return .gray
+        }
+    }
+
+    private var modeAndDurationSection: some View {
+        VStack(spacing: 10) {
+            HStack(spacing: 10) {
+                let isManual = rule.isManualOverride ?? false
+                HStack(spacing: 2) {
+                    Button {
+                        rule.isManualOverride = false
+                        rule.applyPreset(.auto)
+                        restartPreviewIfActive()
+                    } label: {
+                        Text("Авто")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(!isManual ? .black : .white.opacity(0.75))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(!isManual ? Color.white : Color.clear, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        rule.isManualOverride = true
+                    } label: {
+                        Text("Ручной")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(isManual ? .black : .white.opacity(0.75))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(isManual ? Color.white : Color.clear, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(2)
+                .background(Color.white.opacity(0.08), in: Capsule())
+
+                Spacer()
+
+                Button {
+                    useSecondsDuration.toggle()
+                    if useSecondsDuration {
+                        rule.durationOverrideSec = rule.durationSec(bpm: avgBpm)
+                    } else {
+                        rule.durationOverrideSec = nil
+                    }
+                    restartPreviewIfActive()
+                } label: {
+                    Text(useSecondsDuration ? "Секунды" : "Такты")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(playerStore.effectiveAccentColor)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(playerStore.effectiveAccentColor.opacity(0.14), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+
+            if useSecondsDuration {
+                HStack(spacing: 10) {
+                    Text("Длительность: \(String(format: "%.1f", rule.durationSec(bpm: avgBpm))) с")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.8))
+                    Slider(
+                        value: Binding(
+                            get: { rule.durationOverrideSec ?? rule.durationSec(bpm: avgBpm) },
+                            set: {
+                                rule.durationOverrideSec = $0
+                                rule.isManualOverride = true
+                            }
+                        ),
+                        in: 1.5...16.0,
+                        step: 0.5
+                    ) { _ in
+                        restartPreviewIfActive()
+                    }
+                    .tint(playerStore.effectiveAccentColor)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    Text("Такты:")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.7))
+                    ForEach([2, 4, 8, 16], id: \.self) { b in
+                        Button {
+                            Haptics.light()
+                            rule.bars = b
+                            rule.durationOverrideSec = nil
+                            rule.isManualOverride = true
+                            restartPreviewIfActive()
+                        } label: {
+                            Text("\(b)")
+                                .font(.caption.weight(.bold).monospacedDigit())
+                                .foregroundStyle(rule.bars == b ? .black : .white)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 32)
+                                .background(
+                                    rule.bars == b ? Color.white : Color.white.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Dual Waveform & Beat Grid Card
 
     private var waveformEditorCard: some View {
-        VStack(spacing: 12) {
-            ZStack {
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
-                    .fill(Color.black.opacity(0.45))
-                    .overlay {
-                        GeometryReader { geo in
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(.white.opacity(0.06))
-                                .frame(width: geo.size.width * 0.56)
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .stroke(.white.opacity(0.16), lineWidth: 0.75)
-                                }
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                        .padding(.vertical, 6)
-                    }
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 18, style: .continuous)
-                            .stroke(.white.opacity(0.12), lineWidth: 0.7)
-                    }
+        let binCount = Int(84 * zoomLevel)
+        let outPeaks = WaveformBinCache.shared.bins(
+            forKey: "out_\(fromTrack.id)",
+            source: fromAnalysis?.tailPeaks ?? [],
+            targetCount: binCount
+        )
+        let inPeaks = WaveformBinCache.shared.bins(
+            forKey: "in_\(toTrack.id)",
+            source: toAnalysis?.headPeaks ?? [],
+            targetCount: binCount
+        )
 
-                VStack(spacing: 10) {
-                    WaveformStrip(
-                        peaks: densePeaks(from: fromAnalysis?.tailPeaks),
-                        offsetPx: CGFloat(rule.outShiftSec * 10.0),
+        return ZStack {
+            RoundedRectangle(cornerRadius: 18, style: .continuous)
+                .fill(Color.black.opacity(0.5))
+                .overlay {
+                    RoundedRectangle(cornerRadius: 18, style: .continuous)
+                        .stroke(.white.opacity(0.12), lineWidth: 0.7)
+                }
+
+            VStack(spacing: 8) {
+                if outPeaks.isEmpty {
+                    missingWaveformPlaceholder(label: isLoadingAudio ? "Загрузка анализа Deck A…" : "Анализ Deck A недоступен")
+                } else {
+                    RealWaveformStrip(
+                        peaks: outPeaks,
+                        beatGridSec: fromAnalysis?.beatGridSec ?? [],
+                        windowDurationSec: max(Double(fromTrack.durationSec) * 0.25, 16.0),
+                        windowStartSec: max(0, Double(fromTrack.durationSec) - max(Double(fromTrack.durationSec) * 0.25, 16.0)),
+                        offsetPx: CGFloat(rule.outShiftSec * 10.0 * Double(zoomLevel)),
                         isOutgoing: true,
-                        volumeCurve: rule.volumeCurve
+                        volumeCurve: rule.volumeCurve,
+                        accent: Color.flowlySpotifyGreen
                     )
                     .contentShape(Rectangle())
                     .gesture(
@@ -299,20 +620,40 @@ struct TransitionEditorView: View {
                             .onChanged { value in
                                 if dragStartOutShift == nil { dragStartOutShift = rule.outShiftSec }
                                 let base = dragStartOutShift ?? 0
-                                let delta = Double(value.translation.width / 10.0)
-                                rule.outShiftSec = min(max(base + delta, -20), 15)
+                                let raw = base + Double(value.translation.width) / (10.0 * Double(zoomLevel))
+                                let clamped = min(max(raw, -20), 15)
+                                if snapToBeat, let grid = fromAnalysis?.beatGridSec {
+                                    let dur = max(Double(fromTrack.durationSec), 20)
+                                    let baseCue = max(0, dur - rule.durationSec(bpm: avgBpm))
+                                    rule.outShiftSec = MixTimelineMath.snapShiftToNearestBeat(
+                                        proposedShiftSec: clamped,
+                                        baseCueSec: baseCue,
+                                        beatGridSec: grid
+                                    )
+                                } else {
+                                    rule.outShiftSec = clamped
+                                }
+                                rule.isManualOverride = true
                             }
                             .onEnded { _ in
                                 dragStartOutShift = nil
                                 restartPreviewIfActive()
                             }
                     )
+                }
 
-                    WaveformStrip(
-                        peaks: densePeaks(from: toAnalysis?.headPeaks),
-                        offsetPx: CGFloat(-rule.inShiftSec * 10.0),
+                if inPeaks.isEmpty {
+                    missingWaveformPlaceholder(label: isLoadingAudio ? "Загрузка анализа Deck B…" : "Анализ Deck B недоступен")
+                } else {
+                    RealWaveformStrip(
+                        peaks: inPeaks,
+                        beatGridSec: toAnalysis?.beatGridSec ?? [],
+                        windowDurationSec: max(Double(toTrack.durationSec) * 0.25, 16.0),
+                        windowStartSec: 0,
+                        offsetPx: CGFloat(-rule.inShiftSec * 10.0 * Double(zoomLevel)),
                         isOutgoing: false,
-                        volumeCurve: rule.volumeCurve
+                        volumeCurve: rule.volumeCurve,
+                        accent: playerStore.effectiveAccentColor
                     )
                     .contentShape(Rectangle())
                     .gesture(
@@ -320,8 +661,21 @@ struct TransitionEditorView: View {
                             .onChanged { value in
                                 if dragStartInShift == nil { dragStartInShift = rule.inShiftSec }
                                 let base = dragStartInShift ?? 0
-                                let delta = Double(-value.translation.width / 10.0)
-                                rule.inShiftSec = min(max(base + delta, 0), 45)
+                                let raw = base - Double(value.translation.width) / (10.0 * Double(zoomLevel))
+                                let clamped = min(max(raw, 0), 25)
+                                if snapToBeat, let grid = toAnalysis?.beatGridSec {
+                                    rule.inShiftSec = max(
+                                        0,
+                                        MixTimelineMath.snapShiftToNearestBeat(
+                                            proposedShiftSec: clamped,
+                                            baseCueSec: 0,
+                                            beatGridSec: grid
+                                        )
+                                    )
+                                } else {
+                                    rule.inShiftSec = clamped
+                                }
+                                rule.isManualOverride = true
                             }
                             .onEnded { _ in
                                 dragStartInShift = nil
@@ -329,95 +683,40 @@ struct TransitionEditorView: View {
                             }
                     )
                 }
-                .padding(.vertical, 14)
-                .padding(.horizontal, 12)
-
+            }
+            .padding(.vertical, 12)
+            .padding(.horizontal, 8)
+            .overlay {
                 AutomationCurvesCanvas(
                     volumeCurve: rule.volumeCurve,
                     eqMode: rule.eqMode,
                     effectMode: rule.effectMode
                 )
                 .allowsHitTesting(false)
-
-                // Isolated 30Hz playhead — does NOT re-render waveforms
+            }
+            .overlay {
                 PlayheadOverlay(
                     isPreviewing: isPreviewing,
                     startDate: previewStartDate,
-                    totalDuration: previewTotalDuration
+                    totalDuration: previewTotalDuration,
+                    accent: playerStore.effectiveAccentColor
                 )
                 .allowsHitTesting(false)
-
-                // Center Play/Stop Preview Button
-                Button {
-                    Haptics.medium()
-                    if isPreviewing {
-                        stopPreview()
-                    } else {
-                        startPreview()
-                    }
-                } label: {
-                    ZStack {
-                        Capsule()
-                            .fill(.black.opacity(0.88))
-                            .frame(width: 52, height: 36)
-                            .overlay {
-                                Capsule().stroke(.white.opacity(0.28), lineWidth: 0.8)
-                            }
-                        if isLoadingAudio {
-                            ProgressView().tint(.white).scaleEffect(0.75)
-                        } else {
-                            Image(systemName: isPreviewing ? "stop.fill" : "play.fill")
-                                .font(.caption.bold())
-                                .foregroundStyle(.white)
-                        }
-                    }
-                }
-                .disabled(isLoadingAudio || fromURL == nil || toURL == nil)
-                .accessibilityLabel(isPreviewing ? "Остановить превью" : "Прослушать переход")
-            }
-            .frame(height: 238)
-
-            // Direct tappable Bars Selector (replaces Menu so taps always work)
-            HStack(spacing: 8) {
-                ForEach([2, 4, 8, 16], id: \.self) { bars in
-                    let selected = rule.bars == bars
-                    Button {
-                        Haptics.light()
-                        rule.bars = bars
-                        restartPreviewIfActive()
-                    } label: {
-                        Text("\(bars) bars")
-                            .font(.caption.weight(.bold))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
-                            .background(selected ? .white : .white.opacity(0.10), in: Capsule())
-                            .foregroundStyle(selected ? .black : .white)
-                    }
-                    .buttonStyle(.plain)
-                }
             }
         }
+        .frame(height: 204)
     }
 
-    private func densePeaks(from raw: [Float]?) -> [Float] {
-        let src = (raw?.isEmpty == false ? raw! : fallbackPeaks)
-        let target = 128
-        var out: [Float] = []
-        out.reserveCapacity(target)
-        for i in 0..<target {
-            let pos = Double(i) / Double(max(target - 1, 1)) * Double(max(src.count - 1, 0))
-            let idx = min(Int(pos), src.count - 1)
-            let next = min(idx + 1, src.count - 1)
-            let frac = Float(pos - Double(idx))
-            out.append(src[idx] * (1 - frac) + src[next] * frac)
+    private func missingWaveformPlaceholder(label: String) -> some View {
+        HStack {
+            Spacer()
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.white.opacity(0.45))
+            Spacer()
         }
-        return out
-    }
-
-    private var fallbackPeaks: [Float] {
-        (0..<80).map { idx in
-            Float(0.25 + 0.55 * abs(sin(Double(idx) * 0.37)))
-        }
+        .frame(height: 82)
+        .background(Color.white.opacity(0.03), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func controlMenu<Content: View>(label: String, value: String, color: Color, @ViewBuilder content: () -> Content) -> some View {
@@ -431,7 +730,7 @@ struct TransitionEditorView: View {
                 HStack(spacing: 3) {
                     Text(value)
                         .lineLimit(1)
-                        .minimumScaleFactor(0.85)
+                        .minimumScaleFactor(0.8)
                     Image(systemName: "chevron.down")
                         .font(.system(size: 9, weight: .bold))
                 }
@@ -439,13 +738,32 @@ struct TransitionEditorView: View {
                 .foregroundStyle(.white)
             }
             .frame(maxWidth: .infinity)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 8)
+            .frame(height: 44)
+            .padding(.horizontal, 4)
             .background(.white.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
     }
 
-    // MARK: - Live Preview
+    // MARK: - Non-Destructive Preview & Reset
+
+    private func resetToAutoMix() {
+        stopPreview(restorePlayback: false)
+        TransitionStore.shared.remove(
+            contextId: contextId,
+            from: fromTrack.id,
+            to: toTrack.id,
+            fromEntryId: fromEntryId,
+            toEntryId: toEntryId
+        )
+        rule = TransitionRule.defaultRule(
+            contextId: contextId,
+            from: fromTrack.id,
+            to: toTrack.id,
+            fromEntryId: fromEntryId,
+            toEntryId: toEntryId
+        )
+        useSecondsDuration = false
+    }
 
     private func restartPreviewIfActive() {
         guard isPreviewing else { return }
@@ -454,18 +772,12 @@ struct TransitionEditorView: View {
 
     private func startPreview() {
         guard let fromURL, let toURL else { return }
-        if resumeTrack == nil, let current = playerStore.currentTrack {
-            resumeTrack = current
-            resumeTimeSec = audioEngine.currentTimeSec
-            resumeWasPlaying = audioEngine.isPlaying
-        }
         previewTask?.cancel()
-        audioEngine.stopForTrackSwitch()
 
         let dur = max(Double(fromTrack.durationSec), 20)
         let fadeDur = rule.durationSec(bpm: avgBpm)
-        let preRoll = 3.0
-        let postRoll = 2.5
+        let preRoll = 2.5
+        let postRoll = 2.0
         let outStart = max(0, dur - fadeDur - preRoll + rule.outShiftSec)
         let inStart = max(0, rule.inShiftSec)
 
@@ -473,61 +785,50 @@ struct TransitionEditorView: View {
         previewStartDate = Date()
         isPreviewing = true
 
-        let activeCurve = rule.volumeCurve
-        let activeEq = rule.eqMode
-        let activeFx = rule.effectMode
-        let activeBpmMode = rule.effectiveBpmMode
-        let fromBpm = fromAnalysis?.bpm ?? 124
-        let toBpm = toAnalysis?.bpm ?? fromBpm
-        let tempoRate: Float = activeBpmMode == .off ? 1.0 : TransitionRule.computeBeatmatchRatio(fromBpm: fromBpm, toBpm: toBpm)
-        let outRampRate: Float = activeBpmMode == .ramp ? (1.0 + (1.0 / tempoRate - 1.0) * 0.45) : 1.0
+        let tempoRate = effectiveTempoRatio
+        let outRampRate: Float = rule.effectiveBpmMode == .ramp ? (1.0 + (1.0 / tempoRate - 1.0) * 0.45) : 1.0
 
         previewTask = Task {
             do {
-                try audioEngine.playLocalFile(url: fromURL, startAtSec: outStart)
-                try await Task.sleep(for: .seconds(preRoll))
+                try await MainActor.run {
+                    try audioEngine.playIsolatedTransitionPreview(
+                        fromURL: fromURL,
+                        toURL: toURL,
+                        outStartSec: outStart,
+                        inStartSec: inStart,
+                        preRollSec: preRoll,
+                        fadeSec: fadeDur,
+                        postRollSec: postRoll,
+                        tempoRate: tempoRate,
+                        outRampRate: outRampRate,
+                        volumeCurve: rule.volumeCurve,
+                        eqMode: rule.eqMode,
+                        effectMode: rule.effectMode
+                    )
+                }
+                try await Task.sleep(for: .seconds(preRoll + fadeDur + postRoll))
                 guard !Task.isCancelled else { return }
-
-                try audioEngine.playLocalFile(
-                    url: toURL,
-                    startAtSec: inStart,
-                    crossfadeSec: fadeDur,
-                    bassSwap: activeEq != .none,
-                    tempoMatchRate: tempoRate,
-                    outgoingRampRate: outRampRate,
-                    volumeCurve: activeCurve,
-                    eqMode: activeEq,
-                    effectMode: activeFx
-                )
-
-                try await Task.sleep(for: .seconds(fadeDur + postRoll))
-                guard !Task.isCancelled else { return }
-                await MainActor.run { stopPreview() }
+                await MainActor.run {
+                    if loopPreview {
+                        startPreview()
+                    } else {
+                        stopPreview(restorePlayback: true)
+                    }
+                }
             } catch {
-                await MainActor.run { stopPreview() }
+                await MainActor.run {
+                    stopPreview(restorePlayback: true)
+                }
             }
         }
     }
 
-    private func stopPreview(restorePlayback: Bool = false) {
+    private func stopPreview(restorePlayback: Bool) {
         previewTask?.cancel()
         previewTask = nil
         previewStartDate = nil
-        if isPreviewing {
-            audioEngine.stopForTrackSwitch()
-            isPreviewing = false
-        }
-        if restorePlayback, let track = resumeTrack {
-            let startSec = resumeTimeSec
-            let shouldResume = resumeWasPlaying
-            resumeTrack = nil
-            resumeWasPlaying = false
-            if shouldResume {
-                Task { @MainActor in
-                    await playerStore.playTrack(track, startAtOverride: startSec)
-                }
-            }
-        }
+        isPreviewing = false
+        audioEngine.endIsolatedPreviewSession(restorePlayback: restorePlayback)
     }
 
     private func formatSec(_ sec: Double) -> String {
@@ -540,12 +841,13 @@ private struct PlayheadOverlay: View {
     let isPreviewing: Bool
     let startDate: Date?
     let totalDuration: Double
+    let accent: Color
 
     var body: some View {
         if isPreviewing, let startDate {
             TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                 let elapsed = context.date.timeIntervalSince(startDate)
-                let p = min(max(0.14 + (elapsed / max(totalDuration, 1.0)) * 0.72, 0.14), 0.86)
+                let p = min(max(0.10 + (elapsed / max(totalDuration, 1.0)) * 0.80, 0.10), 0.90)
                 line(progress: p)
             }
         } else {
@@ -557,21 +859,39 @@ private struct PlayheadOverlay: View {
         Canvas { ctx, size in
             let px = size.width * CGFloat(progress)
             var head = Path()
-            head.move(to: CGPoint(x: px, y: 8))
-            head.addLine(to: CGPoint(x: px, y: size.height - 8))
-            ctx.stroke(head, with: .color(Color.flowlySpotifyGreen), lineWidth: 2)
+            head.move(to: CGPoint(x: px, y: 6))
+            head.addLine(to: CGPoint(x: px, y: size.height - 6))
+            ctx.stroke(head, with: .color(accent), lineWidth: 2)
         }
     }
 }
 
-private struct WaveformStrip: View {
+private struct RealWaveformStrip: View {
     let peaks: [Float]
+    let beatGridSec: [Double]
+    let windowDurationSec: Double
+    let windowStartSec: Double
     let offsetPx: CGFloat
     let isOutgoing: Bool
     let volumeCurve: TransitionVolumeCurve
+    let accent: Color
 
     var body: some View {
         Canvas { ctx, size in
+            // Real Beat Grid markers
+            if windowDurationSec > 0 && !beatGridSec.isEmpty {
+                for beat in beatGridSec {
+                    let rel = (beat - windowStartSec) / windowDurationSec
+                    guard rel >= 0 && rel <= 1 else { continue }
+                    let x = CGFloat(rel) * size.width + offsetPx
+                    if x < 0 || x > size.width { continue }
+                    var gridLine = Path()
+                    gridLine.move(to: CGPoint(x: x, y: 0))
+                    gridLine.addLine(to: CGPoint(x: x, y: size.height))
+                    ctx.stroke(gridLine, with: .color(.white.opacity(0.10)), lineWidth: 0.7)
+                }
+            }
+
             let count = max(peaks.count, 1)
             let barW = size.width / CGFloat(count)
             let midY = size.height / 2.0
@@ -598,14 +918,14 @@ private struct WaveformStrip: View {
                     }
                 }
 
-                let h = max(3, CGFloat(amp) * envelope * size.height * 0.88)
+                let h = max(2.5, CGFloat(amp) * envelope * size.height * 0.86)
                 let rect = CGRect(x: x + 0.3, y: midY - h / 2.0, width: max(1.2, barW - 0.8), height: h)
                 let inOverlap = progress >= 0.22 && progress <= 0.78
-                let color: Color = inOverlap ? .white.opacity(0.88) : .white.opacity(0.38)
+                let color: Color = inOverlap ? accent.opacity(0.9) : .white.opacity(0.35)
                 ctx.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(color))
             }
         }
-        .frame(height: 86)
+        .frame(height: 82)
         .clipped()
     }
 }

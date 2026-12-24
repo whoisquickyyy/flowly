@@ -600,6 +600,9 @@ private struct HomeView: View {
             if let urlStr = info?.artworkUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
                urlStr.hasPrefix("http"),
                let url = URL(string: urlStr) {
+                if artistPhotoCache.count >= 40, let oldest = artistPhotoCache.keys.first {
+                    artistPhotoCache.removeValue(forKey: oldest)
+                }
                 artistPhotoCache[key] = url
                 applyURL(url)
             } else {

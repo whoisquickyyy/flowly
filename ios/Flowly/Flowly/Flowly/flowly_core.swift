@@ -738,6 +738,12 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func beginAudioAnalysis(trackId: String, sampleRateHz: UInt32, channels: UInt16, durationSec: Double)  -> FfiAudioAnalyzerSession
     
+    /**
+     * Runs an isolated side-by-side DNS + Cold/Warm HTTPS TTFB A/B benchmark (SystemFirst vs DohFirst)
+     * without mutating global DNS mode or active HTTP client pools.
+     */
+    func benchmarkDnsAb()  -> String
+    
     func cacheDir()  -> String
     
     func cancelAllPreloadDownloads(exceptTrackId: String?) 
@@ -765,13 +771,23 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func exportWaveHistory()  -> [String]
     
+    func fetchAlbumDetails(albumId: String) throws  -> FfiAlbumDetails?
+    
     func fetchAlbumTracks(albumId: String) throws  -> [FfiTrack]
     
     func fetchArtistInfo(artistName: String) throws  -> FfiArtistInfo?
     
+    func fetchArtistTracks(artistId: String, page: UInt32, pageSize: UInt32) throws  -> [FfiTrack]
+    
     func fetchChartTracks() throws  -> [FfiTrack]
     
     func fetchDislikedTrackIds() throws  -> [String]
+    
+    func fetchLikedAlbumIds() throws  -> [String]
+    
+    func fetchLikedArtistIds() throws  -> [String]
+    
+    func fetchLikedPlaylistIds() throws  -> [String]
     
     func fetchLikedTrackIds() throws  -> [String]
     
@@ -799,6 +815,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func isAnalyzingAudio(trackId: String)  -> Bool
     
+    /**
+     * Non-blocking check whether `track_id` already has a valid cached file in `AudioCacheV2`.
+     */
+    func isTrackCached(trackId: String)  -> Bool
+    
     func likedCacheAgeSecs()  -> UInt64?
     
     func planPlaylistMix(tracks: [PlaylistMixCandidateInput], settings: AutoMixSettingsInput)  -> PlaylistMixResult
@@ -823,6 +844,10 @@ public protocol FlowlyCoreProtocol : AnyObject {
     func releaseProgressiveStream(streamId: UInt64) 
     
     func removeTrackDislike(trackId: String) throws 
+    
+    func removeTrackFromYandexPlaylist(kind: String, revision: UInt32, fromIndex: UInt32, toIndex: UInt32) throws  -> UInt32
+    
+    func renameYandexPlaylist(kind: String, newTitle: String) throws 
     
     func reportPlay(trackId: String, playedSec: Double, finished: Bool, context: String, contextItem: String, isWave: Bool) 
     
@@ -850,11 +875,22 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func seekProgressiveStream(streamId: UInt64, targetSec: Double)  -> FfiProgressiveSeekResult
     
+    func setAlbumLike(albumId: String, liked: Bool) throws 
+    
+    func setArtistLike(artistId: String, liked: Bool) throws 
+    
     func setAudioQuality(quality: UInt8) 
+    
+    /**
+     * Sets DNS resolution order (`doh_first = true` tries DoH before System DNS).
+     */
+    func setDnsOrderMode(dohFirst: Bool) 
     
     func setListener(listener: FlowlyEventListener) 
     
     func setLyricsUserOffsetMs(track: FfiTrack, offsetMs: Int32) 
+    
+    func setPlaylistLike(ownerUid: String, kind: String, liked: Bool) throws 
     
     func setTrackDislike(trackId: String) throws 
     
@@ -874,6 +910,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
      * Starts progressive HTTP + Symphonia streaming for a cold track (or returns `cached_path` on cache hit).
      */
     func startProgressiveStream(trackId: String) throws  -> FfiProgressiveStreamInfo
+    
+    /**
+     * Starts progressive HTTP + Symphonia streaming with a caller-specified initial PCM prebuffer (in frames).
+     */
+    func startProgressiveStreamWithPrebuffer(trackId: String, initialPrebufferFrames: UInt32) throws  -> FfiProgressiveStreamInfo
     
     func startYandexDeviceAuth() throws  -> FfiDeviceAuth
     
@@ -1010,6 +1051,17 @@ open func beginAudioAnalysis(trackId: String, sampleRateHz: UInt32, channels: UI
 })
 }
     
+    /**
+     * Runs an isolated side-by-side DNS + Cold/Warm HTTPS TTFB A/B benchmark (SystemFirst vs DohFirst)
+     * without mutating global DNS mode or active HTTP client pools.
+     */
+open func benchmarkDnsAb() -> String {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_benchmark_dns_ab(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
 open func cacheDir() -> String {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_cache_dir(self.uniffiClonePointer(),$0
@@ -1095,6 +1147,14 @@ open func exportWaveHistory() -> [String] {
 })
 }
     
+open func fetchAlbumDetails(albumId: String)throws  -> FfiAlbumDetails? {
+    return try  FfiConverterOptionTypeFfiAlbumDetails.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_album_details(self.uniffiClonePointer(),
+        FfiConverterString.lower(albumId),$0
+    )
+})
+}
+    
 open func fetchAlbumTracks(albumId: String)throws  -> [FfiTrack] {
     return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_fetch_album_tracks(self.uniffiClonePointer(),
@@ -1111,6 +1171,16 @@ open func fetchArtistInfo(artistName: String)throws  -> FfiArtistInfo? {
 })
 }
     
+open func fetchArtistTracks(artistId: String, page: UInt32, pageSize: UInt32)throws  -> [FfiTrack] {
+    return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_artist_tracks(self.uniffiClonePointer(),
+        FfiConverterString.lower(artistId),
+        FfiConverterUInt32.lower(page),
+        FfiConverterUInt32.lower(pageSize),$0
+    )
+})
+}
+    
 open func fetchChartTracks()throws  -> [FfiTrack] {
     return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_fetch_chart_tracks(self.uniffiClonePointer(),$0
@@ -1121,6 +1191,27 @@ open func fetchChartTracks()throws  -> [FfiTrack] {
 open func fetchDislikedTrackIds()throws  -> [String] {
     return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_fetch_disliked_track_ids(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func fetchLikedAlbumIds()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_liked_album_ids(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func fetchLikedArtistIds()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_liked_artist_ids(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func fetchLikedPlaylistIds()throws  -> [String] {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_fetch_liked_playlist_ids(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -1226,6 +1317,17 @@ open func isAnalyzingAudio(trackId: String) -> Bool {
 })
 }
     
+    /**
+     * Non-blocking check whether `track_id` already has a valid cached file in `AudioCacheV2`.
+     */
+open func isTrackCached(trackId: String) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_is_track_cached(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
 open func likedCacheAgeSecs() -> UInt64? {
     return try!  FfiConverterOptionUInt64.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_liked_cache_age_secs(self.uniffiClonePointer(),$0
@@ -1300,6 +1402,25 @@ open func releaseProgressiveStream(streamId: UInt64) {try! rustCall() {
 open func removeTrackDislike(trackId: String)throws  {try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_remove_track_dislike(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
+    )
+}
+}
+    
+open func removeTrackFromYandexPlaylist(kind: String, revision: UInt32, fromIndex: UInt32, toIndex: UInt32)throws  -> UInt32 {
+    return try  FfiConverterUInt32.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_remove_track_from_yandex_playlist(self.uniffiClonePointer(),
+        FfiConverterString.lower(kind),
+        FfiConverterUInt32.lower(revision),
+        FfiConverterUInt32.lower(fromIndex),
+        FfiConverterUInt32.lower(toIndex),$0
+    )
+})
+}
+    
+open func renameYandexPlaylist(kind: String, newTitle: String)throws  {try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_rename_yandex_playlist(self.uniffiClonePointer(),
+        FfiConverterString.lower(kind),
+        FfiConverterString.lower(newTitle),$0
     )
 }
 }
@@ -1394,9 +1515,35 @@ open func seekProgressiveStream(streamId: UInt64, targetSec: Double) -> FfiProgr
 })
 }
     
+open func setAlbumLike(albumId: String, liked: Bool)throws  {try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_set_album_like(self.uniffiClonePointer(),
+        FfiConverterString.lower(albumId),
+        FfiConverterBool.lower(liked),$0
+    )
+}
+}
+    
+open func setArtistLike(artistId: String, liked: Bool)throws  {try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_set_artist_like(self.uniffiClonePointer(),
+        FfiConverterString.lower(artistId),
+        FfiConverterBool.lower(liked),$0
+    )
+}
+}
+    
 open func setAudioQuality(quality: UInt8) {try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_set_audio_quality(self.uniffiClonePointer(),
         FfiConverterUInt8.lower(quality),$0
+    )
+}
+}
+    
+    /**
+     * Sets DNS resolution order (`doh_first = true` tries DoH before System DNS).
+     */
+open func setDnsOrderMode(dohFirst: Bool) {try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_set_dns_order_mode(self.uniffiClonePointer(),
+        FfiConverterBool.lower(dohFirst),$0
     )
 }
 }
@@ -1412,6 +1559,15 @@ open func setLyricsUserOffsetMs(track: FfiTrack, offsetMs: Int32) {try! rustCall
     uniffi_flowly_core_fn_method_flowlycore_set_lyrics_user_offset_ms(self.uniffiClonePointer(),
         FfiConverterTypeFfiTrack.lower(track),
         FfiConverterInt32.lower(offsetMs),$0
+    )
+}
+}
+    
+open func setPlaylistLike(ownerUid: String, kind: String, liked: Bool)throws  {try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_set_playlist_like(self.uniffiClonePointer(),
+        FfiConverterString.lower(ownerUid),
+        FfiConverterString.lower(kind),
+        FfiConverterBool.lower(liked),$0
     )
 }
 }
@@ -1478,6 +1634,18 @@ open func startProgressiveStream(trackId: String)throws  -> FfiProgressiveStream
     return try  FfiConverterTypeFfiProgressiveStreamInfo.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_start_progressive_stream(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+    /**
+     * Starts progressive HTTP + Symphonia streaming with a caller-specified initial PCM prebuffer (in frames).
+     */
+open func startProgressiveStreamWithPrebuffer(trackId: String, initialPrebufferFrames: UInt32)throws  -> FfiProgressiveStreamInfo {
+    return try  FfiConverterTypeFfiProgressiveStreamInfo.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
+    uniffi_flowly_core_fn_method_flowlycore_start_progressive_stream_with_prebuffer(self.uniffiClonePointer(),
+        FfiConverterString.lower(trackId),
+        FfiConverterUInt32.lower(initialPrebufferFrames),$0
     )
 })
 }
@@ -2456,29 +2624,177 @@ public func FfiConverterTypeFfiAiResult_lower(_ value: FfiAiResult) -> RustBuffe
 }
 
 
+public struct FfiAlbumDetails {
+    public var id: String
+    public var title: String
+    public var artistName: String
+    public var artworkUrl: String
+    public var releaseType: String?
+    public var year: UInt16?
+    public var releaseDate: String?
+    public var genre: String?
+    public var labels: [String]
+    public var discs: [[FfiTrack]]
+    public var externalUrl: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, title: String, artistName: String, artworkUrl: String, releaseType: String?, year: UInt16?, releaseDate: String?, genre: String?, labels: [String], discs: [[FfiTrack]], externalUrl: String) {
+        self.id = id
+        self.title = title
+        self.artistName = artistName
+        self.artworkUrl = artworkUrl
+        self.releaseType = releaseType
+        self.year = year
+        self.releaseDate = releaseDate
+        self.genre = genre
+        self.labels = labels
+        self.discs = discs
+        self.externalUrl = externalUrl
+    }
+}
+
+
+
+extension FfiAlbumDetails: Equatable, Hashable {
+    public static func ==(lhs: FfiAlbumDetails, rhs: FfiAlbumDetails) -> Bool {
+        if lhs.id != rhs.id {
+            return false
+        }
+        if lhs.title != rhs.title {
+            return false
+        }
+        if lhs.artistName != rhs.artistName {
+            return false
+        }
+        if lhs.artworkUrl != rhs.artworkUrl {
+            return false
+        }
+        if lhs.releaseType != rhs.releaseType {
+            return false
+        }
+        if lhs.year != rhs.year {
+            return false
+        }
+        if lhs.releaseDate != rhs.releaseDate {
+            return false
+        }
+        if lhs.genre != rhs.genre {
+            return false
+        }
+        if lhs.labels != rhs.labels {
+            return false
+        }
+        if lhs.discs != rhs.discs {
+            return false
+        }
+        if lhs.externalUrl != rhs.externalUrl {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(title)
+        hasher.combine(artistName)
+        hasher.combine(artworkUrl)
+        hasher.combine(releaseType)
+        hasher.combine(year)
+        hasher.combine(releaseDate)
+        hasher.combine(genre)
+        hasher.combine(labels)
+        hasher.combine(discs)
+        hasher.combine(externalUrl)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiAlbumDetails: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiAlbumDetails {
+        return
+            try FfiAlbumDetails(
+                id: FfiConverterString.read(from: &buf), 
+                title: FfiConverterString.read(from: &buf), 
+                artistName: FfiConverterString.read(from: &buf), 
+                artworkUrl: FfiConverterString.read(from: &buf), 
+                releaseType: FfiConverterOptionString.read(from: &buf), 
+                year: FfiConverterOptionUInt16.read(from: &buf), 
+                releaseDate: FfiConverterOptionString.read(from: &buf), 
+                genre: FfiConverterOptionString.read(from: &buf), 
+                labels: FfiConverterSequenceString.read(from: &buf), 
+                discs: FfiConverterSequenceSequenceTypeFfiTrack.read(from: &buf), 
+                externalUrl: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiAlbumDetails, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.title, into: &buf)
+        FfiConverterString.write(value.artistName, into: &buf)
+        FfiConverterString.write(value.artworkUrl, into: &buf)
+        FfiConverterOptionString.write(value.releaseType, into: &buf)
+        FfiConverterOptionUInt16.write(value.year, into: &buf)
+        FfiConverterOptionString.write(value.releaseDate, into: &buf)
+        FfiConverterOptionString.write(value.genre, into: &buf)
+        FfiConverterSequenceString.write(value.labels, into: &buf)
+        FfiConverterSequenceSequenceTypeFfiTrack.write(value.discs, into: &buf)
+        FfiConverterString.write(value.externalUrl, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAlbumDetails_lift(_ buf: RustBuffer) throws -> FfiAlbumDetails {
+    return try FfiConverterTypeFfiAlbumDetails.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiAlbumDetails_lower(_ value: FfiAlbumDetails) -> RustBuffer {
+    return FfiConverterTypeFfiAlbumDetails.lower(value)
+}
+
+
 public struct FfiArtistInfo {
     public var id: String
     public var name: String
     public var artworkUrl: String?
+    public var externalUrl: String
     public var monthlyListeners: UInt64?
+    public var latestRelease: FfiArtistRelease?
     public var popularTracks: [FfiTrack]
     public var albums: [FfiArtistRelease]
     public var singles: [FfiArtistRelease]
+    public var eps: [FfiArtistRelease]
+    public var appearances: [FfiArtistRelease]
     public var similarArtists: [FfiSimilarArtist]
     public var genres: [String]
+    public var bio: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, artworkUrl: String?, monthlyListeners: UInt64?, popularTracks: [FfiTrack], albums: [FfiArtistRelease], singles: [FfiArtistRelease], similarArtists: [FfiSimilarArtist], genres: [String]) {
+    public init(id: String, name: String, artworkUrl: String?, externalUrl: String, monthlyListeners: UInt64?, latestRelease: FfiArtistRelease?, popularTracks: [FfiTrack], albums: [FfiArtistRelease], singles: [FfiArtistRelease], eps: [FfiArtistRelease], appearances: [FfiArtistRelease], similarArtists: [FfiSimilarArtist], genres: [String], bio: String?) {
         self.id = id
         self.name = name
         self.artworkUrl = artworkUrl
+        self.externalUrl = externalUrl
         self.monthlyListeners = monthlyListeners
+        self.latestRelease = latestRelease
         self.popularTracks = popularTracks
         self.albums = albums
         self.singles = singles
+        self.eps = eps
+        self.appearances = appearances
         self.similarArtists = similarArtists
         self.genres = genres
+        self.bio = bio
     }
 }
 
@@ -2495,7 +2811,13 @@ extension FfiArtistInfo: Equatable, Hashable {
         if lhs.artworkUrl != rhs.artworkUrl {
             return false
         }
+        if lhs.externalUrl != rhs.externalUrl {
+            return false
+        }
         if lhs.monthlyListeners != rhs.monthlyListeners {
+            return false
+        }
+        if lhs.latestRelease != rhs.latestRelease {
             return false
         }
         if lhs.popularTracks != rhs.popularTracks {
@@ -2507,10 +2829,19 @@ extension FfiArtistInfo: Equatable, Hashable {
         if lhs.singles != rhs.singles {
             return false
         }
+        if lhs.eps != rhs.eps {
+            return false
+        }
+        if lhs.appearances != rhs.appearances {
+            return false
+        }
         if lhs.similarArtists != rhs.similarArtists {
             return false
         }
         if lhs.genres != rhs.genres {
+            return false
+        }
+        if lhs.bio != rhs.bio {
             return false
         }
         return true
@@ -2520,12 +2851,17 @@ extension FfiArtistInfo: Equatable, Hashable {
         hasher.combine(id)
         hasher.combine(name)
         hasher.combine(artworkUrl)
+        hasher.combine(externalUrl)
         hasher.combine(monthlyListeners)
+        hasher.combine(latestRelease)
         hasher.combine(popularTracks)
         hasher.combine(albums)
         hasher.combine(singles)
+        hasher.combine(eps)
+        hasher.combine(appearances)
         hasher.combine(similarArtists)
         hasher.combine(genres)
+        hasher.combine(bio)
     }
 }
 
@@ -2540,12 +2876,17 @@ public struct FfiConverterTypeFfiArtistInfo: FfiConverterRustBuffer {
                 id: FfiConverterString.read(from: &buf), 
                 name: FfiConverterString.read(from: &buf), 
                 artworkUrl: FfiConverterOptionString.read(from: &buf), 
+                externalUrl: FfiConverterString.read(from: &buf), 
                 monthlyListeners: FfiConverterOptionUInt64.read(from: &buf), 
+                latestRelease: FfiConverterOptionTypeFfiArtistRelease.read(from: &buf), 
                 popularTracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf), 
                 albums: FfiConverterSequenceTypeFfiArtistRelease.read(from: &buf), 
                 singles: FfiConverterSequenceTypeFfiArtistRelease.read(from: &buf), 
+                eps: FfiConverterSequenceTypeFfiArtistRelease.read(from: &buf), 
+                appearances: FfiConverterSequenceTypeFfiArtistRelease.read(from: &buf), 
                 similarArtists: FfiConverterSequenceTypeFfiSimilarArtist.read(from: &buf), 
-                genres: FfiConverterSequenceString.read(from: &buf)
+                genres: FfiConverterSequenceString.read(from: &buf), 
+                bio: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -2553,12 +2894,17 @@ public struct FfiConverterTypeFfiArtistInfo: FfiConverterRustBuffer {
         FfiConverterString.write(value.id, into: &buf)
         FfiConverterString.write(value.name, into: &buf)
         FfiConverterOptionString.write(value.artworkUrl, into: &buf)
+        FfiConverterString.write(value.externalUrl, into: &buf)
         FfiConverterOptionUInt64.write(value.monthlyListeners, into: &buf)
+        FfiConverterOptionTypeFfiArtistRelease.write(value.latestRelease, into: &buf)
         FfiConverterSequenceTypeFfiTrack.write(value.popularTracks, into: &buf)
         FfiConverterSequenceTypeFfiArtistRelease.write(value.albums, into: &buf)
         FfiConverterSequenceTypeFfiArtistRelease.write(value.singles, into: &buf)
+        FfiConverterSequenceTypeFfiArtistRelease.write(value.eps, into: &buf)
+        FfiConverterSequenceTypeFfiArtistRelease.write(value.appearances, into: &buf)
         FfiConverterSequenceTypeFfiSimilarArtist.write(value.similarArtists, into: &buf)
         FfiConverterSequenceString.write(value.genres, into: &buf)
+        FfiConverterOptionString.write(value.bio, into: &buf)
     }
 }
 
@@ -2584,17 +2930,21 @@ public struct FfiArtistRelease {
     public var artworkUrl: String
     public var year: UInt16?
     public var releaseType: String?
+    public var releaseDate: String?
     public var trackCount: UInt32?
+    public var externalUrl: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, title: String, artworkUrl: String, year: UInt16?, releaseType: String?, trackCount: UInt32?) {
+    public init(id: String, title: String, artworkUrl: String, year: UInt16?, releaseType: String?, releaseDate: String?, trackCount: UInt32?, externalUrl: String) {
         self.id = id
         self.title = title
         self.artworkUrl = artworkUrl
         self.year = year
         self.releaseType = releaseType
+        self.releaseDate = releaseDate
         self.trackCount = trackCount
+        self.externalUrl = externalUrl
     }
 }
 
@@ -2617,7 +2967,13 @@ extension FfiArtistRelease: Equatable, Hashable {
         if lhs.releaseType != rhs.releaseType {
             return false
         }
+        if lhs.releaseDate != rhs.releaseDate {
+            return false
+        }
         if lhs.trackCount != rhs.trackCount {
+            return false
+        }
+        if lhs.externalUrl != rhs.externalUrl {
             return false
         }
         return true
@@ -2629,7 +2985,9 @@ extension FfiArtistRelease: Equatable, Hashable {
         hasher.combine(artworkUrl)
         hasher.combine(year)
         hasher.combine(releaseType)
+        hasher.combine(releaseDate)
         hasher.combine(trackCount)
+        hasher.combine(externalUrl)
     }
 }
 
@@ -2646,7 +3004,9 @@ public struct FfiConverterTypeFfiArtistRelease: FfiConverterRustBuffer {
                 artworkUrl: FfiConverterString.read(from: &buf), 
                 year: FfiConverterOptionUInt16.read(from: &buf), 
                 releaseType: FfiConverterOptionString.read(from: &buf), 
-                trackCount: FfiConverterOptionUInt32.read(from: &buf)
+                releaseDate: FfiConverterOptionString.read(from: &buf), 
+                trackCount: FfiConverterOptionUInt32.read(from: &buf), 
+                externalUrl: FfiConverterString.read(from: &buf)
         )
     }
 
@@ -2656,7 +3016,9 @@ public struct FfiConverterTypeFfiArtistRelease: FfiConverterRustBuffer {
         FfiConverterString.write(value.artworkUrl, into: &buf)
         FfiConverterOptionUInt16.write(value.year, into: &buf)
         FfiConverterOptionString.write(value.releaseType, into: &buf)
+        FfiConverterOptionString.write(value.releaseDate, into: &buf)
         FfiConverterOptionUInt32.write(value.trackCount, into: &buf)
+        FfiConverterString.write(value.externalUrl, into: &buf)
     }
 }
 
@@ -3516,15 +3878,25 @@ public struct FfiPlaylist {
     public var description: String?
     public var artworkUrl: String?
     public var tracks: [FfiTrack]
+    public var ownerName: String?
+    public var ownerUid: String?
+    public var kind: String?
+    public var revision: UInt32?
+    public var isOwn: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, title: String, description: String?, artworkUrl: String?, tracks: [FfiTrack]) {
+    public init(id: String, title: String, description: String?, artworkUrl: String?, tracks: [FfiTrack], ownerName: String?, ownerUid: String?, kind: String?, revision: UInt32?, isOwn: Bool) {
         self.id = id
         self.title = title
         self.description = description
         self.artworkUrl = artworkUrl
         self.tracks = tracks
+        self.ownerName = ownerName
+        self.ownerUid = ownerUid
+        self.kind = kind
+        self.revision = revision
+        self.isOwn = isOwn
     }
 }
 
@@ -3547,6 +3919,21 @@ extension FfiPlaylist: Equatable, Hashable {
         if lhs.tracks != rhs.tracks {
             return false
         }
+        if lhs.ownerName != rhs.ownerName {
+            return false
+        }
+        if lhs.ownerUid != rhs.ownerUid {
+            return false
+        }
+        if lhs.kind != rhs.kind {
+            return false
+        }
+        if lhs.revision != rhs.revision {
+            return false
+        }
+        if lhs.isOwn != rhs.isOwn {
+            return false
+        }
         return true
     }
 
@@ -3556,6 +3943,11 @@ extension FfiPlaylist: Equatable, Hashable {
         hasher.combine(description)
         hasher.combine(artworkUrl)
         hasher.combine(tracks)
+        hasher.combine(ownerName)
+        hasher.combine(ownerUid)
+        hasher.combine(kind)
+        hasher.combine(revision)
+        hasher.combine(isOwn)
     }
 }
 
@@ -3571,7 +3963,12 @@ public struct FfiConverterTypeFfiPlaylist: FfiConverterRustBuffer {
                 title: FfiConverterString.read(from: &buf), 
                 description: FfiConverterOptionString.read(from: &buf), 
                 artworkUrl: FfiConverterOptionString.read(from: &buf), 
-                tracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf)
+                tracks: FfiConverterSequenceTypeFfiTrack.read(from: &buf), 
+                ownerName: FfiConverterOptionString.read(from: &buf), 
+                ownerUid: FfiConverterOptionString.read(from: &buf), 
+                kind: FfiConverterOptionString.read(from: &buf), 
+                revision: FfiConverterOptionUInt32.read(from: &buf), 
+                isOwn: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -3581,6 +3978,11 @@ public struct FfiConverterTypeFfiPlaylist: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.description, into: &buf)
         FfiConverterOptionString.write(value.artworkUrl, into: &buf)
         FfiConverterSequenceTypeFfiTrack.write(value.tracks, into: &buf)
+        FfiConverterOptionString.write(value.ownerName, into: &buf)
+        FfiConverterOptionString.write(value.ownerUid, into: &buf)
+        FfiConverterOptionString.write(value.kind, into: &buf)
+        FfiConverterOptionUInt32.write(value.revision, into: &buf)
+        FfiConverterBool.write(value.isOwn, into: &buf)
     }
 }
 
@@ -3784,10 +4186,11 @@ public struct FfiProgressiveStreamInfo {
     public var probeMs: Double
     public var firstPcmMs: Double
     public var bufferReadyMs: Double
+    public var retriesCount: UInt32
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(streamId: UInt64, rawPtr: UInt64, generation: UInt64, cacheKey: String, cachedPath: String?, sampleRate: UInt32, channels: UInt32, codecName: String, bitDepth: UInt32?, bitrateKbps: UInt32?, isLossless: Bool, isSeekable: Bool, endpointHost: String, urlResolveMs: Double, httpTtfbMs: Double, initialBufferMs: Double, probeMs: Double, firstPcmMs: Double, bufferReadyMs: Double) {
+    public init(streamId: UInt64, rawPtr: UInt64, generation: UInt64, cacheKey: String, cachedPath: String?, sampleRate: UInt32, channels: UInt32, codecName: String, bitDepth: UInt32?, bitrateKbps: UInt32?, isLossless: Bool, isSeekable: Bool, endpointHost: String, urlResolveMs: Double, httpTtfbMs: Double, initialBufferMs: Double, probeMs: Double, firstPcmMs: Double, bufferReadyMs: Double, retriesCount: UInt32) {
         self.streamId = streamId
         self.rawPtr = rawPtr
         self.generation = generation
@@ -3807,6 +4210,7 @@ public struct FfiProgressiveStreamInfo {
         self.probeMs = probeMs
         self.firstPcmMs = firstPcmMs
         self.bufferReadyMs = bufferReadyMs
+        self.retriesCount = retriesCount
     }
 }
 
@@ -3871,6 +4275,9 @@ extension FfiProgressiveStreamInfo: Equatable, Hashable {
         if lhs.bufferReadyMs != rhs.bufferReadyMs {
             return false
         }
+        if lhs.retriesCount != rhs.retriesCount {
+            return false
+        }
         return true
     }
 
@@ -3894,6 +4301,7 @@ extension FfiProgressiveStreamInfo: Equatable, Hashable {
         hasher.combine(probeMs)
         hasher.combine(firstPcmMs)
         hasher.combine(bufferReadyMs)
+        hasher.combine(retriesCount)
     }
 }
 
@@ -3923,7 +4331,8 @@ public struct FfiConverterTypeFfiProgressiveStreamInfo: FfiConverterRustBuffer {
                 initialBufferMs: FfiConverterDouble.read(from: &buf), 
                 probeMs: FfiConverterDouble.read(from: &buf), 
                 firstPcmMs: FfiConverterDouble.read(from: &buf), 
-                bufferReadyMs: FfiConverterDouble.read(from: &buf)
+                bufferReadyMs: FfiConverterDouble.read(from: &buf), 
+                retriesCount: FfiConverterUInt32.read(from: &buf)
         )
     }
 
@@ -3947,6 +4356,7 @@ public struct FfiConverterTypeFfiProgressiveStreamInfo: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.probeMs, into: &buf)
         FfiConverterDouble.write(value.firstPcmMs, into: &buf)
         FfiConverterDouble.write(value.bufferReadyMs, into: &buf)
+        FfiConverterUInt32.write(value.retriesCount, into: &buf)
     }
 }
 
@@ -8052,6 +8462,30 @@ fileprivate struct FfiConverterOptionTypeCompatibilityWeights: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeFfiAlbumDetails: FfiConverterRustBuffer {
+    typealias SwiftType = FfiAlbumDetails?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiAlbumDetails.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiAlbumDetails.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFfiArtistInfo: FfiConverterRustBuffer {
     typealias SwiftType = FfiArtistInfo?
 
@@ -8068,6 +8502,30 @@ fileprivate struct FfiConverterOptionTypeFfiArtistInfo: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeFfiArtistInfo.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeFfiArtistRelease: FfiConverterRustBuffer {
+    typealias SwiftType = FfiArtistRelease?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeFfiArtistRelease.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeFfiArtistRelease.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -8617,6 +9075,31 @@ fileprivate struct FfiConverterSequenceTypeTrackPhraseSegment: FfiConverterRustB
     }
 }
 
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceSequenceTypeFfiTrack: FfiConverterRustBuffer {
+    typealias SwiftType = [[FfiTrack]]
+
+    public static func write(_ value: [[FfiTrack]], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterSequenceTypeFfiTrack.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [[FfiTrack]] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [[FfiTrack]]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterSequenceTypeFfiTrack.read(from: &buf))
+        }
+        return seq
+    }
+}
+
 private enum InitializationResult {
     case ok
     case contractVersionMismatch
@@ -8651,6 +9134,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_begin_audio_analysis() != 5531) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_benchmark_dns_ab() != 1444) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_cache_dir() != 47055) {
@@ -8689,16 +9175,31 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_export_wave_history() != 64912) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_album_details() != 14257) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_album_tracks() != 25712) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_artist_info() != 8542) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_artist_tracks() != 39888) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_chart_tracks() != 47988) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_disliked_track_ids() != 35975) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_album_ids() != 63861) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_artist_ids() != 37806) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_playlist_ids() != 44556) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_liked_track_ids() != 32884) {
@@ -8740,6 +9241,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_is_analyzing_audio() != 30697) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_is_track_cached() != 8303) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_liked_cache_age_secs() != 37409) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -8765,6 +9269,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_remove_track_dislike() != 37158) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_remove_track_from_yandex_playlist() != 41749) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_rename_yandex_playlist() != 61006) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_report_play() != 38356) {
@@ -8794,13 +9304,25 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_seek_progressive_stream() != 40239) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_set_album_like() != 631) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_set_artist_like() != 54125) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_set_audio_quality() != 698) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_set_dns_order_mode() != 31838) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_set_listener() != 54261) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_set_lyrics_user_offset_ms() != 29757) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_set_playlist_like() != 49948) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_set_track_dislike() != 15313) {
@@ -8825,6 +9347,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_start_progressive_stream() != 39839) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_start_progressive_stream_with_prebuffer() != 49452) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_start_yandex_device_auth() != 7078) {
