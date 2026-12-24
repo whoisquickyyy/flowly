@@ -487,7 +487,7 @@ final class PlayerStore {
             filtered = core.filterAvailableTracks(
                 tracks: tracks,
                 censorBypassEnabled: censorBypassEnabled,
-                offlineIds: Array(offlineDownloads.keys)
+                offlineIds: Array(offlineTrackPaths.keys)
             )
         } else {
             filtered = tracks.filter { $0.isAvailable || offlineFilePath(for: $0.id) != nil }

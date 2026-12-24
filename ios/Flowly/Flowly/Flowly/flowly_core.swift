@@ -813,6 +813,11 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func fetchTracksByIds(trackIds: [String]) throws  -> [FfiTrack]
     
+    /**
+     * Filters a track collection preserving order and duplicates without mutating server playlists.
+     */
+    func filterAvailableTracks(tracks: [FfiTrack], censorBypassEnabled: Bool, offlineIds: [String])  -> [FfiTrack]
+    
     func getCachedAudioAnalysis(trackId: String)  -> AudioAnalysisV2?
     
     func getDislikedTrackIds()  -> [String]
@@ -829,6 +834,13 @@ public protocol FlowlyCoreProtocol : AnyObject {
      * Non-blocking check whether `track_id` already has a valid cached file in `AudioCacheV2`.
      */
     func isTrackCached(trackId: String)  -> Bool
+    
+    /**
+     * Shared availability check accounting for Yandex API flags, local cache/offline copies, and UNCUT versions.
+     */
+    func isTrackPlayable(track: FfiTrack, censorBypassEnabled: Bool, isOffline: Bool)  -> Bool
+    
+    func isTrackPlayableRef(track: FfiTrack, censorBypassEnabled: Bool, isOffline: Bool)  -> Bool
     
     func likedCacheAgeSecs()  -> UInt64?
     
@@ -1323,6 +1335,19 @@ open func fetchTracksByIds(trackIds: [String])throws  -> [FfiTrack] {
 })
 }
     
+    /**
+     * Filters a track collection preserving order and duplicates without mutating server playlists.
+     */
+open func filterAvailableTracks(tracks: [FfiTrack], censorBypassEnabled: Bool, offlineIds: [String]) -> [FfiTrack] {
+    return try!  FfiConverterSequenceTypeFfiTrack.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_filter_available_tracks(self.uniffiClonePointer(),
+        FfiConverterSequenceTypeFfiTrack.lower(tracks),
+        FfiConverterBool.lower(censorBypassEnabled),
+        FfiConverterSequenceString.lower(offlineIds),$0
+    )
+})
+}
+    
 open func getCachedAudioAnalysis(trackId: String) -> AudioAnalysisV2? {
     return try!  FfiConverterOptionTypeAudioAnalysisV2.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_get_cached_audio_analysis(self.uniffiClonePointer(),
@@ -1376,6 +1401,29 @@ open func isTrackCached(trackId: String) -> Bool {
     return try!  FfiConverterBool.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_is_track_cached(self.uniffiClonePointer(),
         FfiConverterString.lower(trackId),$0
+    )
+})
+}
+    
+    /**
+     * Shared availability check accounting for Yandex API flags, local cache/offline copies, and UNCUT versions.
+     */
+open func isTrackPlayable(track: FfiTrack, censorBypassEnabled: Bool, isOffline: Bool) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_is_track_playable(self.uniffiClonePointer(),
+        FfiConverterTypeFfiTrack.lower(track),
+        FfiConverterBool.lower(censorBypassEnabled),
+        FfiConverterBool.lower(isOffline),$0
+    )
+})
+}
+    
+open func isTrackPlayableRef(track: FfiTrack, censorBypassEnabled: Bool, isOffline: Bool) -> Bool {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_is_track_playable_ref(self.uniffiClonePointer(),
+        FfiConverterTypeFfiTrack.lower(track),
+        FfiConverterBool.lower(censorBypassEnabled),
+        FfiConverterBool.lower(isOffline),$0
     )
 })
 }
@@ -5254,10 +5302,11 @@ public struct FfiTrack {
     public var isAi: Bool
     public var hasCleanVersion: Bool
     public var backgroundVideoUrl: String?
+    public var isAvailable: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, title: String, artist: String, album: String, artworkUrl: String, durationSec: UInt32, genre: String?, releaseYear: UInt16?, externalUrl: String, accentColor: String, isAi: Bool, hasCleanVersion: Bool, backgroundVideoUrl: String?) {
+    public init(id: String, title: String, artist: String, album: String, artworkUrl: String, durationSec: UInt32, genre: String?, releaseYear: UInt16?, externalUrl: String, accentColor: String, isAi: Bool, hasCleanVersion: Bool, backgroundVideoUrl: String?, isAvailable: Bool) {
         self.id = id
         self.title = title
         self.artist = artist
@@ -5271,6 +5320,7 @@ public struct FfiTrack {
         self.isAi = isAi
         self.hasCleanVersion = hasCleanVersion
         self.backgroundVideoUrl = backgroundVideoUrl
+        self.isAvailable = isAvailable
     }
 }
 
@@ -5317,6 +5367,9 @@ extension FfiTrack: Equatable, Hashable {
         if lhs.backgroundVideoUrl != rhs.backgroundVideoUrl {
             return false
         }
+        if lhs.isAvailable != rhs.isAvailable {
+            return false
+        }
         return true
     }
 
@@ -5334,6 +5387,7 @@ extension FfiTrack: Equatable, Hashable {
         hasher.combine(isAi)
         hasher.combine(hasCleanVersion)
         hasher.combine(backgroundVideoUrl)
+        hasher.combine(isAvailable)
     }
 }
 
@@ -5357,7 +5411,8 @@ public struct FfiConverterTypeFfiTrack: FfiConverterRustBuffer {
                 accentColor: FfiConverterString.read(from: &buf), 
                 isAi: FfiConverterBool.read(from: &buf), 
                 hasCleanVersion: FfiConverterBool.read(from: &buf), 
-                backgroundVideoUrl: FfiConverterOptionString.read(from: &buf)
+                backgroundVideoUrl: FfiConverterOptionString.read(from: &buf), 
+                isAvailable: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -5375,6 +5430,7 @@ public struct FfiConverterTypeFfiTrack: FfiConverterRustBuffer {
         FfiConverterBool.write(value.isAi, into: &buf)
         FfiConverterBool.write(value.hasCleanVersion, into: &buf)
         FfiConverterOptionString.write(value.backgroundVideoUrl, into: &buf)
+        FfiConverterBool.write(value.isAvailable, into: &buf)
     }
 }
 
@@ -10471,6 +10527,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_fetch_tracks_by_ids() != 43078) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_filter_available_tracks() != 39036) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_get_cached_audio_analysis() != 49275) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -10490,6 +10549,12 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_is_track_cached() != 8303) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_is_track_playable() != 10041) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_is_track_playable_ref() != 11196) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_liked_cache_age_secs() != 37409) {
