@@ -879,4 +879,39 @@ mod tests {
         assert!(matches!(p.strategy, TransitionStrategy::SmoothFade | TransitionStrategy::EnergyMatch));
         assert_eq!(p.in_start_source_sec, 0.0);
     }
+
+    #[test]
+    fn adaptive_min_listen_scales_with_track_duration_and_provides_alternative_cues() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f_short = make_analysis("sh_a", Some(126.0), Some("8A"), Some(-14.0), 75.0);
+        f_short.tail_vocal = 0.12;
+        f_short.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 10.0, energy: 0.35, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 10.0, end_sec: 28.0, energy: 0.85, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.80 },
+            TrackPhraseSegment { start_sec: 28.0, end_sec: 55.0, energy: 0.88, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.85 },
+            TrackPhraseSegment { start_sec: 55.0, end_sec: 75.0, energy: 0.30, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+        ];
+        let mut t_short = make_analysis("sh_b", Some(126.0), Some("8A"), Some(-14.0), 140.0);
+        t_short.head_vocal = 0.12;
+        t_short.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.30, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 12.0, end_sec: 38.0, energy: 0.65, label: "verse".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.3 },
+            TrackPhraseSegment { start_sec: 38.0, end_sec: 72.0, energy: 0.90, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.85 },
+            TrackPhraseSegment { start_sec: 72.0, end_sec: 140.0, energy: 0.30, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+        ];
+
+        let mut req = base_req(Some(f_short), Some(t_short));
+        req.from_track_id = "sh_a".into();
+        req.to_track_id = "sh_b".into();
+        req.from_duration_sec = 75.0;
+        req.from_position_sec = 4.0;
+        req.to_duration_sec = 140.0;
+        req.settings.timeline_mode = AutoMixTimelineMode::DjMix;
+
+        let p = engine.plan(&req);
+        assert!(p.out_start_source_sec >= 18.0, "must still respect adaptive min listen >= 18s");
+        assert!(p.out_end_source_sec <= 60.0, "short 75s track should allow exiting before 60s, got {}", p.out_end_source_sec);
+        assert!(!p.alternative_in_cues_sec.is_empty(), "expected alternative cue fallbacks");
+        assert_eq!(p.alternative_in_cues_sec.last().copied(), Some(0.0));
+    }
 }

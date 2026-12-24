@@ -172,6 +172,8 @@ pub struct TransitionPlan {
     pub out_start_source_sec: f64,
     pub out_end_source_sec: f64,
     pub in_start_source_sec: f64,
+    #[serde(default)]
+    pub alternative_in_cues_sec: Vec<f64>,
     pub out_start_render_sec: f64,
     pub dsp_latency_compensation_sec: f64,
 

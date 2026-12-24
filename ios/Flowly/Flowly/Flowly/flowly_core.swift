@@ -887,6 +887,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func searchTracks(query: String) throws  -> [FfiTrack]
     
+    func seekAndPrebufferProgressiveCue(streamId: UInt64, targetSec: Double, minBufferMs: UInt32)  -> FfiProgressiveCueResult
+    
     func seekProgressiveStream(streamId: UInt64, targetSec: Double)  -> FfiProgressiveSeekResult
     
     func setAlbumLike(albumId: String, liked: Bool) throws 
@@ -1572,6 +1574,16 @@ open func searchTracks(query: String)throws  -> [FfiTrack] {
     return try  FfiConverterSequenceTypeFfiTrack.lift(try rustCallWithError(FfiConverterTypeFlowlyError.lift) {
     uniffi_flowly_core_fn_method_flowlycore_search_tracks(self.uniffiClonePointer(),
         FfiConverterString.lower(query),$0
+    )
+})
+}
+    
+open func seekAndPrebufferProgressiveCue(streamId: UInt64, targetSec: Double, minBufferMs: UInt32) -> FfiProgressiveCueResult {
+    return try!  FfiConverterTypeFfiProgressiveCueResult.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_seek_and_prebuffer_progressive_cue(self.uniffiClonePointer(),
+        FfiConverterUInt64.lower(streamId),
+        FfiConverterDouble.lower(targetSec),
+        FfiConverterUInt32.lower(minBufferMs),$0
     )
 })
 }
@@ -4560,6 +4572,128 @@ public func FfiConverterTypeFfiPreRenderedTransition_lower(_ value: FfiPreRender
 }
 
 
+public struct FfiProgressiveCueResult {
+    public var accepted: Bool
+    public var requestedCueSec: Double
+    public var executedCueSec: Double
+    public var cueAccuracyMs: Double
+    public var cuePrepareMs: Double
+    public var downloadedBytes: UInt64
+    public var bufferReadyMs: Double
+    public var underrunCount: UInt64
+    public var fallbackReason: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(accepted: Bool, requestedCueSec: Double, executedCueSec: Double, cueAccuracyMs: Double, cuePrepareMs: Double, downloadedBytes: UInt64, bufferReadyMs: Double, underrunCount: UInt64, fallbackReason: String?) {
+        self.accepted = accepted
+        self.requestedCueSec = requestedCueSec
+        self.executedCueSec = executedCueSec
+        self.cueAccuracyMs = cueAccuracyMs
+        self.cuePrepareMs = cuePrepareMs
+        self.downloadedBytes = downloadedBytes
+        self.bufferReadyMs = bufferReadyMs
+        self.underrunCount = underrunCount
+        self.fallbackReason = fallbackReason
+    }
+}
+
+
+
+extension FfiProgressiveCueResult: Equatable, Hashable {
+    public static func ==(lhs: FfiProgressiveCueResult, rhs: FfiProgressiveCueResult) -> Bool {
+        if lhs.accepted != rhs.accepted {
+            return false
+        }
+        if lhs.requestedCueSec != rhs.requestedCueSec {
+            return false
+        }
+        if lhs.executedCueSec != rhs.executedCueSec {
+            return false
+        }
+        if lhs.cueAccuracyMs != rhs.cueAccuracyMs {
+            return false
+        }
+        if lhs.cuePrepareMs != rhs.cuePrepareMs {
+            return false
+        }
+        if lhs.downloadedBytes != rhs.downloadedBytes {
+            return false
+        }
+        if lhs.bufferReadyMs != rhs.bufferReadyMs {
+            return false
+        }
+        if lhs.underrunCount != rhs.underrunCount {
+            return false
+        }
+        if lhs.fallbackReason != rhs.fallbackReason {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(accepted)
+        hasher.combine(requestedCueSec)
+        hasher.combine(executedCueSec)
+        hasher.combine(cueAccuracyMs)
+        hasher.combine(cuePrepareMs)
+        hasher.combine(downloadedBytes)
+        hasher.combine(bufferReadyMs)
+        hasher.combine(underrunCount)
+        hasher.combine(fallbackReason)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiProgressiveCueResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiProgressiveCueResult {
+        return
+            try FfiProgressiveCueResult(
+                accepted: FfiConverterBool.read(from: &buf), 
+                requestedCueSec: FfiConverterDouble.read(from: &buf), 
+                executedCueSec: FfiConverterDouble.read(from: &buf), 
+                cueAccuracyMs: FfiConverterDouble.read(from: &buf), 
+                cuePrepareMs: FfiConverterDouble.read(from: &buf), 
+                downloadedBytes: FfiConverterUInt64.read(from: &buf), 
+                bufferReadyMs: FfiConverterDouble.read(from: &buf), 
+                underrunCount: FfiConverterUInt64.read(from: &buf), 
+                fallbackReason: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiProgressiveCueResult, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.accepted, into: &buf)
+        FfiConverterDouble.write(value.requestedCueSec, into: &buf)
+        FfiConverterDouble.write(value.executedCueSec, into: &buf)
+        FfiConverterDouble.write(value.cueAccuracyMs, into: &buf)
+        FfiConverterDouble.write(value.cuePrepareMs, into: &buf)
+        FfiConverterUInt64.write(value.downloadedBytes, into: &buf)
+        FfiConverterDouble.write(value.bufferReadyMs, into: &buf)
+        FfiConverterUInt64.write(value.underrunCount, into: &buf)
+        FfiConverterOptionString.write(value.fallbackReason, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProgressiveCueResult_lift(_ buf: RustBuffer) throws -> FfiProgressiveCueResult {
+    return try FfiConverterTypeFfiProgressiveCueResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiProgressiveCueResult_lower(_ value: FfiProgressiveCueResult) -> RustBuffer {
+    return FfiConverterTypeFfiProgressiveCueResult.lower(value)
+}
+
+
 public struct FfiProgressiveSeekResult {
     public var accepted: Bool
     public var actualSec: Double
@@ -6859,6 +6993,7 @@ public struct TransitionPlan {
     public var outStartSourceSec: Double
     public var outEndSourceSec: Double
     public var inStartSourceSec: Double
+    public var alternativeInCuesSec: [Double]
     public var outStartRenderSec: Double
     public var dspLatencyCompensationSec: Double
     public var durationSec: Double
@@ -6905,7 +7040,7 @@ public struct TransitionPlan {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, fxStyle: TransitionFxStyle, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, recipe: TransitionRecipe, confidence: Double, reasons: [String], fromGlobalTempoStability: Double?, toGlobalTempoStability: Double?, fromLocalTempoStability: Double?, toLocalTempoStability: Double?, fromBpmConfidence: Double?, toBpmConfidence: Double?, fromBeatGridConfidence: Double?, toBeatGridConfidence: Double?, fromDownbeatConfidence: Double?, toDownbeatConfidence: Double?, halfDoubleInterpretation: String, failedConditionDetail: String?, rejectedStrategies: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
+    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, alternativeInCuesSec: [Double], outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, fxStyle: TransitionFxStyle, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, recipe: TransitionRecipe, confidence: Double, reasons: [String], fromGlobalTempoStability: Double?, toGlobalTempoStability: Double?, fromLocalTempoStability: Double?, toLocalTempoStability: Double?, fromBpmConfidence: Double?, toBpmConfidence: Double?, fromBeatGridConfidence: Double?, toBeatGridConfidence: Double?, fromDownbeatConfidence: Double?, toDownbeatConfidence: Double?, halfDoubleInterpretation: String, failedConditionDetail: String?, rejectedStrategies: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
         self.schemaVersion = schemaVersion
         self.plannerVersion = plannerVersion
         self.fromTrackId = fromTrackId
@@ -6918,6 +7053,7 @@ public struct TransitionPlan {
         self.outStartSourceSec = outStartSourceSec
         self.outEndSourceSec = outEndSourceSec
         self.inStartSourceSec = inStartSourceSec
+        self.alternativeInCuesSec = alternativeInCuesSec
         self.outStartRenderSec = outStartRenderSec
         self.dspLatencyCompensationSec = dspLatencyCompensationSec
         self.durationSec = durationSec
@@ -7002,6 +7138,9 @@ extension TransitionPlan: Equatable, Hashable {
             return false
         }
         if lhs.inStartSourceSec != rhs.inStartSourceSec {
+            return false
+        }
+        if lhs.alternativeInCuesSec != rhs.alternativeInCuesSec {
             return false
         }
         if lhs.outStartRenderSec != rhs.outStartRenderSec {
@@ -7149,6 +7288,7 @@ extension TransitionPlan: Equatable, Hashable {
         hasher.combine(outStartSourceSec)
         hasher.combine(outEndSourceSec)
         hasher.combine(inStartSourceSec)
+        hasher.combine(alternativeInCuesSec)
         hasher.combine(outStartRenderSec)
         hasher.combine(dspLatencyCompensationSec)
         hasher.combine(durationSec)
@@ -7215,6 +7355,7 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
                 outStartSourceSec: FfiConverterDouble.read(from: &buf), 
                 outEndSourceSec: FfiConverterDouble.read(from: &buf), 
                 inStartSourceSec: FfiConverterDouble.read(from: &buf), 
+                alternativeInCuesSec: FfiConverterSequenceDouble.read(from: &buf), 
                 outStartRenderSec: FfiConverterDouble.read(from: &buf), 
                 dspLatencyCompensationSec: FfiConverterDouble.read(from: &buf), 
                 durationSec: FfiConverterDouble.read(from: &buf), 
@@ -7274,6 +7415,7 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.outStartSourceSec, into: &buf)
         FfiConverterDouble.write(value.outEndSourceSec, into: &buf)
         FfiConverterDouble.write(value.inStartSourceSec, into: &buf)
+        FfiConverterSequenceDouble.write(value.alternativeInCuesSec, into: &buf)
         FfiConverterDouble.write(value.outStartRenderSec, into: &buf)
         FfiConverterDouble.write(value.dspLatencyCompensationSec, into: &buf)
         FfiConverterDouble.write(value.durationSec, into: &buf)
@@ -10411,6 +10553,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_search_tracks() != 63911) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_seek_and_prebuffer_progressive_cue() != 6600) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_seek_progressive_stream() != 40239) {

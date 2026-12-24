@@ -283,6 +283,17 @@ fn select_musical_entry_start(
     snap_to_beat_or_downbeat(best_in, Some(ta), 0.75).clamp(0.0, max_in)
 }
 
+fn adaptive_min_listen_sec(from_a: Option<&AudioAnalysisV2>, from_dur: f64) -> f64 {
+    let base = (from_dur * 0.28).clamp(18.0, 42.0);
+    if let Some(fa) = from_a {
+        if fa.phrases.len() >= 2 {
+            let first_main_end = fa.phrases[1].end_sec;
+            return first_main_end.max(base).clamp(18.0, 45.0);
+        }
+    }
+    base
+}
+
 #[allow(clippy::too_many_arguments)]
 fn select_transition_candidate_pair(
     from_a: Option<&AudioAnalysisV2>,
@@ -293,23 +304,23 @@ fn select_transition_candidate_pair(
     duration_sec: f64,
     key_compat: KeyCompatibilityLevel,
     mode: AutoMixTimelineMode,
-) -> (f64, f64, Option<String>) {
+) -> (f64, f64, Option<String>, Vec<f64>) {
     match mode {
         AutoMixTimelineMode::Classic => {
             let min_end = (from_pos + duration_sec + 0.5).min(from_dur);
             let out_end = select_musical_exit_end(from_a, from_pos, from_dur, duration_sec)
                 .max((from_dur - 18.0).max(min_end));
             let in_start = select_musical_entry_start(to_a, to_dur, duration_sec).min(10.0);
-            (in_start, out_end, None)
+            (in_start, out_end, None, vec![0.0])
         }
         AutoMixTimelineMode::Intelligent => {
             let in_start = select_musical_entry_start(to_a, to_dur, duration_sec);
             let out_end = select_musical_exit_end(from_a, from_pos, from_dur, duration_sec);
-            (in_start, out_end, None)
+            (in_start, out_end, None, vec![0.0])
         }
         AutoMixTimelineMode::DjMix => {
             let (Some(fa), Some(ta)) = (from_a, to_a) else {
-                return (0.0, from_dur, None);
+                return (0.0, from_dur, None, vec![0.0]);
             };
             if fa.beat_grid_reliability == AnalysisReliability::Unavailable
                 || ta.beat_grid_reliability == AnalysisReliability::Unavailable
@@ -320,13 +331,14 @@ fn select_transition_candidate_pair(
             {
                 let in_start = select_musical_entry_start(to_a, to_dur, duration_sec);
                 let out_end = select_musical_exit_end(from_a, from_pos, from_dur, duration_sec);
-                return (in_start, out_end, None);
+                return (in_start, out_end, None, vec![0.0]);
             }
 
-            let min_listen_end = (from_pos + duration_sec + 0.5).max(32.0 + duration_sec).min(from_dur);
+            let min_listen = adaptive_min_listen_sec(from_a, from_dur);
+            let min_listen_end = (from_pos + duration_sec + 0.5).max(min_listen + duration_sec).min(from_dur);
             let max_in_start = (to_dur * 0.65).min(to_dur - duration_sec - 18.0).max(0.0);
 
-            let mut best: Option<(f64, f64, f64, &'static str)> = None;
+            let mut ranked: Vec<(f64, f64, f64, &'static str)> = Vec::new();
             for fp in &fa.phrases {
                 let out_end = fp.end_sec;
                 if out_end < min_listen_end || out_end > from_dur {
@@ -357,8 +369,7 @@ fn select_transition_candidate_pair(
                     if fp.repetition_score >= 0.60 {
                         score += 0.16;
                     }
-                    if in_start >= 16.0 && out_end <= from_dur - 24.0 {
-                        // Prefer musical middle-of-track DJ cue pairs in DjMix mode when valid
+                    if in_start >= 12.0 && out_end <= from_dur - 18.0 {
                         score += 0.12;
                     }
                     score += ((fp.confidence + tp.confidence) * 0.5) as f64 * 0.15;
@@ -376,20 +387,34 @@ fn select_transition_candidate_pair(
                         arch
                     };
 
-                    if best.map(|b| score > b.2).unwrap_or(true) {
-                        best = Some((in_start, out_end, score, final_arch));
-                    }
+                    ranked.push((in_start, out_end, score, final_arch));
                 }
             }
 
-            if let Some((raw_in, raw_out, _, arch)) = best {
+            ranked.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+            if let Some(&(raw_in, raw_out, _, arch)) = ranked.first() {
                 let snapped_in = snap_to_beat_or_downbeat(raw_in, Some(ta), 0.75).clamp(0.0, max_in_start);
                 let snapped_out = snap_to_beat_or_downbeat(raw_out, Some(fa), 0.75).clamp(min_listen_end, from_dur);
-                (snapped_in, snapped_out, Some(arch.to_string()))
+                let mut alts: Vec<f64> = Vec::new();
+                for &(alt_in, _, _, _) in ranked.iter().skip(1) {
+                    let s_alt = snap_to_beat_or_downbeat(alt_in, Some(ta), 0.75).clamp(0.0, max_in_start);
+                    if (s_alt - snapped_in).abs() >= 2.0
+                        && alts.iter().all(|&x| (x - s_alt).abs() >= 2.0)
+                    {
+                        alts.push((s_alt * 1000.0).round() / 1000.0);
+                        if alts.len() >= 2 {
+                            break;
+                        }
+                    }
+                }
+                if !alts.contains(&0.0) {
+                    alts.push(0.0);
+                }
+                (snapped_in, snapped_out, Some(arch.to_string()), alts)
             } else {
                 let in_start = select_musical_entry_start(to_a, to_dur, duration_sec);
                 let out_end = select_musical_exit_end(from_a, from_pos, from_dur, duration_sec);
-                (in_start, out_end, None)
+                (in_start, out_end, None, vec![0.0])
             }
         }
     }
@@ -494,6 +519,7 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
     let mut confidence = 0.5;
     let mut in_start_source_sec = 0.0;
     let mut out_end_source_sec = from_dur;
+    let mut alternative_in_cues_sec: Vec<f64> = vec![0.0];
 
     // 1. Manual override always takes highest priority
     if let Some(ref manual) = req.manual_override {
@@ -664,7 +690,7 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
                 }
 
                 // Candidate Planner across 3 AutoMix modes: Classic / Intelligent / DjMix
-                let (cand_in, cand_out, cand_archetype) = select_transition_candidate_pair(
+                let (cand_in, cand_out, cand_archetype, cand_alts) = select_transition_candidate_pair(
                     from_a,
                     to_a,
                     from_pos,
@@ -676,6 +702,7 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
                 );
                 in_start_source_sec = cand_in;
                 out_end_source_sec = cand_out;
+                alternative_in_cues_sec = cand_alts;
                 if let Some(ref arch) = cand_archetype {
                     reasons.push(format!("Adaptive DJ Candidate: {}", arch));
                 }
@@ -785,6 +812,7 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         out_start_source_sec: (out_start_source_sec * 1000.0).round() / 1000.0,
         out_end_source_sec: (out_end_source_sec * 1000.0).round() / 1000.0,
         in_start_source_sec: (in_start_source_sec * 1000.0).round() / 1000.0,
+        alternative_in_cues_sec,
         out_start_render_sec: (out_start_render_sec * 1000.0).round() / 1000.0,
         dsp_latency_compensation_sec,
         duration_sec: (duration_sec * 1000.0).round() / 1000.0,

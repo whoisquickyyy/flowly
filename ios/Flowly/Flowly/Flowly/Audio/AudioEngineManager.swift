@@ -1562,7 +1562,7 @@ final class AudioEngineManager {
                         PerformanceCoordinator.shared.handoffAndSeekDiagnostics.lastHandoffMode = "\(handoffModeLabel) (deferred)"
                         return
                     }
-                    inStream.seekBaseSec = 0
+                    inStream.seekBaseSec = max(plan.inStartSourceSec, 0.0)
                     inStream.pausedPtr.pointee = 0
                     Task { @MainActor [weak self] in
                         for _ in 0..<24 {
@@ -1595,7 +1595,7 @@ final class AudioEngineManager {
                 if inStreamOpt != nil, let info = incomingStream {
                     self.durationSec = max(incomingDurationSec, 0)
                     self.activeAudioDetails = Self.streamDetails(from: info)
-                    self.currentTimeSec = 0
+                    self.currentTimeSec = max(plan.inStartSourceSec, 0.0)
                 } else if let incomingFile = incomingFileOpt, let url {
                     self.durationSec = Double(inTotalFrames) / inSR
                     self.activeAudioDetails = AudioStreamDetails.inspect(url: url, file: incomingFile, durationSec: self.durationSec)

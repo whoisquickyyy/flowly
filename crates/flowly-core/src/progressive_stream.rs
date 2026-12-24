@@ -2205,4 +2205,73 @@ mod tests {
         assert_eq!(&out, b"FLAC");
         assert!(t0.elapsed() < Duration::from_secs(1), "metadata skip blocked instead of using HTTP Range");
     }
+
+    #[tokio::test]
+    async fn progressive_cue_preseek_returns_accurate_executed_sec_and_pcm() {
+        let payload = Arc::new(make_test_wav_bytes(44_100, 14.0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let p_srv = Arc::clone(&payload);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let p = Arc::clone(&p_srv);
+                tokio::spawn(async move {
+                    let mut req_buf = [0u8; 1024];
+                    let _ = sock.read(&mut req_buf).await;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        p.len()
+                    );
+                    let _ = sock.write_all(hdr.as_bytes()).await;
+                    let _ = sock.write_all(&p).await;
+                });
+            }
+        });
+        let url = format!("http://{}/test.wav", addr);
+        let resp = reqwest::get(&url).await.unwrap();
+        let gen = Arc::new(AtomicU64::new(1));
+        let session = ProgressiveStreamSession::start_from_response(
+            resp,
+            None,
+            None,
+            Some("wav".into()),
+            StreamConfig {
+                generation: 1,
+                initial_prebuffer_frames: 4096,
+                ..StreamConfig::default()
+            },
+            gen,
+        );
+
+        let t0 = Instant::now();
+        while session.metrics().frames_decoded < 4096 && t0.elapsed() < Duration::from_secs(3) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(session.metrics().frames_decoded >= 4096);
+
+        let actual = session.seek_to_sec(10.0).expect("cue seek should succeed");
+        assert!((actual - 10.0).abs() <= 0.25, "cue accuracy > 250ms: {}", actual);
+
+        let t1 = Instant::now();
+        while session.metrics().frames_decoded.saturating_sub(session.metrics().frames_consumed) < 4096
+            && t1.elapsed() < Duration::from_secs(2)
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let m = session.metrics();
+        assert!(m.frames_decoded.saturating_sub(m.frames_consumed) >= 4096);
+        assert!(m.bytes_received > 0);
+
+        let mut left = vec![0.0f32; 512];
+        let mut right = vec![0.0f32; 512];
+        let mut written: u32 = 0;
+        let mut state: u8 = 0;
+        let ptr = Arc::as_ptr(&session) as u64;
+        let ok = unsafe {
+            flowly_stream_pull_pcm(ptr, 1, left.as_mut_ptr(), right.as_mut_ptr(), 512, &mut written, &mut state)
+        };
+        assert!(ok && written == 512);
+        assert!(left.iter().any(|&s| s.abs() > 0.01), "expected non-silent PCM after cue preseek");
+        session.cancel();
+    }
 }

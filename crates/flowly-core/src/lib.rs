@@ -542,6 +542,19 @@ pub struct FfiProgressiveSeekResult {
 }
 
 #[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiProgressiveCueResult {
+    pub accepted: bool,
+    pub requested_cue_sec: f64,
+    pub executed_cue_sec: f64,
+    pub cue_accuracy_ms: f64,
+    pub cue_prepare_ms: f64,
+    pub downloaded_bytes: u64,
+    pub buffer_ready_ms: f64,
+    pub underrun_count: u64,
+    pub fallback_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiResumeRecoveryResult {
     pub did_refresh: bool,
     pub reason: String,
@@ -2102,6 +2115,98 @@ impl FlowlyCore {
                 accepted: false,
                 actual_sec: 0.0,
             },
+        }
+    }
+
+    pub fn seek_and_prebuffer_progressive_cue(
+        &self,
+        stream_id: u64,
+        target_sec: f64,
+        min_buffer_ms: u32,
+    ) -> FfiProgressiveCueResult {
+        let t0 = std::time::Instant::now();
+        let session = {
+            let Ok(map) = self.progressive_streams.lock() else {
+                return FfiProgressiveCueResult {
+                    accepted: false,
+                    requested_cue_sec: target_sec,
+                    executed_cue_sec: 0.0,
+                    cue_accuracy_ms: 0.0,
+                    cue_prepare_ms: 0.0,
+                    downloaded_bytes: 0,
+                    buffer_ready_ms: 0.0,
+                    underrun_count: 0,
+                    fallback_reason: Some("stream_map_lock_unavailable".to_string()),
+                };
+            };
+            map.get(&stream_id).map(|(_, s)| Arc::clone(s))
+        };
+        let Some(session) = session else {
+            return FfiProgressiveCueResult {
+                accepted: false,
+                requested_cue_sec: target_sec,
+                executed_cue_sec: 0.0,
+                cue_accuracy_ms: 0.0,
+                cue_prepare_ms: 0.0,
+                downloaded_bytes: 0,
+                buffer_ready_ms: 0.0,
+                underrun_count: 0,
+                fallback_reason: Some("progressive_stream_missing".to_string()),
+            };
+        };
+
+        let actual_sec = match session.seek_to_sec(target_sec) {
+            Ok(sec) => sec,
+            Err(err) => {
+                let m = session.metrics();
+                return FfiProgressiveCueResult {
+                    accepted: false,
+                    requested_cue_sec: target_sec,
+                    executed_cue_sec: 0.0,
+                    cue_accuracy_ms: 0.0,
+                    cue_prepare_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                    downloaded_bytes: m.bytes_received,
+                    buffer_ready_ms: 0.0,
+                    underrun_count: m.underrun_count,
+                    fallback_reason: Some(err),
+                };
+            }
+        };
+
+        // Wait briefly (up to 1.2s) for minimum PCM window at the new cue without blocking playback
+        let min_frames = ((min_buffer_ms.clamp(100, 2000) as f64 / 1000.0) * 44_100.0) as u64;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+        loop {
+            let m = session.metrics();
+            let avail = m.frames_decoded.saturating_sub(m.frames_consumed);
+            let st = session.pcm.state();
+            if matches!(st, progressive_stream::StreamState::NetworkError(_) | progressive_stream::StreamState::Cancelled) {
+                return FfiProgressiveCueResult {
+                    accepted: false,
+                    requested_cue_sec: target_sec,
+                    executed_cue_sec: actual_sec,
+                    cue_accuracy_ms: ((actual_sec - target_sec).abs() * 1000.0 * 100.0).round() / 100.0,
+                    cue_prepare_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                    downloaded_bytes: m.bytes_received,
+                    buffer_ready_ms: (avail as f64 / 44.1 * 100.0).round() / 100.0,
+                    underrun_count: m.underrun_count,
+                    fallback_reason: Some(format!("stream_state_{:?}", st)),
+                };
+            }
+            if avail >= min_frames || st == progressive_stream::StreamState::Eof || std::time::Instant::now() >= deadline {
+                return FfiProgressiveCueResult {
+                    accepted: true,
+                    requested_cue_sec: target_sec,
+                    executed_cue_sec: actual_sec,
+                    cue_accuracy_ms: ((actual_sec - target_sec).abs() * 1000.0 * 100.0).round() / 100.0,
+                    cue_prepare_ms: (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0,
+                    downloaded_bytes: m.bytes_received,
+                    buffer_ready_ms: (avail as f64 / 44.1 * 100.0).round() / 100.0,
+                    underrun_count: m.underrun_count,
+                    fallback_reason: None,
+                };
+            }
+            std::thread::sleep(std::time::Duration::from_millis(12));
         }
     }
 

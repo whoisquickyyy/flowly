@@ -441,6 +441,8 @@ struct PerformanceLabView: View {
                 metricRow("Handoff RT vs PR", String(format: "%.2f ms vs %.2f ms", pr.realtimeHandoffGapMs, pr.prerenderHandoffGapMs), hint: nil)
                 metricRow("Кеш / Успех / Fallback", String(format: "%.1f MB (%d) • %d / %d", Double(pr.cacheBytes) / 1_048_576.0, pr.cacheEntries, pr.prerenderSuccessCount, pr.prerenderFallbackCount), hint: nil)
                 metricRow("Timeline Plan (18F.1)", String(format: "plan %.1f ms • pub %.0f ms • hit=%@", perf.shadowTransitionDiagnostics.timeToPlanMs, perf.shadowTransitionDiagnostics.timelinePublishMs, perf.shadowTransitionDiagnostics.cacheHit ? "yes" : "no"), hint: String(format: "analysis %.1f ms • planner %.1f ms", perf.shadowTransitionDiagnostics.analysisMs, perf.shadowTransitionDiagnostics.plannerMs))
+                let pdj = perf.progressiveDjDiagnostics
+                metricRow("Progressive DJ Cue (18F.3)", String(format: "%.1f→%.1f s • %.0f ms", pdj.requestedCueSec, pdj.executedCueSec, pdj.cuePrepareMs), hint: String(format: "acc %.0f ms • buf %.0f ms • %@ KB%@", pdj.cueAccuracyMs, pdj.incomingBufferMs, String(pdj.downloadedBytes / 1024), pdj.fallbackReason.map { " • fb=\($0)" } ?? ""))
             }
             .padding(14)
             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))

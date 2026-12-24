@@ -5063,9 +5063,80 @@ final class PlayerStore {
                 queueGeneration: self.shadowQueueGeneration
             )
             var plan = core.planTransition(req: req)
-            if nextProgressiveStream != nil && plan.inStartSourceSec > 1.0 {
-                // Progressive stream starts at 0.0 unless locally cached; keep clock & PCM aligned
-                plan.inStartSourceSec = 0.0
+            if let nextStream = nextProgressiveStream, plan.inStartSourceSec > 1.0 {
+                let requestedCue = plan.inStartSourceSec
+                if !nextStream.isSeekable {
+                    plan.inStartSourceSec = 0.0
+                    PerformanceCoordinator.shared.progressiveDjDiagnostics = ProgressiveDjDiagnosticsSnapshot(
+                        requestedCueSec: requestedCue,
+                        executedCueSec: 0.0,
+                        cueAccuracyMs: 0.0,
+                        cuePrepareMs: 0.0,
+                        downloadedBytes: 0,
+                        incomingBufferMs: nextStream.bufferReadyMs,
+                        underruns: 0,
+                        fallbackReason: "progressive_stream_not_seekable"
+                    )
+                } else {
+                    var candidates = [requestedCue]
+                    for alt in plan.alternativeInCuesSec where alt > 1.0 {
+                        if !candidates.contains(where: { abs($0 - alt) < 0.5 }) {
+                            candidates.append(alt)
+                        }
+                    }
+                    var preparedResult: FfiProgressiveCueResult?
+                    var lastErr: String?
+                    for cand in candidates {
+                        guard self.trackLoadGeneration == startGen,
+                              self.currentTrack?.id == fromId,
+                              self.autoMixCoordinator.isValid(transitionId: prepTransitionId, trackLoadGeneration: startGen) else {
+                            return
+                        }
+                        let res = await Task.detached(priority: .userInitiated) {
+                            core.seekAndPrebufferProgressiveCue(
+                                streamId: nextStream.streamId,
+                                targetSec: cand,
+                                minBufferMs: 400
+                            )
+                        }.value
+                        if res.accepted {
+                            preparedResult = res
+                            break
+                        } else {
+                            lastErr = res.fallbackReason
+                        }
+                    }
+                    guard self.trackLoadGeneration == startGen,
+                          self.currentTrack?.id == fromId,
+                          self.autoMixCoordinator.isValid(transitionId: prepTransitionId, trackLoadGeneration: startGen) else {
+                        return
+                    }
+                    if let res = preparedResult {
+                        plan.inStartSourceSec = res.executedCueSec
+                        PerformanceCoordinator.shared.progressiveDjDiagnostics = ProgressiveDjDiagnosticsSnapshot(
+                            requestedCueSec: requestedCue,
+                            executedCueSec: res.executedCueSec,
+                            cueAccuracyMs: res.cueAccuracyMs,
+                            cuePrepareMs: res.cuePrepareMs,
+                            downloadedBytes: res.downloadedBytes,
+                            incomingBufferMs: res.bufferReadyMs,
+                            underruns: res.underrunCount,
+                            fallbackReason: nil
+                        )
+                    } else {
+                        plan.inStartSourceSec = 0.0
+                        PerformanceCoordinator.shared.progressiveDjDiagnostics = ProgressiveDjDiagnosticsSnapshot(
+                            requestedCueSec: requestedCue,
+                            executedCueSec: 0.0,
+                            cueAccuracyMs: 0.0,
+                            cuePrepareMs: 0.0,
+                            downloadedBytes: 0,
+                            incomingBufferMs: nextStream.bufferReadyMs,
+                            underruns: 0,
+                            fallbackReason: lastErr ?? "progressive_cue_seek_failed"
+                        )
+                    }
+                }
             }
 
             self.activeTransitionCue = AutoMixCueInfo(

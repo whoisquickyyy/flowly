@@ -329,6 +329,17 @@ struct PreRenderBenchmarkSnapshot: Codable {
     var ramMb: Double = 0
 }
 
+struct ProgressiveDjDiagnosticsSnapshot: Codable {
+    var requestedCueSec: Double = 0
+    var executedCueSec: Double = 0
+    var cueAccuracyMs: Double = 0
+    var cuePrepareMs: Double = 0
+    var downloadedBytes: UInt64 = 0
+    var incomingBufferMs: Double = 0
+    var underruns: UInt64 = 0
+    var fallbackReason: String?
+}
+
 struct TrackedTaskRecord: Codable, Identifiable {
     let id: UUID
     let category: String
@@ -499,6 +510,7 @@ final class PerformanceCoordinator {
     var shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
     var autoMixExecutionDiagnostics = AutoMixExecutionDiagnosticsSnapshot()
     var preRenderBenchmark = PreRenderBenchmarkSnapshot()
+    var progressiveDjDiagnostics = ProgressiveDjDiagnosticsSnapshot()
     var experimentalPreRenderAutoMixEnabled: Bool {
         get { UserDefaults.standard.bool(forKey: "flowly_experimental_prerender_automix") }
         set {
