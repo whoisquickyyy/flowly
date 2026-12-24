@@ -5007,11 +5007,13 @@ final class PlayerStore {
                 fallbackReason: plan.fallbackReason,
                 incomingTrackId: toId
             )
+            let bakedDsp = self.bakeDspCurve(for: plan.fxStyle, steps: 64)
             let scheduled = self.audioEngine.scheduleAutoMixTransition(
                 url: nextURL,
                 incomingStream: nextProgressiveStream,
                 incomingDurationSec: Double(nextTrack.durationSec),
                 plan: plan,
+                bakedFrames: bakedDsp,
                 outgoingBeatGridSec: fromAnalysis?.beatGridSec ?? [],
                 applyLoudnessNormalization: self.loudnessNormalizationEnabled
             ) { [weak self] in
@@ -5516,6 +5518,7 @@ final class PlayerStore {
                 case .lowPass: .lowPass
                 case .highPass: .highPass
                 }
+                let style = Self.ffiFxStyle(for: rule.preset)
                 return ManualTransitionInput(
                     bars: UInt32(max(rule.bars, 1)),
                     outShiftSec: rule.outShiftSec,
@@ -5523,9 +5526,54 @@ final class PlayerStore {
                     volumeCurve: vol,
                     eqMode: eq,
                     filterMode: flt,
+                    fxStyle: style,
                     bpmSyncEnabled: rule.effectiveBpmMode != .off
                 )
             }
+    }
+
+    static func ffiFxStyle(for preset: TransitionPreset) -> TransitionFxStyle {
+        switch preset {
+        case .auto: return .smoothFade
+        case .fade: return .smoothFade
+        case .rise: return .rise
+        case .blend: return .bassSwap
+        case .bassSwap: return .bassSwap
+        case .bassCut: return .bassCut
+        case .filterCut: return .filterCut
+        case .muffle: return .muffle
+        case .vinylBrake: return .vinylBrake
+        case .tapeWhoosh: return .tapeWhoosh
+        case .cleanWhip: return .cleanWhip
+        case .echoTail: return .echoTail
+        }
+    }
+
+    static func transitionPreset(for style: TransitionFxStyle) -> TransitionPreset {
+        switch style {
+        case .smoothFade: return .fade
+        case .rise: return .rise
+        case .muffle: return .muffle
+        case .bassSwap: return .bassSwap
+        case .bassCut: return .bassCut
+        case .filterCut: return .filterCut
+        case .vinylBrake: return .vinylBrake
+        case .tapeWhoosh: return .tapeWhoosh
+        case .cleanWhip: return .cleanWhip
+        case .echoTail: return .echoTail
+        }
+    }
+
+    func bakeDspCurve(for style: TransitionFxStyle, steps: UInt32 = 64) -> [FfiDspFrame] {
+        core?.bakeDspCurve(style: style, steps: steps) ?? []
+    }
+
+    func recommendDspPreset(from: TrackAudioAnalysis?, to: TrackAudioAnalysis?) -> TransitionPreset {
+        guard let core else { return .auto }
+        let f = from.map { core.getCachedAudioAnalysis(trackId: $0.trackId) } ?? nil
+        let t = to.map { core.getCachedAudioAnalysis(trackId: $0.trackId) } ?? nil
+        let style = core.recommendDspPreset(fromAnalysis: f, toAnalysis: t)
+        return Self.transitionPreset(for: style)
     }
 
     private func scheduleShadowTransitionPlanIfPossible() {

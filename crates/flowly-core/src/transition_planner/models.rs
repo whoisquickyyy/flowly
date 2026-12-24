@@ -57,6 +57,34 @@ pub struct AutoMixSettingsInput {
     pub max_tempo_shift_ratio: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
+pub enum TransitionFxStyle {
+    SmoothFade,
+    Rise,
+    Muffle,
+    BassSwap,
+    BassCut,
+    FilterCut,
+    VinylBrake,
+    TapeWhoosh,
+    CleanWhip,
+    EchoTail,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, uniffi::Record)]
+pub struct FfiDspFrame {
+    pub out_gain: f32,
+    pub in_gain: f32,
+    pub out_bass_db: f32,
+    pub in_bass_db: f32,
+    pub out_filter_hz: f32,
+    pub out_filter_is_highpass: bool,
+    pub out_filter_bypass: bool,
+    pub out_rate: f32,
+    pub delay_wet_pct: f32,
+    pub trigger_whoosh: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
 pub struct ManualTransitionInput {
     pub bars: u32,
@@ -65,6 +93,7 @@ pub struct ManualTransitionInput {
     pub volume_curve: TransitionVolumeProfile,
     pub eq_mode: TransitionEqPlanMode,
     pub filter_mode: TransitionFilterMode,
+    pub fx_style: Option<TransitionFxStyle>,
     pub bpm_sync_enabled: bool,
 }
 
@@ -125,6 +154,7 @@ pub struct TransitionPlan {
     pub volume_profile: TransitionVolumeProfile,
     pub eq_mode: TransitionEqPlanMode,
     pub filter_mode: TransitionFilterMode,
+    pub fx_style: TransitionFxStyle,
     pub bass_swap_midpoint_ratio: f64,
     pub outgoing_gain_linear: f64,
     pub incoming_gain_linear: f64,

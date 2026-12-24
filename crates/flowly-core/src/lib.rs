@@ -2182,6 +2182,32 @@ impl FlowlyCore {
         self.transition_planner.plan(&req)
     }
 
+    pub fn bake_dsp_curve(
+        &self,
+        style: transition_planner::models::TransitionFxStyle,
+        steps: u32,
+    ) -> Vec<transition_planner::models::FfiDspFrame> {
+        transition_planner::offline_render::bake_dsp_curve(style, steps)
+    }
+
+    pub fn recommend_dsp_preset(
+        &self,
+        from_analysis: Option<audio_analyzer::AudioAnalysisV2>,
+        to_analysis: Option<audio_analyzer::AudioAnalysisV2>,
+    ) -> transition_planner::models::TransitionFxStyle {
+        let compat = match (from_analysis.as_ref().and_then(|a| a.camelot_key.as_deref()),
+                            to_analysis.as_ref().and_then(|a| a.camelot_key.as_deref())) {
+            (Some(c1), Some(c2)) if c1 == c2 => transition_planner::KeyCompatibilityLevel::HarmonicMatch,
+            (Some(_), Some(_)) => transition_planner::KeyCompatibilityLevel::Compatible,
+            _ => transition_planner::KeyCompatibilityLevel::Unknown,
+        };
+        transition_planner::planner::recommend_dsp_preset(
+            from_analysis.as_ref(),
+            to_analysis.as_ref(),
+            compat,
+        )
+    }
+
     pub fn invalidate_transition_plans(&self, account_epoch: u64, queue_generation: u64) {
         self.transition_planner
             .invalidate_for_context(account_epoch, queue_generation);

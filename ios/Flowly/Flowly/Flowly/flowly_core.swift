@@ -736,6 +736,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     
     func audioCacheMb()  -> UInt64
     
+    func bakeDspCurve(style: TransitionFxStyle, steps: UInt32)  -> [FfiDspFrame]
+    
     func beginAudioAnalysis(trackId: String, sampleRateHz: UInt32, channels: UInt16, durationSec: Double)  -> FfiAudioAnalyzerSession
     
     /**
@@ -837,6 +839,8 @@ public protocol FlowlyCoreProtocol : AnyObject {
     func prepareNetworkForResume(idleSecs: UInt64, networkChanged: Bool)  -> FfiResumeRecoveryResult
     
     func progressiveStreamMetrics(streamId: UInt64)  -> FfiProgressiveStreamMetrics?
+    
+    func recommendDspPreset(fromAnalysis: AudioAnalysisV2?, toAnalysis: AudioAnalysisV2?)  -> TransitionFxStyle
     
     /**
      * Releases the `Arc<ProgressiveStreamSession>` ONLY after `AVAudioSourceNode` is stopped & detached.
@@ -1036,6 +1040,15 @@ public convenience init(dataDir: String, cacheDir: String)throws  {
 open func audioCacheMb() -> UInt64 {
     return try!  FfiConverterUInt64.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_audio_cache_mb(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func bakeDspCurve(style: TransitionFxStyle, steps: UInt32) -> [FfiDspFrame] {
+    return try!  FfiConverterSequenceTypeFfiDspFrame.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_bake_dsp_curve(self.uniffiClonePointer(),
+        FfiConverterTypeTransitionFxStyle.lower(style),
+        FfiConverterUInt32.lower(steps),$0
     )
 })
 }
@@ -1385,6 +1398,15 @@ open func progressiveStreamMetrics(streamId: UInt64) -> FfiProgressiveStreamMetr
     return try!  FfiConverterOptionTypeFfiProgressiveStreamMetrics.lift(try! rustCall() {
     uniffi_flowly_core_fn_method_flowlycore_progressive_stream_metrics(self.uniffiClonePointer(),
         FfiConverterUInt64.lower(streamId),$0
+    )
+})
+}
+    
+open func recommendDspPreset(fromAnalysis: AudioAnalysisV2?, toAnalysis: AudioAnalysisV2?) -> TransitionFxStyle {
+    return try!  FfiConverterTypeTransitionFxStyle.lift(try! rustCall() {
+    uniffi_flowly_core_fn_method_flowlycore_recommend_dsp_preset(self.uniffiClonePointer(),
+        FfiConverterOptionTypeAudioAnalysisV2.lower(fromAnalysis),
+        FfiConverterOptionTypeAudioAnalysisV2.lower(toAnalysis),$0
     )
 })
 }
@@ -3356,6 +3378,136 @@ public func FfiConverterTypeFfiDeviceAuth_lower(_ value: FfiDeviceAuth) -> RustB
 }
 
 
+public struct FfiDspFrame {
+    public var outGain: Float
+    public var inGain: Float
+    public var outBassDb: Float
+    public var inBassDb: Float
+    public var outFilterHz: Float
+    public var outFilterIsHighpass: Bool
+    public var outFilterBypass: Bool
+    public var outRate: Float
+    public var delayWetPct: Float
+    public var triggerWhoosh: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(outGain: Float, inGain: Float, outBassDb: Float, inBassDb: Float, outFilterHz: Float, outFilterIsHighpass: Bool, outFilterBypass: Bool, outRate: Float, delayWetPct: Float, triggerWhoosh: Bool) {
+        self.outGain = outGain
+        self.inGain = inGain
+        self.outBassDb = outBassDb
+        self.inBassDb = inBassDb
+        self.outFilterHz = outFilterHz
+        self.outFilterIsHighpass = outFilterIsHighpass
+        self.outFilterBypass = outFilterBypass
+        self.outRate = outRate
+        self.delayWetPct = delayWetPct
+        self.triggerWhoosh = triggerWhoosh
+    }
+}
+
+
+
+extension FfiDspFrame: Equatable, Hashable {
+    public static func ==(lhs: FfiDspFrame, rhs: FfiDspFrame) -> Bool {
+        if lhs.outGain != rhs.outGain {
+            return false
+        }
+        if lhs.inGain != rhs.inGain {
+            return false
+        }
+        if lhs.outBassDb != rhs.outBassDb {
+            return false
+        }
+        if lhs.inBassDb != rhs.inBassDb {
+            return false
+        }
+        if lhs.outFilterHz != rhs.outFilterHz {
+            return false
+        }
+        if lhs.outFilterIsHighpass != rhs.outFilterIsHighpass {
+            return false
+        }
+        if lhs.outFilterBypass != rhs.outFilterBypass {
+            return false
+        }
+        if lhs.outRate != rhs.outRate {
+            return false
+        }
+        if lhs.delayWetPct != rhs.delayWetPct {
+            return false
+        }
+        if lhs.triggerWhoosh != rhs.triggerWhoosh {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(outGain)
+        hasher.combine(inGain)
+        hasher.combine(outBassDb)
+        hasher.combine(inBassDb)
+        hasher.combine(outFilterHz)
+        hasher.combine(outFilterIsHighpass)
+        hasher.combine(outFilterBypass)
+        hasher.combine(outRate)
+        hasher.combine(delayWetPct)
+        hasher.combine(triggerWhoosh)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeFfiDspFrame: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> FfiDspFrame {
+        return
+            try FfiDspFrame(
+                outGain: FfiConverterFloat.read(from: &buf), 
+                inGain: FfiConverterFloat.read(from: &buf), 
+                outBassDb: FfiConverterFloat.read(from: &buf), 
+                inBassDb: FfiConverterFloat.read(from: &buf), 
+                outFilterHz: FfiConverterFloat.read(from: &buf), 
+                outFilterIsHighpass: FfiConverterBool.read(from: &buf), 
+                outFilterBypass: FfiConverterBool.read(from: &buf), 
+                outRate: FfiConverterFloat.read(from: &buf), 
+                delayWetPct: FfiConverterFloat.read(from: &buf), 
+                triggerWhoosh: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: FfiDspFrame, into buf: inout [UInt8]) {
+        FfiConverterFloat.write(value.outGain, into: &buf)
+        FfiConverterFloat.write(value.inGain, into: &buf)
+        FfiConverterFloat.write(value.outBassDb, into: &buf)
+        FfiConverterFloat.write(value.inBassDb, into: &buf)
+        FfiConverterFloat.write(value.outFilterHz, into: &buf)
+        FfiConverterBool.write(value.outFilterIsHighpass, into: &buf)
+        FfiConverterBool.write(value.outFilterBypass, into: &buf)
+        FfiConverterFloat.write(value.outRate, into: &buf)
+        FfiConverterFloat.write(value.delayWetPct, into: &buf)
+        FfiConverterBool.write(value.triggerWhoosh, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDspFrame_lift(_ buf: RustBuffer) throws -> FfiDspFrame {
+    return try FfiConverterTypeFfiDspFrame.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeFfiDspFrame_lower(_ value: FfiDspFrame) -> RustBuffer {
+    return FfiConverterTypeFfiDspFrame.lower(value)
+}
+
+
 public struct FfiLyricsDocument {
     public var canonicalKey: String
     public var syncType: FfiLyricsSyncType
@@ -5141,17 +5293,19 @@ public struct ManualTransitionInput {
     public var volumeCurve: TransitionVolumeProfile
     public var eqMode: TransitionEqPlanMode
     public var filterMode: TransitionFilterMode
+    public var fxStyle: TransitionFxStyle?
     public var bpmSyncEnabled: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(bars: UInt32, outShiftSec: Double, inShiftSec: Double, volumeCurve: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, bpmSyncEnabled: Bool) {
+    public init(bars: UInt32, outShiftSec: Double, inShiftSec: Double, volumeCurve: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, fxStyle: TransitionFxStyle?, bpmSyncEnabled: Bool) {
         self.bars = bars
         self.outShiftSec = outShiftSec
         self.inShiftSec = inShiftSec
         self.volumeCurve = volumeCurve
         self.eqMode = eqMode
         self.filterMode = filterMode
+        self.fxStyle = fxStyle
         self.bpmSyncEnabled = bpmSyncEnabled
     }
 }
@@ -5178,6 +5332,9 @@ extension ManualTransitionInput: Equatable, Hashable {
         if lhs.filterMode != rhs.filterMode {
             return false
         }
+        if lhs.fxStyle != rhs.fxStyle {
+            return false
+        }
         if lhs.bpmSyncEnabled != rhs.bpmSyncEnabled {
             return false
         }
@@ -5191,6 +5348,7 @@ extension ManualTransitionInput: Equatable, Hashable {
         hasher.combine(volumeCurve)
         hasher.combine(eqMode)
         hasher.combine(filterMode)
+        hasher.combine(fxStyle)
         hasher.combine(bpmSyncEnabled)
     }
 }
@@ -5209,6 +5367,7 @@ public struct FfiConverterTypeManualTransitionInput: FfiConverterRustBuffer {
                 volumeCurve: FfiConverterTypeTransitionVolumeProfile.read(from: &buf), 
                 eqMode: FfiConverterTypeTransitionEqPlanMode.read(from: &buf), 
                 filterMode: FfiConverterTypeTransitionFilterMode.read(from: &buf), 
+                fxStyle: FfiConverterOptionTypeTransitionFxStyle.read(from: &buf), 
                 bpmSyncEnabled: FfiConverterBool.read(from: &buf)
         )
     }
@@ -5220,6 +5379,7 @@ public struct FfiConverterTypeManualTransitionInput: FfiConverterRustBuffer {
         FfiConverterTypeTransitionVolumeProfile.write(value.volumeCurve, into: &buf)
         FfiConverterTypeTransitionEqPlanMode.write(value.eqMode, into: &buf)
         FfiConverterTypeTransitionFilterMode.write(value.filterMode, into: &buf)
+        FfiConverterOptionTypeTransitionFxStyle.write(value.fxStyle, into: &buf)
         FfiConverterBool.write(value.bpmSyncEnabled, into: &buf)
     }
 }
@@ -6377,6 +6537,7 @@ public struct TransitionPlan {
     public var volumeProfile: TransitionVolumeProfile
     public var eqMode: TransitionEqPlanMode
     public var filterMode: TransitionFilterMode
+    public var fxStyle: TransitionFxStyle
     public var bassSwapMidpointRatio: Double
     public var outgoingGainLinear: Double
     public var incomingGainLinear: Double
@@ -6403,7 +6564,7 @@ public struct TransitionPlan {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, confidence: Double, reasons: [String], fromGlobalTempoStability: Double?, toGlobalTempoStability: Double?, fromLocalTempoStability: Double?, toLocalTempoStability: Double?, fromBpmConfidence: Double?, toBpmConfidence: Double?, fromBeatGridConfidence: Double?, toBeatGridConfidence: Double?, fromDownbeatConfidence: Double?, toDownbeatConfidence: Double?, halfDoubleInterpretation: String, failedConditionDetail: String?, rejectedStrategies: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
+    public init(schemaVersion: UInt32, plannerVersion: UInt32, fromTrackId: String, toTrackId: String, fromAnalysisVersion: UInt32, toAnalysisVersion: UInt32, strategy: TransitionStrategy, fallbackStrategy: TransitionStrategy, fallbackReason: String?, outStartSourceSec: Double, outEndSourceSec: Double, inStartSourceSec: Double, outStartRenderSec: Double, dspLatencyCompensationSec: Double, durationSec: Double, durationBars: UInt32?, skippedOutroSec: Double, skippedIntroSec: Double, fromBpm: Double?, toBpm: Double?, targetTempoRatio: Double, preservePitch: Bool, halfDoubleMatched: Bool, keyCompatibility: KeyCompatibilityLevel, fromCamelot: String?, toCamelot: String?, energyDelta: Double?, volumeProfile: TransitionVolumeProfile, eqMode: TransitionEqPlanMode, filterMode: TransitionFilterMode, fxStyle: TransitionFxStyle, bassSwapMidpointRatio: Double, outgoingGainLinear: Double, incomingGainLinear: Double, headroomDb: Double, confidence: Double, reasons: [String], fromGlobalTempoStability: Double?, toGlobalTempoStability: Double?, fromLocalTempoStability: Double?, toLocalTempoStability: Double?, fromBpmConfidence: Double?, toBpmConfidence: Double?, fromBeatGridConfidence: Double?, toBeatGridConfidence: Double?, fromDownbeatConfidence: Double?, toDownbeatConfidence: Double?, halfDoubleInterpretation: String, failedConditionDetail: String?, rejectedStrategies: [String], planningTimeUs: UInt64, accountEpoch: UInt64, queueGeneration: UInt64, settingsFingerprint: UInt64) {
         self.schemaVersion = schemaVersion
         self.plannerVersion = plannerVersion
         self.fromTrackId = fromTrackId
@@ -6434,6 +6595,7 @@ public struct TransitionPlan {
         self.volumeProfile = volumeProfile
         self.eqMode = eqMode
         self.filterMode = filterMode
+        self.fxStyle = fxStyle
         self.bassSwapMidpointRatio = bassSwapMidpointRatio
         self.outgoingGainLinear = outgoingGainLinear
         self.incomingGainLinear = incomingGainLinear
@@ -6554,6 +6716,9 @@ extension TransitionPlan: Equatable, Hashable {
         if lhs.filterMode != rhs.filterMode {
             return false
         }
+        if lhs.fxStyle != rhs.fxStyle {
+            return false
+        }
         if lhs.bassSwapMidpointRatio != rhs.bassSwapMidpointRatio {
             return false
         }
@@ -6657,6 +6822,7 @@ extension TransitionPlan: Equatable, Hashable {
         hasher.combine(volumeProfile)
         hasher.combine(eqMode)
         hasher.combine(filterMode)
+        hasher.combine(fxStyle)
         hasher.combine(bassSwapMidpointRatio)
         hasher.combine(outgoingGainLinear)
         hasher.combine(incomingGainLinear)
@@ -6721,6 +6887,7 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
                 volumeProfile: FfiConverterTypeTransitionVolumeProfile.read(from: &buf), 
                 eqMode: FfiConverterTypeTransitionEqPlanMode.read(from: &buf), 
                 filterMode: FfiConverterTypeTransitionFilterMode.read(from: &buf), 
+                fxStyle: FfiConverterTypeTransitionFxStyle.read(from: &buf), 
                 bassSwapMidpointRatio: FfiConverterDouble.read(from: &buf), 
                 outgoingGainLinear: FfiConverterDouble.read(from: &buf), 
                 incomingGainLinear: FfiConverterDouble.read(from: &buf), 
@@ -6778,6 +6945,7 @@ public struct FfiConverterTypeTransitionPlan: FfiConverterRustBuffer {
         FfiConverterTypeTransitionVolumeProfile.write(value.volumeProfile, into: &buf)
         FfiConverterTypeTransitionEqPlanMode.write(value.eqMode, into: &buf)
         FfiConverterTypeTransitionFilterMode.write(value.filterMode, into: &buf)
+        FfiConverterTypeTransitionFxStyle.write(value.fxStyle, into: &buf)
         FfiConverterDouble.write(value.bassSwapMidpointRatio, into: &buf)
         FfiConverterDouble.write(value.outgoingGainLinear, into: &buf)
         FfiConverterDouble.write(value.incomingGainLinear, into: &buf)
@@ -7838,6 +8006,126 @@ extension TransitionFilterMode: Equatable, Hashable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum TransitionFxStyle {
+    
+    case smoothFade
+    case rise
+    case muffle
+    case bassSwap
+    case bassCut
+    case filterCut
+    case vinylBrake
+    case tapeWhoosh
+    case cleanWhip
+    case echoTail
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTransitionFxStyle: FfiConverterRustBuffer {
+    typealias SwiftType = TransitionFxStyle
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TransitionFxStyle {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .smoothFade
+        
+        case 2: return .rise
+        
+        case 3: return .muffle
+        
+        case 4: return .bassSwap
+        
+        case 5: return .bassCut
+        
+        case 6: return .filterCut
+        
+        case 7: return .vinylBrake
+        
+        case 8: return .tapeWhoosh
+        
+        case 9: return .cleanWhip
+        
+        case 10: return .echoTail
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TransitionFxStyle, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .smoothFade:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .rise:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .muffle:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .bassSwap:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .bassCut:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .filterCut:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .vinylBrake:
+            writeInt(&buf, Int32(7))
+        
+        
+        case .tapeWhoosh:
+            writeInt(&buf, Int32(8))
+        
+        
+        case .cleanWhip:
+            writeInt(&buf, Int32(9))
+        
+        
+        case .echoTail:
+            writeInt(&buf, Int32(10))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionFxStyle_lift(_ buf: RustBuffer) throws -> TransitionFxStyle {
+    return try FfiConverterTypeTransitionFxStyle.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTransitionFxStyle_lower(_ value: TransitionFxStyle) -> RustBuffer {
+    return FfiConverterTypeTransitionFxStyle.lower(value)
+}
+
+
+
+extension TransitionFxStyle: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum TransitionStrategy {
     
     case beatBlend
@@ -8630,6 +8918,30 @@ fileprivate struct FfiConverterOptionTypeMixCompatibilityScore: FfiConverterRust
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeTransitionFxStyle: FfiConverterRustBuffer {
+    typealias SwiftType = TransitionFxStyle?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTransitionFxStyle.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTransitionFxStyle.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionCallbackInterfaceLyricsUpgradeListener: FfiConverterRustBuffer {
     typealias SwiftType = LyricsUpgradeListener?
 
@@ -8795,6 +9107,31 @@ fileprivate struct FfiConverterSequenceTypeFfiArtistRelease: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeFfiArtistRelease.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeFfiDspFrame: FfiConverterRustBuffer {
+    typealias SwiftType = [FfiDspFrame]
+
+    public static func write(_ value: [FfiDspFrame], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeFfiDspFrame.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [FfiDspFrame] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [FfiDspFrame]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeFfiDspFrame.read(from: &buf))
         }
         return seq
     }
@@ -9133,6 +9470,9 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_audio_cache_mb() != 22188) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_flowly_core_checksum_method_flowlycore_bake_dsp_curve() != 11546) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_flowly_core_checksum_method_flowlycore_begin_audio_analysis() != 5531) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -9263,6 +9603,9 @@ private var initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_progressive_stream_metrics() != 40937) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_flowly_core_checksum_method_flowlycore_recommend_dsp_preset() != 53428) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_release_progressive_stream() != 17386) {

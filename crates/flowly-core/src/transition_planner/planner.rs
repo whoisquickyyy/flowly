@@ -4,8 +4,9 @@ use crate::audio_analyzer::{AnalysisReliability, AudioAnalysisV2};
 
 use super::models::{
     AutoMixSettingsInput, KeyCompatibilityLevel, TransitionEqPlanMode,
-    TransitionFilterMode, TransitionPlan, TransitionPlanRequest, TransitionStrategy,
-    TransitionVolumeProfile, TRANSITION_PLANNER_VERSION, TRANSITION_PLAN_SCHEMA_VERSION,
+    TransitionFilterMode, TransitionFxStyle, TransitionPlan, TransitionPlanRequest,
+    TransitionStrategy, TransitionVolumeProfile, TRANSITION_PLANNER_VERSION,
+    TRANSITION_PLAN_SCHEMA_VERSION,
 };
 
 fn sanitize_finite(v: f64, fallback: f64) -> f64 {
@@ -355,6 +356,7 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
     let mut volume_profile = TransitionVolumeProfile::Smooth;
     let mut eq_mode = TransitionEqPlanMode::CenterBassSwap;
     let mut filter_mode = TransitionFilterMode::None;
+    let mut fx_style = TransitionFxStyle::SmoothFade;
     let mut bass_swap_midpoint_ratio = 0.5;
     let mut confidence = 0.5;
     let mut in_start_source_sec = 0.0;
@@ -373,6 +375,20 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         volume_profile = manual.volume_curve;
         eq_mode = manual.eq_mode;
         filter_mode = manual.filter_mode;
+        if let Some(style) = manual.fx_style {
+            fx_style = style;
+        } else {
+            fx_style = match filter_mode {
+                TransitionFilterMode::LowPass => TransitionFxStyle::Muffle,
+                TransitionFilterMode::HighPass => TransitionFxStyle::Rise,
+                TransitionFilterMode::None => match eq_mode {
+                    TransitionEqPlanMode::EarlyBassSwap => TransitionFxStyle::BassCut,
+                    TransitionEqPlanMode::LateBassSwap => TransitionFxStyle::FilterCut,
+                    TransitionEqPlanMode::CenterBassSwap => TransitionFxStyle::BassSwap,
+                    TransitionEqPlanMode::None => TransitionFxStyle::SmoothFade,
+                },
+            };
+        }
         bass_swap_midpoint_ratio = match eq_mode {
             TransitionEqPlanMode::EarlyBassSwap => 0.35,
             TransitionEqPlanMode::LateBassSwap => 0.65,
@@ -617,6 +633,13 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         volume_profile,
         eq_mode,
         filter_mode,
+        fx_style: if req.manual_override.is_some() {
+            fx_style
+        } else if strategy == TransitionStrategy::Gapless {
+            TransitionFxStyle::SmoothFade
+        } else {
+            recommend_dsp_preset(from_a, to_a, key_compat)
+        },
         bass_swap_midpoint_ratio,
         outgoing_gain_linear: out_gain,
         incoming_gain_linear: in_gain,
@@ -649,4 +672,54 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         queue_generation: req.queue_generation,
         settings_fingerprint: compute_settings_fingerprint(&req.settings),
     }
+}
+
+/// Intelligent preset selection from AnalysisV2 & Song DNA (key, energy, beatgrid confidence).
+pub fn recommend_dsp_preset(
+    from_a: Option<&AudioAnalysisV2>,
+    to_a: Option<&AudioAnalysisV2>,
+    key_compat: KeyCompatibilityLevel,
+) -> TransitionFxStyle {
+    let (Some(fa), Some(ta)) = (from_a, to_a) else {
+        return TransitionFxStyle::SmoothFade;
+    };
+    let energy_delta = ta.average_energy - fa.average_energy;
+    let reliable_grid = fa.beat_grid_reliability != AnalysisReliability::Unavailable
+        && ta.beat_grid_reliability != AnalysisReliability::Unavailable;
+
+    if key_compat == KeyCompatibilityLevel::Clash {
+        if energy_delta < -0.22 {
+            return TransitionFxStyle::EchoTail;
+        }
+        return if reliable_grid {
+            TransitionFxStyle::BassCut
+        } else {
+            TransitionFxStyle::CleanWhip
+        };
+    }
+
+    if energy_delta > 0.24 {
+        return if reliable_grid {
+            TransitionFxStyle::Rise
+        } else {
+            TransitionFxStyle::TapeWhoosh
+        };
+    }
+
+    if energy_delta < -0.24 {
+        return TransitionFxStyle::EchoTail;
+    }
+
+    if reliable_grid
+        && (key_compat == KeyCompatibilityLevel::HarmonicMatch
+            || key_compat == KeyCompatibilityLevel::Compatible)
+    {
+        return if fa.average_energy >= 0.52 || ta.average_energy >= 0.52 {
+            TransitionFxStyle::BassSwap
+        } else {
+            TransitionFxStyle::SmoothFade
+        };
+    }
+
+    TransitionFxStyle::SmoothFade
 }

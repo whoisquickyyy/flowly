@@ -429,6 +429,7 @@ mod tests {
             volume_curve: TransitionVolumeProfile::Overlap,
             eq_mode: TransitionEqPlanMode::LateBassSwap,
             filter_mode: TransitionFilterMode::HighPass,
+            fx_style: None,
             bpm_sync_enabled: false,
         });
 

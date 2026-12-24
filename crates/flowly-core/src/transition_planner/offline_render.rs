@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
 use super::models::{
-    TransitionEqPlanMode, TransitionPlan, TransitionVolumeProfile,
+    FfiDspFrame, TransitionEqPlanMode, TransitionFxStyle, TransitionPlan, TransitionVolumeProfile,
 };
 
 #[derive(Debug, Clone)]
@@ -231,9 +231,223 @@ pub fn eval_exp_freq(from_hz: f64, to_hz: f64, t: f64) -> f64 {
     f0 * (f1 / f0).powf(u)
 }
 
+#[inline]
+pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
+    let u = if t.is_finite() { t.clamp(0.0, 1.0) } else { 0.0 };
+    let (eq_out, eq_in) = eval_equal_power_gains(u);
+
+    match style {
+        TransitionFxStyle::SmoothFade => FfiDspFrame {
+            out_gain: eq_out as f32,
+            in_gain: eq_in as f32,
+            out_bass_db: 0.0,
+            in_bass_db: 0.0,
+            out_filter_hz: 20000.0,
+            out_filter_is_highpass: false,
+            out_filter_bypass: true,
+            out_rate: 1.0,
+            delay_wet_pct: 0.0,
+            trigger_whoosh: false,
+        },
+        TransitionFxStyle::Rise => {
+            let (out_g, in_g) = eval_volume_curve(TransitionVolumeProfile::Overlap, u);
+            let (b_out, b_in) = eval_bass_swap_gains(TransitionEqPlanMode::EarlyBassSwap, u);
+            FfiDspFrame {
+                out_gain: out_g as f32,
+                in_gain: in_g as f32,
+                out_bass_db: (-24.0 * (1.0 - b_out)) as f32,
+                in_bass_db: (-24.0 * (1.0 - b_in)) as f32,
+                out_filter_hz: eval_exp_freq(60.0, 2800.0, u) as f32,
+                out_filter_is_highpass: true,
+                out_filter_bypass: false,
+                out_rate: 1.0,
+                delay_wet_pct: 0.0,
+                trigger_whoosh: false,
+            }
+        }
+        TransitionFxStyle::Muffle => FfiDspFrame {
+            out_gain: eq_out as f32,
+            in_gain: eq_in as f32,
+            out_bass_db: 0.0,
+            in_bass_db: 0.0,
+            out_filter_hz: eval_exp_freq(18000.0, 250.0, u) as f32,
+            out_filter_is_highpass: false,
+            out_filter_bypass: false,
+            out_rate: 1.0,
+            delay_wet_pct: 0.0,
+            trigger_whoosh: false,
+        },
+        TransitionFxStyle::BassSwap => {
+            let (out_g, in_g) = eval_volume_curve(TransitionVolumeProfile::Overlap, u);
+            let (b_out, b_in) = eval_bass_swap_gains(TransitionEqPlanMode::CenterBassSwap, u);
+            FfiDspFrame {
+                out_gain: out_g as f32,
+                in_gain: in_g as f32,
+                out_bass_db: (-24.0 * (1.0 - b_out)) as f32,
+                in_bass_db: (-24.0 * (1.0 - b_in)) as f32,
+                out_filter_hz: 20000.0,
+                out_filter_is_highpass: false,
+                out_filter_bypass: true,
+                out_rate: 1.0,
+                delay_wet_pct: 0.0,
+                trigger_whoosh: false,
+            }
+        }
+        TransitionFxStyle::BassCut => {
+            let (b_out, b_in) = eval_bass_swap_gains(TransitionEqPlanMode::EarlyBassSwap, u);
+            FfiDspFrame {
+                out_gain: eq_out as f32,
+                in_gain: eq_in as f32,
+                out_bass_db: (-24.0 * (1.0 - b_out)) as f32,
+                in_bass_db: (-24.0 * (1.0 - b_in)) as f32,
+                out_filter_hz: eval_exp_freq(40.0, 1400.0, u) as f32,
+                out_filter_is_highpass: true,
+                out_filter_bypass: false,
+                out_rate: 1.0,
+                delay_wet_pct: 0.0,
+                trigger_whoosh: false,
+            }
+        }
+        TransitionFxStyle::FilterCut => {
+            let (out_g, in_g) = eval_volume_curve(TransitionVolumeProfile::Fade, u);
+            let (b_out, b_in) = eval_bass_swap_gains(TransitionEqPlanMode::LateBassSwap, u);
+            FfiDspFrame {
+                out_gain: out_g as f32,
+                in_gain: in_g as f32,
+                out_bass_db: (-24.0 * (1.0 - b_out)) as f32,
+                in_bass_db: (-24.0 * (1.0 - b_in)) as f32,
+                out_filter_hz: eval_exp_freq(4500.0, 280.0, u) as f32,
+                out_filter_is_highpass: false,
+                out_filter_bypass: false,
+                out_rate: 1.0,
+                delay_wet_pct: 0.0,
+                trigger_whoosh: false,
+            }
+        }
+        TransitionFxStyle::VinylBrake => {
+            // Matches Desktop vinyl-brake: rate drops 1.0 -> 0.25 by t^2, lowpass 4000 -> 240 Hz
+            let out_g = (1.0 - u / 0.92).clamp(0.0, 1.0);
+            let in_g = ((u - 0.28) / 0.52).clamp(0.0, 1.0);
+            let rate = (1.0 - 0.75 * (u * u)).clamp(0.25, 1.0);
+            FfiDspFrame {
+                out_gain: out_g as f32,
+                in_gain: in_g as f32,
+                out_bass_db: 0.0,
+                in_bass_db: 0.0,
+                out_filter_hz: eval_exp_freq(4000.0, 240.0, u) as f32,
+                out_filter_is_highpass: false,
+                out_filter_bypass: false,
+                out_rate: rate as f32,
+                delay_wet_pct: 0.0,
+                trigger_whoosh: false,
+            }
+        }
+        TransitionFxStyle::TapeWhoosh => {
+            // Matches Desktop tape-whoosh: highpass 80 -> 2200 Hz + bandpass whoosh buffer at start
+            let out_g = (1.0 - u / 0.82).clamp(0.0, 1.0);
+            let in_g = ((u - 0.35) / 0.55).clamp(0.0, 1.0);
+            FfiDspFrame {
+                out_gain: out_g as f32,
+                in_gain: in_g as f32,
+                out_bass_db: 0.0,
+                in_bass_db: 0.0,
+                out_filter_hz: eval_exp_freq(80.0, 2200.0, u) as f32,
+                out_filter_is_highpass: true,
+                out_filter_bypass: false,
+                out_rate: 1.0,
+                delay_wet_pct: 0.0,
+                trigger_whoosh: u <= 0.02,
+            }
+        }
+        TransitionFxStyle::CleanWhip => {
+            // Matches Desktop clean-whip: crisp outgoing cut + separation + punchy incoming
+            let out_g = (1.0 - u / 0.38).clamp(0.0, 1.0);
+            let in_g = ((u - 0.55) / 0.34).clamp(0.0, 1.0);
+            FfiDspFrame {
+                out_gain: out_g as f32,
+                in_gain: in_g as f32,
+                out_bass_db: 0.0,
+                in_bass_db: 0.0,
+                out_filter_hz: 20000.0,
+                out_filter_is_highpass: false,
+                out_filter_bypass: true,
+                out_rate: 1.0,
+                delay_wet_pct: 0.0,
+                trigger_whoosh: false,
+            }
+        }
+        TransitionFxStyle::EchoTail => {
+            // Matches Desktop echo-tail: lowpass 4500 -> 360 Hz + wet delay tail (68% -> 18%)
+            let out_g = (1.0 - u / 0.90).clamp(0.0, 1.0);
+            let in_g = ((u - 0.38) / 0.50).clamp(0.0, 1.0);
+            let wet = 68.0 * (1.0 - u * 0.72);
+            FfiDspFrame {
+                out_gain: out_g as f32,
+                in_gain: in_g as f32,
+                out_bass_db: 0.0,
+                in_bass_db: 0.0,
+                out_filter_hz: eval_exp_freq(4500.0, 360.0, u) as f32,
+                out_filter_is_highpass: false,
+                out_filter_bypass: false,
+                out_rate: 1.0,
+                delay_wet_pct: wet.clamp(0.0, 100.0) as f32,
+                trigger_whoosh: false,
+            }
+        }
+    }
+}
+
+pub fn bake_dsp_curve(style: TransitionFxStyle, steps: u32) -> Vec<FfiDspFrame> {
+    let n = steps.clamp(2, 256);
+    (0..n)
+        .map(|i| {
+            let t = i as f64 / (n - 1) as f64;
+            eval_dsp_frame(style, t)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod legacy_dsp_tests {
     use super::*;
+
+    #[test]
+    fn phase18_all_10_dsp_presets_bake_cleanly_and_match_bounds() {
+        let presets = [
+            TransitionFxStyle::SmoothFade,
+            TransitionFxStyle::Rise,
+            TransitionFxStyle::Muffle,
+            TransitionFxStyle::BassSwap,
+            TransitionFxStyle::BassCut,
+            TransitionFxStyle::FilterCut,
+            TransitionFxStyle::VinylBrake,
+            TransitionFxStyle::TapeWhoosh,
+            TransitionFxStyle::CleanWhip,
+            TransitionFxStyle::EchoTail,
+        ];
+        for preset in presets {
+            let curve = bake_dsp_curve(preset, 32);
+            assert_eq!(curve.len(), 32);
+            for f in &curve {
+                assert!(f.out_gain.is_finite() && (0.0..=1.0).contains(&f.out_gain));
+                assert!(f.in_gain.is_finite() && (0.0..=1.0).contains(&f.in_gain));
+                assert!(f.out_filter_hz.is_finite() && f.out_filter_hz >= 20.0);
+                assert!(f.out_rate.is_finite() && (0.25..=1.0).contains(&f.out_rate));
+                assert!(f.delay_wet_pct.is_finite() && (0.0..=100.0).contains(&f.delay_wet_pct));
+            }
+        }
+        let vinyl = bake_dsp_curve(TransitionFxStyle::VinylBrake, 16);
+        assert!((vinyl.first().unwrap().out_rate - 1.0).abs() < 1e-4);
+        assert!((vinyl.last().unwrap().out_rate - 0.25).abs() < 1e-4);
+
+        let echo = bake_dsp_curve(TransitionFxStyle::EchoTail, 16);
+        assert!(echo.first().unwrap().delay_wet_pct >= 65.0);
+        assert!(echo.last().unwrap().delay_wet_pct > 0.0);
+
+        let whoosh = bake_dsp_curve(TransitionFxStyle::TapeWhoosh, 16);
+        assert!(whoosh[0].trigger_whoosh);
+        assert!(!whoosh[15].trigger_whoosh);
+    }
 
     #[test]
     fn equal_power_and_exp_freq_match_desktop_v0122() {

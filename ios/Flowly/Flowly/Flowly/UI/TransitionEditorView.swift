@@ -790,6 +790,10 @@ struct TransitionEditorView: View {
 
         previewTask = Task {
             do {
+                let style = PlayerStore.ffiFxStyle(for: rule.preset)
+                let baked = await MainActor.run {
+                    playerStore.bakeDspCurve(for: style, steps: 64)
+                }
                 try await MainActor.run {
                     try audioEngine.playIsolatedTransitionPreview(
                         fromURL: fromURL,
@@ -803,7 +807,10 @@ struct TransitionEditorView: View {
                         outRampRate: outRampRate,
                         volumeCurve: rule.volumeCurve,
                         eqMode: rule.eqMode,
-                        effectMode: rule.effectMode
+                        effectMode: rule.effectMode,
+                        fxStyle: style,
+                        bakedFrames: baked,
+                        bpm: avgBpm
                     )
                 }
                 try await Task.sleep(for: .seconds(preRoll + fadeDur + postRoll))

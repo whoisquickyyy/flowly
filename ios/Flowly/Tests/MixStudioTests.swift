@@ -85,6 +85,16 @@ struct MixStudioTestsRunner {
             check(d4.stage == .bufferingRecovery && d4.durationSec == 0, "unready PCM selects BufferingRecovery")
         }
 
+        // 5. Phase 18A-C presets: Vinyl Brake, Tape Whoosh, Clean Whip, Echo Tail
+        do {
+            var r = TransitionRule.defaultRule(contextId: "Mix18", from: "a", to: "b")
+            for p in [TransitionPreset.vinylBrake, .tapeWhoosh, .cleanWhip, .echoTail] {
+                r.applyPreset(p)
+                check(r.preset == p, "applies \(p.rawValue)")
+            }
+            check(TransitionPreset.allCases.count == 12, "all 12 presets available")
+        }
+
         print("MixStudioTests: \(passed) checks passed")
     }
 }

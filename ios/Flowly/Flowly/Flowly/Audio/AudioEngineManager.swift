@@ -215,6 +215,10 @@ final class AudioEngineManager {
         }
     }
 
+    private let transitionDelay = AVAudioUnitDelay()
+    private let whooshPlayer = AVAudioPlayerNode()
+    private var whooshBuffer: AVAudioPCMBuffer?
+    private var echoTailDecayTask: Task<Void, Never>?
     private var isPreviewSessionActive = false
     private var previewSavedWasPlaying = false
     private var previewCurveTimer: DispatchSourceTimer?
@@ -340,9 +344,16 @@ final class AudioEngineManager {
     private func setupGraph() {
         [deckA, deckB, deckInputMixerA, deckInputMixerB, deckEqA, deckEqB, varispeedA, varispeedB, pitchA, pitchB, mixerA, mixerB,
          previewDeckA, previewDeckB, previewInputMixerA, previewInputMixerB, previewEqA, previewEqB, previewVarispeedA, previewVarispeedB, previewMixerA, previewMixerB,
-         preamp, eq, reverb, limiter].forEach {
+         whooshPlayer, preamp, transitionDelay, eq, reverb, limiter].forEach {
             engine.attach($0)
         }
+
+        transitionDelay.delayTime = 0.24
+        transitionDelay.feedback = 38.0
+        transitionDelay.lowPassCutoff = 4800.0
+        transitionDelay.wetDryMix = 0.0
+        transitionDelay.bypass = true
+        whooshBuffer = Self.buildPreallocatedWhooshBuffer()
 
         for deckEq in [deckEqA, deckEqB, previewEqA, previewEqB] {
             let band = deckEq.bands[0]
@@ -409,7 +420,13 @@ final class AudioEngineManager {
         engine.connect(previewVarispeedB, to: previewMixerB, format: nil)
         engine.connect(previewMixerA, to: preamp, format: nil)
         engine.connect(previewMixerB, to: preamp, format: nil)
-        engine.connect(preamp, to: eq, format: nil)
+        if let buf = whooshBuffer {
+            engine.connect(whooshPlayer, to: preamp, format: buf.format)
+        } else {
+            engine.connect(whooshPlayer, to: preamp, format: nil)
+        }
+        engine.connect(preamp, to: transitionDelay, format: nil)
+        engine.connect(transitionDelay, to: eq, format: nil)
         engine.connect(eq, to: reverb, format: nil)
         engine.connect(reverb, to: limiter, format: nil)
         engine.connect(limiter, to: engine.mainMixerNode, format: nil)
@@ -650,6 +667,7 @@ final class AudioEngineManager {
         let incomingEq = incomingDeck == .a ? deckEqA : deckEqB
         let outgoingEq = outgoingDeck == .a ? deckEqA : deckEqB
         let incomingVarispeed = incomingDeck == .a ? varispeedA : varispeedB
+        let outgoingVarispeed = outgoingDeck == .a ? varispeedA : varispeedB
         let incomingPitch = incomingDeck == .a ? pitchA : pitchB
         let incomingInputMixer = incomingDeck == .a ? deckInputMixerA : deckInputMixerB
         let outgoingNode = outgoingDeck == .a ? deckA : deckB
@@ -983,6 +1001,78 @@ final class AudioEngineManager {
         return Float(f0 * pow(f1 / f0, u))
     }
 
+    private func resetTransitionFxNodes() {
+        echoTailDecayTask?.cancel()
+        echoTailDecayTask = nil
+        whooshPlayer.stop()
+        transitionDelay.wetDryMix = 0.0
+        transitionDelay.bypass = true
+    }
+
+    private static func buildPreallocatedWhooshBuffer() -> AVAudioPCMBuffer? {
+        guard let format = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 2) else { return nil }
+        let frameCount = AVAudioFrameCount(44100 * 0.40)
+        guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frameCount) else { return nil }
+        buffer.frameLength = frameCount
+        guard let left = buffer.floatChannelData?[0], let right = buffer.floatChannelData?[1] else { return nil }
+        var pink: Float = 0
+        var bpLow: Float = 0
+        var bpBand: Float = 0
+        let total = Float(frameCount)
+        for i in 0..<Int(frameCount) {
+            let t = Float(i) / total
+            let white = Float.random(in: -1...1)
+            pink = (pink + 0.14 * white) / 1.14
+            // Envelope: 0 -> 0.24 peak -> 0
+            let env: Float = t < 0.36 ? (t / 0.36) : max(0, 1.0 - (t - 0.36) / 0.64)
+            let fc = 240.0 * powf(18.0, t < 0.45 ? t / 0.45 : max(0, 1.0 - (t - 0.45) / 0.55))
+            let f = min(0.45, 2.0 * sinf(.pi * fc / 44100.0))
+            bpLow += f * bpBand
+            let hp = pink - bpLow - 0.85 * bpBand
+            bpBand += f * hp
+            let sample = bpBand * env * 0.45
+            left[i] = sample
+            right[i] = sample
+        }
+        return buffer
+    }
+
+    private func triggerPreallocatedWhoosh() {
+        guard let whooshBuffer else { return }
+        whooshPlayer.stop()
+        whooshPlayer.scheduleBuffer(whooshBuffer, at: nil)
+        whooshPlayer.play()
+    }
+
+    private func scheduleEchoTailDecay(initialWetPct: Float) {
+        echoTailDecayTask?.cancel()
+        guard initialWetPct > 0.5 else {
+            transitionDelay.wetDryMix = 0.0
+            transitionDelay.bypass = true
+            return
+        }
+        echoTailDecayTask = Task { @MainActor [weak self] in
+            let steps = 16
+            for i in 1...steps {
+                try? await Task.sleep(nanoseconds: 70_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let rem = 1.0 - Float(i) / Float(steps)
+                self.transitionDelay.wetDryMix = initialWetPct * rem * rem
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.transitionDelay.wetDryMix = 0.0
+            self.transitionDelay.bypass = true
+        }
+    }
+
+    private func sampleBakedFrame(_ frames: [FfiDspFrame], at t: Double) -> FfiDspFrame? {
+        guard !frames.isEmpty else { return nil }
+        if frames.count == 1 { return frames[0] }
+        let clamped = min(max(t, 0.0), 1.0)
+        let idx = min(frames.count - 1, max(0, Int((clamped * Double(frames.count - 1)).rounded())))
+        return frames[idx]
+    }
+
     private func resetDeckDsp(_ deck: Deck, targetVolume: Float) {
         let eq = deck == .a ? deckEqA : deckEqB
         let pitch = deck == .a ? pitchA : pitchB
@@ -1008,6 +1098,7 @@ final class AudioEngineManager {
         scheduledTransitionTimer = nil
         crossfadeTimer?.invalidate()
         crossfadeTimer = nil
+        resetTransitionFxNodes()
         transitionGeneration += 1
         isCrossfading = false
 
@@ -1091,6 +1182,7 @@ final class AudioEngineManager {
         incomingStream: FfiProgressiveStreamInfo? = nil,
         incomingDurationSec: Double = 0,
         plan: TransitionPlan,
+        bakedFrames: [FfiDspFrame] = [],
         outgoingBeatGridSec: [Double] = [],
         applyLoudnessNormalization: Bool = true,
         onTransitionStart: @escaping () -> Void
@@ -1181,6 +1273,7 @@ final class AudioEngineManager {
         let outgoingPitch = outgoingDeck == .a ? pitchA : pitchB
         let incomingPitch = incomingDeck == .a ? pitchA : pitchB
         let incomingVarispeed = incomingDeck == .a ? varispeedA : varispeedB
+        let outgoingVarispeed = outgoingDeck == .a ? varispeedA : varispeedB
 
         var incomingFileOpt: AVAudioFile?
         var inStreamOpt: ProgressiveDeckStream?
@@ -1296,25 +1389,20 @@ final class AudioEngineManager {
         case .highPass: .highPass
         }
 
-        let isPhraseEntrySweep = !simplifyForThermal && plan.strategy == .phraseMix && fxMode == .none && plan.durationSec >= 3.0
         let legacyPresetName: String = {
             if simplifyForThermal { return "Smooth Fade (Eco)" }
             if plan.durationSec <= 0.15 { return "Gapless" }
-            if fxMode == .lowPass { return "Muffle" }
-            if fxMode == .highPass { return "Rise" }
-            switch plan.strategy {
-            case .bassSwap:
-                return eqMode == .earlyBassSwap ? "Bass Cut" : "Bass Swap"
-            case .energyMatch:
-                return "Rise"
-            case .phraseMix, .beatBlend:
-                return isPhraseEntrySweep ? "Rise" : "Bass Swap"
-            case .smoothFade:
-                return "Smooth Fade"
-            case .gapless:
-                return "Gapless"
-            case .manual:
-                return eqMode == .earlyBassSwap ? "Bass Cut" : "Filter Cut"
+            switch plan.fxStyle {
+            case .vinylBrake: return "Vinyl Brake"
+            case .tapeWhoosh: return "Tape Whoosh"
+            case .cleanWhip: return "Clean Whip"
+            case .echoTail: return "Echo Tail"
+            case .muffle: return "Muffle"
+            case .rise: return "Rise"
+            case .bassSwap: return "Bass Swap"
+            case .bassCut: return "Bass Cut"
+            case .filterCut: return "Filter Cut"
+            case .smoothFade: return "Smooth Fade"
             }
         }()
 
@@ -1576,11 +1664,16 @@ final class AudioEngineManager {
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.mixing.rawValue
 
                 if !simplifyForThermal && legacyPresetName != "Smooth Fade" && legacyPresetName != "Gapless" {
-                    if legacyPresetName == "Muffle" || legacyPresetName == "Bass Swap" || legacyPresetName == "Bass Cut" || legacyPresetName == "Filter Cut" {
+                    if plan.fxStyle == .echoTail {
+                        let bpm = plan.fromBpm ?? 124.0
+                        self.transitionDelay.delayTime = min(max(30.0 / max(bpm, 60.0), 0.12), 0.45)
+                        self.transitionDelay.bypass = false
+                    }
+                    if legacyPresetName == "Muffle" || legacyPresetName == "Bass Swap" || legacyPresetName == "Bass Cut" || legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake" || legacyPresetName == "Echo Tail" {
                         outgoingEq.bands[1].filterType = .lowPass
-                        outgoingEq.bands[1].frequency = (legacyPresetName == "Filter Cut") ? 4500 : 18000
+                        outgoingEq.bands[1].frequency = (legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake" || legacyPresetName == "Echo Tail") ? 4500 : 18000
                         outgoingEq.bands[1].bypass = false
-                    } else if legacyPresetName == "Rise" {
+                    } else if legacyPresetName == "Rise" || legacyPresetName == "Tape Whoosh" {
                         outgoingEq.bands[1].filterType = .highPass
                         outgoingEq.bands[1].frequency = 60
                         outgoingEq.bands[1].bypass = false
@@ -1591,6 +1684,7 @@ final class AudioEngineManager {
                 let mixDur = plan.durationSec
                 // Outgoing mixer already holds its own normalization gain; do NOT multiply again (no double normalization).
                 let initialOutVol = outgoingMixer.outputVolume
+                var whooshTriggered = false
                 let mixTimer = Timer(timeInterval: 1.0 / 60.0, repeats: true) { [weak self] tmr in
                     MainActor.assumeIsolated {
                         guard let self, self.transitionGeneration == transGen else {
@@ -1600,68 +1694,67 @@ final class AudioEngineManager {
                         let elapsed = Date().timeIntervalSince(mixStartDate)
                         let t = min(max(elapsed / mixDur, 0.0), 1.0)
 
+                        let baked = (!simplifyForThermal) ? self.sampleBakedFrame(bakedFrames, at: t) : nil
                         let outFactor: Double
                         let inFactor: Double
-                        switch volCurve {
-                        case .overlap:
-                            outFactor = t < 0.72 ? 1.0 : max(0.0, (1.0 - t) / 0.28)
-                            inFactor = t > 0.25 ? 1.0 : min(1.0, t / 0.25)
-                        case .fade:
-                            outFactor = max(0.0, 1.0 - t * 1.85)
-                            inFactor = max(0.0, (t - 0.45) / 0.55)
-                        case .smooth:
-                            outFactor = pow(max(0.0, cos(t * .pi / 2.0)), 1.15)
-                            inFactor = pow(max(0.0, sin(t * .pi / 2.0)), 1.15)
+                        if let baked {
+                            outFactor = Double(baked.outGain)
+                            inFactor = Double(baked.inGain)
+                        } else {
+                            switch volCurve {
+                            case .overlap:
+                                outFactor = t < 0.72 ? 1.0 : max(0.0, (1.0 - t) / 0.28)
+                                inFactor = t > 0.25 ? 1.0 : min(1.0, t / 0.25)
+                            case .fade:
+                                outFactor = max(0.0, 1.0 - t * 1.85)
+                                inFactor = max(0.0, (t - 0.45) / 0.55)
+                            case .smooth:
+                                outFactor = pow(max(0.0, cos(t * .pi / 2.0)), 1.15)
+                                inFactor = pow(max(0.0, sin(t * .pi / 2.0)), 1.15)
+                            }
                         }
 
                         outgoingMixer.outputVolume = Float(outFactor) * initialOutVol
                         incomingMixer.outputVolume = Float(inFactor) * inGain
 
                         if !simplifyForThermal {
-                            switch eqMode {
-                            case .centerBassSwap:
-                                let outBass = min(t * 2.2, 1.0)
-                                let inBass = max((t - 0.35) / 0.65, 0.0)
-                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
-                            case .earlyBassSwap:
-                                let outBass = min(t * 3.5, 1.0)
-                                let inBass = max((t - 0.12) / 0.50, 0.0)
-                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                incomingEq.bands[0].gain = Float(-24.0 * min(max(1.0 - inBass, 0.0), 1.0))
-                            case .lateBassSwap:
-                                let outBass = min(max((t - 0.35) / 0.5, 0.0), 1.0)
-                                let inBass = max((t - 0.58) / 0.42, 0.0)
-                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
-                            case .none:
-                                break
-                            }
-
-                            switch legacyPresetName {
-                            case "Muffle":
-                                outgoingEq.bands[1].frequency = Self.expFreq(from: 18000, to: 250, t: t)
-                                incomingEq.bands[1].bypass = true
-                            case "Rise":
-                                outgoingEq.bands[1].frequency = Self.expFreq(from: 60, to: 1400, t: t)
-                                incomingEq.bands[1].frequency = Self.expFreq(from: 350, to: 18000, t: t)
-                            case "Bass Swap":
-                                if t >= 0.5 {
-                                    let p = (t - 0.5) / 0.5
-                                    outgoingEq.bands[1].frequency = Self.expFreq(from: 18000, to: 120, t: p)
-                                    incomingEq.bands[1].frequency = Self.expFreq(from: 120, to: 18000, t: p)
-                                } else {
-                                    outgoingEq.bands[1].frequency = 18000
-                                    incomingEq.bands[1].frequency = 120
+                            if let baked {
+                                outgoingEq.bands[0].gain = baked.outBassDb
+                                incomingEq.bands[0].gain = baked.inBassDb
+                                outgoingEq.bands[1].filterType = baked.outFilterIsHighpass ? .highPass : .lowPass
+                                outgoingEq.bands[1].frequency = baked.outFilterHz
+                                outgoingEq.bands[1].bypass = baked.outFilterBypass
+                                if plan.fxStyle == .vinylBrake {
+                                    outgoingVarispeed.bypass = false
+                                    outgoingVarispeed.rate = max(0.25, baked.outRate * self.basePlaybackRate)
                                 }
-                            case "Bass Cut":
-                                outgoingEq.bands[1].frequency = t < 0.25 ? Self.expFreq(from: 18000, to: 120, t: t / 0.25) : 120
-                                incomingEq.bands[1].frequency = t < 0.5 ? 120 : Self.expFreq(from: 120, to: 18000, t: (t - 0.5) / 0.5)
-                            case "Filter Cut":
-                                outgoingEq.bands[1].frequency = Self.expFreq(from: 4500, to: 140, t: t)
-                                incomingEq.bands[1].frequency = Self.expFreq(from: 220, to: 22, t: min(t / 0.7, 1.0))
-                            default:
-                                break
+                                if plan.fxStyle == .echoTail {
+                                    self.transitionDelay.wetDryMix = baked.delayWetPct
+                                }
+                                if baked.triggerWhoosh && !whooshTriggered {
+                                    whooshTriggered = true
+                                    self.triggerPreallocatedWhoosh()
+                                }
+                            } else {
+                                switch eqMode {
+                                case .centerBassSwap:
+                                    let outBass = min(t * 2.2, 1.0)
+                                    let inBass = max((t - 0.35) / 0.65, 0.0)
+                                    outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                    incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                                case .earlyBassSwap:
+                                    let outBass = min(t * 3.5, 1.0)
+                                    let inBass = max((t - 0.12) / 0.50, 0.0)
+                                    outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                    incomingEq.bands[0].gain = Float(-24.0 * min(max(1.0 - inBass, 0.0), 1.0))
+                                case .lateBassSwap:
+                                    let outBass = min(max((t - 0.35) / 0.5, 0.0), 1.0)
+                                    let inBass = max((t - 0.58) / 0.42, 0.0)
+                                    outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                    incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                                case .none:
+                                    break
+                                }
                             }
                         }
 
@@ -1701,6 +1794,11 @@ final class AudioEngineManager {
                             let keepPitch = abs(incomingPitch.pitch) > 1.0
                             outgoingPitch.bypass = !keepPitch
                             incomingPitch.bypass = !keepPitch
+                            outgoingVarispeed.rate = self.basePlaybackRate
+                            outgoingVarispeed.bypass = abs(self.basePlaybackRate - 1.0) <= 0.004
+                            if plan.fxStyle == .echoTail && !simplifyForThermal {
+                                self.scheduleEchoTailDecay(initialWetPct: self.transitionDelay.wetDryMix)
+                            }
                             self.isCrossfading = false
                             self.crossfadeTimer = nil
                             self.transitionState = .completed
@@ -2383,7 +2481,10 @@ final class AudioEngineManager {
         outRampRate: Float,
         volumeCurve: TransitionVolumeCurve,
         eqMode: TransitionEqMode,
-        effectMode: TransitionEffectMode
+        effectMode: TransitionEffectMode,
+        fxStyle: TransitionFxStyle = .smoothFade,
+        bakedFrames: [FfiDspFrame] = [],
+        bpm: Double = 124.0
     ) throws {
         beginIsolatedPreviewSession()
         stopIsolatedPreviewNodesOnly()
@@ -2413,9 +2514,15 @@ final class AudioEngineManager {
         previewEqB.bands[0].gain = 0
         previewEqB.bands[1].bypass = true
         previewVarispeedA.rate = outRampRate
+        previewVarispeedA.bypass = abs(outRampRate - 1.0) <= 0.004
         previewVarispeedB.rate = tempoRate
+        previewVarispeedB.bypass = abs(tempoRate - 1.0) <= 0.004
         previewMixerA.outputVolume = 1.0
         previewMixerB.outputVolume = 0.0
+        if fxStyle == .echoTail {
+            transitionDelay.delayTime = min(max(30.0 / max(bpm, 60.0), 0.12), 0.45)
+            transitionDelay.bypass = false
+        }
 
         if outFrameCount > 0 {
             previewDeckA.scheduleSegment(
@@ -2431,6 +2538,7 @@ final class AudioEngineManager {
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now(), repeating: .milliseconds(33))
         var startedB = false
+        var whooshTriggered = false
 
         timer.setEventHandler { [weak self] in
             guard let self, self.isPreviewSessionActive else { return }
@@ -2450,6 +2558,27 @@ final class AudioEngineManager {
 
             if elapsed >= preRollSec {
                 let t = min(max((elapsed - preRollSec) / max(fadeSec, 0.2), 0.0), 1.0)
+                if let baked = self.sampleBakedFrame(bakedFrames, at: t) {
+                    self.previewMixerA.outputVolume = baked.outGain
+                    self.previewMixerB.outputVolume = baked.inGain
+                    self.previewEqA.bands[0].gain = baked.outBassDb
+                    self.previewEqB.bands[0].gain = baked.inBassDb
+                    self.previewEqA.bands[1].filterType = baked.outFilterIsHighpass ? .highPass : .lowPass
+                    self.previewEqA.bands[1].frequency = baked.outFilterHz
+                    self.previewEqA.bands[1].bypass = baked.outFilterBypass
+                    if fxStyle == .vinylBrake {
+                        self.previewVarispeedA.bypass = false
+                        self.previewVarispeedA.rate = max(0.25, baked.outRate)
+                    }
+                    if fxStyle == .echoTail {
+                        self.transitionDelay.wetDryMix = baked.delayWetPct
+                    }
+                    if baked.triggerWhoosh && !whooshTriggered {
+                        whooshTriggered = true
+                        self.triggerPreallocatedWhoosh()
+                    }
+                    return
+                }
                 let (outVol, inVol): (Float, Float)
                 switch volumeCurve {
                 case .overlap:
@@ -2503,8 +2632,13 @@ final class AudioEngineManager {
         previewCurveTimer = nil
         previewDeckA.stop()
         previewDeckB.stop()
+        previewVarispeedA.rate = 1.0
+        previewVarispeedA.bypass = true
+        previewVarispeedB.rate = 1.0
+        previewVarispeedB.bypass = true
         previewMixerA.outputVolume = 0.0
         previewMixerB.outputVolume = 0.0
+        resetTransitionFxNodes()
     }
 
     func endIsolatedPreviewSession(restorePlayback: Bool) {

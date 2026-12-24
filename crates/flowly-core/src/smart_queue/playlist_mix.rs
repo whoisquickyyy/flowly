@@ -174,6 +174,7 @@ pub fn plan_playlist_mix(
                 volume_curve: crate::transition_planner::TransitionVolumeProfile::Smooth,
                 eq_mode: crate::transition_planner::TransitionEqPlanMode::CenterBassSwap,
                 filter_mode: crate::transition_planner::TransitionFilterMode::None,
+                fx_style: None,
                 bpm_sync_enabled: true,
             })
         } else {

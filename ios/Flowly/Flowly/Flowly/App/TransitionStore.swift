@@ -10,6 +10,10 @@ enum TransitionPreset: String, Codable, CaseIterable, Identifiable {
     case bassCut = "Bass Cut"
     case filterCut = "Filter Cut"
     case muffle = "Muffle"
+    case vinylBrake = "Vinyl Brake"
+    case tapeWhoosh = "Tape Whoosh"
+    case cleanWhip = "Clean Whip"
+    case echoTail = "Echo Tail"
 
     var id: String { rawValue }
 }
@@ -168,6 +172,22 @@ struct TransitionRule: Codable, Equatable, Identifiable {
             effectMode = .lowPass
         case .muffle:
             volumeCurve = .smooth
+            eqMode = .none
+            effectMode = .lowPass
+        case .vinylBrake:
+            volumeCurve = .fade
+            eqMode = .none
+            effectMode = .lowPass
+        case .tapeWhoosh:
+            volumeCurve = .fade
+            eqMode = .none
+            effectMode = .highPass
+        case .cleanWhip:
+            volumeCurve = .fade
+            eqMode = .none
+            effectMode = .none
+        case .echoTail:
+            volumeCurve = .fade
             eqMode = .none
             effectMode = .lowPass
         }
