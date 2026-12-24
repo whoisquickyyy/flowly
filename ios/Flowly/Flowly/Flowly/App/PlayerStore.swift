@@ -151,6 +151,43 @@ final class PlayerStore {
     var smartAutoMixEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_smart_automix") as? Bool ?? true {
         didSet { UserDefaults.standard.set(smartAutoMixEnabled, forKey: "flowly_smart_automix") }
     }
+    enum FlowlyAutoMixTimelineMode: String, CaseIterable, Identifiable {
+        case classic
+        case intelligent
+        case djMix
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .classic: return "Classic"
+            case .intelligent: return "Intelligent"
+            case .djMix: return "DJ Mix"
+            }
+        }
+        var subtitle: String {
+            switch self {
+            case .classic: return "Практически полное воспроизведение треков без середины."
+            case .intelligent: return "Умеренное сокращение вступлений, аутро и повторов."
+            case .djMix: return "Свободное DJ-сведение, включая середину композиций."
+            }
+        }
+        var ffiMode: AutoMixTimelineMode {
+            switch self {
+            case .classic: return .classic
+            case .intelligent: return .intelligent
+            case .djMix: return .djMix
+            }
+        }
+    }
+    var autoMixTimelineMode: FlowlyAutoMixTimelineMode = {
+        let raw = UserDefaults.standard.string(forKey: "flowly_automix_timeline_mode") ?? "intelligent"
+        return FlowlyAutoMixTimelineMode(rawValue: raw) ?? .intelligent
+    }() {
+        didSet {
+            UserDefaults.standard.set(autoMixTimelineMode.rawValue, forKey: "flowly_automix_timeline_mode")
+            shadowPlanUpgradedKey = nil
+            scheduleShadowTransitionPlanIfPossible()
+        }
+    }
     var progressiveStreamingEnabled: Bool = UserDefaults.standard.object(forKey: "flowly_progressive_streaming") as? Bool ?? true {
         didSet { UserDefaults.standard.set(progressiveStreamingEnabled, forKey: "flowly_progressive_streaming") }
     }
@@ -237,6 +274,8 @@ final class PlayerStore {
         let incomingTrackId: String
     }
     private(set) var activeTransitionCue: AutoMixCueInfo?
+    private var shadowPlanUpgradedKey: String?
+    private var trackStartedAtMonotonic: CFTimeInterval = 0
     private var prerenderTask: Task<Void, Never>?
     private var cachedPreRenderedTransition: (key: String, rendered: FfiPreRenderedTransition)?
 
@@ -677,6 +716,9 @@ final class PlayerStore {
                 await self.prepareAndScheduleAutoMixV2()
             }
         }
+        audioEngine.onTransitionCompleted = { [weak self] in
+            self?.scheduleShadowTransitionPlanIfPossible()
+        }
         audioEngine.onApproachingEnd = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -1033,6 +1075,8 @@ final class PlayerStore {
         PerformanceCoordinator.shared.shadowTransitionDiagnostics = ShadowTransitionDiagnosticsSnapshot()
         core?.clearTransitionPlans()
         cancelTransitionPreRender()
+        shadowPlanUpgradedKey = nil
+        PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
         lyricsTask?.cancel()
         lyricsTask = nil
 
@@ -1050,6 +1094,9 @@ final class PlayerStore {
         currentTrack = nil
         uncutStatus = .unknownOriginal
         activeTransitionCue = nil
+        shadowPlanUpgradedKey = nil
+        trackStartedAtMonotonic = CACurrentMediaTime()
+        PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
         currentArtwork = nil
         previousArtwork = nil
         nowPlaying.resetForTrackSwitch(trackId: "", generation: artworkGeneration)
@@ -1756,7 +1803,8 @@ final class PlayerStore {
             preferredCrossfadeSec: max(crossfadeSec, 2.0),
             targetLufs: loudnessNormalizationMode.targetLufs,
             preservePitchTempoSync: true,
-            maxTempoShiftRatio: 0.06
+            maxTempoShiftRatio: 0.06,
+            timelineMode: autoMixTimelineMode.ffiMode
         )
         let tracks = playlist.tracks
         let manualRules = TransitionStore.shared.rules
@@ -1924,6 +1972,9 @@ final class PlayerStore {
 
         currentTrack = track
         activeTransitionCue = nil
+        shadowPlanUpgradedKey = nil
+        trackStartedAtMonotonic = CACurrentMediaTime()
+        PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
         manualPinnedTrackIds.remove(track.id)
         deferredTrackCounts.removeValue(forKey: track.id)
         if prevTrackId != track.id {
@@ -2791,9 +2842,13 @@ final class PlayerStore {
 
     func seek(to seconds: Double) {
         cancelTransitionPreRender()
+        shadowPlanUpgradedKey = nil
         audioEngine.seek(to: seconds)
         if audioEngine.transitionState == .cancelled || audioEngine.transitionState == .idle {
             activeTransitionCue = nil
+        shadowPlanUpgradedKey = nil
+        trackStartedAtMonotonic = CACurrentMediaTime()
+        PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
             scheduleShadowTransitionPlanIfPossible()
             preloadNextTrack()
         }
@@ -3682,7 +3737,8 @@ final class PlayerStore {
                 preferredCrossfadeSec: max(crossfadeSec, 2.0),
                 targetLufs: loudnessNormalizationMode.targetLufs,
                 preservePitchTempoSync: true,
-                maxTempoShiftRatio: 0.06
+                maxTempoShiftRatio: 0.06,
+                timelineMode: autoMixTimelineMode.ffiMode
             )
             let qGen = queueGeneration &+ 1
             let epoch = UInt64(authGeneration)
@@ -4989,7 +5045,8 @@ final class PlayerStore {
                 preferredCrossfadeSec: max(fallbackDecision.durationSec, 1.5),
                 targetLufs: self.loudnessNormalizationMode.targetLufs,
                 preservePitchTempoSync: true,
-                maxTempoShiftRatio: 0.08
+                maxTempoShiftRatio: 0.08,
+                timelineMode: self.autoMixTimelineMode.ffiMode
             )
 
             let req = TransitionPlanRequest(
@@ -5005,7 +5062,11 @@ final class PlayerStore {
                 accountEpoch: UInt64(self.authGeneration),
                 queueGeneration: self.shadowQueueGeneration
             )
-            let plan = core.planTransition(req: req)
+            var plan = core.planTransition(req: req)
+            if nextProgressiveStream != nil && plan.inStartSourceSec > 1.0 {
+                // Progressive stream starts at 0.0 unless locally cached; keep clock & PCM aligned
+                plan.inStartSourceSec = 0.0
+            }
 
             self.activeTransitionCue = AutoMixCueInfo(
                 outStartSourceSec: plan.outStartSourceSec,
@@ -5059,6 +5120,9 @@ final class PlayerStore {
                 self.recordRealPlay(nextTrack)
                 self.uncutStatus = (self.resolvedPathCache[toId]?.isClean == true) ? .confirmedUncut : .unknownOriginal
                 self.activeTransitionCue = nil
+                self.shadowPlanUpgradedKey = nil
+                self.trackStartedAtMonotonic = CACurrentMediaTime()
+                PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
                 self.manualPinnedTrackIds.remove(toId)
                 self.deferredTrackCounts.removeValue(forKey: toId)
                 self.currentBpm = toAnalysis?.bpm
@@ -5218,6 +5282,9 @@ final class PlayerStore {
                             self.currentTrack = nextTrack
                             self.uncutStatus = (self.resolvedPathCache[toId]?.isClean == true) ? .confirmedUncut : .unknownOriginal
                             self.activeTransitionCue = nil
+                self.shadowPlanUpgradedKey = nil
+                self.trackStartedAtMonotonic = CACurrentMediaTime()
+                PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
                             self.isCurrentLiked = self.isLiked(toId)
                             if let nextStream = nextProgressiveStream {
                                 self.startProgressiveStreamObserver(
@@ -5415,7 +5482,8 @@ final class PlayerStore {
             preferredCrossfadeSec: max(crossfadeSec, 2.0),
             targetLufs: loudnessNormalizationMode.targetLufs,
             preservePitchTempoSync: true,
-            maxTempoShiftRatio: 0.06
+            maxTempoShiftRatio: 0.06,
+            timelineMode: autoMixTimelineMode.ffiMode
         )
 
         smartQueueTask = Task.detached(priority: .utility) { [weak self] in
@@ -5636,9 +5704,10 @@ final class PlayerStore {
             return
         }
         let nextTrack = queue[idx + 1]
+        let pairKey = "\(current.id)->\(nextTrack.id)"
         if let existingCue = activeTransitionCue,
            existingCue.incomingTrackId == nextTrack.id,
-           PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady {
+           shadowPlanUpgradedKey == pairKey {
             return
         }
         let fromId = current.id
@@ -5650,6 +5719,8 @@ final class PlayerStore {
         let toDur = Double(nextTrack.durationSec)
         let gen = shadowQueueGeneration
         let epoch = UInt64(authGeneration)
+        let startedAt = trackStartedAtMonotonic > 0 ? trackStartedAtMonotonic : CACurrentMediaTime()
+        let tPlanStart = CACurrentMediaTime()
 
         let manualInput = buildManualTransitionInput(fromId: fromId, toId: toId)
 
@@ -5659,13 +5730,16 @@ final class PlayerStore {
             preferredCrossfadeSec: max(crossfadeSec, 2.0),
             targetLufs: loudnessNormalizationMode.targetLufs,
             preservePitchTempoSync: true,
-            maxTempoShiftRatio: 0.06
+            maxTempoShiftRatio: 0.06,
+            timelineMode: autoMixTimelineMode.ffiMode
         )
 
-        shadowPlanTask = Task.detached(priority: .utility) { [weak self] in
+        shadowPlanTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard !Task.isCancelled else { return }
+            let tAnalysis0 = CACurrentMediaTime()
             let fromAnalysis = core.getCachedAudioAnalysis(trackId: fromEffKey)
             let toAnalysis = core.getCachedAudioAnalysis(trackId: toEffKey)
+            let analysisMs = (CACurrentMediaTime() - tAnalysis0) * 1000.0
             guard !Task.isCancelled else { return }
 
             let req = TransitionPlanRequest(
@@ -5681,12 +5755,19 @@ final class PlayerStore {
                 accountEpoch: epoch,
                 queueGeneration: gen
             )
+            let tPlanner0 = CACurrentMediaTime()
             let plan = core.planTransition(req: req)
+            let plannerMs = (CACurrentMediaTime() - tPlanner0) * 1000.0
+            let timeToPlanMs = (CACurrentMediaTime() - tPlanStart) * 1000.0
             guard !Task.isCancelled else { return }
 
             await MainActor.run { [weak self] in
                 guard let self, self.shadowQueueGeneration == gen, self.currentTrack?.id == fromId else { return }
-                PerformanceCoordinator.shared.autoMixReadiness.analysisReady = (fromAnalysis != nil && toAnalysis != nil)
+                let hasBothAnalyses = (fromAnalysis != nil && toAnalysis != nil)
+                if hasBothAnalyses {
+                    self.shadowPlanUpgradedKey = pairKey
+                }
+                PerformanceCoordinator.shared.autoMixReadiness.analysisReady = hasBothAnalyses
                 PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = true
                 self.activeTransitionCue = AutoMixCueInfo(
                     outStartSourceSec: plan.outStartSourceSec,
@@ -5700,6 +5781,7 @@ final class PlayerStore {
                     fallbackReason: plan.fallbackReason,
                     incomingTrackId: toId
                 )
+                let publishMs = (CACurrentMediaTime() - startedAt) * 1000.0
                 let isNextCached = self.offlineFilePath(for: toId) != nil || self.resolvedPathCache[toId] != nil
                 let minLeadSec: Double = isNextCached ? 8.0 : 15.0
                 let idealLead = max((fromDur - plan.outStartSourceSec) + (isNextCached ? 3.5 : 8.0), minLeadSec)
@@ -5721,7 +5803,12 @@ final class PlayerStore {
                     durationBars: plan.durationBars,
                     confidence: plan.confidence,
                     fallbackReason: plan.fallbackReason,
-                    planningTimeUs: plan.planningTimeUs
+                    planningTimeUs: plan.planningTimeUs,
+                    analysisMs: analysisMs,
+                    plannerMs: plannerMs,
+                    timeToPlanMs: timeToPlanMs,
+                    timelinePublishMs: publishMs,
+                    cacheHit: plan.planningTimeUs < 50
                 )
                 self.maybeStartBackgroundPreRender(fromId: fromId, toId: toId, plan: plan)
             }

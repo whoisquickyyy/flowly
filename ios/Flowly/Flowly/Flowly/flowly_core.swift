@@ -2373,16 +2373,18 @@ public struct AutoMixSettingsInput {
     public var targetLufs: Double
     public var preservePitchTempoSync: Bool
     public var maxTempoShiftRatio: Double
+    public var timelineMode: AutoMixTimelineMode
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(enabled: Bool, smartAutomixEnabled: Bool, preferredCrossfadeSec: Double, targetLufs: Double, preservePitchTempoSync: Bool, maxTempoShiftRatio: Double) {
+    public init(enabled: Bool, smartAutomixEnabled: Bool, preferredCrossfadeSec: Double, targetLufs: Double, preservePitchTempoSync: Bool, maxTempoShiftRatio: Double, timelineMode: AutoMixTimelineMode) {
         self.enabled = enabled
         self.smartAutomixEnabled = smartAutomixEnabled
         self.preferredCrossfadeSec = preferredCrossfadeSec
         self.targetLufs = targetLufs
         self.preservePitchTempoSync = preservePitchTempoSync
         self.maxTempoShiftRatio = maxTempoShiftRatio
+        self.timelineMode = timelineMode
     }
 }
 
@@ -2408,6 +2410,9 @@ extension AutoMixSettingsInput: Equatable, Hashable {
         if lhs.maxTempoShiftRatio != rhs.maxTempoShiftRatio {
             return false
         }
+        if lhs.timelineMode != rhs.timelineMode {
+            return false
+        }
         return true
     }
 
@@ -2418,6 +2423,7 @@ extension AutoMixSettingsInput: Equatable, Hashable {
         hasher.combine(targetLufs)
         hasher.combine(preservePitchTempoSync)
         hasher.combine(maxTempoShiftRatio)
+        hasher.combine(timelineMode)
     }
 }
 
@@ -2434,7 +2440,8 @@ public struct FfiConverterTypeAutoMixSettingsInput: FfiConverterRustBuffer {
                 preferredCrossfadeSec: FfiConverterDouble.read(from: &buf), 
                 targetLufs: FfiConverterDouble.read(from: &buf), 
                 preservePitchTempoSync: FfiConverterBool.read(from: &buf), 
-                maxTempoShiftRatio: FfiConverterDouble.read(from: &buf)
+                maxTempoShiftRatio: FfiConverterDouble.read(from: &buf), 
+                timelineMode: FfiConverterTypeAutoMixTimelineMode.read(from: &buf)
         )
     }
 
@@ -2445,6 +2452,7 @@ public struct FfiConverterTypeAutoMixSettingsInput: FfiConverterRustBuffer {
         FfiConverterDouble.write(value.targetLufs, into: &buf)
         FfiConverterBool.write(value.preservePitchTempoSync, into: &buf)
         FfiConverterDouble.write(value.maxTempoShiftRatio, into: &buf)
+        FfiConverterTypeAutoMixTimelineMode.write(value.timelineMode, into: &buf)
     }
 }
 
@@ -8027,6 +8035,77 @@ public func FfiConverterTypeAnalysisReliability_lower(_ value: AnalysisReliabili
 
 
 extension AnalysisReliability: Equatable, Hashable {}
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum AutoMixTimelineMode {
+    
+    case classic
+    case intelligent
+    case djMix
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeAutoMixTimelineMode: FfiConverterRustBuffer {
+    typealias SwiftType = AutoMixTimelineMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> AutoMixTimelineMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .classic
+        
+        case 2: return .intelligent
+        
+        case 3: return .djMix
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: AutoMixTimelineMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .classic:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .intelligent:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .djMix:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAutoMixTimelineMode_lift(_ buf: RustBuffer) throws -> AutoMixTimelineMode {
+    return try FfiConverterTypeAutoMixTimelineMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeAutoMixTimelineMode_lower(_ value: AutoMixTimelineMode) -> RustBuffer {
+    return FfiConverterTypeAutoMixTimelineMode.lower(value)
+}
+
+
+
+extension AutoMixTimelineMode: Equatable, Hashable {}
 
 
 

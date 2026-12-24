@@ -1093,6 +1093,17 @@ private struct PlaybackSettingsView: View {
                 Toggle("Умный DJ AutoMix (BPM + Bass Swap)", isOn: $store.smartAutoMixEnabled)
                     .tint(playerStore.effectiveAccentColor)
 
+                Picker("Режим AutoMix", selection: $store.autoMixTimelineMode) {
+                    ForEach(PlayerStore.FlowlyAutoMixTimelineMode.allCases) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Text(store.autoMixTimelineMode.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Picker("Порядок очереди AutoMix", selection: Binding(
                     get: { store.playbackOrderMode },
                     set: { store.setPlaybackOrderMode($0) }

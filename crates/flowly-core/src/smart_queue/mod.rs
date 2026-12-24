@@ -34,6 +34,7 @@ mod tests {
             target_lufs: -14.0,
             preserve_pitch_tempo_sync: true,
             max_tempo_shift_ratio: 0.06,
+            timeline_mode: Default::default(),
         }
     }
 

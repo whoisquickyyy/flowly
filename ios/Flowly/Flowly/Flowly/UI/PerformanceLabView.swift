@@ -440,6 +440,7 @@ struct PerformanceLabView: View {
                 metricRow("Render / RTF", pr.renderTimeMs > 0 ? String(format: "%.1f ms • RTF %.3fx", pr.renderTimeMs, pr.rtf) : "—", hint: nil)
                 metricRow("Handoff RT vs PR", String(format: "%.2f ms vs %.2f ms", pr.realtimeHandoffGapMs, pr.prerenderHandoffGapMs), hint: nil)
                 metricRow("Кеш / Успех / Fallback", String(format: "%.1f MB (%d) • %d / %d", Double(pr.cacheBytes) / 1_048_576.0, pr.cacheEntries, pr.prerenderSuccessCount, pr.prerenderFallbackCount), hint: nil)
+                metricRow("Timeline Plan (18F.1)", String(format: "plan %.1f ms • pub %.0f ms • hit=%@", perf.shadowTransitionDiagnostics.timeToPlanMs, perf.shadowTransitionDiagnostics.timelinePublishMs, perf.shadowTransitionDiagnostics.cacheHit ? "yes" : "no"), hint: String(format: "analysis %.1f ms • planner %.1f ms", perf.shadowTransitionDiagnostics.analysisMs, perf.shadowTransitionDiagnostics.plannerMs))
             }
             .padding(14)
             .background(Color.white.opacity(0.05), in: RoundedRectangle(cornerRadius: 16))

@@ -102,6 +102,11 @@ struct ShadowTransitionDiagnosticsSnapshot: Codable {
     var confidence: Double = 0
     var fallbackReason: String?
     var planningTimeUs: UInt64 = 0
+    var analysisMs: Double = 0
+    var plannerMs: Double = 0
+    var timeToPlanMs: Double = 0
+    var timelinePublishMs: Double = 0
+    var cacheHit: Bool = false
 }
 
 struct AutoMixReadinessSnapshot: Codable {

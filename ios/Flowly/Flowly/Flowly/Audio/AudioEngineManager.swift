@@ -304,6 +304,7 @@ final class AudioEngineManager {
     var onTrackFinished: (() -> Void)?
     var onApproachingEnd: (() -> Void)?
     var onPrepareAutoMixTransition: (() -> Void)?
+    var onTransitionCompleted: (() -> Void)?
     var crossfadeLeadSec: Double = 4.0
     var transitionPrepLeadSec: Double = 12.0
     var basePlaybackRate: Float = 1.0
@@ -1678,6 +1679,7 @@ final class AudioEngineManager {
                     PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
                     self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
                     self.activeTransitionId = nil
+                    self.onTransitionCompleted?()
                     return
                 }
 
@@ -1862,6 +1864,7 @@ final class AudioEngineManager {
                             PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
                             self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
                             self.activeTransitionId = nil
+                            self.onTransitionCompleted?()
                         }
                     }
                 }
@@ -1914,6 +1917,7 @@ final class AudioEngineManager {
                     PerformanceCoordinator.shared.autoMixExecutionDiagnostics.completedCount += 1
                     self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
                     self.activeTransitionId = nil
+                    self.onTransitionCompleted?()
                 }
             }
         }
@@ -2108,6 +2112,7 @@ final class AudioEngineManager {
                 self.commitCurrentTransitionHistory(state: AutoMixTransitionState.completed.rawValue)
                 self.activeTransitionId = nil
                 onTransitionStart()
+                self.onTransitionCompleted?()
             }
         }
         scheduledTransitionTimer = timer

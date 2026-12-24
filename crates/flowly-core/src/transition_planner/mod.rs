@@ -7,10 +7,11 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 pub use models::{
-    AutoMixSettingsInput, KeyCompatibilityLevel, ManualTransitionInput, TransitionEqPlanMode,
-    TransitionFilterMode, TransitionFxStyle, TransitionLoopMode, TransitionPlan,
-    TransitionPlanRequest, TransitionRecipe, TransitionStrategy, TransitionTimeStretchMode,
-    TransitionVolumeProfile, TRANSITION_PLANNER_VERSION, TRANSITION_PLAN_SCHEMA_VERSION,
+    AutoMixSettingsInput, AutoMixTimelineMode, KeyCompatibilityLevel, ManualTransitionInput,
+    TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+    TransitionPlan, TransitionPlanRequest, TransitionRecipe, TransitionStrategy,
+    TransitionTimeStretchMode, TransitionVolumeProfile, TRANSITION_PLANNER_VERSION,
+    TRANSITION_PLAN_SCHEMA_VERSION,
 };
 use planner::{build_transition_plan, compute_settings_fingerprint};
 
@@ -172,6 +173,7 @@ mod tests {
             target_lufs: -14.0,
             preserve_pitch_tempo_sync: true,
             max_tempo_shift_ratio: 0.06,
+            timeline_mode: AutoMixTimelineMode::Intelligent,
         }
     }
 
@@ -812,5 +814,69 @@ mod tests {
         assert!(prerender_cache::is_generation_current(&active_gen, 5));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_planner_supports_dj_mix_middle_to_middle_and_three_modes() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f = make_analysis("dj_a", Some(126.0), Some("8A"), Some(-14.0), 200.0);
+        f.tail_vocal = 0.15;
+        f.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.35, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 16.0, end_sec: 56.0, energy: 0.60, label: "verse".into(), vocal_density: 0.5, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.3 },
+            TrackPhraseSegment { start_sec: 56.0, end_sec: 92.0, energy: 0.88, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.85 },
+            TrackPhraseSegment { start_sec: 92.0, end_sec: 120.0, energy: 0.45, label: "bridge".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.1 },
+            TrackPhraseSegment { start_sec: 120.0, end_sec: 164.0, energy: 0.90, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.85 },
+            TrackPhraseSegment { start_sec: 164.0, end_sec: 200.0, energy: 0.30, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+        ];
+        let mut t = make_analysis("dj_b", Some(126.0), Some("8A"), Some(-14.0), 200.0);
+        t.head_vocal = 0.15;
+        t.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 20.0, energy: 0.30, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 20.0, end_sec: 60.0, energy: 0.62, label: "verse".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.3 },
+            TrackPhraseSegment { start_sec: 60.0, end_sec: 104.0, energy: 0.90, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.85 },
+            TrackPhraseSegment { start_sec: 104.0, end_sec: 168.0, energy: 0.65, label: "verse".into(), vocal_density: 0.4, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.3 },
+            TrackPhraseSegment { start_sec: 168.0, end_sec: 200.0, energy: 0.30, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+        ];
+
+        // 1. Classic: nearly full playback
+        let mut req_classic = base_req(Some(f.clone()), Some(t.clone()));
+        req_classic.from_track_id = "dj_a".into();
+        req_classic.to_track_id = "dj_b".into();
+        req_classic.from_duration_sec = 200.0;
+        req_classic.from_position_sec = 10.0;
+        req_classic.to_duration_sec = 200.0;
+        req_classic.settings.timeline_mode = AutoMixTimelineMode::Classic;
+        let p_classic = engine.plan(&req_classic);
+        assert!(p_classic.out_end_source_sec >= 180.0, "Classic should play nearly full track, got {}", p_classic.out_end_source_sec);
+        assert!(p_classic.in_start_source_sec <= 12.0, "Classic should enter near start, got {}", p_classic.in_start_source_sec);
+
+        // 2. DJ Mix: allows middle-to-middle transition (exiting ~92s/120s and entering ~60s chorus) while respecting min listen >= 32s
+        let mut req_dj = req_classic.clone();
+        req_dj.settings.timeline_mode = AutoMixTimelineMode::DjMix;
+        let p_dj = engine.plan(&req_dj);
+        assert!(p_dj.out_start_source_sec >= 32.0, "DJ Mix must respect min listen duration");
+        assert!(p_dj.out_end_source_sec <= 165.0, "DJ Mix should allow mid-track exit, got {}", p_dj.out_end_source_sec);
+        assert!(p_dj.in_start_source_sec >= 18.0, "DJ Mix should allow mid-track entry (verse/chorus), got {}", p_dj.in_start_source_sec);
+    }
+
+    #[test]
+    fn dj_mix_unreliable_analysis_falls_back_to_classic_smooth_fade() {
+        let engine = TransitionPlannerEngine::new();
+        let mut f = make_analysis("u1", None, None, None, 200.0);
+        f.beat_grid_reliability = AnalysisReliability::Unavailable;
+        let mut t = make_analysis("u2", None, None, None, 200.0);
+        t.beat_grid_reliability = AnalysisReliability::Unavailable;
+
+        let mut req = base_req(Some(f), Some(t));
+        req.from_track_id = "u1".into();
+        req.to_track_id = "u2".into();
+        req.from_duration_sec = 200.0;
+        req.from_position_sec = 10.0;
+        req.to_duration_sec = 200.0;
+        req.settings.timeline_mode = AutoMixTimelineMode::DjMix;
+        let p = engine.plan(&req);
+        assert!(matches!(p.strategy, TransitionStrategy::SmoothFade | TransitionStrategy::EnergyMatch));
+        assert_eq!(p.in_start_source_sec, 0.0);
     }
 }

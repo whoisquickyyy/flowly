@@ -47,6 +47,14 @@ pub enum KeyCompatibilityLevel {
     Unknown,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum, Default)]
+pub enum AutoMixTimelineMode {
+    Classic,
+    #[default]
+    Intelligent,
+    DjMix,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, uniffi::Record)]
 pub struct AutoMixSettingsInput {
     pub enabled: bool,
@@ -55,6 +63,8 @@ pub struct AutoMixSettingsInput {
     pub target_lufs: f64,
     pub preserve_pitch_tempo_sync: bool,
     pub max_tempo_shift_ratio: f64,
+    #[serde(default)]
+    pub timeline_mode: AutoMixTimelineMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, uniffi::Enum)]
