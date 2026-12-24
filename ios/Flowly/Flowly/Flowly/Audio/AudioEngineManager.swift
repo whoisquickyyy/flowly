@@ -1014,6 +1014,9 @@ final class AudioEngineManager {
         whooshPlayer.stop()
         transitionDelay.wetDryMix = 0.0
         transitionDelay.bypass = true
+        if !reverb.bypass && reverb.wetDryMix > 0 {
+            reverb.wetDryMix = 0.0
+        }
     }
 
     private static func buildPreallocatedWhooshBuffer() -> AVAudioPCMBuffer? {
@@ -1423,23 +1426,22 @@ final class AudioEngineManager {
 
         incomingEq.bands[0].gain = (!simplifyForThermal && plan.durationSec > 0.2 && eqMode != .none) ? -18.0 : 0.0
         incomingEq.bands[1].bypass = true
+        incomingEq.bands[2].gain = 0.0
+        incomingEq.bands[2].bypass = true
         if !simplifyForThermal && plan.durationSec > 0.2 {
-            if fxMode == .lowPass {
-                // Muffle: incoming enters clean, outgoing sweeps lowpass 18k -> 250 Hz
-                incomingEq.bands[1].bypass = true
-            } else if fxMode == .highPass || legacyPresetName == "Rise" {
+            if fxMode == .highPass || legacyPresetName == "Rise" {
+                // Gentle sweepable LP entry (swept open to 20 kHz in mixTimer, never left stuck)
                 incomingEq.bands[1].filterType = .lowPass
-                incomingEq.bands[1].frequency = 350
-                incomingEq.bands[1].bypass = false
-            } else if legacyPresetName == "Bass Cut" || legacyPresetName == "Bass Swap" {
-                incomingEq.bands[1].filterType = .lowPass
-                incomingEq.bands[1].frequency = 120
+                incomingEq.bands[1].frequency = 600
                 incomingEq.bands[1].bypass = false
             } else if legacyPresetName == "Filter Cut" {
+                // Gentle HP entry (swept down to 20 Hz in mixTimer)
                 incomingEq.bands[1].filterType = .highPass
                 incomingEq.bands[1].frequency = 220
                 incomingEq.bands[1].bypass = false
             }
+            // Note: BassSwap and BassCut use bands[0] (lowShelf 120 Hz) for bass swap;
+            // NEVER lock bands[1] to a 120 Hz lowPass on the incoming track!
         }
 
         playbackGeneration += 1
@@ -1737,6 +1739,18 @@ final class AudioEngineManager {
                         incomingMixer.outputVolume = Float(inFactor) * inGain
 
                         if !simplifyForThermal {
+                            // Open any incoming entry filter smoothly so incoming track is never muffled
+                            if !incomingEq.bands[1].bypass {
+                                if incomingEq.bands[1].filterType == .lowPass {
+                                    let openRatio = min(max(t / 0.75, 0.0), 1.0)
+                                    incomingEq.bands[1].frequency = Float(600.0 * pow(20000.0 / 600.0, openRatio))
+                                    if openRatio >= 1.0 { incomingEq.bands[1].bypass = true }
+                                } else if incomingEq.bands[1].filterType == .highPass {
+                                    let openRatio = min(max(t / 0.75, 0.0), 1.0)
+                                    incomingEq.bands[1].frequency = Float(220.0 * pow(20.0 / 220.0, openRatio))
+                                    if openRatio >= 1.0 { incomingEq.bands[1].bypass = true }
+                                }
+                            }
                             if let baked {
                                 outgoingEq.bands[0].gain = baked.outBassDb
                                 incomingEq.bands[0].gain = baked.inBassDb
@@ -1830,7 +1844,7 @@ final class AudioEngineManager {
                             incomingPitch.bypass = !keepPitch
                             outgoingVarispeed.rate = self.basePlaybackRate
                             outgoingVarispeed.bypass = abs(self.basePlaybackRate - 1.0) <= 0.004
-                            if plan.fxStyle == .echoTail && !simplifyForThermal {
+                            if (plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01) && !simplifyForThermal {
                                 self.scheduleEchoTailDecay(initialWetPct: self.transitionDelay.wetDryMix)
                             }
                             self.isCrossfading = false
@@ -1869,11 +1883,23 @@ final class AudioEngineManager {
                     incomingEq.bands[0].gain = 0.0
                     outgoingEq.bands[1].bypass = true
                     incomingEq.bands[1].bypass = true
+                    outgoingEq.bands[2].gain = 0.0
+                    outgoingEq.bands[2].bypass = true
+                    incomingEq.bands[2].gain = 0.0
+                    incomingEq.bands[2].bypass = true
+                    if plan.recipe.reverbWashWet > 0.01 && !self.reverb.bypass {
+                        self.reverb.wetDryMix = 0
+                    }
                     outgoingPitch.rate = 1.0
                     incomingPitch.rate = 1.0
                     let keepPitch = abs(incomingPitch.pitch) > 1.0
                     outgoingPitch.bypass = !keepPitch
                     incomingPitch.bypass = !keepPitch
+                    outgoingVarispeed.rate = self.basePlaybackRate
+                    outgoingVarispeed.bypass = abs(self.basePlaybackRate - 1.0) <= 0.004
+                    if (plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01) && !simplifyForThermal {
+                        self.scheduleEchoTailDecay(initialWetPct: self.transitionDelay.wetDryMix)
+                    }
                     self.isCrossfading = false
                     self.transitionState = .completed
                     self.activeTransitionDurationSec = 0
@@ -2073,12 +2099,16 @@ final class AudioEngineManager {
         inactiveMixer.outputVolume = 0.0
         inactiveEq.bands[0].gain = 0.0
         inactiveEq.bands[1].bypass = true
+        inactiveEq.bands[2].gain = 0.0
+        inactiveEq.bands[2].bypass = true
 
         let activeMixer = activeDeck == .a ? mixerA : mixerB
         let activeEq = activeDeck == .a ? deckEqA : deckEqB
         if activeMixer.outputVolume < 0.01 { activeMixer.outputVolume = activeTrackNormalizationGain }
         activeEq.bands[0].gain = 0.0
         activeEq.bands[1].bypass = true
+        activeEq.bands[2].gain = 0.0
+        activeEq.bands[2].bypass = true
 
         let node = activeDeck == .a ? deckA : deckB
         let wasPlaying = isPlaying
@@ -2238,6 +2268,24 @@ final class AudioEngineManager {
             let startSec = Double(startFrame) / file.processingFormat.sampleRate
             let renderedSec = Double(playerTime.sampleTime) / playerTime.sampleRate
             currentTimeSec = min(max(startSec + renderedSec, 0), durationSec)
+        }
+
+        // Post-handoff safety invariant: active deck must never remain muted or filter-locked once transition has completed/settled
+        if isPlaying, !isCrossfading,
+           transitionState == .completed || transitionState == .idle || transitionState == .cancelled || transitionState == .fallback {
+            let activeMixer = activeDeck == .a ? mixerA : mixerB
+            let activeEq = activeDeck == .a ? deckEqA : deckEqB
+            if activeMixer.outputVolume < 0.01 && activeTrackNormalizationGain >= 0.25 {
+                activeMixer.outputVolume = activeTrackNormalizationGain
+                PerformanceCoordinator.shared.playbackStallDiagnostics.stallCount += 1
+                PerformanceCoordinator.shared.playbackStallDiagnostics.lastStallReason = "post_handoff_zero_volume_restored"
+            }
+            if !activeEq.bands[1].bypass || !activeEq.bands[2].bypass {
+                activeEq.bands[1].bypass = true
+                activeEq.bands[2].gain = 0.0
+                activeEq.bands[2].bypass = true
+                PerformanceCoordinator.shared.playbackStallDiagnostics.lastStallReason = "post_handoff_stuck_eq_bypassed"
+            }
         }
 
         if visualizerTapInstalled {
