@@ -879,9 +879,12 @@ pub fn recommend_dsp_preset(
     let energy_delta = ta.average_energy - fa.average_energy;
     let reliable_grid = fa.beat_grid_reliability != AnalysisReliability::Unavailable
         && ta.beat_grid_reliability != AnalysisReliability::Unavailable;
+    let confident_clash = key_compat == KeyCompatibilityLevel::Clash
+        && fa.key_confidence >= 0.55
+        && ta.key_confidence >= 0.55;
 
-    if key_compat == KeyCompatibilityLevel::Clash {
-        if energy_delta < -0.12 {
+    if confident_clash {
+        if energy_delta < -0.22 {
             return TransitionFxStyle::EchoTail;
         }
         return if reliable_grid {
@@ -891,7 +894,7 @@ pub fn recommend_dsp_preset(
         };
     }
 
-    if energy_delta > 0.14 {
+    if energy_delta > 0.20 {
         return if reliable_grid {
             TransitionFxStyle::Rise
         } else {
@@ -899,14 +902,12 @@ pub fn recommend_dsp_preset(
         };
     }
 
-    if energy_delta < -0.14 {
+    if energy_delta < -0.22 {
         return TransitionFxStyle::EchoTail;
     }
 
-    if reliable_grid {
-        if fa.average_energy >= 0.22 || ta.average_energy >= 0.22 {
-            return TransitionFxStyle::BassSwap;
-        }
+    if reliable_grid && (fa.average_energy >= 0.22 || ta.average_energy >= 0.22) {
+        return TransitionFxStyle::BassSwap;
     }
 
     TransitionFxStyle::SmoothFade
@@ -1047,18 +1048,26 @@ fn compose_transition_recipe(
         reasons.push("DropSwap aligned to early incoming drop (<= 28s)".to_string());
     }
 
-    // 3. Key clash / big energy drop -> EchoOut + subtle ReverbWash only when musically needed
+    // 3. Key clash / big energy drop -> clean BassCut/FilterCut first; EchoOut only for genuine big energy drops
     let energy_delta = ta.average_energy - fa.average_energy;
-    if key_compat == KeyCompatibilityLevel::Clash || energy_delta < -0.22 {
-        echo_tail_wet = 0.38;
-        if key_compat == KeyCompatibilityLevel::Clash {
-            reverb_wash_wet = 0.25;
-            out_filter = TransitionFilterMode::HighPass;
-            reasons.push("Key clash: HighPass + EchoOut/ReverbWash separation".to_string());
-        } else {
-            reasons.push("Energy drop: EchoOut tail".to_string());
-        }
+    let confident_clash = key_compat == KeyCompatibilityLevel::Clash
+        && fa.key_confidence >= 0.55
+        && ta.key_confidence >= 0.55;
+    if energy_delta < -0.22 {
+        echo_tail_wet = 0.28;
         out_fx = TransitionFxStyle::EchoTail;
+        reasons.push("Large energy drop: musical EchoOut tail".to_string());
+    } else if confident_clash {
+        if reliable_grid {
+            out_eq = TransitionEqPlanMode::EarlyBassSwap;
+            out_fx = TransitionFxStyle::BassCut;
+            reasons.push("Confident key clash: clean BassCut separation".to_string());
+        } else {
+            out_filter = TransitionFilterMode::HighPass;
+            reverb_wash_wet = 0.14;
+            out_fx = TransitionFxStyle::FilterCut;
+            reasons.push("Confident key clash (ungridded): gentle FilterCut + light wash".to_string());
+        }
     }
 
     let recipe_name = if drop_swap_active {

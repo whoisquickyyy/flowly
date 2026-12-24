@@ -47,6 +47,7 @@ fn manual_fingerprint(m: Option<&ManualTransitionInput>) -> u64 {
 
 pub struct TransitionPlannerEngine {
     cache: Mutex<PlanLru>,
+    recent_fx: Mutex<VecDeque<TransitionFxStyle>>,
 }
 
 struct PlanLru {
@@ -117,6 +118,7 @@ impl TransitionPlannerEngine {
     pub fn new() -> Self {
         Self {
             cache: Mutex::new(PlanLru::new()),
+            recent_fx: Mutex::new(VecDeque::with_capacity(4)),
         }
     }
 
@@ -138,7 +140,35 @@ impl TransitionPlannerEngine {
             }
         }
 
-        let plan = build_transition_plan(req);
+        let mut plan = build_transition_plan(req);
+        if req.manual_override.is_none() && plan.strategy != TransitionStrategy::Gapless {
+            if let Ok(mut recent) = self.recent_fx.lock() {
+                let repeated_echo = plan.recipe.fx_style == TransitionFxStyle::EchoTail
+                    && recent.contains(&TransitionFxStyle::EchoTail);
+                let back_to_back_same = recent.back() == Some(&plan.recipe.fx_style);
+                if repeated_echo {
+                    plan.recipe.fx_style = TransitionFxStyle::FilterCut;
+                    plan.fx_style = TransitionFxStyle::FilterCut;
+                    plan.recipe.recipe_name = "FilterCut".to_string();
+                    plan.recipe.echo_tail_wet = 0.0;
+                    plan.recipe.reverb_wash_wet = 0.0;
+                    plan.recipe.selection_reasons.push(
+                        "Variety tie-break: avoided back-to-back EchoTail in favor of clean FilterCut".to_string(),
+                    );
+                } else if back_to_back_same && plan.recipe.fx_style == TransitionFxStyle::BassSwap {
+                    plan.recipe.fx_style = TransitionFxStyle::SmoothFade;
+                    plan.fx_style = TransitionFxStyle::SmoothFade;
+                    plan.recipe.recipe_name = "CleanBlend".to_string();
+                    plan.recipe.selection_reasons.push(
+                        "Variety tie-break: alternated BassSwap with CleanBlend".to_string(),
+                    );
+                }
+                if recent.len() >= 3 {
+                    recent.pop_front();
+                }
+                recent.push_back(plan.recipe.fx_style);
+            }
+        }
         if let Ok(mut lru) = self.cache.lock() {
             lru.insert(key, plan.clone());
         }
@@ -932,12 +962,266 @@ mod tests {
         t.average_energy = 0.56; // +0.18 energy lift
         assert_eq!(
             planner::recommend_dsp_preset(Some(&f), Some(&t), KeyCompatibilityLevel::Compatible),
+            crate::transition_planner::models::TransitionFxStyle::BassSwap
+        );
+        t.average_energy = 0.60; // +0.22 energy lift -> Rise
+        assert_eq!(
+            planner::recommend_dsp_preset(Some(&f), Some(&t), KeyCompatibilityLevel::Compatible),
             crate::transition_planner::models::TransitionFxStyle::Rise
         );
-        t.average_energy = 0.20; // -0.18 energy drop
+        t.average_energy = 0.14; // -0.24 energy drop -> EchoTail
         assert_eq!(
             planner::recommend_dsp_preset(Some(&f), Some(&t), KeyCompatibilityLevel::Compatible),
             crate::transition_planner::models::TransitionFxStyle::EchoTail
         );
+    }
+
+    #[test]
+    fn recipe_distribution_across_20_pairs_prefers_clean_mix_and_avoids_echo_tail_dominance() {
+        let engine = TransitionPlannerEngine::new();
+        let bpms = [92.0, 118.0, 124.0, 128.0, 136.0];
+        let keys = ["8A", "9A", "8B", "3A", "1A", "5B"];
+        let energies = [0.35, 0.42, 0.50, 0.45, 0.38];
+
+        let mut echo_count = 0usize;
+        let mut clean_count = 0usize;
+        let mut total = 0usize;
+
+        for i in 0..20 {
+            let mut f = make_analysis(&format!("p_a_{i}"), Some(bpms[i % 5]), Some(keys[i % 6]), Some(-14.0), 180.0);
+            f.average_energy = energies[i % 5];
+            f.key_confidence = if i % 4 == 0 { 0.40 } else { 0.80 }; // some noisy keys
+            f.tail_vocal = if i % 5 == 0 { 0.72 } else { 0.18 };
+
+            let mut t = make_analysis(&format!("p_b_{i}"), Some(bpms[(i + 1) % 5]), Some(keys[(i + 2) % 6]), Some(-14.0), 180.0);
+            t.average_energy = energies[(i + 1) % 5];
+            t.key_confidence = if i % 4 == 0 { 0.42 } else { 0.82 };
+            t.head_vocal = if i % 5 == 0 { 0.70 } else { 0.16 };
+
+            let mut req = base_req(Some(f), Some(t));
+            req.from_track_id = format!("p_a_{i}");
+            req.to_track_id = format!("p_b_{i}");
+            let plan = engine.plan(&req);
+            total += 1;
+            if plan.recipe.fx_style == TransitionFxStyle::EchoTail || plan.recipe.echo_tail_wet > 0.01 {
+                echo_count += 1;
+            } else {
+                clean_count += 1;
+            }
+        }
+
+        assert_eq!(total, 20);
+        assert!(
+            echo_count <= 6,
+            "EchoTail dominated {} / 20 transitions! Clean={}",
+            echo_count,
+            clean_count
+        );
+        assert!(
+            clean_count >= 14,
+            "Expected clean musical mixing on >= 14/20 pairs, got {}",
+            clean_count
+        );
+    }
+
+    #[test]
+    fn ab_audio_examples_and_20_pair_distribution_report() {
+        let engine = TransitionPlannerEngine::new();
+        let bpms = [92.0, 118.0, 124.0, 128.0, 136.0];
+        let keys = ["8A", "9A", "8B", "3A", "1A", "5B"];
+        let energies = [0.35, 0.42, 0.50, 0.20, 0.60];
+        let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+
+        for i in 0..20 {
+            let mut f = make_analysis(&format!("ab_a_{i}"), Some(bpms[i % 5]), Some(keys[i % 6]), Some(-14.0), 180.0);
+            f.average_energy = energies[i % 5];
+            f.key_confidence = if i % 4 == 0 { 0.40 } else { 0.80 };
+            f.tail_vocal = if i % 5 == 0 { 0.72 } else { 0.18 };
+
+            let mut t = make_analysis(&format!("ab_b_{i}"), Some(bpms[(i + 1) % 5]), Some(keys[(i + 2) % 6]), Some(-14.0), 180.0);
+            t.average_energy = energies[(i + 2) % 5];
+            t.key_confidence = if i % 4 == 0 { 0.42 } else { 0.82 };
+            t.head_vocal = if i % 5 == 0 { 0.70 } else { 0.16 };
+
+            let mut req = base_req(Some(f), Some(t));
+            req.from_track_id = format!("ab_a_{i}");
+            req.to_track_id = format!("ab_b_{i}");
+            let plan = engine.plan(&req);
+            *counts.entry(format!("{:?}", plan.recipe.fx_style)).or_insert(0) += 1;
+            if i < 6 {
+                println!(
+                    "Pair {:02}: recipe={} fx={:?} reasons={:?}",
+                    i + 1,
+                    plan.recipe.recipe_name,
+                    plan.recipe.fx_style,
+                    plan.recipe.selection_reasons
+                );
+            }
+        }
+        println!("20-pair distribution: {:?}", counts);
+
+        if std::env::var("FLOWLY_GENERATE_AB_WAV").as_deref() != Ok("1") {
+            return;
+        }
+
+        let out_dir = std::path::PathBuf::from(
+            "/Users/dmitrij/.gemini/antigravity/brain/fdd1c89c-c398-4da5-8a98-edad67231101/scratch",
+        );
+        let _ = std::fs::create_dir_all(&out_dir);
+
+        let sr = 44100usize;
+        let dur_sec = 8.0_f64;
+        let total_frames = (sr as f64 * dur_sec) as usize;
+        let mut out_pcm = Vec::with_capacity(total_frames * 2);
+        let mut in_pcm = Vec::with_capacity(total_frames * 2);
+
+        // Synthesize musical rhythmic test tones (A: 124 BPM bass+chords, B: 124 BPM brighter synth+bass)
+        for i in 0..total_frames {
+            let t = i as f64 / sr as f64;
+            let beat = (t * 124.0 / 60.0).fract();
+            let kick = if beat < 0.12 {
+                let k_env = (1.0 - beat / 0.12).powi(2);
+                (2.0 * std::f64::consts::PI * (55.0 + 90.0 * (1.0 - beat / 0.12)) * t).sin() * k_env * 0.48
+            } else {
+                0.0
+            };
+            let chord_a = (2.0 * std::f64::consts::PI * 220.0 * t).sin() * 0.16
+                + (2.0 * std::f64::consts::PI * 261.63 * t).sin() * 0.12
+                + (2.0 * std::f64::consts::PI * 329.63 * t).sin() * 0.10;
+            let s_a = (kick + chord_a) as f32;
+            out_pcm.push(s_a);
+            out_pcm.push(s_a);
+
+            let arp_freq = match ((t * 124.0 / 30.0) as usize) % 4 {
+                0 => 293.66,
+                1 => 349.23,
+                2 => 440.0,
+                _ => 523.25,
+            };
+            let synth_b = (2.0 * std::f64::consts::PI * arp_freq * t).sin() * 0.18
+                + (2.0 * std::f64::consts::PI * (arp_freq * 2.0) * t).sin() * 0.06;
+            let s_b = (kick * 0.95 + synth_b) as f32;
+            in_pcm.push(s_b);
+            in_pcm.push(s_b);
+        }
+
+        // Helper to write 16-bit stereo WAV
+        let write_wav = |path: &std::path::Path, stereo: &[f32]| {
+            let mut bytes = Vec::with_capacity(44 + stereo.len() * 2);
+            let data_bytes = (stereo.len() * 2) as u32;
+            bytes.extend_from_slice(b"RIFF");
+            bytes.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+            bytes.extend_from_slice(b"WAVEfmt ");
+            bytes.extend_from_slice(&16u32.to_le_bytes());
+            bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+            bytes.extend_from_slice(&2u16.to_le_bytes()); // stereo
+            bytes.extend_from_slice(&(sr as u32).to_le_bytes());
+            bytes.extend_from_slice(&((sr * 4) as u32).to_le_bytes());
+            bytes.extend_from_slice(&4u16.to_le_bytes());
+            bytes.extend_from_slice(&16u16.to_le_bytes());
+            bytes.extend_from_slice(b"data");
+            bytes.extend_from_slice(&data_bytes.to_le_bytes());
+            for &s in stereo {
+                let q = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+                bytes.extend_from_slice(&q.to_le_bytes());
+            }
+            std::fs::write(path, bytes).expect("write wav");
+        };
+
+        // 1. BEFORE simulation: old 68% wet muddy delay on combined mix (slapback + smearing)
+        let mut before_pcm = vec![0.0_f32; total_frames * 2];
+        let delay_samples = (0.242 * sr as f64) as usize;
+        let mut d_buf_l = vec![0.0_f32; delay_samples];
+        let mut d_buf_r = vec![0.0_f32; delay_samples];
+        let mut d_idx = 0usize;
+        let mut lp_l = 0.0_f32;
+        let mut lp_r = 0.0_f32;
+        for i in 0..total_frames {
+            let u = i as f64 / total_frames as f64;
+            let (og, ig) = crate::transition_planner::offline_render::eval_equal_power_gains(u);
+            let mix_l = out_pcm[i * 2] * og as f32 + in_pcm[i * 2] * ig as f32;
+            let mix_r = out_pcm[i * 2 + 1] * og as f32 + in_pcm[i * 2 + 1] * ig as f32;
+            let wet = (0.68 * (1.0 - u * 0.45)) as f32;
+            let dl = d_buf_l[d_idx];
+            let dr = d_buf_r[d_idx];
+            lp_l += 0.14 * (mix_l + dl * 0.46 - lp_l);
+            lp_r += 0.14 * (mix_r + dr * 0.46 - lp_r);
+            d_buf_l[d_idx] = lp_l;
+            d_buf_r[d_idx] = lp_r;
+            d_idx = (d_idx + 1) % delay_samples;
+            before_pcm[i * 2] = (mix_l + dl * wet).clamp(-0.98, 0.98);
+            before_pcm[i * 2 + 1] = (mix_r + dr * wet).clamp(-0.98, 0.98);
+        }
+        write_wav(&out_dir.join("before_echo_68pct_lp_master.wav"), &before_pcm);
+
+        let mut ab_req = base_req(
+            Some(make_analysis("ab_out", Some(124.0), Some("8A"), Some(-14.0), 180.0)),
+            Some(make_analysis("ab_in", Some(124.0), Some("8A"), Some(-14.0), 180.0)),
+        );
+        ab_req.from_track_id = "ab_out".to_string();
+        ab_req.to_track_id = "ab_in".to_string();
+
+        // 2. AFTER: new EchoTail (isolated outgoing deck, tempo-synced, 28% bell wet, HP-swept)
+        let mut echo_plan = engine.plan(&ab_req);
+        echo_plan.out_start_source_sec = 0.0;
+        echo_plan.out_end_source_sec = dur_sec;
+        echo_plan.in_start_source_sec = 0.0;
+        echo_plan.duration_sec = dur_sec;
+        echo_plan.fx_style = TransitionFxStyle::EchoTail;
+        echo_plan.recipe = TransitionRecipe {
+            recipe_name: "EchoOut".to_string(),
+            gain_profile: TransitionVolumeProfile::Fade,
+            eq_mode: TransitionEqPlanMode::EarlyBassSwap,
+            filter_mode: TransitionFilterMode::HighPass,
+            tempo_mode: TransitionTimeStretchMode::None,
+            loop_mode: TransitionLoopMode::None,
+            loop_duration_beats: 0,
+            fx_style: TransitionFxStyle::EchoTail,
+            vocal_pocket_db: 0.0,
+            echo_tail_wet: 0.28,
+            reverb_wash_wet: 0.0,
+            drop_swap_active: false,
+            suitability_score: 0.90,
+            selection_reasons: vec!["A/B test EchoOut".to_string()],
+        };
+        let after_echo = crate::transition_planner::offline_render::render_composite_transition_stereo(
+            &out_pcm,
+            &in_pcm,
+            sr as u32,
+            &echo_plan,
+        );
+        write_wav(&out_dir.join("after_echo_28pct_hp_isolated.wav"), &after_echo.pcm_stereo);
+
+        // 3. AFTER: clean BassSwap (no delay/reverb)
+        let mut clean_plan = engine.plan(&ab_req);
+        clean_plan.out_start_source_sec = 0.0;
+        clean_plan.out_end_source_sec = dur_sec;
+        clean_plan.in_start_source_sec = 0.0;
+        clean_plan.duration_sec = dur_sec;
+        clean_plan.fx_style = TransitionFxStyle::BassSwap;
+        clean_plan.recipe = TransitionRecipe {
+            recipe_name: "BassSwap".to_string(),
+            gain_profile: TransitionVolumeProfile::Smooth,
+            eq_mode: TransitionEqPlanMode::CenterBassSwap,
+            filter_mode: TransitionFilterMode::None,
+            tempo_mode: TransitionTimeStretchMode::None,
+            loop_mode: TransitionLoopMode::None,
+            loop_duration_beats: 0,
+            fx_style: TransitionFxStyle::BassSwap,
+            vocal_pocket_db: 0.0,
+            echo_tail_wet: 0.0,
+            reverb_wash_wet: 0.0,
+            drop_swap_active: false,
+            suitability_score: 0.95,
+            selection_reasons: vec!["A/B test BassSwap".to_string()],
+        };
+        let clean_mix = crate::transition_planner::offline_render::render_composite_transition_stereo(
+            &out_pcm,
+            &in_pcm,
+            sr as u32,
+            &clean_plan,
+        );
+        write_wav(&out_dir.join("after_clean_bass_swap.wav"), &clean_mix.pcm_stereo);
+        println!("Generated A/B WAV files in {}", out_dir.display());
     }
 }

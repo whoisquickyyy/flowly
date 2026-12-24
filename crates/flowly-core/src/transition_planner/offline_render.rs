@@ -260,11 +260,20 @@ pub fn render_composite_transition_stereo(
     let vp_f = (2.0 * PI * 1800.0 / sr).min(0.8);
     let vp_q = 0.65f64;
 
-    // Tempo-synced stereo delay line for EchoOut
-    let delay_sec = (30.0 / from_bpm).clamp(0.12, 0.45);
+    // Tempo-synced stereo delay line for EchoOut (1/4, dotted 1/8, or 1/8 based on BPM)
+    let delay_sec = if from_bpm >= 132.0 {
+        60.0 / from_bpm
+    } else if from_bpm >= 96.0 {
+        45.0 / from_bpm
+    } else {
+        30.0 / from_bpm
+    }
+    .clamp(0.16, 0.48);
     let delay_samples = ((delay_sec * sr).round() as usize).max(1);
     let mut delay_buf = vec![[0.0f64; 2]; delay_samples];
     let mut delay_idx = 0usize;
+    let mut lp_delay = [0.0f64; 2];
+    let alpha_delay_lp = (1.0 / sr) / ((1.0 / (2.0 * PI * 3400.0)) + 1.0 / sr);
 
     // Lightweight 4-comb stereo wash for ReverbWash
     let comb_lens = [1553usize, 1913, 2267, 2711];
@@ -398,25 +407,32 @@ pub fn render_composite_transition_stereo(
             ];
         }
 
-        // EchoOut stereo delay
+        // EchoOut stereo delay (band-limited send, clean 0.30 feedback so repeats don't muddy bass)
         let mut echo_sig = [0.0f64; 2];
         if echo_active {
             let delayed = delay_buf[delay_idx];
-            let send = if in_overlap { wet_out } else { [0.0, 0.0] };
-            delay_buf[delay_idx] = [
-                send[0] + delayed[0] * 0.38,
-                send[1] + delayed[1] * 0.38,
-            ];
+            let send = if in_overlap {
+                [
+                    (wet_out[0] - lp_bass_out[0] * vol_out * plan.outgoing_gain_linear) * 0.85,
+                    (wet_out[1] - lp_bass_out[1] * vol_out * plan.outgoing_gain_linear) * 0.85,
+                ]
+            } else {
+                [0.0, 0.0]
+            };
+            for ch in 0..2 {
+                lp_delay[ch] += alpha_delay_lp * ((send[ch] + delayed[ch] * 0.30) - lp_delay[ch]);
+            }
+            delay_buf[delay_idx] = lp_delay;
             delay_idx = (delay_idx + 1) % delay_samples;
             let wet = if in_overlap {
                 if recipe.fx_style == TransitionFxStyle::EchoTail {
-                    (dsp.delay_wet_pct as f64 / 100.0).clamp(0.0, 0.85)
+                    (dsp.delay_wet_pct as f64 / 100.0).clamp(0.0, 0.34)
                 } else {
-                    recipe.echo_tail_wet * (t * PI).sin()
+                    recipe.echo_tail_wet.min(0.28) * (t * PI).sin()
                 }
             } else {
                 let rem = 1.0 - ((i - overlap_frames) as f64 / tail_frames.max(1) as f64);
-                recipe.echo_tail_wet.max(0.35) * rem * rem
+                recipe.echo_tail_wet.min(0.26).max(0.16) * rem * rem
             };
             echo_sig = [delayed[0] * wet, delayed[1] * wet];
         }
@@ -630,10 +646,11 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
             }
         }
         TransitionFxStyle::VinylBrake => {
-            // Matches Desktop vinyl-brake: rate drops 1.0 -> 0.25 by t^2, lowpass 4000 -> 240 Hz
-            let out_g = (1.0 - u / 0.92).clamp(0.0, 1.0);
-            let in_g = ((u - 0.28) / 0.52).clamp(0.0, 1.0);
-            let rate = (1.0 - 0.75 * (u * u)).clamp(0.25, 1.0);
+            // Musical vinyl brake: hold normal speed until u=0.50, then smooth deceleration 1.0 -> 0.42
+            let out_g = (1.0 - ((u - 0.15).max(0.0) / 0.85).powf(1.2)).clamp(0.0, 1.0);
+            let in_g = ((u - 0.30) / 0.50).clamp(0.0, 1.0);
+            let brake_u = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
+            let rate = (1.0 - 0.58 * (brake_u * brake_u)).clamp(0.42, 1.0);
             FfiDspFrame {
                 out_gain: out_g as f32,
                 in_gain: in_g as f32,
@@ -682,20 +699,18 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
             }
         }
         TransitionFxStyle::EchoTail => {
-            // Matches Desktop echo-tail: lowpass 4500 -> 360 Hz + wet delay tail (68% -> 18%)
-            let out_g = (1.0 - u / 0.90).clamp(0.0, 1.0);
-            let in_g = ((u - 0.38) / 0.50).clamp(0.0, 1.0);
-            let wet = 68.0 * (1.0 - u * 0.72);
+            // Musical EchoOut: equal-power crossfade + gentle high-pass (140 -> 1400 Hz) + bell wet (0 -> 28% -> 13%)
+            let wet = 28.0 * (u * PI * 0.85).sin().max(0.0);
             FfiDspFrame {
-                out_gain: out_g as f32,
-                in_gain: in_g as f32,
-                out_bass_db: 0.0,
+                out_gain: eq_out as f32,
+                in_gain: eq_in as f32,
+                out_bass_db: (-18.0 * u.min(1.0)) as f32,
                 in_bass_db: 0.0,
-                out_filter_hz: eval_exp_freq(4500.0, 360.0, u) as f32,
-                out_filter_is_highpass: false,
+                out_filter_hz: eval_exp_freq(140.0, 1400.0, u) as f32,
+                out_filter_is_highpass: true,
                 out_filter_bypass: false,
                 out_rate: 1.0,
-                delay_wet_pct: wet.clamp(0.0, 100.0) as f32,
+                delay_wet_pct: wet.clamp(0.0, 34.0) as f32,
                 trigger_whoosh: false,
             }
         }
@@ -743,10 +758,11 @@ mod legacy_dsp_tests {
         }
         let vinyl = bake_dsp_curve(TransitionFxStyle::VinylBrake, 16);
         assert!((vinyl.first().unwrap().out_rate - 1.0).abs() < 1e-4);
-        assert!((vinyl.last().unwrap().out_rate - 0.25).abs() < 1e-4);
+        assert!((vinyl.last().unwrap().out_rate - 0.42).abs() < 1e-4);
 
         let echo = bake_dsp_curve(TransitionFxStyle::EchoTail, 16);
-        assert!(echo.first().unwrap().delay_wet_pct >= 65.0);
+        assert!(echo.first().unwrap().delay_wet_pct < 5.0);
+        assert!(echo.iter().any(|f| f.delay_wet_pct >= 25.0 && f.delay_wet_pct <= 34.0));
         assert!(echo.last().unwrap().delay_wet_pct > 0.0);
 
         let whoosh = bake_dsp_curve(TransitionFxStyle::TapeWhoosh, 16);

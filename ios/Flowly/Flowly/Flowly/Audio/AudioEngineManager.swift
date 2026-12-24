@@ -216,6 +216,8 @@ final class AudioEngineManager {
     }
 
     private let transitionDelay = AVAudioUnitDelay()
+    private let delayA = AVAudioUnitDelay()
+    private let delayB = AVAudioUnitDelay()
     private let whooshPlayer = AVAudioPlayerNode()
     private var whooshBuffer: AVAudioPCMBuffer?
     private var echoTailDecayTask: Task<Void, Never>?
@@ -345,15 +347,17 @@ final class AudioEngineManager {
     private func setupGraph() {
         [deckA, deckB, deckInputMixerA, deckInputMixerB, deckEqA, deckEqB, varispeedA, varispeedB, pitchA, pitchB, mixerA, mixerB,
          previewDeckA, previewDeckB, previewInputMixerA, previewInputMixerB, previewEqA, previewEqB, previewVarispeedA, previewVarispeedB, previewMixerA, previewMixerB,
-         whooshPlayer, preamp, transitionDelay, eq, reverb, limiter].forEach {
+         whooshPlayer, delayA, delayB, preamp, transitionDelay, eq, reverb, limiter].forEach {
             engine.attach($0)
         }
 
-        transitionDelay.delayTime = 0.24
-        transitionDelay.feedback = 38.0
-        transitionDelay.lowPassCutoff = 4800.0
-        transitionDelay.wetDryMix = 0.0
-        transitionDelay.bypass = true
+        for d in [transitionDelay, delayA, delayB] {
+            d.delayTime = 0.24
+            d.feedback = 28.0
+            d.lowPassCutoff = 3400.0
+            d.wetDryMix = 0.0
+            d.bypass = true
+        }
         whooshBuffer = Self.buildPreallocatedWhooshBuffer()
 
         for deckEq in [deckEqA, deckEqB, previewEqA, previewEqB] {
@@ -410,12 +414,14 @@ final class AudioEngineManager {
         engine.connect(deckInputMixerA, to: deckEqA, format: nil)
         engine.connect(deckEqA, to: varispeedA, format: nil)
         engine.connect(varispeedA, to: pitchA, format: nil)
-        engine.connect(pitchA, to: mixerA, format: nil)
+        engine.connect(pitchA, to: delayA, format: nil)
+        engine.connect(delayA, to: mixerA, format: nil)
         engine.connect(deckB, to: deckInputMixerB, format: nil)
         engine.connect(deckInputMixerB, to: deckEqB, format: nil)
         engine.connect(deckEqB, to: varispeedB, format: nil)
         engine.connect(varispeedB, to: pitchB, format: nil)
-        engine.connect(pitchB, to: mixerB, format: nil)
+        engine.connect(pitchB, to: delayB, format: nil)
+        engine.connect(delayB, to: mixerB, format: nil)
         engine.connect(mixerA, to: preamp, format: nil)
         engine.connect(mixerB, to: preamp, format: nil)
         engine.connect(previewDeckA, to: previewInputMixerA, format: nil)
@@ -676,6 +682,10 @@ final class AudioEngineManager {
         let outgoingEq = outgoingDeck == .a ? deckEqA : deckEqB
         let incomingVarispeed = incomingDeck == .a ? varispeedA : varispeedB
         let outgoingVarispeed = outgoingDeck == .a ? varispeedA : varispeedB
+        let outgoingDelay = outgoingDeck == .a ? delayA : delayB
+        let incomingDelay = incomingDeck == .a ? delayA : delayB
+        incomingDelay.wetDryMix = 0.0
+        incomingDelay.bypass = true
         let incomingPitch = incomingDeck == .a ? pitchA : pitchB
         let incomingInputMixer = incomingDeck == .a ? deckInputMixerA : deckInputMixerB
         let outgoingNode = outgoingDeck == .a ? deckA : deckB
@@ -854,6 +864,10 @@ final class AudioEngineManager {
         }
         let incomingVarispeed = activeDeck == .a ? varispeedA : varispeedB
         let outgoingVarispeed = outgoingDeck == .a ? varispeedA : varispeedB
+        let outgoingDelay = outgoingDeck == .a ? delayA : delayB
+        let incomingDelay = incomingDeck == .a ? delayA : delayB
+        incomingDelay.wetDryMix = 0.0
+        incomingDelay.bypass = true
         let matchedTempo = shouldCrossfade ? min(max(tempoMatchRate, 0.92), 1.08) : 1.0
         let inTargetRate = min(max(basePlaybackRate * matchedTempo, 0.68), 1.40)
         incomingVarispeed.rate = inTargetRate
@@ -1013,8 +1027,10 @@ final class AudioEngineManager {
         echoTailDecayTask?.cancel()
         echoTailDecayTask = nil
         whooshPlayer.stop()
-        transitionDelay.wetDryMix = 0.0
-        transitionDelay.bypass = true
+        for d in [transitionDelay, delayA, delayB] {
+            d.wetDryMix = 0.0
+            d.bypass = true
+        }
         if !reverb.bypass && reverb.wetDryMix > 0 {
             reverb.wetDryMix = 0.0
         }
@@ -1055,24 +1071,40 @@ final class AudioEngineManager {
         whooshPlayer.play()
     }
 
-    private func scheduleEchoTailDecay(initialWetPct: Float) {
+    private func scheduleEchoTailDecay(deck: Deck? = nil, initialWetPct: Float) {
         echoTailDecayTask?.cancel()
+        let targetDelay: AVAudioUnitDelay = switch deck {
+        case .a: delayA
+        case .b: delayB
+        case .none: transitionDelay
+        }
+        let targetMixer: AVAudioMixerNode? = switch deck {
+        case .a: mixerA
+        case .b: mixerB
+        case .none: nil
+        }
         guard initialWetPct > 0.5 else {
-            transitionDelay.wetDryMix = 0.0
-            transitionDelay.bypass = true
+            targetDelay.wetDryMix = 0.0
+            targetDelay.bypass = true
+            targetMixer?.outputVolume = 0.0
             return
         }
+        let startVol = targetMixer?.outputVolume ?? 0.0
         echoTailDecayTask = Task { @MainActor [weak self] in
-            let steps = 16
+            let steps = 14
             for i in 1...steps {
-                try? await Task.sleep(nanoseconds: 70_000_000)
+                try? await Task.sleep(nanoseconds: 60_000_000)
                 guard !Task.isCancelled, let self else { return }
                 let rem = 1.0 - Float(i) / Float(steps)
-                self.transitionDelay.wetDryMix = initialWetPct * rem * rem
+                targetDelay.wetDryMix = initialWetPct * rem * rem
+                if let targetMixer {
+                    targetMixer.outputVolume = startVol * rem * rem
+                }
             }
             guard !Task.isCancelled, let self else { return }
-            self.transitionDelay.wetDryMix = 0.0
-            self.transitionDelay.bypass = true
+            targetDelay.wetDryMix = 0.0
+            targetDelay.bypass = true
+            targetMixer?.outputVolume = 0.0
         }
     }
 
@@ -1086,10 +1118,13 @@ final class AudioEngineManager {
 
     private func resetDeckDsp(_ deck: Deck, targetVolume: Float) {
         let eq = deck == .a ? deckEqA : deckEqB
+        let delay = deck == .a ? delayA : delayB
         let pitch = deck == .a ? pitchA : pitchB
         let varispeed = deck == .a ? varispeedA : varispeedB
         let mixer = deck == .a ? mixerA : mixerB
         mixer.outputVolume = targetVolume
+        delay.wetDryMix = 0.0
+        delay.bypass = true
         eq.bands[0].gain = 0.0
         eq.bands[1].bypass = true
         eq.bands[1].frequency = 18000
@@ -1295,6 +1330,10 @@ final class AudioEngineManager {
         let incomingPitch = incomingDeck == .a ? pitchA : pitchB
         let incomingVarispeed = incomingDeck == .a ? varispeedA : varispeedB
         let outgoingVarispeed = outgoingDeck == .a ? varispeedA : varispeedB
+        let outgoingDelay = outgoingDeck == .a ? delayA : delayB
+        let incomingDelay = incomingDeck == .a ? delayA : delayB
+        incomingDelay.wetDryMix = 0.0
+        incomingDelay.bypass = true
 
         var incomingFileOpt: AVAudioFile?
         var inStreamOpt: ProgressiveDeckStream?
@@ -1687,21 +1726,25 @@ final class AudioEngineManager {
 
                 if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
                     let bpm = plan.fromBpm ?? 124.0
-                    self.transitionDelay.delayTime = min(max(30.0 / max(bpm, 60.0), 0.12), 0.45)
-                    self.transitionDelay.bypass = false
+                    let divSec = bpm >= 132.0 ? (60.0 / bpm) : (bpm >= 96.0 ? (45.0 / bpm) : (30.0 / bpm))
+                    outgoingDelay.delayTime = min(max(divSec, 0.16), 0.48)
+                    outgoingDelay.feedback = 28.0
+                    outgoingDelay.lowPassCutoff = 3400.0
+                    outgoingDelay.wetDryMix = 0.0
+                    outgoingDelay.bypass = false
                 }
                 if plan.recipe.vocalPocketDb < -0.5 {
                     outgoingEq.bands[2].gain = 0.0
                     outgoingEq.bands[2].bypass = false
                 }
                 if legacyPresetName != "Smooth Fade" && legacyPresetName != "Gapless" {
-                    if legacyPresetName == "Muffle" || legacyPresetName == "Bass Swap" || legacyPresetName == "Bass Cut" || legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake" || legacyPresetName == "Echo Tail" {
+                    if legacyPresetName == "Muffle" || legacyPresetName == "Bass Swap" || legacyPresetName == "Bass Cut" || legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake" {
                         outgoingEq.bands[1].filterType = .lowPass
-                        outgoingEq.bands[1].frequency = (legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake" || legacyPresetName == "Echo Tail") ? 4500 : 18000
+                        outgoingEq.bands[1].frequency = (legacyPresetName == "Filter Cut" || legacyPresetName == "Vinyl Brake") ? 4500 : 18000
                         outgoingEq.bands[1].bypass = false
-                    } else if legacyPresetName == "Rise" || legacyPresetName == "Tape Whoosh" {
+                    } else if legacyPresetName == "Rise" || legacyPresetName == "Tape Whoosh" || legacyPresetName == "Echo Tail" {
                         outgoingEq.bands[1].filterType = .highPass
-                        outgoingEq.bands[1].frequency = 60
+                        outgoingEq.bands[1].frequency = legacyPresetName == "Echo Tail" ? 140 : 60
                         outgoingEq.bands[1].bypass = false
                     }
                 }
@@ -1766,15 +1809,15 @@ final class AudioEngineManager {
                                 outgoingVarispeed.rate = max(0.25, baked.outRate * self.basePlaybackRate)
                             }
                             if plan.fxStyle == .echoTail {
-                                self.transitionDelay.wetDryMix = baked.delayWetPct
+                                outgoingDelay.wetDryMix = min(baked.delayWetPct, 34.0)
                             } else if plan.recipe.echoTailWet > 0.01 {
-                                self.transitionDelay.wetDryMix = Float(plan.recipe.echoTailWet * 100.0 * sin(t * .pi))
+                                outgoingDelay.wetDryMix = Float(min(plan.recipe.echoTailWet, 0.28) * 100.0 * sin(t * .pi))
                             }
                             if plan.recipe.vocalPocketDb < -0.5 {
                                 outgoingEq.bands[2].gain = Float(plan.recipe.vocalPocketDb * sin(t * .pi))
                             }
                             if plan.recipe.reverbWashWet > 0.01 && !self.reverb.bypass {
-                                self.reverb.wetDryMix = Float(min(40.0, plan.recipe.reverbWashWet * 100.0 * sin(t * .pi)))
+                                self.reverb.wetDryMix = Float(min(18.0, plan.recipe.reverbWashWet * 100.0 * sin(t * .pi)))
                             }
                             if baked.triggerWhoosh && !whooshTriggered {
                                 whooshTriggered = true
@@ -1819,10 +1862,11 @@ final class AudioEngineManager {
                                 incomingNode.play()
                             }
                             let incomingActive = (inStreamOpt != nil) || incomingNode.isPlaying
+                            let hasEchoTail = plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01
                             if incomingActive && self.engine.isRunning {
                                 outgoingNode.stop()
                                 self.detachProgressiveDeck(outgoingDeck)
-                                outgoingMixer.outputVolume = 0.0
+                                outgoingMixer.outputVolume = hasEchoTail ? 0.28 : 0.0
                             } else {
                                 PerformanceCoordinator.shared.playbackStallDiagnostics.stallCount += 1
                                 PerformanceCoordinator.shared.playbackStallDiagnostics.lastStallReason = "completion_incoming_not_playing(engine=\(self.engine.isRunning),deck=\(incomingActive))"
@@ -1847,8 +1891,8 @@ final class AudioEngineManager {
                             incomingPitch.bypass = !keepPitch
                             outgoingVarispeed.rate = self.basePlaybackRate
                             outgoingVarispeed.bypass = abs(self.basePlaybackRate - 1.0) <= 0.004
-                            if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
-                                self.scheduleEchoTailDecay(initialWetPct: self.transitionDelay.wetDryMix)
+                            if hasEchoTail {
+                                self.scheduleEchoTailDecay(deck: outgoingDeck, initialWetPct: outgoingDelay.wetDryMix)
                             }
                             self.isCrossfading = false
                             self.crossfadeTimer = nil
@@ -1881,8 +1925,9 @@ final class AudioEngineManager {
                         incomingNode.play()
                     }
                     incomingMixer.outputVolume = inGain
+                    let hasEchoTail = plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01
                     outgoingNode.stop()
-                    outgoingMixer.outputVolume = 0.0
+                    outgoingMixer.outputVolume = hasEchoTail ? 0.28 : 0.0
                     outgoingEq.bands[0].gain = 0.0
                     incomingEq.bands[0].gain = 0.0
                     outgoingEq.bands[1].bypass = true
@@ -1901,8 +1946,8 @@ final class AudioEngineManager {
                     incomingPitch.bypass = !keepPitch
                     outgoingVarispeed.rate = self.basePlaybackRate
                     outgoingVarispeed.bypass = abs(self.basePlaybackRate - 1.0) <= 0.004
-                    if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
-                        self.scheduleEchoTailDecay(initialWetPct: self.transitionDelay.wetDryMix)
+                    if hasEchoTail {
+                        self.scheduleEchoTailDecay(deck: outgoingDeck, initialWetPct: outgoingDelay.wetDryMix)
                     }
                     self.isCrossfading = false
                     self.transitionState = .completed
@@ -2805,7 +2850,10 @@ final class AudioEngineManager {
         previewMixerA.outputVolume = 1.0
         previewMixerB.outputVolume = 0.0
         if fxStyle == .echoTail {
-            transitionDelay.delayTime = min(max(30.0 / max(bpm, 60.0), 0.12), 0.45)
+            let division: Double = bpm >= 132 ? 60.0 : (bpm >= 96 ? 45.0 : 30.0)
+            transitionDelay.delayTime = min(max(division / max(bpm, 60.0), 0.16), 0.48)
+            transitionDelay.feedback = 28
+            transitionDelay.lowPassCutoff = 3400
             transitionDelay.bypass = false
         }
 
@@ -2856,7 +2904,7 @@ final class AudioEngineManager {
                         self.previewVarispeedA.rate = max(0.25, baked.outRate)
                     }
                     if fxStyle == .echoTail {
-                        self.transitionDelay.wetDryMix = baked.delayWetPct
+                        self.transitionDelay.wetDryMix = min(baked.delayWetPct, 34.0)
                     }
                     if baked.triggerWhoosh && !whooshTriggered {
                         whooshTriggered = true
