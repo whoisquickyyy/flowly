@@ -754,6 +754,9 @@ impl YandexMusicProvider {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(String::from);
+        let api_available = t["available"].as_bool();
+        let has_error = t["error"].as_str().is_some_and(|s| !s.is_empty()) || t["error"].is_object();
+        let is_available = api_available != Some(false) && !has_error;
 
         Some(Track {
             id: format!("ym:{}", id),
@@ -771,6 +774,7 @@ impl YandexMusicProvider {
             rating: None,
             accent_color: "#f59e0b".to_string(),
             background_video_url,
+            is_available,
         })
     }
 
@@ -3940,6 +3944,35 @@ mod tests {
         let ok = YandexMusicProvider::finalize_rotor_batch(&[t.clone(), t], &mut seen).unwrap();
         assert_eq!(ok.len(), 1);
         assert_eq!(ok[0].id, "ym:123");
+        assert!(ok[0].is_available);
+
+        let blocked = YandexMusicProvider::parse_track(&serde_json::json!({
+            "id": "124",
+            "title": "Blocked",
+            "available": false,
+            "durationMs": 180000
+        }))
+        .unwrap();
+        assert!(!blocked.is_available);
+
+        let errored = YandexMusicProvider::parse_track(&serde_json::json!({
+            "id": "125",
+            "title": "Deleted",
+            "error": "not-found",
+            "durationMs": 180000
+        }))
+        .unwrap();
+        assert!(!errored.is_available);
+
+        let explicit = YandexMusicProvider::parse_track(&serde_json::json!({
+            "id": "126",
+            "title": "Explicit",
+            "available": true,
+            "disclaimers": ["explicit"],
+            "durationMs": 180000
+        }))
+        .unwrap();
+        assert!(explicit.is_available);
     }
 
     #[test]

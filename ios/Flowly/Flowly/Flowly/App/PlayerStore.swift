@@ -458,7 +458,95 @@ final class PlayerStore {
     let artistProfileCache = ArtistProfileCache<FfiArtistInfo>(maxEntries: 36, ttlSeconds: 1800)
     private(set) var totalLikedCount: Int = 0
     private(set) var isLibraryPartialFromCache: Bool = false
-    var displayedLikedCount: Int { max(likedTracks.count, orderedLikedTrackIds.count, totalLikedCount) }
+    var displayedLikedCount: Int {
+        let unavailableInLoaded = likedTracks.reduce(0) { $0 + (isTrackAvailable($1) ? 0 : 1) }
+        let loadedAvail = max(0, likedTracks.count - unavailableInLoaded)
+        let orderedAvail = max(0, orderedLikedTrackIds.count - unavailableInLoaded)
+        let totalAvail = max(0, totalLikedCount - unavailableInLoaded)
+        return max(loadedAvail, orderedAvail, totalAvail)
+    }
+    private(set) var sessionUnavailableTrackIds: Set<String> = []
+
+    func isTrackAvailable(_ track: FfiTrack) -> Bool {
+        if offlineFilePath(for: track.id) != nil { return true }
+        if sessionUnavailableTrackIds.contains(track.id) { return false }
+        if track.isAvailable { return true }
+        if let core {
+            return core.isTrackPlayable(
+                track: track,
+                censorBypassEnabled: censorBypassEnabled,
+                isOffline: false
+            )
+        }
+        return false
+    }
+
+    func filterAvailableTracks(_ tracks: [FfiTrack]) -> [FfiTrack] {
+        let filtered: [FfiTrack]
+        if let core {
+            filtered = core.filterAvailableTracks(
+                tracks: tracks,
+                censorBypassEnabled: censorBypassEnabled,
+                offlineIds: Array(offlineDownloads.keys)
+            )
+        } else {
+            filtered = tracks.filter { $0.isAvailable || offlineFilePath(for: $0.id) != nil }
+        }
+        if sessionUnavailableTrackIds.isEmpty {
+            return filtered
+        }
+        return filtered.filter { !sessionUnavailableTrackIds.contains($0.id) || offlineFilePath(for: $0.id) != nil }
+    }
+
+    private static func isPermanentTrackUnavailabilityError(_ error: Error) -> Bool {
+        let msg = error.localizedDescription.lowercased()
+        let transientMarkers = ["timed out", "timeout", "network", "connection", "offline", "dns", "tls", "502", "503", "504", "cancelled", "canceled"]
+        if transientMarkers.contains(where: { msg.contains($0) }) {
+            return false
+        }
+        return msg.contains("not-found")
+            || msg.contains("no-rights")
+            || msg.contains("track_unavailable")
+            || msg.contains("unavailable")
+            || msg.contains("http 404")
+            || msg.contains("http 410")
+            || msg.contains("http 451")
+    }
+
+    private func pruneUnavailableFromQueue(markTrackId: String? = nil) {
+        if let markTrackId {
+            sessionUnavailableTrackIds.insert(markTrackId)
+        }
+        let curId = currentTrack?.id
+        if !queue.isEmpty {
+            var newQueue: [FfiTrack] = []
+            var newEntryIds: [String] = []
+            syncQueueEntryIdsIfNeeded()
+            for (idx, t) in queue.enumerated() {
+                if isTrackAvailable(t) || t.id == curId {
+                    newQueue.append(t)
+                    if idx < queueEntryIds.count {
+                        newEntryIds.append(queueEntryIds[idx])
+                    }
+                }
+            }
+            if newQueue.count != queue.count {
+                queue = newQueue
+                queueEntryIds = newEntryIds
+                if let curId, let newIdx = queue.firstIndex(where: { $0.id == curId }) {
+                    currentQueueIndex = newIdx
+                } else {
+                    currentQueueIndex = nil
+                }
+                shadowQueueGeneration &+= 1
+                activeTransitionCue = nil
+                shadowPlanUpgradedKey = nil
+            }
+        }
+        if !unshuffledQueue.isEmpty {
+            unshuffledQueue = filterAvailableTracks(unshuffledQueue)
+        }
+    }
     private var metadataHydrationTask: Task<Void, Never>?
     private var lastQueueSource: String = "—"
     private var lastInitialQueueCount: Int = 0
@@ -1672,7 +1760,8 @@ final class PlayerStore {
             accentColor: "#E03A4B",
             isAi: false,
             hasCleanVersion: false,
-            backgroundVideoUrl: nil
+            backgroundVideoUrl: nil,
+            isAvailable: true
         )
     }
 
@@ -1881,14 +1970,17 @@ final class PlayerStore {
             }
         }
         if let queueContext, !queueContext.isEmpty {
+            let filteredContext = filterAvailableTracks(queueContext)
+            let effectiveContext = filteredContext.isEmpty ? queueContext : filteredContext
             self.queueGeneration &+= 1
             if let preserveUnshuffledQueue {
-                self.unshuffledQueue = preserveUnshuffledQueue
-                self.queue = queueContext
+                let filteredUnshuffled = filterAvailableTracks(preserveUnshuffledQueue)
+                self.unshuffledQueue = filteredUnshuffled.isEmpty ? preserveUnshuffledQueue : filteredUnshuffled
+                self.queue = effectiveContext
             } else {
-                self.unshuffledQueue = queueContext
+                self.unshuffledQueue = effectiveContext
                 if shuffleEnabled {
-                    var copy = queueContext
+                    var copy = effectiveContext
                     if let idx = copy.firstIndex(where: { $0.id == track.id }) {
                         let chosen = copy.remove(at: idx)
                         Self.fisherYatesShuffle(&copy)
@@ -1898,7 +1990,7 @@ final class PlayerStore {
                         self.queue = copy
                     }
                 } else {
-                    self.queue = queueContext
+                    self.queue = effectiveContext
                 }
             }
             if lastInitialQueueCount == 0 || lastQueueSource == "—" {
@@ -2563,6 +2655,14 @@ final class PlayerStore {
             saveState()
         } catch {
             isLoadingTrack = false
+            if !Task.isCancelled,
+               Self.isPermanentTrackUnavailabilityError(error) {
+                pruneUnavailableFromQueue(markTrackId: track.id)
+                if let idx = resolvedCurrentQueueIndex, idx + 1 < queue.count {
+                    await playNext(finished: false, useCrossfade: false, skipRotorFeedback: true)
+                    return
+                }
+            }
             self.errorMessage = error.localizedDescription
         }
     }
@@ -2602,6 +2702,7 @@ final class PlayerStore {
             }
             return
         }
+        pruneUnavailableFromQueue()
         let nextIdx = idx + 1
         if nextIdx < queue.count {
             let upcomingTrack = queue[nextIdx]
@@ -3267,7 +3368,7 @@ final class PlayerStore {
         do {
             let tracks = try await task.value
             guard self.searchGeneration == gen, !Task.isCancelled else { return }
-            searchResults = tracks
+            searchResults = filterAvailableTracks(tracks)
             isSearching = false
         } catch {
             guard self.searchGeneration == gen, !Task.isCancelled else { return }
@@ -3375,6 +3476,7 @@ final class PlayerStore {
     }
 
     func playNextInQueue(_ track: FfiTrack) {
+        guard isTrackAvailable(track) else { return }
         Haptics.light()
         if currentTrack == nil {
             Task { await playTrack(track, queueContext: [track]) }
@@ -3403,6 +3505,7 @@ final class PlayerStore {
     }
 
     func appendToQueue(_ track: FfiTrack) {
+        guard isTrackAvailable(track) else { return }
         Haptics.light()
         if currentTrack == nil {
             Task { await playTrack(track, queueContext: [track]) }
@@ -4723,6 +4826,7 @@ final class PlayerStore {
 
     private func preloadNextTrack() {
         preloadTask?.cancel()
+        pruneUnavailableFromQueue()
         guard PerformanceCoordinator.shared.shouldAllowPrefetch else { return }
         guard let core,
               let currentTrack,
@@ -4884,6 +4988,7 @@ final class PlayerStore {
 
     private func prepareAndScheduleAutoMixV2() async {
         autoMixPrepTask?.cancel()
+        pruneUnavailableFromQueue()
         guard let core,
               repeatMode != .one,
               let fromTrack = currentTrack,

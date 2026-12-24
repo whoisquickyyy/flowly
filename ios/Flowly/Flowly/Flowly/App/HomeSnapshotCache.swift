@@ -42,6 +42,7 @@ struct PersistedTrack: Codable {
     let isAi: Bool
     let hasCleanVersion: Bool
     let backgroundVideoUrl: String?
+    let isAvailable: Bool?
 
     init(_ t: FfiTrack) {
         self.id = t.id
@@ -57,6 +58,7 @@ struct PersistedTrack: Codable {
         self.isAi = t.isAi
         self.hasCleanVersion = t.hasCleanVersion
         self.backgroundVideoUrl = t.backgroundVideoUrl
+        self.isAvailable = t.isAvailable
     }
 
     func toFfi() -> FfiTrack {
@@ -73,7 +75,8 @@ struct PersistedTrack: Codable {
             accentColor: accentColor,
             isAi: isAi,
             hasCleanVersion: hasCleanVersion,
-            backgroundVideoUrl: backgroundVideoUrl
+            backgroundVideoUrl: backgroundVideoUrl,
+            isAvailable: isAvailable ?? true
         )
     }
 }

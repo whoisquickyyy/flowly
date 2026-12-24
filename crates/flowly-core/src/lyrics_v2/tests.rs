@@ -35,6 +35,7 @@ fn sample_track(id: &str, title: &str, artist: &str, duration: u32) -> Track {
         rating: None,
         accent_color: "#FF2D55".to_string(),
         background_video_url: None,
+        is_available: true,
     }
 }
 

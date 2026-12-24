@@ -83,6 +83,7 @@ pub struct FfiTrack {
     pub is_ai: bool,
     pub has_clean_version: bool,
     pub background_video_url: Option<String>,
+    pub is_available: bool,
 }
 
 impl From<Track> for FfiTrack {
@@ -101,6 +102,7 @@ impl From<Track> for FfiTrack {
             is_ai: false,
             has_clean_version: false,
             background_video_url: t.background_video_url,
+            is_available: t.is_available,
         }
     }
 }
@@ -123,6 +125,7 @@ impl FfiTrack {
             rating: None,
             accent_color: self.accent_color.clone(),
             background_video_url: self.background_video_url.clone(),
+            is_available: self.is_available,
         }
     }
 }
@@ -1719,6 +1722,55 @@ impl FlowlyCore {
         let map = guard.as_ref()?;
         let raw = track_id.strip_prefix("ym:").unwrap_or(&track_id);
         map.get(raw).cloned()
+    }
+
+    fn is_track_playable_ref(
+        &self,
+        track: &FfiTrack,
+        censor_bypass_enabled: bool,
+        is_offline: bool,
+    ) -> bool {
+        if track.is_available {
+            return true;
+        }
+        if is_offline || self.is_track_cached(track.id.clone()) {
+            return true;
+        }
+        if censor_bypass_enabled && self.resolve_clean_track_id(track.id.clone()).is_some() {
+            return true;
+        }
+        false
+    }
+
+    /// Shared availability check accounting for Yandex API flags, local cache/offline copies, and UNCUT versions.
+    pub fn is_track_playable(
+        &self,
+        track: FfiTrack,
+        censor_bypass_enabled: bool,
+        is_offline: bool,
+    ) -> bool {
+        self.is_track_playable_ref(&track, censor_bypass_enabled, is_offline)
+    }
+
+    /// Filters a track collection preserving order and duplicates without mutating server playlists.
+    pub fn filter_available_tracks(
+        &self,
+        tracks: Vec<FfiTrack>,
+        censor_bypass_enabled: bool,
+        offline_ids: Vec<String>,
+    ) -> Vec<FfiTrack> {
+        let offline_set: std::collections::HashSet<&str> =
+            offline_ids.iter().map(|s| s.as_str()).collect();
+        tracks
+            .into_iter()
+            .filter(|t| {
+                self.is_track_playable_ref(
+                    t,
+                    censor_bypass_enabled,
+                    offline_set.contains(t.id.as_str()),
+                )
+            })
+            .collect()
     }
 
     /// Resolves the Yandex Music CDN URL for `track_id` (or downloads directly if `track_id`

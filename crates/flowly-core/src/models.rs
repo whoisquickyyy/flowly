@@ -91,6 +91,10 @@ pub struct SourceStatus {
     pub auth: AuthStatus,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Track {
@@ -110,6 +114,8 @@ pub struct Track {
     pub accent_color: String,
     #[serde(default)]
     pub background_video_url: Option<String>,
+    #[serde(default = "default_true")]
+    pub is_available: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

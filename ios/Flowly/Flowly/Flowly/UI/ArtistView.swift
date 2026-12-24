@@ -1062,9 +1062,10 @@ struct AlbumDetailView: View {
 
     private var discs: [[FfiTrack]] {
         if let d = details?.discs, !d.isEmpty {
-            return d
+            return d.map { playerStore.filterAvailableTracks($0) }.filter { !$0.isEmpty }
         }
-        return fallbackTracks.isEmpty ? [] : [fallbackTracks]
+        let filtered = playerStore.filterAvailableTracks(fallbackTracks)
+        return filtered.isEmpty ? [] : [filtered]
     }
 
     private var allTracks: [FfiTrack] {

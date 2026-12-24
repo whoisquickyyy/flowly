@@ -382,6 +382,7 @@ mod tests {
             rating: None,
             accent_color: "#000000".to_string(),
             background_video_url: None,
+            is_available: true,
         }
     }
 

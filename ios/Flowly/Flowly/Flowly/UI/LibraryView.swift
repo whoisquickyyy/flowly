@@ -1412,11 +1412,12 @@ struct LikedTracksDetailView: View {
     }
 
     private var totalDurationSec: Int {
-        playerStore.likedTracks.reduce(0) { $0 + Int($1.durationSec) }
+        entries.reduce(0) { $0 + Int($1.track.durationSec) }
     }
 
     private func rebuildEntriesAndFilter() {
         let built = CollectionTrackEntryBuilder.build(tracks: playerStore.likedTracks, idOf: \.id)
+            .filter { playerStore.isTrackAvailable($0.track) }
         entries = built
         filterCache.clear()
         applyFilterAndSort(sourceEntries: built)
@@ -1715,12 +1716,13 @@ private struct PlaylistDetailView: View {
     }
 
     private var totalDurationSec: Int {
-        activePlaylist.tracks.reduce(0) { $0 + Int($1.durationSec) }
+        entries.reduce(0) { $0 + Int($1.track.durationSec) }
     }
 
     private func rebuildEntriesAndFilter() {
         let baseTracks = mixOrderedTracks
         let built = CollectionTrackEntryBuilder.build(tracks: baseTracks, idOf: \.id)
+            .filter { playerStore.isTrackAvailable($0.track) }
         entries = built
         filterCache.clear()
         applyFilterAndSort(sourceEntries: built)
@@ -2045,7 +2047,7 @@ private struct PlaylistDetailView: View {
         if let owner = activePlaylist.ownerName, !owner.isEmpty {
             parts.append(owner)
         }
-        parts.append(FlowlyFormatters.trackCount(activePlaylist.tracks.count))
+        parts.append(FlowlyFormatters.trackCount(entries.count))
         if totalDurationSec > 0 {
             parts.append(FlowlyFormatters.duration(totalDurationSec))
         }
