@@ -865,7 +865,7 @@ final class AudioEngineManager {
         let incomingVarispeed = activeDeck == .a ? varispeedA : varispeedB
         let outgoingVarispeed = outgoingDeck == .a ? varispeedA : varispeedB
         let outgoingDelay = outgoingDeck == .a ? delayA : delayB
-        let incomingDelay = incomingDeck == .a ? delayA : delayB
+        let incomingDelay = activeDeck == .a ? delayA : delayB
         incomingDelay.wetDryMix = 0.0
         incomingDelay.bypass = true
         let matchedTempo = shouldCrossfade ? min(max(tempoMatchRate, 0.92), 1.08) : 1.0
