@@ -1358,14 +1358,10 @@ final class AudioEngineManager {
             return false
         }
 
-        // Eco / Thermal / Low Power Mode: simplify TimePitch beatmatching to preserve playback stability
-        let perf = PerformanceCoordinator.shared
-        let simplifyForThermal = (perf.profile != .normal || perf.isLowPowerMode) && plan.strategy != .manual
-        let usePitchLock = !simplifyForThermal && plan.preservePitch && abs(plan.targetTempoRatio - 1.0) > 0.004
+        // Audio DSP & BeatSync are strictly independent of UI Performance Profile (Normal/Eco/Thermal/LPM)
+        let usePitchLock = plan.preservePitch && abs(plan.targetTempoRatio - 1.0) > 0.004
         let effectiveRatio = usePitchLock ? Float(min(max(plan.targetTempoRatio, 0.90), 1.10)) : Float(1.0)
-        let executedStrategyName: String = simplifyForThermal && usePitchLock == false && abs(plan.targetTempoRatio - 1.0) > 0.004
-            ? "Smooth Fade (Eco)"
-            : Self.strategyDisplayName(plan.strategy)
+        let executedStrategyName: String = Self.strategyDisplayName(plan.strategy)
 
         incomingNode.stop()
         incomingMixer.outputVolume = 0.0
@@ -1409,7 +1405,6 @@ final class AudioEngineManager {
         }
 
         let legacyPresetName: String = {
-            if simplifyForThermal { return "Smooth Fade (Eco)" }
             if plan.durationSec <= 0.15 { return "Gapless" }
             switch plan.fxStyle {
             case .vinylBrake: return "Vinyl Brake"
@@ -1425,11 +1420,11 @@ final class AudioEngineManager {
             }
         }()
 
-        incomingEq.bands[0].gain = (!simplifyForThermal && plan.durationSec > 0.2 && eqMode != .none) ? -18.0 : 0.0
+        incomingEq.bands[0].gain = (plan.durationSec > 0.2 && eqMode != .none) ? -18.0 : 0.0
         incomingEq.bands[1].bypass = true
         incomingEq.bands[2].gain = 0.0
         incomingEq.bands[2].bypass = true
-        if !simplifyForThermal && plan.durationSec > 0.2 {
+        if plan.durationSec > 0.2 {
             if fxMode == .highPass || legacyPresetName == "Rise" {
                 // Gentle sweepable LP entry (swept open to 20 kHz in mixTimer, never left stuck)
                 incomingEq.bands[1].filterType = .lowPass
@@ -1687,7 +1682,7 @@ final class AudioEngineManager {
                 self.isCrossfading = true
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.transitionState = AutoMixTransitionState.mixing.rawValue
 
-                if !simplifyForThermal && legacyPresetName != "Smooth Fade" && legacyPresetName != "Gapless" {
+                if legacyPresetName != "Smooth Fade" && legacyPresetName != "Gapless" {
                     if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
                         let bpm = plan.fromBpm ?? 124.0
                         self.transitionDelay.delayTime = min(max(30.0 / max(bpm, 60.0), 0.12), 0.45)
@@ -1722,7 +1717,7 @@ final class AudioEngineManager {
                         let elapsed = Date().timeIntervalSince(mixStartDate)
                         let t = min(max(elapsed / mixDur, 0.0), 1.0)
 
-                        let baked = (!simplifyForThermal) ? self.sampleBakedFrame(bakedFrames, at: t) : nil
+                        let baked = self.sampleBakedFrame(bakedFrames, at: t)
                         let outFactor: Double
                         let inFactor: Double
                         if let baked {
@@ -1745,64 +1740,62 @@ final class AudioEngineManager {
                         outgoingMixer.outputVolume = Float(outFactor) * initialOutVol
                         incomingMixer.outputVolume = Float(inFactor) * inGain
 
-                        if !simplifyForThermal {
-                            // Open any incoming entry filter smoothly so incoming track is never muffled
-                            if !incomingEq.bands[1].bypass {
-                                if incomingEq.bands[1].filterType == .lowPass {
-                                    let openRatio = min(max(t / 0.75, 0.0), 1.0)
-                                    incomingEq.bands[1].frequency = Float(600.0 * pow(20000.0 / 600.0, openRatio))
-                                    if openRatio >= 1.0 { incomingEq.bands[1].bypass = true }
-                                } else if incomingEq.bands[1].filterType == .highPass {
-                                    let openRatio = min(max(t / 0.75, 0.0), 1.0)
-                                    incomingEq.bands[1].frequency = Float(220.0 * pow(20.0 / 220.0, openRatio))
-                                    if openRatio >= 1.0 { incomingEq.bands[1].bypass = true }
-                                }
+                        // Open any incoming entry filter smoothly so incoming track is never muffled
+                        if !incomingEq.bands[1].bypass {
+                            if incomingEq.bands[1].filterType == .lowPass {
+                                let openRatio = min(max(t / 0.75, 0.0), 1.0)
+                                incomingEq.bands[1].frequency = Float(600.0 * pow(20000.0 / 600.0, openRatio))
+                                if openRatio >= 1.0 { incomingEq.bands[1].bypass = true }
+                            } else if incomingEq.bands[1].filterType == .highPass {
+                                let openRatio = min(max(t / 0.75, 0.0), 1.0)
+                                incomingEq.bands[1].frequency = Float(220.0 * pow(20.0 / 220.0, openRatio))
+                                if openRatio >= 1.0 { incomingEq.bands[1].bypass = true }
                             }
-                            if let baked {
-                                outgoingEq.bands[0].gain = baked.outBassDb
-                                incomingEq.bands[0].gain = baked.inBassDb
-                                outgoingEq.bands[1].filterType = baked.outFilterIsHighpass ? .highPass : .lowPass
-                                outgoingEq.bands[1].frequency = baked.outFilterHz
-                                outgoingEq.bands[1].bypass = baked.outFilterBypass
-                                if plan.fxStyle == .vinylBrake {
-                                    outgoingVarispeed.bypass = false
-                                    outgoingVarispeed.rate = max(0.25, baked.outRate * self.basePlaybackRate)
-                                }
-                                if plan.fxStyle == .echoTail {
-                                    self.transitionDelay.wetDryMix = baked.delayWetPct
-                                } else if plan.recipe.echoTailWet > 0.01 {
-                                    self.transitionDelay.wetDryMix = Float(plan.recipe.echoTailWet * 100.0 * sin(t * .pi))
-                                }
-                                if plan.recipe.vocalPocketDb < -0.5 {
-                                    outgoingEq.bands[2].gain = Float(plan.recipe.vocalPocketDb * sin(t * .pi))
-                                }
-                                if plan.recipe.reverbWashWet > 0.01 && !self.reverb.bypass {
-                                    self.reverb.wetDryMix = Float(min(40.0, plan.recipe.reverbWashWet * 100.0 * sin(t * .pi)))
-                                }
-                                if baked.triggerWhoosh && !whooshTriggered {
-                                    whooshTriggered = true
-                                    self.triggerPreallocatedWhoosh()
-                                }
-                            } else {
-                                switch eqMode {
-                                case .centerBassSwap:
-                                    let outBass = min(t * 2.2, 1.0)
-                                    let inBass = max((t - 0.35) / 0.65, 0.0)
-                                    outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                    incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
-                                case .earlyBassSwap:
-                                    let outBass = min(t * 3.5, 1.0)
-                                    let inBass = max((t - 0.12) / 0.50, 0.0)
-                                    outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                    incomingEq.bands[0].gain = Float(-24.0 * min(max(1.0 - inBass, 0.0), 1.0))
-                                case .lateBassSwap:
-                                    let outBass = min(max((t - 0.35) / 0.5, 0.0), 1.0)
-                                    let inBass = max((t - 0.58) / 0.42, 0.0)
-                                    outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                    incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
-                                case .none:
-                                    break
-                                }
+                        }
+                        if let baked {
+                            outgoingEq.bands[0].gain = baked.outBassDb
+                            incomingEq.bands[0].gain = baked.inBassDb
+                            outgoingEq.bands[1].filterType = baked.outFilterIsHighpass ? .highPass : .lowPass
+                            outgoingEq.bands[1].frequency = baked.outFilterHz
+                            outgoingEq.bands[1].bypass = baked.outFilterBypass
+                            if plan.fxStyle == .vinylBrake {
+                                outgoingVarispeed.bypass = false
+                                outgoingVarispeed.rate = max(0.25, baked.outRate * self.basePlaybackRate)
+                            }
+                            if plan.fxStyle == .echoTail {
+                                self.transitionDelay.wetDryMix = baked.delayWetPct
+                            } else if plan.recipe.echoTailWet > 0.01 {
+                                self.transitionDelay.wetDryMix = Float(plan.recipe.echoTailWet * 100.0 * sin(t * .pi))
+                            }
+                            if plan.recipe.vocalPocketDb < -0.5 {
+                                outgoingEq.bands[2].gain = Float(plan.recipe.vocalPocketDb * sin(t * .pi))
+                            }
+                            if plan.recipe.reverbWashWet > 0.01 && !self.reverb.bypass {
+                                self.reverb.wetDryMix = Float(min(40.0, plan.recipe.reverbWashWet * 100.0 * sin(t * .pi)))
+                            }
+                            if baked.triggerWhoosh && !whooshTriggered {
+                                whooshTriggered = true
+                                self.triggerPreallocatedWhoosh()
+                            }
+                        } else {
+                            switch eqMode {
+                            case .centerBassSwap:
+                                let outBass = min(t * 2.2, 1.0)
+                                let inBass = max((t - 0.35) / 0.65, 0.0)
+                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                            case .earlyBassSwap:
+                                let outBass = min(t * 3.5, 1.0)
+                                let inBass = max((t - 0.12) / 0.50, 0.0)
+                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                incomingEq.bands[0].gain = Float(-24.0 * min(max(1.0 - inBass, 0.0), 1.0))
+                            case .lateBassSwap:
+                                let outBass = min(max((t - 0.35) / 0.5, 0.0), 1.0)
+                                let inBass = max((t - 0.58) / 0.42, 0.0)
+                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
+                                incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                            case .none:
+                                break
                             }
                         }
 
@@ -1851,7 +1844,7 @@ final class AudioEngineManager {
                             incomingPitch.bypass = !keepPitch
                             outgoingVarispeed.rate = self.basePlaybackRate
                             outgoingVarispeed.bypass = abs(self.basePlaybackRate - 1.0) <= 0.004
-                            if (plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01) && !simplifyForThermal {
+                            if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
                                 self.scheduleEchoTailDecay(initialWetPct: self.transitionDelay.wetDryMix)
                             }
                             self.isCrossfading = false
@@ -1905,7 +1898,7 @@ final class AudioEngineManager {
                     incomingPitch.bypass = !keepPitch
                     outgoingVarispeed.rate = self.basePlaybackRate
                     outgoingVarispeed.bypass = abs(self.basePlaybackRate - 1.0) <= 0.004
-                    if (plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01) && !simplifyForThermal {
+                    if plan.fxStyle == .echoTail || plan.recipe.echoTailWet > 0.01 {
                         self.scheduleEchoTailDecay(initialWetPct: self.transitionDelay.wetDryMix)
                     }
                     self.isCrossfading = false

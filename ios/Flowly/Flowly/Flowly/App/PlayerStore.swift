@@ -2514,7 +2514,7 @@ final class PlayerStore {
             }
             isLoadingTrack = false
 
-            if currentBpm == nil && !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
+            if currentBpm == nil {
                 let tid = track.id
                 analysisTask?.cancel()
                 autoMixPrepTask?.cancel()
@@ -4682,12 +4682,10 @@ final class PlayerStore {
                         self.audioEngine.updateActiveAudioDetails(details)
                         self.activeAudioBadge = details.categoryLabel
                     }
-                    if !PerformanceCoordinator.shared.shouldDeferHeavyAnalysis {
-                        let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, effectiveKey: curEffKey, fileURL: committedURL, priorityTrack: true)
-                        if !Task.isCancelled && self.currentTrack?.id == tid {
-                            self.currentBpm = analysis?.detectedBpm
-                            self.scheduleShadowTransitionPlanIfPossible()
-                        }
+                    let analysis = await TrackAnalyzer.shared.analyze(trackId: tid, effectiveKey: curEffKey, fileURL: committedURL, priorityTrack: true)
+                    if !Task.isCancelled && self.currentTrack?.id == tid {
+                        self.currentBpm = analysis?.detectedBpm
+                        self.scheduleShadowTransitionPlanIfPossible()
                     }
                     break
                 }
@@ -4775,8 +4773,7 @@ final class PlayerStore {
         }
 
         let censorOn = censorBypassEnabled
-        let shouldAnalyzeOnPreload = PerformanceCoordinator.shared.profile == .normal
-            && !PerformanceCoordinator.shared.isFrequentSkipMode
+        let shouldAnalyzeOnPreload = !PerformanceCoordinator.shared.isFrequentSkipMode
 
         // Update ready count & pre-open immediate next track if already cached
         var readyCount = 0
@@ -5889,8 +5886,6 @@ final class PlayerStore {
     private func maybeStartBackgroundPreRender(fromId: String, toId: String, plan: TransitionPlan) {
         let perf = PerformanceCoordinator.shared
         guard perf.experimentalPreRenderAutoMixEnabled,
-              perf.profile == .normal,
-              !perf.isLowPowerMode,
               let core else { return }
 
         let isComplex = plan.recipe.loopMode != .none
