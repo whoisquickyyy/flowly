@@ -242,8 +242,17 @@
     }
   }
 
+  function clearNativeArmedTransition() {
+    nativeArmedFromTrackId = '';
+    nativeArmedToTrackId = '';
+    nativeScheduledTransitionTrackId = '';
+    nativeScheduledFromTrackId = '';
+    nativePreloadedForTrackId = '';
+    nativePreloadInFlightForId = '';
+  }
+
   function sendNativePlaying(playing: boolean) {
-    if (nativeLastSentPlaying === playing) return;
+    if (nativeLastSentPlaying === playing && nativeClockPlaying === playing) return;
     nativeLastSentPlaying = playing;
     void api.nativeAudioSetPlaying(playing);
   }
@@ -288,6 +297,8 @@
   let nativePreloadedForTrackId = '';
   let nativeScheduledTransitionTrackId = '';
   let nativeScheduledFromTrackId = '';
+  let nativeArmedFromTrackId = '';
+  let nativeArmedToTrackId = '';
   let nativeLastAdvancedTransitionId = 0;
   let nativeActiveDeck: 'A' | 'B' = 'A';
   let nativeTransitionPhase: 'Idle' | 'Scheduled' | 'Mixing' | 'Completed' | 'Cancelled' = 'Idle';
@@ -640,6 +651,30 @@
       if (!inNativeTransition && diag.activeDeck) {
         nativeActiveDeck = diag.activeDeck;
       }
+      const diagTid = diag.transitionId ?? 0;
+      if (
+        diag.transitionPhase === 'Completed' &&
+        nativeArmedFromTrackId === trackId &&
+        nativeArmedToTrackId &&
+        diagTid > 0 &&
+        nativeLastAdvancedTransitionId !== diagTid &&
+        !advanceInFlight
+      ) {
+        nativeLastAdvancedTransitionId = diagTid;
+        isNaturalEndTransition = true;
+        nativeScheduledTransitionTrackId = nativeArmedToTrackId;
+        nativeEofAdvanceTrackId = trackId;
+        nativeArmedFromTrackId = '';
+        nativeArmedToTrackId = '';
+        void handleNext(false);
+        return;
+      }
+      if (diag.transitionPhase === 'Cancelled' && nativeArmedFromTrackId === trackId) {
+        nativeArmedFromTrackId = '';
+        nativeArmedToTrackId = '';
+        nativeScheduledFromTrackId = '';
+        crossfadeTriggeredForId = null;
+      }
       const curTr = player.current_track;
       const nextTr = resolveUpcomingTrackForPlan();
       const dur = diag.durationSec > 1 ? diag.durationSec : (curTr?.duration ?? 0);
@@ -779,16 +814,13 @@
                 )
               : api.nativeAudioScheduleTransition(mixConfig.preset, mixConfig.curve, delaySec, xf);
           void schedPromise.then((schedFrame) => {
-            if (schedFrame !== null && !advanceInFlight) {
-              const tid = activePairPlanId || ++hybridTransitionSeq;
-              if (nativeLastAdvancedTransitionId === tid) return;
-              nativeLastAdvancedTransitionId = tid;
-              isNaturalEndTransition = true;
-              nativeScheduledTransitionTrackId = nextTr.id;
-              nativeEofAdvanceTrackId = trackId;
-              void handleNext();
-            } else if (schedFrame === null) {
+            if (schedFrame !== null) {
+              nativeArmedFromTrackId = trackId;
+              nativeArmedToTrackId = nextTr.id;
+            } else {
               nativeScheduledFromTrackId = '';
+              nativeArmedFromTrackId = '';
+              nativeArmedToTrackId = '';
               crossfadeTriggeredForId = null;
               console.warn('[automix-native] schedule failed, falling back to EOF/normal advance');
             }
@@ -951,9 +983,6 @@
         .then((applied) => {
           if (applied !== 'native') {
             rollbackToWebAudio('startup_backend_rejected');
-          } else {
-            void api.nativeAudioSetVolume(player.volume);
-            syncNativeEffects(effects);
           }
         })
         .catch(() => {
@@ -2096,6 +2125,9 @@
       if (stR.status === 'fulfilled') {
         player = stR.value;
         resumeSeekArmed = behavior.resumeSession && player.position_sec > 3;
+        if (audioEngineBackend === 'native' && api.isTauri()) {
+          void api.nativeAudioSetVolume(stR.value.volume);
+        }
       } else {
         console.error('getPlayerState failed:', stR.reason);
       }
@@ -2116,6 +2148,7 @@
         effects = eqR.value;
         refreshActiveAutoEqForDevice(getCurrentOutputDeviceKey());
         audioEngine.applyEffects(eqR.value);
+        syncNativeEffects(eqR.value);
         if (typeof localStorage !== 'undefined') {
           localStorage.setItem('flowly_effects', JSON.stringify(eqR.value));
         }
@@ -3575,6 +3608,7 @@
   }
 
   async function handleStartWave(sourceFilter: import('./lib/types').SourceKind | null, seeds?: string[]) {
+    clearNativeArmedTransition();
     const token = ++switchToken;
     await audioEngine.resume();
     const effectiveFilter =
@@ -3610,6 +3644,7 @@
   }
 
   async function handleResetWave() {
+    clearNativeArmedTransition();
     const token = ++switchToken;
     await audioEngine.resume();
     waveActive = false;
@@ -3628,6 +3663,7 @@
   async function handleDislikeTrack(track: Track) {
     // dislike_track в Rust сам фиксирует событие дизлайка и ставит его в rotor_deferred,
     // чтобы не дублировать запись в WaveRecorder.
+    clearNativeArmedTransition();
     const token = ++switchToken;
     const nextLiked = new Set(likedIds);
     nextLiked.delete(track.id);
@@ -3735,6 +3771,9 @@
       pendingManualSkipAt = performance.now();
       pendingDuckAt = 0;
       pendingSkipIntent = true;
+      if (audioEngineBackend === 'native') {
+        clearNativeArmedTransition();
+      }
     }
     const token = ++switchToken;
     advanceInFlight = true;
@@ -3889,6 +3928,7 @@
     // Ручное «Назад»: синхронизированный handoff при готовности входящей деки без преждевременного приглушения
     pendingManualSkipAt = performance.now();
     pendingDuckAt = 0;
+    if (audioEngineBackend === 'native') clearNativeArmedTransition();
     const token = ++switchToken;
     try {
       const next = await api.prevTrack();

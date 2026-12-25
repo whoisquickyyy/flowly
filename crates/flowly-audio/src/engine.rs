@@ -469,7 +469,7 @@ impl NativeAudioEngine {
         let start_output_frame = self.clock.output_frames() + delay_frames;
         let from_gen = self.clock.deck(from).generation();
         let to_gen = self.clock.deck(to).generation();
-        let tid = self.clock.begin_transition_schedule(to);
+        let _tid = self.clock.begin_transition_schedule(to);
 
         self.send_cmd(MixerCommand::ScheduleRecipeTransition {
             from,
@@ -588,6 +588,15 @@ impl NativeAudioEngine {
         Ok(())
     }
 
+    pub fn set_active_deck(&mut self, deck: DeckId) {
+        let gen = self.clock.deck(deck).generation();
+        self.clock.set_active_deck(deck);
+        self.send_cmd(MixerCommand::SetActiveDeck {
+            deck,
+            generation: gen,
+        });
+    }
+
     pub fn cancel_transition(&mut self) {
         self.clock.set_transition_phase(TransitionPhase::Cancelled);
         self.send_cmd(MixerCommand::CancelTransition);
@@ -657,28 +666,7 @@ impl NativeAudioEngine {
         let crossfade_active = self.clock.is_crossfade_active();
         let transition_phase = self.clock.transition_phase();
         let transition_id = self.clock.transition_id();
-        let in_transition = matches!(
-            transition_phase,
-            TransitionPhase::Scheduled | TransitionPhase::Mixing
-        ) || crossfade_active;
-        let display_deck = if in_transition {
-            let incoming = if matches!(
-                transition_phase,
-                TransitionPhase::Scheduled | TransitionPhase::Mixing
-            ) {
-                self.clock.transition_to_deck()
-            } else {
-                active.other()
-            };
-            let inc_state = self.clock.deck(incoming).state();
-            if matches!(inc_state, EngineState::Playing | EngineState::Ready | EngineState::Paused) {
-                incoming
-            } else {
-                active
-            }
-        } else {
-            active
-        };
+        let display_deck = active;
         let active_snap = match display_deck {
             DeckId::A => &deck_a,
             DeckId::B => &deck_b,

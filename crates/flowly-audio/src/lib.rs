@@ -716,4 +716,37 @@ mod tests {
         assert_eq!(seq, 1);
         assert_eq!(clock.deck_position_sec(DeckId::A), 25.0);
     }
+
+    #[test]
+    fn snapshot_reports_active_deck_until_completed_and_cancel_recovers_to_a() {
+        let mut eng = NativeAudioEngine::new();
+        eng.clock().deck(DeckId::A).set_state(EngineState::Playing);
+        eng.clock().deck(DeckId::B).set_state(EngineState::Ready);
+        let tid = eng.clock().begin_transition_schedule(DeckId::B);
+        assert!(tid > 0);
+        let snap_sched = eng.snapshot();
+        assert_eq!(snap_sched.active_deck, DeckId::A);
+        assert_eq!(snap_sched.transition_phase, TransitionPhase::Scheduled);
+        assert_eq!(snap_sched.state, EngineState::Playing);
+
+        eng.clock().set_transition_phase(TransitionPhase::Mixing);
+        let snap_mix = eng.snapshot();
+        assert_eq!(snap_mix.active_deck, DeckId::A);
+        assert_eq!(snap_mix.transition_phase, TransitionPhase::Mixing);
+
+        eng.clock().set_active_deck(DeckId::B);
+        eng.clock().deck(DeckId::B).set_state(EngineState::Playing);
+        eng.clock().deck(DeckId::A).set_state(EngineState::Stopped);
+        eng.clock().set_transition_phase(TransitionPhase::Completed);
+        let snap_done = eng.snapshot();
+        assert_eq!(snap_done.active_deck, DeckId::B);
+        assert_eq!(snap_done.transition_phase, TransitionPhase::Completed);
+
+        eng.cancel_transition();
+        eng.stop_deck(DeckId::B);
+        eng.set_active_deck(DeckId::A);
+        let snap_reset = eng.snapshot();
+        assert_eq!(snap_reset.active_deck, DeckId::A);
+        assert_eq!(snap_reset.deck_b.state, EngineState::Stopped);
+    }
 }

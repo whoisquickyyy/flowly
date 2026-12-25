@@ -361,6 +361,7 @@ pub struct NativeAudioController {
     master_eq: Option<MasterEqSettings>,
     norm_gain_a: f32,
     norm_gain_b: f32,
+    last_logged_phase: String,
 }
 
 impl NativeAudioController {
@@ -379,6 +380,7 @@ impl NativeAudioController {
             master_eq: None,
             norm_gain_a: 1.0,
             norm_gain_b: 1.0,
+            last_logged_phase: "Idle".to_string(),
         }
     }
 
@@ -429,18 +431,24 @@ impl NativeAudioController {
         let vol_lin = Self::volume_to_linear(volume);
 
         eprintln!(
-            "[native-audio] load_prepared start_playing={} vol={:.2}",
-            start_playing, vol_lin
+            "[native-audio] load_prepared start_playing={} vol={:.2} normA={:.2} normB={:.2}",
+            start_playing, vol_lin, self.norm_gain_a, self.norm_gain_b
         );
         let res = match prepared {
             PreparedNativeSource::Local(path) => {
                 self.source_kind = "local".to_string();
                 let eng = self.ensure_engine();
                 eng.cancel_transition();
+                eng.stop_deck(DeckId::B);
                 eng.set_master_volume(vol_lin);
-                eng.load_deck_file(DeckId::A, &path, start_playing)
+                let r = eng
+                    .load_deck_file(DeckId::A, &path, start_playing)
                     .map(|_| ())
-                    .map_err(|e| e.to_string())
+                    .map_err(|e| e.to_string());
+                if r.is_ok() && !start_playing {
+                    eng.set_active_deck(DeckId::A);
+                }
+                r
             }
             PreparedNativeSource::Http { source, ext_hint } => {
                 self.source_kind = format!(
@@ -449,18 +457,24 @@ impl NativeAudioController {
                 );
                 let eng = self.ensure_engine();
                 eng.cancel_transition();
+                eng.stop_deck(DeckId::B);
                 eng.set_master_volume(vol_lin);
-                eng.load_deck_source(
-                    DeckId::A,
-                    AudioSourceKind::Custom {
-                        extension_hint: ext_hint,
-                        source: Box::new(source),
-                    },
-                    None,
-                    start_playing,
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
+                let r = eng
+                    .load_deck_source(
+                        DeckId::A,
+                        AudioSourceKind::Custom {
+                            extension_hint: ext_hint,
+                            source: Box::new(source),
+                        },
+                        None,
+                        start_playing,
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string());
+                if r.is_ok() && !start_playing {
+                    eng.set_active_deck(DeckId::A);
+                }
+                r
             }
         };
         if res.is_ok() {
@@ -468,6 +482,7 @@ impl NativeAudioController {
             self.executed_fx_style = "none".to_string();
             self.executed_loop_mode = "None".to_string();
             self.beat_sync_ratio = 1.0;
+            self.last_logged_phase = "Idle".to_string();
         }
 
         if let Err(ref e) = res {
@@ -694,6 +709,23 @@ impl NativeAudioController {
                 EngineState::Ready => "Ready",
                 EngineState::Stopped => "Stopped",
             };
+            let phase_str = snap.transition_phase.as_str().to_string();
+            if phase_str != self.last_logged_phase {
+                self.last_logged_phase = phase_str.clone();
+                eprintln!(
+                    "[native-trace] phase={} tid={} deck={:?} gen={} pos={:.2}s seekSeq={} vol={:.2} normA={:.2} normB={:.2} recipe={}",
+                    phase_str,
+                    snap.transition_id,
+                    snap.active_deck,
+                    snap.generation,
+                    snap.position_sec,
+                    snap.seek_seq,
+                    Self::volume_to_linear(self.master_volume),
+                    self.norm_gain_a,
+                    self.norm_gain_b,
+                    self.executed_recipe
+                );
+            }
             let in_transition = matches!(
                 snap.transition_phase,
                 TransitionPhase::Scheduled | TransitionPhase::Mixing
