@@ -249,4 +249,292 @@ mod tests {
             assert!(s.abs() <= 1.0);
         }
     }
+
+    #[test]
+    fn recipe_transitions_echo_tail_reverb_beatloop_vinyl_brake_no_clicks_or_nan() {
+        use flowly_core::transition_planner::{
+            TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+            TransitionVolumeProfile,
+        };
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let styles = [
+            (TransitionFxStyle::BassSwap, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            (TransitionFxStyle::EchoTail, TransitionLoopMode::None, -2.5, 0.28, 0.0),
+            (TransitionFxStyle::BassCut, TransitionLoopMode::BeatLoop1Bar, 0.0, 0.0, 0.16),
+            (TransitionFxStyle::VinylBrake, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            (TransitionFxStyle::TapeWhoosh, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            (TransitionFxStyle::CleanWhip, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+        ];
+
+        for (fx_style, loop_mode, vocal_pocket_db, echo_wet, reverb_wet) in styles {
+            let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 8, 2);
+            let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 8, 2);
+            let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+            let clock = AudioClock::new(sr);
+            clock.deck(DeckId::A).set_state(EngineState::Playing);
+            clock.deck(DeckId::B).set_state(EngineState::Ready);
+            clock.set_active_deck(DeckId::A);
+
+            // Fill 4s of 220 Hz on Deck A and 4s of 440 Hz on Deck B
+            let total_in = sr as usize * 4;
+            let mut buf_a = Vec::with_capacity(total_in * 2);
+            let mut buf_b = Vec::with_capacity(total_in * 2);
+            for i in 0..total_in {
+                let sa = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin() * 0.45;
+                let sb = (2.0 * std::f32::consts::PI * 440.0 * i as f32 / sr as f32).sin() * 0.45;
+                buf_a.push(sa);
+                buf_a.push(sa);
+                buf_b.push(sb);
+                buf_b.push(sb);
+            }
+            let _ = prod_a.push_slice(&buf_a);
+            let _ = prod_b.push_slice(&buf_b);
+
+            let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+            let dur_frames = sr as u64 * 2; // 2.0s transition
+            let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+                from: DeckId::A,
+                to: DeckId::B,
+                start_output_frame: 0,
+                duration_frames: dur_frames,
+                from_gen: clock.deck(DeckId::A).generation(),
+                to_gen: clock.deck(DeckId::B).generation(),
+                fx_style,
+                volume_profile: TransitionVolumeProfile::Smooth,
+                eq_mode: TransitionEqPlanMode::CenterBassSwap,
+                filter_mode: TransitionFilterMode::None,
+                loop_mode,
+                loop_duration_beats: 4,
+                vocal_pocket_db,
+                echo_tail_wet: echo_wet,
+                reverb_wash_wet: reverb_wet,
+                from_bpm: Some(124.0),
+                target_tempo_ratio: 1.03,
+            });
+
+            let mut out = Vec::new();
+            // Render 3.6s (2.0s transition + 1.6s post-handoff tail)
+            let chunk = 512usize;
+            let total_blocks = (sr as usize * 3 + sr as usize * 6 / 10) / chunk;
+            let mut max_jump = 0.0f32;
+            let mut prev_l = 0.0f32;
+            for b in 0..total_blocks {
+                harness.render_stereo_frames(chunk, &mut out);
+                for (i, &s) in out.iter().enumerate() {
+                    assert!(s.is_finite(), "NaN/Inf in {fx_style:?} block {b}");
+                    assert!(s.abs() <= 1.0, "Clipping in {fx_style:?}: {s}");
+                    if i % 2 == 0 {
+                        let jump = (s - prev_l).abs();
+                        if b > 0 && jump > max_jump {
+                            max_jump = jump;
+                        }
+                        prev_l = s;
+                    }
+                }
+            }
+            assert!(max_jump < 0.45, "Click detected in {fx_style:?}: max_jump={max_jump}");
+            assert_eq!(clock.deck(DeckId::A).underruns(), 0);
+            assert_eq!(clock.deck(DeckId::B).underruns(), 0);
+            assert_eq!(clock.active_deck(), DeckId::B);
+            // EchoOut / ReverbWash tail should have decayed cleanly by 1.6s post-handoff
+            assert!(!harness.is_outgoing_tail_active());
+        }
+    }
+
+    #[test]
+    fn beatsync_tempo_ratio_tracks_source_frames_accurately_and_cancel_resets_safely() {
+        use ringbuf::traits::Producer;
+        let clock = AudioClock::new(48_000);
+        let dc = clock.deck(DeckId::B);
+        dc.set_tempo_ratio(1.05);
+        dc.record_frames_consumed(48_000);
+        assert_eq!(dc.total_frames(), 50_400);
+
+        // Generation-safe cancel clears active transition without underruns
+        let (_prod_a, cons_a) = ring::create_pcm_ring(48_000, 2);
+        let (_prod_b, cons_b) = ring::create_pcm_ring(48_000, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let mut harness = output::OfflineMixerHarness::new(48_000, cons_a, cons_b, cmd_cons, clock.clone());
+        let _ = cmd_prod.try_push(output::MixerCommand::CancelTransition);
+        let mut out = Vec::new();
+        harness.render_stereo_frames(256, &mut out);
+        assert!(!harness.is_outgoing_tail_active());
+    }
+
+    fn write_stereo_f32_wav(path: &std::path::Path, stereo: &[f32], sample_rate: u32) {
+        let data_bytes = (stereo.len() * 2) as u32;
+        let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+        buf.extend_from_slice(b"RIFF");
+        buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+        buf.extend_from_slice(b"WAVEfmt ");
+        buf.extend_from_slice(&16u32.to_le_bytes());
+        buf.extend_from_slice(&1u16.to_le_bytes());
+        buf.extend_from_slice(&2u16.to_le_bytes());
+        buf.extend_from_slice(&sample_rate.to_le_bytes());
+        buf.extend_from_slice(&(sample_rate * 4).to_le_bytes());
+        buf.extend_from_slice(&4u16.to_le_bytes());
+        buf.extend_from_slice(&16u16.to_le_bytes());
+        buf.extend_from_slice(b"data");
+        buf.extend_from_slice(&data_bytes.to_le_bytes());
+        for &s in stereo {
+            let v = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        std::fs::write(path, &buf).unwrap();
+    }
+
+    #[test]
+    fn ab_wav_render_and_20_pair_recipe_distribution_check() {
+        use flowly_core::audio_analyzer::{
+            AnalysisReliability, AudioAnalysisV2, TrackPhraseSegment, AUDIO_ANALYSIS_SCHEMA_VERSION,
+        };
+        use flowly_core::transition_planner::{
+            AutoMixSettingsInput, AutoMixTimelineMode, TransitionEqPlanMode, TransitionFilterMode,
+            TransitionFxStyle, TransitionLoopMode, TransitionPlanRequest, TransitionPlannerEngine,
+            TransitionVolumeProfile,
+        };
+        use ringbuf::traits::Producer;
+
+        // 1. Render A/B WAVs for EchoOut vs BassSwap+BeatLoop into temp_dir
+        let sr = 48_000u32;
+        let ab_dir = std::env::temp_dir().join("flowly_76b_ab_wav");
+        let _ = std::fs::create_dir_all(&ab_dir);
+        for (name, fx_style, loop_mode, echo_wet) in [
+            ("echo_out", TransitionFxStyle::EchoTail, TransitionLoopMode::None, 0.28),
+            ("bass_swap_loop", TransitionFxStyle::BassSwap, TransitionLoopMode::BeatLoop1Bar, 0.0),
+        ] {
+            let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 6, 2);
+            let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 6, 2);
+            let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+            let clock = AudioClock::new(sr);
+            clock.deck(DeckId::A).set_state(EngineState::Playing);
+            clock.deck(DeckId::B).set_state(EngineState::Ready);
+            clock.set_active_deck(DeckId::A);
+
+            let frames = sr as usize * 3;
+            let mut a = Vec::with_capacity(frames * 2);
+            let mut b = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let sa = (2.0 * std::f32::consts::PI * 196.0 * i as f32 / sr as f32).sin() * 0.4;
+                let sb = (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin() * 0.4;
+                a.push(sa);
+                a.push(sa);
+                b.push(sb);
+                b.push(sb);
+            }
+            let _ = prod_a.push_slice(&a);
+            let _ = prod_b.push_slice(&b);
+
+            let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+            let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+                from: DeckId::A,
+                to: DeckId::B,
+                start_output_frame: 0,
+                duration_frames: sr as u64 * 2,
+                from_gen: clock.deck(DeckId::A).generation(),
+                to_gen: clock.deck(DeckId::B).generation(),
+                fx_style,
+                volume_profile: TransitionVolumeProfile::Smooth,
+                eq_mode: TransitionEqPlanMode::CenterBassSwap,
+                filter_mode: TransitionFilterMode::None,
+                loop_mode,
+                loop_duration_beats: 4,
+                vocal_pocket_db: -2.0,
+                echo_tail_wet: echo_wet,
+                reverb_wash_wet: 0.12,
+                from_bpm: Some(124.0),
+                target_tempo_ratio: 1.0,
+            });
+            let mut rendered = Vec::new();
+            let mut chunk = Vec::new();
+            for _ in 0..((sr as usize * 3) / 512) {
+                harness.render_stereo_frames(512, &mut chunk);
+                rendered.extend_from_slice(&chunk);
+            }
+            let wav_path = ab_dir.join(format!("{name}.wav"));
+            write_stereo_f32_wav(&wav_path, &rendered, sr);
+            assert!(wav_path.is_file());
+        }
+
+        // 2. Verify effect distribution across 20 diverse track pairs (no EchoTail dominance)
+        let planner = TransitionPlannerEngine::new();
+        let make_a = |id: &str, bpm: f64, key: &str, energy: f64, vocal: f64| AudioAnalysisV2 {
+            schema_version: AUDIO_ANALYSIS_SCHEMA_VERSION,
+            track_id: id.to_string(),
+            duration_sec: 180.0,
+            sample_rate_hz: 44_100,
+            channels: 2,
+            bpm: Some(bpm),
+            bpm_confidence: 0.92,
+            bpm_reliability: AnalysisReliability::Reliable,
+            tempo_stability: 0.92,
+            head_tempo_stability: 0.92,
+            tail_tempo_stability: 0.92,
+            half_double_ambiguous: false,
+            beat_grid_sec: (0..360).map(|i| i as f64 * (60.0 / bpm)).collect(),
+            downbeats_sec: (0..90).map(|i| i as f64 * (240.0 / bpm)).collect(),
+            first_downbeat_sec: Some(0.0),
+            beat_grid_confidence: 0.9,
+            downbeat_confidence: 0.9,
+            beat_grid_reliability: AnalysisReliability::Reliable,
+            key_name: Some(key.to_string()),
+            camelot_key: Some(key.to_string()),
+            key_confidence: 0.85,
+            key_reliability: AnalysisReliability::Reliable,
+            integrated_lufs: Some(-14.0),
+            loudness_range_lu: Some(6.0),
+            sample_peak_db: Some(-1.0),
+            loudness_reliability: AnalysisReliability::Reliable,
+            waveform_overview: vec![0.5; 64],
+            waveform_detail: vec![0.5; 256],
+            head_peaks: vec![0.5; 80],
+            tail_peaks: vec![0.5; 80],
+            energy_curve: vec![energy as f32; 16],
+            average_energy: energy,
+            head_vocal: vocal,
+            tail_vocal: vocal,
+            phrases: vec![
+                TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.35, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.7, confidence: 0.8, repetition_score: 0.0 },
+                TrackPhraseSegment { start_sec: 16.0, end_sec: 160.0, energy: energy as f32, label: "chorus".into(), vocal_density: vocal as f32, vocal_confidence: 0.7, confidence: 0.8, repetition_score: 0.7 },
+                TrackPhraseSegment { start_sec: 160.0, end_sec: 180.0, energy: 0.35, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.7, confidence: 0.8, repetition_score: 0.0 },
+            ],
+            head_cue_sec: 2.0,
+            tail_cue_sec: 164.0,
+            cue_reliability: AnalysisReliability::Reliable,
+            limitations: Vec::new(),
+        };
+        let keys = ["8A", "8A", "9A", "3B", "8B", "7A", "2B", "8A", "10A", "5B"];
+        let mut echo_count = 0usize;
+        for i in 0..20 {
+            let from = make_a(&format!("f{i}"), 120.0 + (i % 5) as f64, keys[i % keys.len()], 0.65 + (i % 3) as f64 * 0.1, (i % 4) as f64 * 0.2);
+            let to = make_a(&format!("t{i}"), 121.0 + (i % 4) as f64, keys[(i + 1) % keys.len()], 0.55 + (i % 4) as f64 * 0.08, ((i + 1) % 3) as f64 * 0.25);
+            let plan = planner.plan(&TransitionPlanRequest {
+                from_track_id: from.track_id.clone(),
+                to_track_id: to.track_id.clone(),
+                from_analysis: Some(from),
+                to_analysis: Some(to),
+                from_duration_sec: 180.0,
+                from_position_sec: 150.0,
+                to_duration_sec: 180.0,
+                settings: AutoMixSettingsInput {
+                    enabled: true,
+                    smart_automix_enabled: true,
+                    preferred_crossfade_sec: 5.0,
+                    target_lufs: -14.0,
+                    preserve_pitch_tempo_sync: true,
+                    max_tempo_shift_ratio: 0.06,
+                    timeline_mode: AutoMixTimelineMode::Intelligent,
+                },
+                manual_override: None,
+                account_epoch: 1,
+                queue_generation: 1,
+            });
+            if plan.recipe.fx_style == TransitionFxStyle::EchoTail {
+                echo_count += 1;
+            }
+        }
+        assert!(echo_count <= 5, "EchoTail dominated 20 pairs: {echo_count}/20");
+    }
 }

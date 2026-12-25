@@ -528,6 +528,7 @@ pub fn run() {
             commands::native_audio_seek,
             commands::native_audio_preload,
             commands::native_audio_schedule_transition,
+            commands::native_audio_schedule_recipe_transition,
             commands::native_audio_set_eq,
             commands::native_audio_set_normalization,
             commands::native_audio_set_volume,

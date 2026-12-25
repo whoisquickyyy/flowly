@@ -16,6 +16,7 @@ Updated: 2026-12-26
 - **Branch `desktop-native-audio` (PC 7.5.3)**: Legacy DSP migration in `crates/flowly-audio/src/dsp/` (RBJ `StereoBiquad`, 10-band `MasterEqChain` + 75 Hz bass boost with Unity Bypass, `MasterLimiter`, `LegacyFxPreset` `Fade`/`Rise`/`Muffle`/`BassSwap`/`BassCut`, `ManualSkipStyle` `VinylBrake`/`TapeWhoosh`/`CleanWhip`/`EchoTail`/`FilterCut`, per-deck normalization, pre-allocated zero-alloc callback).
 - **Branch `desktop-native-audio` (PC 7.5.4.1 — Recovery)**: Fixed `RadixSlider` fractional-value `seek(2.00s)` loop (`Math.floor` + value-change guard), Vite `qrcode` pre-bundle reload on Settings open, single `audioBackend.svelte.ts` source of truth (WebAudio default, explicit user switch, safe rollback), `PcmProducer` reclamation in `DecoderHandle::stop()` (eliminating WASAPI stream reopen on track switch and preserving `DualDeckDsp`), and `I16` multi-channel chunk alignment. Pending live manual acceptance.
 - **Branch `desktop-native-audio` (PC 7.6A — AutoMix 2.0 & iOS Parity, Core + IPC)**: Ported `AnalysisV2` Schema v4 (`audio_analyzer/` with lazy v3/v2 fallback), `TransitionRecipe` / `AutoMixTimelineMode` (`Classic`/`Intelligent`/`DjMix`) / `FfiDspFrame` / `prerender_cache` (`transition_planner/`, preserving `fx_plan.rs`), and Tempo-First `smart_queue` (`compatibility.rs`, `playlist_mix.rs`) from `origin/ios-dev` (`0dd6737`). Unified `effectiveAnalysisKey` across `analysis_v2.rs`, separated `requestedRecipe` vs `executedRecipe` (honest compatible fallback until 7.6B DSP), enforced Schema v4 lazy-migration check, and extended `transitionHistory` to 30 entries. DSP executor (`fx_executor.rs`), EQ, presets, UNCUT, UGC, and WebAudio fallback preserved untouched.
+- **Branch `desktop-native-audio` (PC 7.6B — Native Audio `TransitionRecipe` DSP & Per-Deck FX)**: Added per-deck `DeckDspChain` (`BassShelf`, `VocalPocket`, `FxFilter`, tempo-synced `DeckEchoDelay` with 3400 Hz LP & dry incoming deck + post-handoff tail decay, `DeckReverbWash` <=18% wet, `DeckBeatLoop` 1/2/4-bar seamless PCM loop with 5ms crossfade) in `crates/flowly-audio/src/dsp/fx_executor.rs`. Added `PendingTransition::RecipeCrossfade` (`VinylBrake` late-half rate ramp, `TapeWhoosh`, `CleanWhip`, `eval_dsp_frame` shared curves) in `output.rs`, `BeatSync` source-frame tracking (`clock.rs`/`decoder.rs`), `schedule_recipe_transition` & `preload_prepared_at_cue` (`engine.rs`, `native_audio.rs`, `commands.rs`), and real executed DSP diagnostics (`executed_recipe`, `executed_fx_style`, `executed_loop_mode`, `beat_sync_ratio`, `timing_error_ms`). Master EQ, presets, normalization, limiter, and WebAudio fallback preserved.
 
 ## Completed Phases
 - **PC 0 – PC 5.4.3**: Shared `flowly-core`, Yandex reliability, `AudioCacheV2`, Rotor Session 2.0, `PlaybackContext`, Lyrics V2, `AudioAnalysisV2` + `MusicIndex`.
@@ -27,22 +28,21 @@ Updated: 2026-12-26
 - **PC 7.5.3 (`desktop-native-audio`)**: Portable Legacy DSP migration (`dsp/`), `TransitionFxPlan` FX curves, manual skip FX, 10-band EQ, limiter, Unity Bypass.
 - **PC 7.5.4 (`desktop-native-audio`)**: Experimental Native Audio backend in `src-tauri` + Developer Settings A/B toggle (`WebAudio` default).
 - **PC 7.6A (`desktop-native-audio`)**: Shared Rust Core AutoMix 2.0 parity (`AnalysisV2` v4, `TransitionRecipe`, `Classic`/`Intelligent`/`DjMix`, `SmartQueue` Tempo-First & `playlist_mix`), unified `effectiveAnalysisKey`, `requestedRecipe` vs `executedRecipe` fallback, 30-entry `transitionHistory`.
+- **PC 7.6B (`desktop-native-audio`)**: Per-deck Native Audio `TransitionRecipe` DSP (`BassSwap`, `BassCut`, `FilterSweep`, `VocalPocket`, tempo-synced `EchoOut` with post-handoff tail, `ReverbWash`, `VinylBrake`, `TapeWhoosh`, `CleanWhip`, `BeatLoop`, `BeatSync`, adaptive cue preload, real executed DSP diagnostics).
 
 ## Verified Checks
 - `cargo test --manifest-path src-tauri/Cargo.toml -p flowly-core --lib`: **126 passed, 0 failed** (PC 7.6A).
-- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **6 passed, 0 failed** (PC 7.6A).
-- `node --test src/lib/hybridTransitionAdapter.test.mjs src/lib/transitionFxPlan.test.mjs`: **5 passed, 0 failed** (PC 7.6A).
-- `npx svelte-check --tsconfig ./tsconfig.json --threshold error`: **0 errors** (PC 7.6A).
-- `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `cargo build --manifest-path src-tauri/Cargo.toml`: **0 errors** (PC 7.6A).
+- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **9 passed, 0 failed** (PC 7.6B: `EchoOut` tail, `ReverbWash`, `BeatLoop`, `VinylBrake`, `TapeWhoosh`, `CleanWhip`, `BeatSync`, A/B WAV render, 20-pair distribution, 0 clicks/clipping/NaN/underruns).
+- `npx svelte-check --tsconfig ./tsconfig.json --threshold error`: **0 errors** (PC 7.6B).
+- `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `cargo build --manifest-path src-tauri/Cargo.toml`: **0 errors** (PC 7.6B).
 - `node --test --experimental-strip-types src/lib/hybridTransitionAdapter.test.mjs src/lib/transitionFxPlan.test.mjs`: **5 passed, 0 failed**.
 - `npm run check` (`svelte-check`): **0 errors**.
 - `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `npm run build` + `cargo build`: **0 errors**.
 - `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **6 passed, 0 failed** (including `resampler_44100_to_48000_and_active_eq_have_no_glitches` & `PcmProducer` reclamation).
 - `cargo test --manifest-path src-tauri/Cargo.toml -p flowly-core --lib`: **126 passed, 0 failed** (PC 7.6A).
-- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **6 passed, 0 failed** (PC 7.6A).
-- `node --test src/lib/hybridTransitionAdapter.test.mjs src/lib/transitionFxPlan.test.mjs`: **5 passed, 0 failed** (PC 7.6A).
-- `npx svelte-check --tsconfig ./tsconfig.json --threshold error`: **0 errors** (PC 7.6A).
-- `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `cargo build --manifest-path src-tauri/Cargo.toml`: **0 errors** (PC 7.6A).
+- `cargo test --manifest-path crates/flowly-audio/Cargo.toml`: **9 passed, 0 failed** (PC 7.6B: `EchoOut` tail, `ReverbWash`, `BeatLoop`, `VinylBrake`, `TapeWhoosh`, `CleanWhip`, `BeatSync`, A/B WAV render, 20-pair distribution, 0 clicks/clipping/NaN/underruns).
+- `npx svelte-check --tsconfig ./tsconfig.json --threshold error`: **0 errors** (PC 7.6B).
+- `cargo check --manifest-path src-tauri/Cargo.toml --tests` + `cargo build --manifest-path src-tauri/Cargo.toml`: **0 errors** (PC 7.6B).
 - `npm run check` (`svelte-check`): **0 errors**.
 - `cargo build --manifest-path src-tauri/Cargo.toml` (dev): **0 errors** (`3.49s`).
 - `play_bench` (`MP3→FLAC` & `FLAC→MP3` `BassSwap` @ `48 kHz`): **`underruns=0`** (including after `seek`), **`timing_err=0.000ms`**, `WorkingSet=15.68–15.70 MB`, `PrivateMem=7.39–7.46 MB`.

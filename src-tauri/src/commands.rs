@@ -5001,13 +5001,15 @@ pub async fn native_audio_seek(
 pub async fn native_audio_preload(
     state: State<'_, AppState>,
     url: String,
+    cue_sec: Option<f64>,
 ) -> Result<(), String> {
     let rt = tokio::runtime::Handle::current();
     let prepared = crate::native_audio::prepare_native_source(&url, rt).await?;
     let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
+    let cue = cue_sec.unwrap_or(0.0);
     tokio::task::spawn_blocking(move || {
         let mut ctrl = ctrl_arc.blocking_lock();
-        ctrl.preload_prepared(prepared)
+        ctrl.preload_prepared_at_cue(prepared, cue)
     })
     .await
     .map_err(|e| format!("native audio preload join error: {e}"))?
@@ -5023,6 +5025,51 @@ pub async fn native_audio_schedule_transition(
 ) -> Result<u64, String> {
     let mut ctrl = state.native_audio.lock().await;
     ctrl.schedule_fx_transition(&preset, &curve, delay_sec, duration_sec)
+}
+
+#[tauri::command]
+pub async fn native_audio_schedule_recipe_transition(
+    state: State<'_, AppState>,
+    from_track: Track,
+    to_track: Track,
+    preferred_crossfade_sec: f64,
+    from_position_sec: Option<f64>,
+    timeline_mode: Option<String>,
+    delay_sec: f64,
+) -> Result<u64, String> {
+    let target_lufs = state.effects.read().await.loudness_target_lufs;
+    let (account_scope, quality, auth_epoch) = {
+        let reg = state.registry.read().await;
+        (
+            reg.yandex.account_scope(),
+            reg.yandex.quality(),
+            reg.yandex.auth_epoch(),
+        )
+    };
+    let (queue_gen, cur_pos) = {
+        let p = state.player.read().await;
+        (p.queue_generation, p.position_sec as f64)
+    };
+    let plan = state.analysis_v2.plan_core_transition(
+        &from_track,
+        &to_track,
+        preferred_crossfade_sec,
+        from_position_sec.unwrap_or(cur_pos),
+        target_lufs,
+        &account_scope,
+        quality,
+        auth_epoch,
+        queue_gen,
+        timeline_mode.as_deref(),
+    );
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.schedule_recipe_transition(
+        &plan.recipe,
+        delay_sec,
+        plan.duration_sec,
+        plan.from_bpm,
+        plan.target_tempo_ratio,
+    )
 }
 
 #[tauri::command]

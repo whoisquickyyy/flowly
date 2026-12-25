@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use flowly_core::transition_planner::TransitionRecipe;
 use ringbuf::traits::Producer;
 
 use crate::clock::{AudioClock, DeckId, EngineState};
@@ -414,6 +415,55 @@ impl NativeAudioEngine {
             curve,
         });
         Ok(start_output_frame)
+    }
+
+    /// Schedule a sample-accurate AutoMix 2.0 `TransitionRecipe` transition
+    /// (per-deck FX, BassSwap, VocalPocket, EchoOut, ReverbWash, BeatLoop, VinylBrake, BeatSync).
+    #[allow(clippy::too_many_arguments)]
+    pub fn schedule_recipe_transition(
+        &mut self,
+        from: DeckId,
+        to: DeckId,
+        delay_sec: f64,
+        duration_sec: f64,
+        recipe: &TransitionRecipe,
+        from_bpm: Option<f64>,
+        target_tempo_ratio: f64,
+    ) -> Result<u64, EngineError> {
+        if !self.is_deck_ready(to) {
+            return Err(EngineError::NotPlaying);
+        }
+        let sr = self.clock.sample_rate().max(1) as f64;
+        let delay_frames = (delay_sec.max(0.0) * sr).round() as u64;
+        let duration_frames = ((duration_sec.max(0.05)) * sr).round() as u64;
+        let start_output_frame = self.clock.output_frames() + delay_frames;
+        let from_gen = self.clock.deck(from).generation();
+        let to_gen = self.clock.deck(to).generation();
+
+        self.send_cmd(MixerCommand::ScheduleRecipeTransition {
+            from,
+            to,
+            start_output_frame,
+            duration_frames,
+            from_gen,
+            to_gen,
+            fx_style: recipe.fx_style,
+            volume_profile: recipe.gain_profile,
+            eq_mode: recipe.eq_mode,
+            filter_mode: recipe.filter_mode,
+            loop_mode: recipe.loop_mode,
+            loop_duration_beats: recipe.loop_duration_beats,
+            vocal_pocket_db: recipe.vocal_pocket_db,
+            echo_tail_wet: recipe.echo_tail_wet,
+            reverb_wash_wet: recipe.reverb_wash_wet,
+            from_bpm,
+            target_tempo_ratio: target_tempo_ratio.clamp(0.85, 1.18),
+        });
+        Ok(start_output_frame)
+    }
+
+    pub fn set_deck_tempo_ratio(&mut self, deck: DeckId, ratio: f64) {
+        self.send_cmd(MixerCommand::SetDeckTempoRatio { deck, ratio });
     }
 
     pub fn trigger_manual_skip_fx(

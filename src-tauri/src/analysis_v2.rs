@@ -1129,6 +1129,46 @@ impl AnalysisCoordinator {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn plan_core_transition(
+        &self,
+        from_track: &Track,
+        to_track: &Track,
+        preferred_crossfade_sec: f64,
+        from_position_sec: f64,
+        target_lufs: f64,
+        account_scope: &str,
+        quality: u8,
+        account_epoch: u64,
+        queue_generation: u64,
+        timeline_mode: Option<&str>,
+    ) -> TransitionPlan {
+        let mode = Self::parse_timeline_mode(timeline_mode);
+        let from_analysis = self.get_cached_for_track(from_track, account_scope, quality);
+        let to_analysis = self.get_cached_for_track(to_track, account_scope, quality);
+        self.planner.plan(&TransitionPlanRequest {
+            from_track_id: from_track.id.clone(),
+            to_track_id: to_track.id.clone(),
+            from_analysis,
+            to_analysis,
+            from_duration_sec: from_track.duration as f64,
+            from_position_sec,
+            to_duration_sec: to_track.duration as f64,
+            settings: AutoMixSettingsInput {
+                enabled: true,
+                smart_automix_enabled: true,
+                preferred_crossfade_sec,
+                target_lufs,
+                preserve_pitch_tempo_sync: true,
+                max_tempo_shift_ratio: 0.06,
+                timeline_mode: mode,
+            },
+            manual_override: None,
+            account_epoch,
+            queue_generation,
+        })
+    }
+
     /// Hybrid-mode transition planning via Core `TransitionPlannerEngine` (`flowly_core::transition_planner`).
     #[allow(clippy::too_many_arguments)]
     pub fn plan_hybrid(

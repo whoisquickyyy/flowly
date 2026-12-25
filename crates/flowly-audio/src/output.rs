@@ -3,13 +3,17 @@ use std::sync::Arc;
 
 use cpal::traits::{DeviceTrait, StreamTrait};
 use cpal::{SampleFormat, Stream, StreamConfig};
+use flowly_core::transition_planner::{
+    TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+    TransitionVolumeProfile,
+};
 use ringbuf::traits::{Consumer, Split};
 use ringbuf::HeapRb;
 
 use crate::clock::{AudioClock, DeckId, EngineState};
 use crate::dsp::{
-    build_filter_lanes, sample_volume_curve, DualDeckDsp, FxFilterLaneSpec, FxVolumeCurve,
-    LegacyFxPreset, ManualSkipStyle, MasterEqSettings, CONTROL_FRAMES,
+    build_filter_lanes, sample_volume_curve, BiquadType, DualDeckDsp, FxFilterLaneSpec,
+    FxVolumeCurve, LegacyFxPreset, ManualSkipStyle, MasterEqSettings, CONTROL_FRAMES,
 };
 use crate::fx_hook::TransitionFxStage;
 use crate::ring::{drain_consumer, pop_interleaved_or_silence, PcmConsumer};
@@ -30,6 +34,29 @@ pub enum MixerCommand {
         to_gen: u64,
         preset: LegacyFxPreset,
         curve: FxVolumeCurve,
+    },
+    ScheduleRecipeTransition {
+        from: DeckId,
+        to: DeckId,
+        start_output_frame: u64,
+        duration_frames: u64,
+        from_gen: u64,
+        to_gen: u64,
+        fx_style: TransitionFxStyle,
+        volume_profile: TransitionVolumeProfile,
+        eq_mode: TransitionEqPlanMode,
+        filter_mode: TransitionFilterMode,
+        loop_mode: TransitionLoopMode,
+        loop_duration_beats: u32,
+        vocal_pocket_db: f64,
+        echo_tail_wet: f64,
+        reverb_wash_wet: f64,
+        from_bpm: Option<f64>,
+        target_tempo_ratio: f64,
+    },
+    SetDeckTempoRatio {
+        deck: DeckId,
+        ratio: f64,
     },
     ScheduleGapless {
         from: DeckId,
@@ -87,6 +114,26 @@ enum PendingTransition {
         out_lane: FxFilterLaneSpec,
         started: bool,
     },
+    RecipeCrossfade {
+        from: DeckId,
+        to: DeckId,
+        start_output_frame: u64,
+        duration_frames: u64,
+        from_gen: u64,
+        to_gen: u64,
+        fx_style: TransitionFxStyle,
+        volume_profile: TransitionVolumeProfile,
+        eq_mode: TransitionEqPlanMode,
+        filter_mode: TransitionFilterMode,
+        loop_mode: TransitionLoopMode,
+        loop_duration_beats: u32,
+        vocal_pocket_db: f64,
+        echo_tail_wet: f64,
+        reverb_wash_wet: f64,
+        from_bpm: Option<f64>,
+        target_tempo_ratio: f64,
+        started: bool,
+    },
     ManualSkip {
         from: DeckId,
         to: DeckId,
@@ -109,6 +156,12 @@ struct DualDeckCallbackState {
     last_clear_a: u64,
     last_clear_b: u64,
     transition: PendingTransition,
+    outgoing_tail_deck: Option<DeckId>,
+    brake_phase: f64,
+    brake_prev_l: f32,
+    brake_prev_r: f32,
+    brake_curr_l: f32,
+    brake_curr_r: f32,
     scratch_a: [f32; 8192],
     scratch_b: [f32; 8192],
     mix_scratch: [f32; 8192],
@@ -144,6 +197,7 @@ impl DualDeckCallbackState {
                 MixerCommand::SetActiveDeck { deck, generation } => {
                     if self.clock.deck(deck).generation() == generation {
                         self.transition = PendingTransition::None;
+                        self.outgoing_tail_deck = None;
                         self.clock.set_crossfade_active(false);
                         self.clock.set_active_deck(deck);
                         self.dsp.reset_deck_dsp(false);
@@ -173,6 +227,49 @@ impl DualDeckCallbackState {
                         out_lane,
                         started: false,
                     };
+                }
+                MixerCommand::ScheduleRecipeTransition {
+                    from,
+                    to,
+                    start_output_frame,
+                    duration_frames,
+                    from_gen,
+                    to_gen,
+                    fx_style,
+                    volume_profile,
+                    eq_mode,
+                    filter_mode,
+                    loop_mode,
+                    loop_duration_beats,
+                    vocal_pocket_db,
+                    echo_tail_wet,
+                    reverb_wash_wet,
+                    from_bpm,
+                    target_tempo_ratio,
+                } => {
+                    self.transition = PendingTransition::RecipeCrossfade {
+                        from,
+                        to,
+                        start_output_frame,
+                        duration_frames: duration_frames.max(1),
+                        from_gen,
+                        to_gen,
+                        fx_style,
+                        volume_profile,
+                        eq_mode,
+                        filter_mode,
+                        loop_mode,
+                        loop_duration_beats,
+                        vocal_pocket_db,
+                        echo_tail_wet,
+                        reverb_wash_wet,
+                        from_bpm,
+                        target_tempo_ratio,
+                        started: false,
+                    };
+                }
+                MixerCommand::SetDeckTempoRatio { deck, ratio } => {
+                    self.clock.deck(deck).set_tempo_ratio(ratio);
                 }
                 MixerCommand::ScheduleGapless {
                     from,
@@ -235,6 +332,7 @@ impl DualDeckCallbackState {
                 }
                 MixerCommand::CancelTransition => {
                     self.transition = PendingTransition::None;
+                    self.outgoing_tail_deck = None;
                     self.clock.set_crossfade_active(false);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
@@ -518,6 +616,237 @@ impl DualDeckCallbackState {
             }
         }
 
+        // 3b. AutoMix 2.0 TransitionRecipe crossfade (independent per-deck FX, BeatLoop, EchoOut, ReverbWash, VocalPocket, VinylBrake)
+        if let PendingTransition::RecipeCrossfade {
+            from,
+            to,
+            start_output_frame,
+            duration_frames,
+            from_gen,
+            to_gen,
+            fx_style,
+            volume_profile,
+            eq_mode,
+            filter_mode,
+            loop_mode,
+            loop_duration_beats,
+            vocal_pocket_db,
+            echo_tail_wet,
+            reverb_wash_wet,
+            from_bpm,
+            target_tempo_ratio,
+            started,
+        } = self.transition
+        {
+            if block_end_frame > start_output_frame {
+                let valid_gens = self.clock.deck(from).generation() == from_gen
+                    && self.clock.deck(to).generation() == to_gen;
+                if !valid_gens {
+                    self.transition = PendingTransition::None;
+                    self.outgoing_tail_deck = None;
+                    self.clock.set_crossfade_active(false);
+                    self.dsp.reset_deck_dsp(false);
+                    self.dsp.reset_deck_dsp(true);
+                } else {
+                    if !started {
+                        let actual_start = block_start_frame.max(start_output_frame);
+                        self.clock.deck(to).set_state(EngineState::Playing);
+                        self.clock.deck(to).set_tempo_ratio(target_tempo_ratio);
+                        self.clock.set_crossfade_active(true);
+                        self.dsp.reset_deck_dsp(false);
+                        self.dsp.reset_deck_dsp(true);
+                        let out_is_b = from == DeckId::B;
+                        let out_chain = self.dsp.deck_chain_mut(out_is_b);
+                        out_chain.echo_delay.configure_tempo(sample_rate, from_bpm);
+                        if let Some(loop_frames) = DualDeckDsp::compute_beat_loop_frames(
+                            loop_mode,
+                            loop_duration_beats,
+                            from_bpm,
+                            sample_rate,
+                        ) {
+                            out_chain.beat_loop.arm(loop_frames, sample_rate);
+                        }
+                        if fx_style == TransitionFxStyle::TapeWhoosh {
+                            self.dsp.trigger_recipe_whoosh();
+                        }
+                        self.brake_phase = 1.0;
+                        self.brake_prev_l = 0.0;
+                        self.brake_prev_r = 0.0;
+                        self.brake_curr_l = 0.0;
+                        self.brake_curr_r = 0.0;
+                        self.clock
+                            .record_transition_timing(start_output_frame, actual_start);
+                        self.transition = PendingTransition::RecipeCrossfade {
+                            from,
+                            to,
+                            start_output_frame,
+                            duration_frames,
+                            from_gen,
+                            to_gen,
+                            fx_style,
+                            volume_profile,
+                            eq_mode,
+                            filter_mode,
+                            loop_mode,
+                            loop_duration_beats,
+                            vocal_pocket_db,
+                            echo_tail_wet,
+                            reverb_wash_wet,
+                            from_bpm,
+                            target_tempo_ratio,
+                            started: true,
+                        };
+                    }
+
+                    self.read_deck_stereo(from, false, samples);
+                    self.read_deck_stereo(to, true, samples);
+
+                    let out_is_b = from == DeckId::B;
+                    self.dsp
+                        .deck_chain_mut(out_is_b)
+                        .beat_loop
+                        .process_in_place(&mut self.scratch_a[..samples]);
+
+                    let t_block_mid = if block_start_frame >= start_output_frame {
+                        ((block_start_frame - start_output_frame) as f64 / duration_frames as f64)
+                            .clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let echo_wet = if echo_tail_wet > 1e-4 {
+                        (echo_tail_wet as f32) * (0.25 + 0.75 * t_block_mid as f32)
+                    } else {
+                        0.0
+                    };
+                    let reverb_wet = if reverb_wash_wet > 1e-4 {
+                        (reverb_wash_wet as f32) * (t_block_mid as f32)
+                    } else {
+                        0.0
+                    };
+                    {
+                        let out_chain = self.dsp.deck_chain_mut(out_is_b);
+                        out_chain
+                            .echo_delay
+                            .process_active(&mut self.scratch_a[..samples], echo_wet);
+                        out_chain
+                            .reverb_wash
+                            .process_active(&mut self.scratch_a[..samples], reverb_wet);
+                    }
+
+                    let mut completed = false;
+                    for f in 0..batch_frames {
+                        let gf = block_start_frame + f as u64;
+                        let (out_g, in_g, t_norm) = if gf < start_output_frame {
+                            (1.0f32, 0.0f32, 0.0f64)
+                        } else {
+                            let elapsed = gf - start_output_frame;
+                            if elapsed >= duration_frames {
+                                completed = true;
+                                (0.0f32, 1.0f32, 1.0f64)
+                            } else {
+                                (1.0f32, 0.0f32, elapsed as f64 / duration_frames as f64)
+                            }
+                        };
+
+                        let (c_out_g, c_in_g, out_bass_db, in_bass_db, pocket_db, flt_ty, flt_hz, out_rate) =
+                            DualDeckDsp::evaluate_recipe_control(
+                                fx_style,
+                                volume_profile,
+                                eq_mode,
+                                filter_mode,
+                                vocal_pocket_db,
+                                t_norm,
+                            );
+                        let eff_out_g = if gf < start_output_frame { out_g } else { c_out_g };
+                        let eff_in_g = if gf < start_output_frame { in_g } else { c_in_g };
+
+                        if f % CONTROL_FRAMES == 0 {
+                            let in_is_b = to == DeckId::B;
+                            {
+                                let out_chain = self.dsp.deck_chain_mut(out_is_b);
+                                out_chain
+                                    .bass_shelf
+                                    .set_params(BiquadType::Lowshelf, 135.0, 0.707, out_bass_db);
+                                out_chain
+                                    .vocal_pocket
+                                    .set_params(BiquadType::Peaking, 1200.0, 1.1, pocket_db);
+                                out_chain.fx_filter.set_params(flt_ty, flt_hz, 0.85, 0.0);
+                            }
+                            {
+                                let in_chain = self.dsp.deck_chain_mut(in_is_b);
+                                in_chain
+                                    .bass_shelf
+                                    .set_params(BiquadType::Lowshelf, 135.0, 0.707, in_bass_db);
+                                in_chain
+                                    .vocal_pocket
+                                    .set_params(BiquadType::Peaking, 1200.0, 1.1, 0.0);
+                                in_chain.fx_filter.reset_to_allpass();
+                            }
+                        }
+
+                        let idx = f * 2;
+                        let mut raw_out_l = self.scratch_a[idx];
+                        let mut raw_out_r = self.scratch_a[idx + 1];
+                        if fx_style == TransitionFxStyle::VinylBrake && out_rate < 0.999 {
+                            self.brake_phase += out_rate.clamp(0.42, 1.0);
+                            if self.brake_phase >= 1.0 {
+                                self.brake_phase -= 1.0;
+                                self.brake_prev_l = self.brake_curr_l;
+                                self.brake_prev_r = self.brake_curr_r;
+                                self.brake_curr_l = raw_out_l;
+                                self.brake_curr_r = raw_out_r;
+                            }
+                            let frac = self.brake_phase as f32;
+                            raw_out_l = self.brake_prev_l + (self.brake_curr_l - self.brake_prev_l) * frac;
+                            raw_out_r = self.brake_prev_r + (self.brake_curr_r - self.brake_prev_r) * frac;
+                        } else {
+                            self.brake_prev_l = raw_out_l;
+                            self.brake_prev_r = raw_out_r;
+                            self.brake_curr_l = raw_out_l;
+                            self.brake_curr_r = raw_out_r;
+                        }
+
+                        let (fl, fr) = self.dsp.deck_chain_mut(out_is_b).process_sample(raw_out_l, raw_out_r);
+                        let (tl, tr) = self
+                            .dsp
+                            .deck_chain_mut(to == DeckId::B)
+                            .process_sample(self.scratch_b[idx], self.scratch_b[idx + 1]);
+
+                        self.mix_scratch[idx] = fl * eff_out_g + tl * eff_in_g;
+                        self.mix_scratch[idx + 1] = fr * eff_out_g + tr * eff_in_g;
+                    }
+
+                    if completed {
+                        self.clock.deck(from).set_state(EngineState::Stopped);
+                        self.clock.set_active_deck(to);
+                        self.clock.deck(to).set_tempo_ratio(1.0);
+                        self.clock.set_crossfade_active(false);
+                        self.dsp.reset_deck_filters_preserve_tail(false);
+                        self.dsp.reset_deck_filters_preserve_tail(true);
+                        if echo_tail_wet > 0.01 || reverb_wash_wet > 0.01 {
+                            let out_chain = self.dsp.deck_chain_mut(from == DeckId::B);
+                            if echo_tail_wet > 0.01 {
+                                out_chain
+                                    .echo_delay
+                                    .start_tail(sample_rate, 1.4, echo_tail_wet as f32);
+                            }
+                            if reverb_wash_wet > 0.01 {
+                                out_chain
+                                    .reverb_wash
+                                    .start_tail(sample_rate, 1.2, reverb_wash_wet as f32);
+                            }
+                            self.outgoing_tail_deck = Some(from);
+                        } else {
+                            self.dsp.reset_deck_dsp(from == DeckId::B);
+                        }
+                        self.transition = PendingTransition::None;
+                    }
+                    self.finish_master_chain(samples, sample_rate, batch_frames);
+                    return;
+                }
+            }
+        }
+
         // 4. Steady-state single active deck playback (Unity Bypass when filters/EQ inactive).
         let active = self.clock.active_deck();
         self.read_deck_stereo(active, false, samples);
@@ -527,6 +856,18 @@ impl DualDeckCallbackState {
         };
         active_filt.process_interleaved(&mut self.scratch_a[..samples]);
         self.mix_scratch[..samples].copy_from_slice(&self.scratch_a[..samples]);
+        if let Some(tail_deck) = self.outgoing_tail_deck {
+            let tail_chain = self.dsp.deck_chain_mut(tail_deck == DeckId::B);
+            tail_chain
+                .echo_delay
+                .process_tail_add(&mut self.mix_scratch[..samples]);
+            tail_chain
+                .reverb_wash
+                .process_tail_add(&mut self.mix_scratch[..samples]);
+            if !tail_chain.echo_delay.is_tail_active() && !tail_chain.reverb_wash.is_tail_active() {
+                self.outgoing_tail_deck = None;
+            }
+        }
         self.finish_master_chain(samples, sample_rate, batch_frames);
     }
 
@@ -623,6 +964,12 @@ pub fn open_dual_deck_stream(
         last_clear_a,
         last_clear_b,
         transition: PendingTransition::None,
+        outgoing_tail_deck: None,
+        brake_phase: 1.0,
+        brake_prev_l: 0.0,
+        brake_prev_r: 0.0,
+        brake_curr_l: 0.0,
+        brake_curr_r: 0.0,
         scratch_a: [0.0f32; 8192],
         scratch_b: [0.0f32; 8192],
         mix_scratch: [0.0f32; 8192],
@@ -678,4 +1025,59 @@ pub fn open_dual_deck_stream(
         sample_rate,
         channels: device_channels,
     })
+}
+
+/// Deterministic offline harness for testing `DualDeckCallbackState` without an audio device.
+pub struct OfflineMixerHarness {
+    state: DualDeckCallbackState,
+    sample_rate: u32,
+}
+
+impl OfflineMixerHarness {
+    pub fn new(
+        sample_rate: u32,
+        consumer_a: PcmConsumer,
+        consumer_b: PcmConsumer,
+        cmd_consumer: MixerCmdConsumer,
+        clock: AudioClock,
+    ) -> Self {
+        use crate::fx_hook::NoopTransitionFxStage;
+        let last_clear_a = clock.deck(DeckId::A).clear_ring_seq();
+        let last_clear_b = clock.deck(DeckId::B).clear_ring_seq();
+        clock.set_sample_rate(sample_rate);
+        Self {
+            state: DualDeckCallbackState {
+                consumer_a,
+                consumer_b,
+                cmd_consumer,
+                clock,
+                fx_stage: Box::new(NoopTransitionFxStage),
+                dsp: DualDeckDsp::new(sample_rate),
+                master_volume: 1.0,
+                last_clear_a,
+                last_clear_b,
+                transition: PendingTransition::None,
+                outgoing_tail_deck: None,
+                brake_phase: 1.0,
+                brake_prev_l: 0.0,
+                brake_prev_r: 0.0,
+                brake_curr_l: 0.0,
+                brake_curr_r: 0.0,
+                scratch_a: [0.0f32; 8192],
+                scratch_b: [0.0f32; 8192],
+                mix_scratch: [0.0f32; 8192],
+            },
+            sample_rate,
+        }
+    }
+
+    pub fn render_stereo_frames(&mut self, frames: usize, out_stereo: &mut Vec<f32>) {
+        out_stereo.resize(frames * 2, 0.0);
+        self.state
+            .process_output_f32(out_stereo, 2, self.sample_rate);
+    }
+
+    pub fn is_outgoing_tail_active(&self) -> bool {
+        self.state.outgoing_tail_deck.is_some()
+    }
 }

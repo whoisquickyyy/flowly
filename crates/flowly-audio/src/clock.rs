@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -51,7 +51,9 @@ pub struct DeckClock {
     eof_flag: AtomicBool,
     intended_playing: AtomicBool,
     underrun_count: AtomicU64,
-    buffer_fill_bits: std::sync::atomic::AtomicU32,
+    buffer_fill_bits: AtomicU32,
+    tempo_ratio_milli: AtomicU32,
+    source_frames_milli: AtomicU64,
 }
 
 impl DeckClock {
@@ -67,7 +69,9 @@ impl DeckClock {
             eof_flag: AtomicBool::new(false),
             intended_playing: AtomicBool::new(false),
             underrun_count: AtomicU64::new(0),
-            buffer_fill_bits: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
+            buffer_fill_bits: AtomicU32::new(0.0f32.to_bits()),
+            tempo_ratio_milli: AtomicU32::new(1000),
+            source_frames_milli: AtomicU64::new(0),
         }
     }
 
@@ -113,12 +117,33 @@ impl DeckClock {
 
     pub fn reset_position(&self, frame_offset: u64) {
         self.played_frames.store(0, Ordering::Release);
+        self.source_frames_milli.store(0, Ordering::Release);
         self.seek_base_frames.store(frame_offset, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_tempo_ratio(&self, ratio: f64) {
+        let milli = (ratio.clamp(0.40, 1.50) * 1000.0).round() as u32;
+        self.tempo_ratio_milli.store(milli.max(400), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn tempo_ratio(&self) -> f64 {
+        self.tempo_ratio_milli.load(Ordering::Acquire) as f64 / 1000.0
     }
 
     #[inline]
     pub fn record_frames_consumed(&self, frames: u64) {
         self.played_frames.fetch_add(frames, Ordering::Relaxed);
+        let milli = self.tempo_ratio_milli.load(Ordering::Relaxed) as u64;
+        self.source_frames_milli
+            .fetch_add(frames.saturating_mul(milli), Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn record_source_frames_consumed_milli(&self, frames_milli: u64) {
+        self.source_frames_milli
+            .fetch_add(frames_milli, Ordering::Relaxed);
     }
 
     #[inline]
@@ -136,7 +161,7 @@ impl DeckClock {
 
     pub fn total_frames(&self) -> u64 {
         self.seek_base_frames.load(Ordering::Acquire)
-            + self.played_frames.load(Ordering::Acquire)
+            + (self.source_frames_milli.load(Ordering::Acquire) / 1000)
     }
 
     pub fn set_eof(&self, eof: bool) {

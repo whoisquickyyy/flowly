@@ -58,6 +58,11 @@ pub struct NativeAudioDiagnostics {
     pub process_rss_mb: f64,
     pub source_kind: String,
     pub last_error: Option<String>,
+    pub executed_recipe: String,
+    pub executed_fx_style: String,
+    pub executed_loop_mode: String,
+    pub beat_sync_ratio: f64,
+    pub timing_error_ms: f64,
 }
 
 fn ext_from_content_type(ct: Option<&str>) -> Option<String> {
@@ -343,6 +348,10 @@ pub struct NativeAudioController {
     last_error: Option<String>,
     source_kind: String,
     last_health_check: Option<std::time::Instant>,
+    executed_recipe: String,
+    executed_fx_style: String,
+    executed_loop_mode: String,
+    beat_sync_ratio: f64,
 }
 
 impl NativeAudioController {
@@ -353,6 +362,10 @@ impl NativeAudioController {
             last_error: None,
             source_kind: "none".to_string(),
             last_health_check: None,
+            executed_recipe: "none".to_string(),
+            executed_fx_style: "none".to_string(),
+            executed_loop_mode: "None".to_string(),
+            beat_sync_ratio: 1.0,
         }
     }
 
@@ -461,13 +474,21 @@ impl NativeAudioController {
         &mut self,
         prepared: PreparedNativeSource,
     ) -> Result<(), String> {
+        self.preload_prepared_at_cue(prepared, 0.0)
+    }
+
+    pub fn preload_prepared_at_cue(
+        &mut self,
+        prepared: PreparedNativeSource,
+        cue_sec: f64,
+    ) -> Result<(), String> {
         let eng = self.ensure_engine();
         let target_deck = eng.clock().active_deck().other();
         match prepared {
             PreparedNativeSource::Local(path) => eng
                 .load_deck_file(target_deck, &path, false)
                 .map(|_| ())
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())?,
             PreparedNativeSource::Http { source, ext_hint } => eng
                 .load_deck_source(
                     target_deck,
@@ -479,8 +500,53 @@ impl NativeAudioController {
                     false,
                 )
                 .map(|_| ())
-                .map_err(|e| e.to_string()),
+                .map_err(|e| e.to_string())?,
         }
+        if cue_sec.is_finite() && cue_sec > 0.25 {
+            eng.seek_deck(target_deck, cue_sec).map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn schedule_recipe_transition(
+        &mut self,
+        recipe: &flowly_core::transition_planner::TransitionRecipe,
+        delay_sec: f64,
+        duration_sec: f64,
+        from_bpm: Option<f64>,
+        target_tempo_ratio: f64,
+    ) -> Result<u64, String> {
+        let Some(eng) = self.engine.as_mut() else {
+            return Err("Native audio engine is not initialized".to_string());
+        };
+        let from = eng.clock().active_deck();
+        let to = from.other();
+        if duration_sec <= 0.1 {
+            let res = eng
+                .schedule_gapless(from, to, delay_sec)
+                .map_err(|e| e.to_string())?;
+            self.executed_recipe = "Gapless".to_string();
+            self.executed_fx_style = "Gapless".to_string();
+            self.executed_loop_mode = "None".to_string();
+            self.beat_sync_ratio = 1.0;
+            return Ok(res);
+        }
+        let res = eng
+            .schedule_recipe_transition(
+                from,
+                to,
+                delay_sec,
+                duration_sec,
+                recipe,
+                from_bpm,
+                target_tempo_ratio,
+            )
+            .map_err(|e| e.to_string())?;
+        self.executed_recipe = recipe.recipe_name.clone();
+        self.executed_fx_style = format!("{:?}", recipe.fx_style);
+        self.executed_loop_mode = format!("{:?}", recipe.loop_mode);
+        self.beat_sync_ratio = target_tempo_ratio;
+        Ok(res)
     }
 
     pub fn schedule_fx_transition(
@@ -590,6 +656,11 @@ impl NativeAudioController {
                 process_rss_mb: rss_mb,
                 source_kind: self.source_kind.clone(),
                 last_error: self.last_error.clone(),
+                executed_recipe: self.executed_recipe.clone(),
+                executed_fx_style: self.executed_fx_style.clone(),
+                executed_loop_mode: self.executed_loop_mode.clone(),
+                beat_sync_ratio: self.beat_sync_ratio,
+                timing_error_ms: snap.transition_timing_error_ms,
             }
         } else {
             NativeAudioDiagnostics {
@@ -610,6 +681,11 @@ impl NativeAudioController {
                 process_rss_mb: rss_mb,
                 source_kind: self.source_kind.clone(),
                 last_error: self.last_error.clone(),
+                executed_recipe: self.executed_recipe.clone(),
+                executed_fx_style: self.executed_fx_style.clone(),
+                executed_loop_mode: self.executed_loop_mode.clone(),
+                beat_sync_ratio: self.beat_sync_ratio,
+                timing_error_ms: 0.0,
             }
         }
     }

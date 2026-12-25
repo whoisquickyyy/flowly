@@ -182,7 +182,9 @@ pub fn spawn_source_decoder(
             };
 
             while !stop_clone.load(Ordering::Acquire) {
-                let latest_dst_rate = target_rate_clone.load(Ordering::Acquire);
+                let base_dst_rate = target_rate_clone.load(Ordering::Acquire);
+                let tempo_ratio = clock.deck(deck).tempo_ratio();
+                let latest_dst_rate = ((base_dst_rate as f64 / tempo_ratio).round() as u32).clamp(16_000, 192_000);
                 if latest_dst_rate != current_dst_rate {
                     current_dst_rate = latest_dst_rate;
                     resampler = AudioResampler::new(src_sample_rate, current_dst_rate);
