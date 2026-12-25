@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use flowly_core::transition_planner::TransitionRecipe;
 use ringbuf::traits::Producer;
 
-use crate::clock::{AudioClock, DeckId, EngineState};
+use crate::clock::{AudioClock, DeckId, EngineState, TransitionPhase};
 use crate::decoder::{spawn_source_decoder, DecoderHandle, TrackMediaInfo};
 use crate::dsp::{FxVolumeCurve, LegacyFxPreset, ManualSkipStyle, MasterEqSettings};
 use crate::fx_hook::{NoopTransitionFxStage, TransitionFxStage};
@@ -43,6 +43,8 @@ pub struct PlaybackSnapshot {
     pub generation: u64,
     pub seek_seq: u64,
     pub crossfade_active: bool,
+    pub transition_id: u64,
+    pub transition_phase: TransitionPhase,
     pub transition_timing_error_ms: f64,
     pub reconnect_count: u64,
     pub buffer_fill_ratio: f32,
@@ -408,6 +410,7 @@ impl NativeAudioEngine {
         let start_output_frame = self.clock.output_frames() + delay_frames;
         let from_gen = self.clock.deck(from).generation();
         let to_gen = self.clock.deck(to).generation();
+        let _tid = self.clock.begin_transition_schedule(to);
 
         self.send_cmd(MixerCommand::ScheduleCrossfade {
             from,
@@ -444,6 +447,7 @@ impl NativeAudioEngine {
         let start_output_frame = self.clock.output_frames() + delay_frames;
         let from_gen = self.clock.deck(from).generation();
         let to_gen = self.clock.deck(to).generation();
+        let tid = self.clock.begin_transition_schedule(to);
 
         self.send_cmd(MixerCommand::ScheduleRecipeTransition {
             from,
@@ -519,6 +523,7 @@ impl NativeAudioEngine {
         let delay_frames = (delay_sec.max(0.0) * sr).round() as u64;
         let at_output_frame = self.clock.output_frames() + delay_frames;
         let to_gen = self.clock.deck(to).generation();
+        let _tid = self.clock.begin_transition_schedule(to);
 
         self.send_cmd(MixerCommand::ScheduleGapless {
             from,
@@ -546,6 +551,7 @@ impl NativeAudioEngine {
     }
 
     pub fn cancel_transition(&mut self) {
+        self.clock.set_transition_phase(TransitionPhase::Cancelled);
         self.send_cmd(MixerCommand::CancelTransition);
     }
 
@@ -611,8 +617,21 @@ impl NativeAudioEngine {
         let deck_a = self.deck_snapshot(DeckId::A);
         let deck_b = self.deck_snapshot(DeckId::B);
         let crossfade_active = self.clock.is_crossfade_active();
-        let display_deck = if crossfade_active {
-            let incoming = active.other();
+        let transition_phase = self.clock.transition_phase();
+        let transition_id = self.clock.transition_id();
+        let in_transition = matches!(
+            transition_phase,
+            TransitionPhase::Scheduled | TransitionPhase::Mixing
+        ) || crossfade_active;
+        let display_deck = if in_transition {
+            let incoming = if matches!(
+                transition_phase,
+                TransitionPhase::Scheduled | TransitionPhase::Mixing
+            ) {
+                self.clock.transition_to_deck()
+            } else {
+                active.other()
+            };
             let inc_state = self.clock.deck(incoming).state();
             if matches!(inc_state, EngineState::Playing | EngineState::Ready | EngineState::Paused) {
                 incoming
@@ -638,6 +657,8 @@ impl NativeAudioEngine {
             generation: active_snap.generation,
             seek_seq: self.clock.deck(display_deck).seek_seq(),
             crossfade_active,
+            transition_id,
+            transition_phase,
             transition_timing_error_ms: self.clock.transition_timing_error_ms(),
             reconnect_count: self.supervisor.reconnect_count(),
             buffer_fill_ratio: self.clock.deck(display_deck).buffer_fill_ratio(),

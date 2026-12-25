@@ -9,7 +9,7 @@ pub mod ring;
 pub mod source;
 pub mod supervisor;
 
-pub use clock::{AudioClock, DeckClock, DeckId, EngineState};
+pub use clock::{AudioClock, DeckClock, DeckId, EngineState, TransitionPhase};
 pub use decoder::TrackMediaInfo;
 pub use dsp::{
     BiquadType, DualDeckDsp, FxVolumeCurve, LegacyFxPreset, ManualSkipStyle, MasterEqChain,
@@ -616,5 +616,85 @@ mod tests {
         }
         assert_eq!(clock.deck(DeckId::A).underruns(), 0);
         assert_eq!(clock.deck(DeckId::B).underruns(), 0);
+    }
+
+    #[test]
+    fn transition_lifecycle_prevents_multi_skip_across_5_transitions() {
+        use flowly_core::transition_planner::{
+            TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+            TransitionVolumeProfile,
+        };
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 10, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 10, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        let sine = |freq: f32, frames: usize| -> Vec<f32> {
+            (0..frames * 2)
+                .map(|i| (2.0 * std::f32::consts::PI * freq * (i / 2) as f32 / sr as f32).sin() * 0.35)
+                .collect()
+        };
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.set_active_deck(DeckId::A);
+        let _ = prod_a.push_slice(&sine(220.0, sr as usize * 3));
+        let _ = prod_b.push_slice(&sine(261.6, sr as usize * 3));
+
+        let mut out = Vec::new();
+        for step in 0..5 {
+            let from = clock.active_deck();
+            let to = from.other();
+            let tid = clock.begin_transition_schedule(to);
+            assert_eq!(clock.transition_phase(), TransitionPhase::Scheduled);
+            assert_eq!(clock.transition_id(), tid);
+            assert_eq!(clock.transition_to_deck(), to);
+
+            let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+                from,
+                to,
+                start_output_frame: clock.output_frames() + 512,
+                duration_frames: sr as u64 / 2,
+                from_gen: clock.deck(from).generation(),
+                to_gen: clock.deck(to).generation(),
+                fx_style: TransitionFxStyle::BassSwap,
+                volume_profile: TransitionVolumeProfile::Smooth,
+                eq_mode: TransitionEqPlanMode::CenterBassSwap,
+                filter_mode: TransitionFilterMode::None,
+                loop_mode: TransitionLoopMode::None,
+                loop_duration_beats: 0,
+                vocal_pocket_db: 0.0,
+                echo_tail_wet: 0.0,
+                reverb_wash_wet: 0.0,
+                from_bpm: Some(124.0),
+                target_tempo_ratio: 1.0,
+            });
+
+            // 1. Scheduled -> Mixing (after 512-frame delay)
+            harness.render_stereo_frames(512, &mut out);
+            harness.render_stereo_frames(512, &mut out);
+            assert_eq!(clock.transition_phase(), TransitionPhase::Mixing);
+
+            // 2. Mixing -> Completed (advances active_deck by exactly 1)
+            for _ in 0..((sr as usize / 2) / 512 + 2) {
+                harness.render_stereo_frames(512, &mut out);
+            }
+            assert_eq!(clock.transition_phase(), TransitionPhase::Completed);
+            assert_eq!(clock.active_deck(), to, "step {step}: expected single advance to {to:?}");
+
+            // Preload next track on stopped `from` deck
+            clock.deck(from).bump_generation();
+            clock.deck(from).set_state(EngineState::Ready);
+            if from == DeckId::A {
+                let _ = prod_a.push_slice(&sine(330.0 + step as f32 * 20.0, sr as usize * 3));
+            } else {
+                let _ = prod_b.push_slice(&sine(330.0 + step as f32 * 20.0, sr as usize * 3));
+            }
+        }
+        assert_eq!(clock.underruns(), 0);
     }
 }

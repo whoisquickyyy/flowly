@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use flowly_audio::{
     AudioSourceKind, DeckId, EngineState, FxVolumeCurve, LegacyFxPreset, MasterEqSettings,
-    NativeAudioEngine, StreamReadiness, StreamingMediaSource,
+    NativeAudioEngine, StreamReadiness, StreamingMediaSource, TransitionPhase,
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::io::MediaSource;
@@ -65,6 +65,9 @@ pub struct NativeAudioDiagnostics {
     pub timing_error_ms: f64,
     pub crossfade_active: bool,
     pub standby_deck_ready: bool,
+    pub transition_id: u64,
+    pub transition_phase: String,
+    pub active_deck: String,
 }
 
 fn ext_from_content_type(ct: Option<&str>) -> Option<String> {
@@ -651,6 +654,10 @@ impl NativeAudioController {
                 EngineState::Ready => "Ready",
                 EngineState::Stopped => "Stopped",
             };
+            let in_transition = matches!(
+                snap.transition_phase,
+                TransitionPhase::Scheduled | TransitionPhase::Mixing
+            ) || snap.crossfade_active;
             NativeAudioDiagnostics {
                 backend: self.backend.as_str().to_string(),
                 active: snap.state != EngineState::Stopped,
@@ -675,7 +682,14 @@ impl NativeAudioController {
                 beat_sync_ratio: self.beat_sync_ratio,
                 timing_error_ms: snap.transition_timing_error_ms,
                 crossfade_active: snap.crossfade_active,
-                standby_deck_ready: eng.is_deck_ready(snap.active_deck.other()),
+                standby_deck_ready: !in_transition && eng.is_deck_ready(snap.active_deck.other()),
+                transition_id: snap.transition_id,
+                transition_phase: snap.transition_phase.as_str().to_string(),
+                active_deck: match snap.active_deck {
+                    DeckId::A => "A",
+                    DeckId::B => "B",
+                }
+                .to_string(),
             }
         } else {
             NativeAudioDiagnostics {
@@ -703,6 +717,9 @@ impl NativeAudioController {
                 timing_error_ms: 0.0,
                 crossfade_active: false,
                 standby_deck_ready: false,
+                transition_id: 0,
+                transition_phase: "Idle".to_string(),
+                active_deck: "A".to_string(),
             }
         }
     }

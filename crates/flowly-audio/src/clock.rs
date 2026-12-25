@@ -199,6 +199,38 @@ pub struct AudioClock {
     inner: Arc<AudioClockInner>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransitionPhase {
+    Idle = 0,
+    Scheduled = 1,
+    Mixing = 2,
+    Completed = 3,
+    Cancelled = 4,
+}
+
+impl TransitionPhase {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Scheduled,
+            2 => Self::Mixing,
+            3 => Self::Completed,
+            4 => Self::Cancelled,
+            _ => Self::Idle,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::Scheduled => "Scheduled",
+            Self::Mixing => "Mixing",
+            Self::Completed => "Completed",
+            Self::Cancelled => "Cancelled",
+        }
+    }
+}
+
 #[derive(Debug)]
 struct AudioClockInner {
     sample_rate: AtomicU64,
@@ -206,6 +238,10 @@ struct AudioClockInner {
     output_frames: AtomicU64,
     callback_count: AtomicU64,
     crossfade_active: AtomicBool,
+    transition_phase: AtomicU8,
+    transition_id: AtomicU64,
+    next_transition_seq: AtomicU64,
+    transition_to_deck: AtomicU8,
     last_transition_planned_frame: AtomicU64,
     last_transition_actual_frame: AtomicU64,
     deck_a: DeckClock,
@@ -229,6 +265,10 @@ impl AudioClock {
                 output_frames: AtomicU64::new(0),
                 callback_count: AtomicU64::new(0),
                 crossfade_active: AtomicBool::new(false),
+                transition_phase: AtomicU8::new(TransitionPhase::Idle as u8),
+                transition_id: AtomicU64::new(0),
+                next_transition_seq: AtomicU64::new(0),
+                transition_to_deck: AtomicU8::new(DeckId::B as u8),
                 last_transition_planned_frame: AtomicU64::new(0),
                 last_transition_actual_frame: AtomicU64::new(0),
                 deck_a: DeckClock::new(),
@@ -290,6 +330,41 @@ impl AudioClock {
 
     pub fn is_crossfade_active(&self) -> bool {
         self.inner.crossfade_active.load(Ordering::Acquire)
+    }
+
+    pub fn next_transition_id(&self) -> u64 {
+        self.inner.next_transition_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn begin_transition_schedule(&self, to: DeckId) -> u64 {
+        let id = self.next_transition_id();
+        self.inner.transition_to_deck.store(to as u8, Ordering::Release);
+        self.inner.transition_id.store(id, Ordering::Release);
+        self.inner
+            .transition_phase
+            .store(TransitionPhase::Scheduled as u8, Ordering::Release);
+        id
+    }
+
+    pub fn set_transition_phase(&self, phase: TransitionPhase) {
+        self.inner
+            .transition_phase
+            .store(phase as u8, Ordering::Release);
+    }
+
+    pub fn transition_phase(&self) -> TransitionPhase {
+        TransitionPhase::from_u8(self.inner.transition_phase.load(Ordering::Acquire))
+    }
+
+    pub fn transition_id(&self) -> u64 {
+        self.inner.transition_id.load(Ordering::Acquire)
+    }
+
+    pub fn transition_to_deck(&self) -> DeckId {
+        match self.inner.transition_to_deck.load(Ordering::Acquire) {
+            1 => DeckId::B,
+            _ => DeckId::A,
+        }
     }
 
     pub fn record_transition_timing(&self, planned_frame: u64, actual_frame: u64) {

@@ -286,6 +286,7 @@
   let hybridPreloadedNextTrack: Track | null = null;
   let nativePreloadedForTrackId = '';
   let nativeScheduledTransitionTrackId = '';
+  let nativeLastAdvancedTransitionId = 0;
   let automixTimelineMode = $state<import('./lib/types').AutoMixTimelineMode>(
     typeof localStorage !== 'undefined' &&
       (localStorage.getItem('flowly_automix_timeline_mode') === 'Classic' ||
@@ -627,6 +628,10 @@
       }
 
       // Native Audio AutoMix early trigger & TransitionRecipe execution
+      const inNativeTransition =
+        diag.transitionPhase === 'Scheduled' ||
+        diag.transitionPhase === 'Mixing' ||
+        Boolean(diag.crossfadeActive);
       const curTr = player.current_track;
       const nextTr = resolveUpcomingTrackForPlan();
       const dur = diag.durationSec > 1 ? diag.durationSec : (curTr?.duration ?? 0);
@@ -636,7 +641,7 @@
       const safeStart = hasPlan && pendingHybridPlan
         ? resolveSafeHybridStartSec(pendingHybridPlan.outStartSourceSec, posSec, dur, xf)
         : null;
-      if (dur > 4 && mixConfig.enabled) {
+      if (dur > 4 && mixConfig.enabled && !inNativeTransition) {
         const plannedStartAt =
           automixPlannerMode === 'hybrid' && safeStart
             ? safeStart.plannedStartSec
@@ -647,8 +652,9 @@
           syncHybridDiagWindow();
         }
       }
-      // Safety-net preload if 1500ms timer missed or next track arrived late
+      // Safety-net preload ONLY when no transition is actively Scheduled or Mixing
       if (
+        !inNativeTransition &&
         player.is_playing &&
         curTr &&
         xf > 0 &&
@@ -693,6 +699,7 @@
         }).catch(() => {});
       }
       if (
+        !inNativeTransition &&
         player.is_playing &&
         curTr &&
         nextTr &&
@@ -755,12 +762,15 @@
                 )
               : api.nativeAudioScheduleTransition(mixConfig.preset, mixConfig.curve, delaySec, xf);
           void schedPromise.then((schedFrame) => {
-            if (schedFrame !== null) {
+            if (schedFrame !== null && !advanceInFlight) {
+              const tid = activePairPlanId || ++hybridTransitionSeq;
+              if (nativeLastAdvancedTransitionId === tid) return;
+              nativeLastAdvancedTransitionId = tid;
               isNaturalEndTransition = true;
               nativeScheduledTransitionTrackId = nextTr.id;
               nativeEofAdvanceTrackId = trackId;
               void handleNext();
-            } else {
+            } else if (schedFrame === null) {
               console.warn('[automix-native] schedule failed, falling back to EOF/normal advance');
             }
           });
@@ -769,8 +779,9 @@
       }
 
       if (
+        !inNativeTransition &&
+        !advanceInFlight &&
         player.is_playing &&
-        !diag.crossfadeActive &&
         (diag.eof || (diag.durationSec > 1 && diag.positionSec >= diag.durationSec - 0.15)) &&
         nativeEofAdvanceTrackId !== trackId
       ) {

@@ -491,6 +491,9 @@ export interface NativeAudioDiagnostics {
   timingErrorMs?: number;
   crossfadeActive?: boolean;
   standbyDeckReady?: boolean;
+  transitionId?: number;
+  transitionPhase?: 'Idle' | 'Scheduled' | 'Mixing' | 'Completed' | 'Cancelled';
+  activeDeck?: 'A' | 'B';
 }
 
 export type LegacyFxPreset = 'fade' | 'rise' | 'muffle' | 'bass-swap' | 'bass-cut';

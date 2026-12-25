@@ -10,7 +10,7 @@ use flowly_core::transition_planner::{
 use ringbuf::traits::{Consumer, Split};
 use ringbuf::HeapRb;
 
-use crate::clock::{AudioClock, DeckId, EngineState};
+use crate::clock::{AudioClock, DeckId, EngineState, TransitionPhase};
 use crate::dsp::{
     build_filter_lanes, sample_volume_curve, BiquadType, DualDeckDsp, FxFilterLaneSpec,
     FxVolumeCurve, LegacyFxPreset, ManualSkipStyle, MasterEqSettings, CONTROL_FRAMES,
@@ -199,6 +199,7 @@ impl DualDeckCallbackState {
                         self.transition = PendingTransition::None;
                         self.outgoing_tail_deck = None;
                         self.clock.set_crossfade_active(false);
+                        self.clock.set_transition_phase(TransitionPhase::Cancelled);
                         self.clock.set_active_deck(deck);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
@@ -334,6 +335,7 @@ impl DualDeckCallbackState {
                     self.transition = PendingTransition::None;
                     self.outgoing_tail_deck = None;
                     self.clock.set_crossfade_active(false);
+                    self.clock.set_transition_phase(TransitionPhase::Cancelled);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
                 }
@@ -412,12 +414,14 @@ impl DualDeckCallbackState {
                         self.mix_scratch[split * 2..samples].copy_from_slice(&self.scratch_b[..rem]);
                     }
                     self.transition = PendingTransition::None;
+                    self.clock.set_transition_phase(TransitionPhase::Completed);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
                     self.finish_master_chain(samples, sample_rate, batch_frames);
                     return;
                 } else {
                     self.transition = PendingTransition::None;
+                    self.clock.set_transition_phase(TransitionPhase::Cancelled);
                 }
             }
         }
@@ -499,6 +503,7 @@ impl DualDeckCallbackState {
                         self.clock.deck(from).set_state(EngineState::Stopped);
                         self.clock.set_active_deck(to);
                         self.clock.set_crossfade_active(false);
+                        self.clock.set_transition_phase(TransitionPhase::Completed);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
                         self.transition = PendingTransition::None;
@@ -529,6 +534,7 @@ impl DualDeckCallbackState {
                 if !valid_gens {
                     self.transition = PendingTransition::None;
                     self.clock.set_crossfade_active(false);
+                    self.clock.set_transition_phase(TransitionPhase::Cancelled);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
                 } else {
@@ -536,6 +542,7 @@ impl DualDeckCallbackState {
                         let actual_start = block_start_frame.max(start_output_frame);
                         self.clock.deck(to).set_state(EngineState::Playing);
                         self.clock.set_crossfade_active(true);
+                        self.clock.set_transition_phase(TransitionPhase::Mixing);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
                         self.clock
@@ -606,6 +613,7 @@ impl DualDeckCallbackState {
                         self.clock.deck(from).set_state(EngineState::Stopped);
                         self.clock.set_active_deck(to);
                         self.clock.set_crossfade_active(false);
+                        self.clock.set_transition_phase(TransitionPhase::Completed);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
                         self.transition = PendingTransition::None;
@@ -645,6 +653,7 @@ impl DualDeckCallbackState {
                     self.transition = PendingTransition::None;
                     self.outgoing_tail_deck = None;
                     self.clock.set_crossfade_active(false);
+                    self.clock.set_transition_phase(TransitionPhase::Cancelled);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
                 } else {
@@ -653,6 +662,7 @@ impl DualDeckCallbackState {
                         self.clock.deck(to).set_state(EngineState::Playing);
                         self.clock.deck(to).set_tempo_ratio(target_tempo_ratio);
                         self.clock.set_crossfade_active(true);
+                        self.clock.set_transition_phase(TransitionPhase::Mixing);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
                         let out_is_b = from == DeckId::B;
@@ -821,6 +831,7 @@ impl DualDeckCallbackState {
                         self.clock.set_active_deck(to);
                         self.clock.deck(to).set_tempo_ratio(1.0);
                         self.clock.set_crossfade_active(false);
+                        self.clock.set_transition_phase(TransitionPhase::Completed);
                         self.dsp.reset_deck_filters_preserve_tail(false);
                         self.dsp.reset_deck_filters_preserve_tail(true);
                         if echo_tail_wet > 0.01 || reverb_wash_wet > 0.01 {
