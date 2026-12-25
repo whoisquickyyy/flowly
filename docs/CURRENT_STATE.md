@@ -181,6 +181,7 @@
   - **Rust Core:** Added `is_available: bool` to `Track` and `FfiTrack` populated from Yandex Music API (`available != false && error.is_none()`, zero extra per-track network requests); added shared `is_track_playable` and `filter_available_tracks` respecting local `AudioCacheV2` / offline copies and `UNCUT` (`resolve_clean_track_id`) without touching server playlists.
   - **iOS UI & Playback:** Filtered playlists, liked tracks, albums, and search results preserving stable `entryId`s, duplicates, and recalculated counts; excluded unavailable tracks from queue, Shuffle, AutoMix, and preload; added automatic queue skip + AutoMix recalculation only on permanent unavailability errors (never on transient network errors).
   - **Next:** User acceptance on `iPhone 812`, then **Phase 18G**.
+- **Cross-Platform Handoff (`docs/CROSS_PLATFORM_HANDOFF.md`):** Documented full `ios-dev` architecture, shared Rust Core modules, iOS reference implementations, commit list (`7d69299..HEAD`), and pending acceptance items for Windows & Android sync.
 
 ## Backlog (Do Not Expand Scope)
 - Desktop & Android ports are handled separately on `main`.
