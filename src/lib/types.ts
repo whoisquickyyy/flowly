@@ -489,6 +489,8 @@ export interface NativeAudioDiagnostics {
   executedLoopMode?: string;
   beatSyncRatio?: number;
   timingErrorMs?: number;
+  crossfadeActive?: boolean;
+  standbyDeckReady?: boolean;
 }
 
 export type LegacyFxPreset = 'fade' | 'rise' | 'muffle' | 'bass-swap' | 'bass-cut';

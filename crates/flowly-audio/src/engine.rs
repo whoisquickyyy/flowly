@@ -296,6 +296,11 @@ impl NativeAudioEngine {
         }
     }
 
+    pub fn wait_deck_ready(&self, deck: DeckId, timeout_ms: u64) -> bool {
+        self.wait_until_deck_not_buffering(deck, timeout_ms);
+        self.is_deck_ready(deck)
+    }
+
     pub fn is_deck_ready(&self, deck: DeckId) -> bool {
         matches!(
             self.clock.deck(deck).state(),
@@ -605,7 +610,19 @@ impl NativeAudioEngine {
         let active = self.clock.active_deck();
         let deck_a = self.deck_snapshot(DeckId::A);
         let deck_b = self.deck_snapshot(DeckId::B);
-        let active_snap = match active {
+        let crossfade_active = self.clock.is_crossfade_active();
+        let display_deck = if crossfade_active {
+            let incoming = active.other();
+            let inc_state = self.clock.deck(incoming).state();
+            if matches!(inc_state, EngineState::Playing | EngineState::Ready | EngineState::Paused) {
+                incoming
+            } else {
+                active
+            }
+        } else {
+            active
+        };
+        let active_snap = match display_deck {
             DeckId::A => &deck_a,
             DeckId::B => &deck_b,
         };
@@ -619,11 +636,11 @@ impl NativeAudioEngine {
             underrun_count: self.clock.underruns(),
             callback_count: self.clock.callbacks(),
             generation: active_snap.generation,
-            seek_seq: self.clock.deck(active).seek_seq(),
-            crossfade_active: self.clock.is_crossfade_active(),
+            seek_seq: self.clock.deck(display_deck).seek_seq(),
+            crossfade_active,
             transition_timing_error_ms: self.clock.transition_timing_error_ms(),
             reconnect_count: self.supervisor.reconnect_count(),
-            buffer_fill_ratio: self.clock.deck(active).buffer_fill_ratio(),
+            buffer_fill_ratio: self.clock.deck(display_deck).buffer_fill_ratio(),
             device_lost: self.supervisor.is_device_lost(),
             device_name: self.supervisor.selected_device_name().map(str::to_string),
             eof: active_snap.eof,

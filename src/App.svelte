@@ -214,7 +214,8 @@
       : 'legacy'
   );
   const audioEngineBackend = $derived(getAudioEngineBackend());
-  let activeAppliedBackend: AudioEngineBackend = 'webaudio';
+  let activeAppliedBackend: AudioEngineBackend = getAudioEngineBackend();
+  let nativePreloadInFlightForId = '';
   let nativeEofAdvanceTrackId = '';
   let nativeLoadSeq = 0;
   let nativeClockTrackId = '';
@@ -635,13 +636,61 @@
       const safeStart = hasPlan && pendingHybridPlan
         ? resolveSafeHybridStartSec(pendingHybridPlan.outStartSourceSec, posSec, dur, xf)
         : null;
-      if (dur > 4 && mixConfig.enabled && automixPlannerMode === 'hybrid') {
-        const plannedStartAt = safeStart ? safeStart.plannedStartSec : Math.max(posSec + 0.15, dur - xf);
+      if (dur > 4 && mixConfig.enabled) {
+        const plannedStartAt =
+          automixPlannerMode === 'hybrid' && safeStart
+            ? safeStart.plannedStartSec
+            : Math.max(posSec + 0.15, dur - xf);
         const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
         if (hybridDiag.plannedTriggerSec === null || Math.abs(hybridDiag.plannedTriggerSec - roundedPlanned) >= 0.05) {
           hybridDiag = { ...hybridDiag, plannedTriggerSec: roundedPlanned };
           syncHybridDiagWindow();
         }
+      }
+      // Safety-net preload if 1500ms timer missed or next track arrived late
+      if (
+        player.is_playing &&
+        curTr &&
+        xf > 0 &&
+        mixConfig.enabled &&
+        dur > 8 &&
+        dur - posSec <= Math.max(xf + 10, 16) &&
+        nativePreloadedForTrackId !== trackId &&
+        nativePreloadInFlightForId !== trackId &&
+        !(jamRoom.connected && !jamRoom.isHost) &&
+        player.repeat !== 'one'
+      ) {
+        nativePreloadInFlightForId = trackId;
+        void api.preloadNextTrack().then((preTr) => {
+          if (!preTr || (player.current_track?.id ?? '') !== trackId) return;
+          hybridPreloadedNextTrack = preTr;
+          if (automixPlannerMode === 'hybrid') {
+            scheduleHybridPlanForPair(curTr, preTr, false);
+          }
+          const rep = censorSourceFor(preTr);
+          const raw = rep ?? preTr.playbackUrl;
+          if (!raw) return;
+          const prox =
+            audioProxyPort > 0 && raw.startsWith('local://')
+              ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(raw.slice(8))}`
+              : audioProxyPort > 0 && raw.startsWith('http')
+                ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${preTr.source}&url=${encodeURIComponent(raw)}`
+                : raw;
+          const cueSec =
+            pendingHybridPlan?.toTrackId === preTr.id &&
+            Number.isFinite(pendingHybridPlan.inStartSourceSec) &&
+            pendingHybridPlan.inStartSourceSec > 0.4
+              ? pendingHybridPlan.inStartSourceSec
+              : 0;
+          void api.nativeAudioPreload(prox, cueSec).then((ok) => {
+            if (ok && (player.current_track?.id ?? '') === trackId) {
+              nativePreloadedForTrackId = trackId;
+              hybridDiag = { ...hybridDiag, preloadReady: true };
+              syncHybridDiagWindow();
+              console.info(`[automix-native] safety-net preload ready next="${preTr.title}" cue=${cueSec.toFixed(1)}s`);
+            }
+          });
+        }).catch(() => {});
       }
       if (
         player.is_playing &&
@@ -649,62 +698,79 @@
         nextTr &&
         xf > 0 &&
         mixConfig.enabled &&
-        automixPlannerMode === 'hybrid' &&
         !(jamRoom.connected && !jamRoom.isHost) &&
         player.repeat !== 'one' &&
         dur >= Math.max(xf + 4, 10) &&
         crossfadeTriggeredForId !== trackId &&
-        nativePreloadedForTrackId === trackId
+        (nativePreloadedForTrackId === trackId || Boolean(diag.standbyDeckReady))
       ) {
-        const plannedStartAt = safeStart ? safeStart.plannedStartSec : Math.max(0, dur - xf);
+        const plannedStartAt =
+          automixPlannerMode === 'hybrid' && safeStart
+            ? safeStart.plannedStartSec
+            : Math.max(0, dur - xf);
         const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
-        const shouldFire = safeStart && !safeStart.isLatePlan
-          ? posSec >= plannedStartAt - 0.15
-          : dur - posSec <= xf;
+        const shouldFire =
+          automixPlannerMode === 'hybrid' && safeStart && !safeStart.isLatePlan
+            ? posSec >= plannedStartAt - 0.15
+            : dur - posSec <= xf;
         if (shouldFire) {
           crossfadeTriggeredForId = trackId;
-          isNaturalEndTransition = true;
-          nativeScheduledTransitionTrackId = nextTr.id;
-          nativeEofAdvanceTrackId = trackId;
           const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
           const delaySec = Math.max(0, plannedStartAt - posSec);
           const errMs = computeTimingErrorMs(plannedStartAt, posSec);
-          const lockRes = lockExecutingTransition(hybridPlanSlots, {
-            fromTrackId: trackId,
-            toTrackId: nextTr.id,
-            fromDeck: activeDeck,
-            toDeck: activeDeck === 'A' ? 'B' : 'A',
-            queueGeneration: player.queue_revision ?? 0,
-            fallbackTransitionId: activePairPlanId || ++hybridTransitionSeq,
-            plannedStartSec: roundedPlanned,
-            actualStartSec: Math.round(posSec * 1000) / 1000,
-            timingErrorMs: errMs,
+          if (automixPlannerMode === 'hybrid') {
+            const lockRes = lockExecutingTransition(hybridPlanSlots, {
+              fromTrackId: trackId,
+              toTrackId: nextTr.id,
+              fromDeck: activeDeck,
+              toDeck: activeDeck === 'A' ? 'B' : 'A',
+              queueGeneration: player.queue_revision ?? 0,
+              fallbackTransitionId: activePairPlanId || ++hybridTransitionSeq,
+              plannedStartSec: roundedPlanned,
+              actualStartSec: Math.round(posSec * 1000) / 1000,
+              timingErrorMs: errMs,
+            });
+            hybridPlanSlots = lockRes.nextState;
+            pendingHybridPlan = hybridPlanSlots.pendingPlan;
+            hybridDiag = {
+              ...hybridDiag,
+              plannedStartSec: roundedPlanned,
+              actualStartSec: Math.round(posSec * 1000) / 1000,
+              timingErrorMs: errMs,
+            };
+            syncHybridDiagWindow();
+          }
+          console.info(
+            `[automix-native] trigger mode=${automixPlannerMode} pos=${posSec.toFixed(2)}/${dur.toFixed(1)}s planned=${roundedPlanned.toFixed(2)}s delay=${delaySec.toFixed(2)}s standby=${Boolean(diag.standbyDeckReady)}`
+          );
+          const schedPromise =
+            automixPlannerMode === 'hybrid'
+              ? api.nativeAudioScheduleRecipeTransition(
+                  withEffectiveAudio(curTr),
+                  withEffectiveAudio(nextTr),
+                  baseXf,
+                  posSec,
+                  automixTimelineMode,
+                  delaySec,
+                )
+              : api.nativeAudioScheduleTransition(mixConfig.preset, mixConfig.curve, delaySec, xf);
+          void schedPromise.then((schedFrame) => {
+            if (schedFrame !== null) {
+              isNaturalEndTransition = true;
+              nativeScheduledTransitionTrackId = nextTr.id;
+              nativeEofAdvanceTrackId = trackId;
+              void handleNext();
+            } else {
+              console.warn('[automix-native] schedule failed, falling back to EOF/normal advance');
+            }
           });
-          hybridPlanSlots = lockRes.nextState;
-          pendingHybridPlan = hybridPlanSlots.pendingPlan;
-          hybridDiag = {
-            ...hybridDiag,
-            plannedStartSec: roundedPlanned,
-            actualStartSec: Math.round(posSec * 1000) / 1000,
-            timingErrorMs: errMs,
-          };
-          syncHybridDiagWindow();
-          void api
-            .nativeAudioScheduleRecipeTransition(
-              withEffectiveAudio(curTr),
-              withEffectiveAudio(nextTr),
-              baseXf,
-              posSec,
-              automixTimelineMode,
-              delaySec,
-            )
-            .then(() => handleNext());
           return;
         }
       }
 
       if (
         player.is_playing &&
+        !diag.crossfadeActive &&
         (diag.eof || (diag.durationSec > 1 && diag.positionSec >= diag.durationSec - 0.15)) &&
         nativeEofAdvanceTrackId !== trackId
       ) {
@@ -849,6 +915,20 @@
       }
     };
     window.addEventListener('flowly:audio-engine-backend-changed', onBackendChange);
+    if (activeAppliedBackend === 'native' && api.isTauri()) {
+      void api
+        .setAudioEngineBackend('native')
+        .then((applied) => {
+          if (applied !== 'native') {
+            rollbackToWebAudio('startup_backend_rejected');
+          } else {
+            syncNativeEffects(effects);
+          }
+        })
+        .catch(() => {
+          rollbackToWebAudio('startup_backend_error');
+        });
+    }
 
     let unlistenAnalysis: (() => void) | null = null;
     if (api.isTauri()) {

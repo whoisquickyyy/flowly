@@ -11,7 +11,11 @@
   import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
   import { audioEngine } from '../audioEngine';
-  import { getAudioEngineBackend, setAudioEngineBackendState } from '../audioBackend.svelte';
+  import {
+    getAudioEngineBackend,
+    getPreferredAudioEngineBackend,
+    setPreferredAudioEngineBackend,
+  } from '../audioBackend.svelte';
   import { fetchHallOfFame, type FlowlyProfile, type HallOfFameEntry, type SupabaseSession } from '../supabase';
   import { planAutoTransition } from '../transitionPlanner';
   import type {
@@ -224,6 +228,7 @@
       : 'legacy'
   );
   const audioEngineBackend = $derived(getAudioEngineBackend());
+  const preferredAudioBackend = $derived(getPreferredAudioEngineBackend());
   let nativeAudioDiag = $state<NativeAudioDiagnostics | null>(null);
   let hybridDiag = $state<AutoMixHybridDiagnostics | null>(
     typeof window !== 'undefined'
@@ -295,8 +300,8 @@
   });
 
   function setAudioEngineBackend(backend: AudioEngineBackend) {
-    if (backend === getAudioEngineBackend()) return;
-    setAudioEngineBackendState(backend);
+    if (backend === getPreferredAudioEngineBackend() && backend === getAudioEngineBackend()) return;
+    setPreferredAudioEngineBackend(backend);
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('flowly:audio-engine-backend-changed', { detail: backend }));
     }

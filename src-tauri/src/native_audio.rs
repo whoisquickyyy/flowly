@@ -63,6 +63,8 @@ pub struct NativeAudioDiagnostics {
     pub executed_loop_mode: String,
     pub beat_sync_ratio: f64,
     pub timing_error_ms: f64,
+    pub crossfade_active: bool,
+    pub standby_deck_ready: bool,
 }
 
 fn ext_from_content_type(ct: Option<&str>) -> Option<String> {
@@ -505,6 +507,11 @@ impl NativeAudioController {
         if cue_sec.is_finite() && cue_sec > 0.25 {
             eng.seek_deck(target_deck, cue_sec).map_err(|e| e.to_string())?;
         }
+        let _ = eng.wait_deck_ready(target_deck, 200);
+        eprintln!(
+            "[native-audio] preload_prepared_at_cue deck={target_deck:?} cue={cue_sec:.2}s ready={}",
+            eng.is_deck_ready(target_deck)
+        );
         Ok(())
     }
 
@@ -521,6 +528,7 @@ impl NativeAudioController {
         };
         let from = eng.clock().active_deck();
         let to = from.other();
+        let _ = eng.wait_deck_ready(to, 150);
         if duration_sec <= 0.1 {
             let res = eng
                 .schedule_gapless(from, to, delay_sec)
@@ -529,6 +537,7 @@ impl NativeAudioController {
             self.executed_fx_style = "Gapless".to_string();
             self.executed_loop_mode = "None".to_string();
             self.beat_sync_ratio = 1.0;
+            eprintln!("[native-audio] schedule_gapless from={from:?} to={to:?} delay={delay_sec:.2}s");
             return Ok(res);
         }
         let res = eng
@@ -546,6 +555,10 @@ impl NativeAudioController {
         self.executed_fx_style = format!("{:?}", recipe.fx_style);
         self.executed_loop_mode = format!("{:?}", recipe.loop_mode);
         self.beat_sync_ratio = target_tempo_ratio;
+        eprintln!(
+            "[native-audio] schedule_recipe_transition from={from:?} to={to:?} recipe={} fx={:?} loop={:?} delay={delay_sec:.2}s dur={duration_sec:.2}s sync={target_tempo_ratio:.3}",
+            recipe.recipe_name, recipe.fx_style, recipe.loop_mode
+        );
         Ok(res)
     }
 
@@ -661,6 +674,8 @@ impl NativeAudioController {
                 executed_loop_mode: self.executed_loop_mode.clone(),
                 beat_sync_ratio: self.beat_sync_ratio,
                 timing_error_ms: snap.transition_timing_error_ms,
+                crossfade_active: snap.crossfade_active,
+                standby_deck_ready: eng.is_deck_ready(snap.active_deck.other()),
             }
         } else {
             NativeAudioDiagnostics {
@@ -686,6 +701,8 @@ impl NativeAudioController {
                 executed_loop_mode: self.executed_loop_mode.clone(),
                 beat_sync_ratio: self.beat_sync_ratio,
                 timing_error_ms: 0.0,
+                crossfade_active: false,
+                standby_deck_ready: false,
             }
         }
     }
