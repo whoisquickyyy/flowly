@@ -1,5 +1,6 @@
 pub mod compatibility;
 pub mod models;
+pub mod playlist_mix;
 pub mod queue_engine;
 pub mod shuffle;
 pub mod timeline;
@@ -7,6 +8,9 @@ pub mod timeline;
 pub use models::{
     AccountRecentHistory, CompatibilityWeights, MixCandidateInput, MixCompatibilityScore,
     RecentPlayEntry, SmartQueueDecision, SmartQueueRequest,
+};
+pub use playlist_mix::{
+    plan_playlist_mix, PlaylistMixCandidateInput, PlaylistMixResult, PlaylistMixTransitionSummary,
 };
 pub use queue_engine::{
     compute_adaptive_window_quota, pick_unexplored_candidate_index, plan_smart_queue,
@@ -30,6 +34,7 @@ mod tests {
             target_lufs: -14.0,
             preserve_pitch_tempo_sync: true,
             max_tempo_shift_ratio: 0.06,
+            timeline_mode: Default::default(),
         }
     }
 
@@ -100,9 +105,9 @@ mod tests {
             head_vocal: 0.2,
             tail_vocal: 0.2,
             phrases: vec![
-                TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.35, label: "intro".into() },
-                TrackPhraseSegment { start_sec: 12.0, end_sec: 165.0, energy: energy as f32, label: "chorus".into() },
-                TrackPhraseSegment { start_sec: 165.0, end_sec: dur, energy: 0.3, label: "outro".into() },
+                TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.35, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.0 },
+                TrackPhraseSegment { start_sec: 12.0, end_sec: 165.0, energy: energy as f32, label: "chorus".into(), vocal_density: 0.4, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.7 },
+                TrackPhraseSegment { start_sec: 165.0, end_sec: dur, energy: 0.3, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.5, confidence: 0.7, repetition_score: 0.0 },
             ],
             head_cue_sec: 1.0,
             tail_cue_sec: 166.0,
@@ -279,6 +284,79 @@ mod tests {
     }
 
     #[test]
+    fn tempo_first_avoids_162_to_111_energy_match_when_beatmatch_available() {
+        // Real bug scenario: 162 BPM 2B should NOT pick 111.1 BPM 1B (EnergyMatch)
+        // when a compatible 158 BPM (or 81 BPM half-time) candidate is available.
+        let cur = make_analysis("weezer", Some(162.0), Some("2B"), 0.65, 0.90);
+        let c_energy_match = cand("daisy", "2hollis", 0, Some(make_analysis("daisy", Some(111.1), Some("1B"), 0.65, 0.90)));
+        let c_compatible = cand("compat", "ArtistC", 1, Some(make_analysis("compat", Some(158.0), Some("5A"), 0.65, 0.90)));
+        let mut req = base_req(Some(cur), vec![c_energy_match, c_compatible]);
+        req.lookahead_depth = 3;
+        let d = plan_smart_queue(&req);
+
+        assert_eq!(d.selected_track_id.as_deref(), Some("compat"));
+        assert_eq!(d.compatible_candidate_count, 1);
+        assert!(matches!(
+            d.selected_score.unwrap().predicted_strategy,
+            TransitionStrategy::PhraseMix | TransitionStrategy::BeatBlend | TransitionStrategy::BassSwap
+        ));
+    }
+
+    #[test]
+    fn playlist_mix_reorders_preserves_duplicates_and_pinned_pairs() {
+        let items = vec![
+            PlaylistMixCandidateInput {
+                entry_id: "e1".into(),
+                track_id: "t_dup".into(),
+                artist: "A".into(),
+                duration_sec: 180.0,
+                original_index: 0,
+                analysis: Some(make_analysis("t_dup", Some(120.0), Some("8A"), 0.65, 0.9)),
+                has_manual_transition: false,
+                is_pinned_with_prev: false,
+            },
+            PlaylistMixCandidateInput {
+                entry_id: "e2".into(),
+                track_id: "t_far".into(),
+                artist: "B".into(),
+                duration_sec: 180.0,
+                original_index: 1,
+                analysis: Some(make_analysis("t_far", Some(90.0), Some("2A"), 0.65, 0.9)),
+                has_manual_transition: false,
+                is_pinned_with_prev: false,
+            },
+            PlaylistMixCandidateInput {
+                entry_id: "e3".into(),
+                track_id: "t_match".into(),
+                artist: "C".into(),
+                duration_sec: 180.0,
+                original_index: 2,
+                analysis: Some(make_analysis("t_match", Some(122.0), Some("8A"), 0.65, 0.9)),
+                has_manual_transition: true,
+                is_pinned_with_prev: false,
+            },
+            PlaylistMixCandidateInput {
+                entry_id: "e4".into(),
+                track_id: "t_dup".into(), // intentional duplicate track_id
+                artist: "A".into(),
+                duration_sec: 180.0,
+                original_index: 3,
+                analysis: Some(make_analysis("t_dup", Some(120.0), Some("8A"), 0.65, 0.9)),
+                has_manual_transition: false,
+                is_pinned_with_prev: true, // pinned right after e3
+            },
+        ];
+
+        let res = plan_playlist_mix(&items, &default_settings());
+        assert_eq!(res.total_count, 4);
+        assert_eq!(res.reordered_entry_ids.len(), 4);
+        // e3 should be chosen right after e1 (120 -> 122 BPM), and e4 stays pinned right after e3
+        assert_eq!(res.reordered_entry_ids, vec!["e1", "e3", "e4", "e2"]);
+        assert_eq!(res.transitions.len(), 3);
+        assert!(res.compatible_pairs_count >= 2);
+    }
+
+    #[test]
     fn adaptive_window_quota_scales_from_11_5_to_16_0() {
         let q_low = compute_adaptive_window_quota(16, 10, 90);
         assert_eq!((q_low.analyzed_quota, q_low.unexplored_quota, q_low.unexplored_cadence), (10, 6, 3));
@@ -332,14 +410,11 @@ mod tests {
         assert_eq!(original_unshuffled, ids);
 
         let cur_id = tl.current().unwrap().track_id.clone();
-        // Simulate user removing t3 and reordering remaining
         let modified: Vec<String> = tl.entries.iter().filter(|e| e.track_id != "t3").map(|e| e.track_id.clone()).collect();
         tl.reconcile_queue_order(&modified, Some(&cur_id));
-        // Unshuffled entries still has original order minus t3
         let restored_ids: Vec<String> = tl.unshuffled_entries.iter().map(|e| e.track_id.clone()).collect();
         assert_eq!(restored_ids, vec!["t0", "t1", "t2", "t4", "t5"]);
 
-        // Switch to SmartMix and protect prepared next entry
         tl.set_order_mode(timeline::TimelineOrderMode::SmartMix, 123);
         let prepared_next = tl.entries[1].clone();
         tl.protect_next_entry();

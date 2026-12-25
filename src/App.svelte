@@ -354,7 +354,7 @@
   }
 
   function pushTransitionHistory(entry: import('./lib/types').TransitionHistoryEntry) {
-    const next = [entry, ...hybridDiag.transitionHistory].slice(0, 20);
+    const next = [entry, ...hybridDiag.transitionHistory].slice(0, 30);
     hybridDiag = { ...hybridDiag, transitionHistory: next };
   }
 
@@ -2732,6 +2732,8 @@
                 pushTransitionHistory({
                   strategy: hp.strategy,
                   executedPlanner: isMusicalHybridStrategy(hp.strategy) ? 'hybrid' : 'smooth_fade_fallback',
+                  requestedRecipe: hp.requestedRecipe?.recipeName ?? null,
+                  executedRecipe: hp.executedRecipe ?? null,
                   readinessA: hp.fromAnalysisReady ? 'ready' : 'missing',
                   readinessB: hp.toAnalysisReady ? 'ready' : 'missing',
                   planningTimeUs: hp.planningTimeUs,

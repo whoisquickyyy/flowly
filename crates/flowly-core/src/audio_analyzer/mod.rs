@@ -481,6 +481,7 @@ mod tests {
                 target_lufs: -14.0,
                 preserve_pitch_tempo_sync: true,
                 max_tempo_shift_ratio: 0.06,
+                timeline_mode: Default::default(),
             },
             manual_override: None,
             account_epoch: 1,
@@ -577,6 +578,142 @@ mod tests {
         );
         assert!(plan.failed_condition_detail.is_some());
         assert!(!plan.rejected_strategies.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v4_lazy_cache_migration_loads_v3_and_v2() {
+        let dir = temp_cache_dir("lazy_migration_v4");
+        let v3_dir = dir.join("audio_analysis_v3");
+        std::fs::create_dir_all(&v3_dir).unwrap();
+
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        hasher.update(b"track:v3_legacy");
+        let hex: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+        // Simulate a v3 JSON without Phase 18D fields (vocal_density, vocal_confidence, confidence, repetition_score)
+        let v3_json = serde_json::json!({
+            "schema_version": 3,
+            "track_id": "track:v3_legacy",
+            "duration_sec": 180.0,
+            "sample_rate_hz": 44100,
+            "channels": 2,
+            "bpm": 124.0,
+            "bpm_confidence": 0.9,
+            "bpm_reliability": "Reliable",
+            "tempo_stability": 0.95,
+            "head_tempo_stability": 0.94,
+            "tail_tempo_stability": 0.94,
+            "half_double_ambiguous": false,
+            "beat_grid_sec": [0.5, 0.98],
+            "downbeats_sec": [0.5],
+            "first_downbeat_sec": 0.5,
+            "beat_grid_confidence": 0.85,
+            "downbeat_confidence": 0.8,
+            "beat_grid_reliability": "Reliable",
+            "key_name": "A minor",
+            "camelot_key": "8A",
+            "key_confidence": 0.8,
+            "key_reliability": "Reliable",
+            "integrated_lufs": -9.0,
+            "loudness_range_lu": 6.0,
+            "sample_peak_db": -0.5,
+            "loudness_reliability": "Reliable",
+            "waveform_overview": [0.5, 0.6],
+            "waveform_detail": [0.5, 0.6],
+            "head_peaks": [0.4],
+            "tail_peaks": [0.3],
+            "energy_curve": [0.4, 0.8, 0.3],
+            "average_energy": 0.65,
+            "head_vocal": 0.2,
+            "tail_vocal": 0.15,
+            "phrases": [
+                { "start_sec": 0.0, "end_sec": 12.0, "energy": 0.35, "label": "intro" }
+            ],
+            "head_cue_sec": 0.5,
+            "tail_cue_sec": 168.0,
+            "cue_reliability": "Reliable",
+            "limitations": []
+        });
+        std::fs::write(v3_dir.join(format!("{}.json", hex)), serde_json::to_vec(&v3_json).unwrap()).unwrap();
+
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let loaded = engine.get_cached("track:v3_legacy").expect("v3 cache should migrate lazily");
+        assert_eq!(loaded.track_id, "track:v3_legacy");
+        assert_eq!(loaded.schema_version, 3);
+        assert_eq!(loaded.phrases.len(), 1);
+        assert_eq!(loaded.phrases[0].label, "intro");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structure_analysis_detects_phrases_repetition_and_honest_vocal_confidence() {
+        let dir = temp_cache_dir("structure_v4");
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let sr = 44100u32;
+
+        // Build a 48s structured track at 120 BPM:
+        // 0..8s: quiet intro (low amplitude)
+        // 8..16s: buildup (rising mid-high tone + beat)
+        // 16..28s: high-energy drop/chorus (strong beat + 440Hz harmony)
+        // 28..32s: instrumental pause (quiet ambient pad, no kick)
+        // 32..42s: repeated chorus (same harmony & beat)
+        // 42..48s: outro (decay)
+        let mut pcm = Vec::new();
+        let intro = synth_beat_track(sr, 8.0, 120.0, false).into_iter().map(|s| s * 0.25).collect::<Vec<_>>();
+        pcm.extend(intro);
+
+        let buildup_len = (sr as f64 * 8.0) as usize;
+        let mut buildup = synth_beat_track(sr, 8.0, 120.0, true);
+        for (i, s) in buildup.iter_mut().enumerate() {
+            let progress = i as f32 / buildup_len as f32;
+            let t = i as f32 / sr as f32;
+            *s = *s * (0.35 + 0.55 * progress) + (2.0 * std::f32::consts::PI * 1100.0 * t).sin() * 0.22 * progress;
+        }
+        pcm.extend(buildup);
+
+        let mut chorus = synth_beat_track(sr, 12.0, 120.0, true);
+        for (i, s) in chorus.iter_mut().enumerate() {
+            let t = i as f32 / sr as f32;
+            *s = (*s * 0.9 + (2.0 * std::f32::consts::PI * 440.0 * t).sin() * 0.25).clamp(-0.98, 0.98);
+        }
+        pcm.extend(chorus.clone());
+
+        let pause = vec![0.005f32; (sr as f64 * 4.0) as usize];
+        pcm.extend(pause);
+
+        pcm.extend(chorus[..(sr as f64 * 10.0) as usize].to_vec());
+        let outro = synth_beat_track(sr, 6.0, 120.0, false).into_iter().map(|s| s * 0.20).collect::<Vec<_>>();
+        pcm.extend(outro);
+
+        let s = engine.begin_session("structured_v4".into(), sr, 2, 48.0);
+        feed_chunks(&s, &pcm, 16384);
+        let r = s.finish().expect("structured analysis");
+
+        assert_eq!(r.schema_version, 4);
+        assert!(r.phrases.len() >= 4, "expected >= 4 phrases, got {}", r.phrases.len());
+        assert!(
+            r.phrases.iter().any(|p| p.label == "intro"),
+            "expected intro phrase in {:?}",
+            r.phrases.iter().map(|p| &p.label).collect::<Vec<_>>()
+        );
+        assert!(
+            r.phrases.iter().any(|p| p.label == "outro" || p.label == "instrumental_pause"),
+            "expected outro or instrumental_pause in {:?}",
+            r.phrases.iter().map(|p| &p.label).collect::<Vec<_>>()
+        );
+        assert!(
+            r.phrases.iter().any(|p| p.repetition_score > 0.45),
+            "expected repeated chorus to have repetition_score > 0.45, got {:?}",
+            r.phrases.iter().map(|p| p.repetition_score).collect::<Vec<_>>()
+        );
+        for p in &r.phrases {
+            assert!(p.confidence >= 0.0 && p.confidence <= 1.0);
+            assert!(p.vocal_density >= 0.0 && p.vocal_density <= 1.0);
+            // Honest cap: without Neural Stems, heuristic vocal_confidence must never claim 1.0 certainty
+            assert!(p.vocal_confidence <= 0.75, "vocal_confidence too high without stems: {}", p.vocal_confidence);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

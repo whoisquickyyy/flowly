@@ -167,13 +167,14 @@ pub fn score_candidate_pair(
         + structure_vocal_score * weights.structure_vocal)
         / w_sum;
 
-    // Strategy bonus/penalty: avoid choosing non-mixable pair over genuinely mixable one
+    // Strategy tiering (Tempo-First): genuinely mixable beatmatched transitions
+    // outrank EnergyMatch / SmoothFade when compatible analyzed candidates exist.
     match plan.strategy {
-        TransitionStrategy::PhraseMix => total_score += 5.0,
-        TransitionStrategy::BeatBlend => total_score += 3.5,
-        TransitionStrategy::BassSwap => total_score += 2.0,
-        TransitionStrategy::EnergyMatch => total_score -= 4.0,
-        TransitionStrategy::SmoothFade => total_score -= 6.0,
+        TransitionStrategy::PhraseMix => total_score += 8.0,
+        TransitionStrategy::BeatBlend => total_score += 6.0,
+        TransitionStrategy::BassSwap => total_score += 4.0,
+        TransitionStrategy::EnergyMatch => total_score -= 12.0,
+        TransitionStrategy::SmoothFade => total_score -= 16.0,
         _ => {}
     }
 
@@ -190,9 +191,10 @@ pub fn score_candidate_pair(
         total_score -= artist_penalty.min(26.0);
     }
 
+    let mut display_score = total_score.clamp(0.0, 100.0);
     // Starvation protection: prevent postponing any track indefinitely
     if cand.deferred_count >= 4 {
-        total_score += ((cand.deferred_count - 3) as f64 * 20.0).min(80.0);
+        display_score = (display_score + ((cand.deferred_count - 3) as f64 * 25.0)).min(150.0);
     }
 
     let confidence = ((tempo_conf * 0.45 + key_conf * 0.30 + energy_conf * 0.25)
@@ -212,7 +214,7 @@ pub fn score_candidate_pair(
 
     MixCompatibilityScore {
         track_id: cand.track_id.clone(),
-        total_score: (total_score.clamp(0.0, 100.0) * 10.0).round() / 10.0,
+        total_score: (display_score.min(100.0) * 10.0).round() / 10.0,
         confidence: (confidence * 100.0).round() / 100.0,
         tempo_score: (tempo_score * 10.0).round() / 10.0,
         harmonic_score: (harmonic_score * 10.0).round() / 10.0,

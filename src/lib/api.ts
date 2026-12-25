@@ -467,6 +467,7 @@ export async function planHybridTransition(
   toTrack: Track,
   preferredCrossfadeSec: number,
   fromPositionSec?: number,
+  timelineMode?: import('./types').AutoMixTimelineMode,
 ): Promise<HybridTransitionPlan | null> {
   if (!isTauri()) return null;
   return invoke<HybridTransitionPlan>('plan_hybrid_transition', {
@@ -474,6 +475,7 @@ export async function planHybridTransition(
     toTrack,
     preferredCrossfadeSec,
     fromPositionSec,
+    timelineMode,
   });
 }
 

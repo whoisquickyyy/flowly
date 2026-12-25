@@ -76,6 +76,7 @@ pub struct SmartQueueDecision {
     pub reordered_track_ids: Vec<String>,
     pub candidate_count: u32,
     pub analyzed_candidate_count: u32,
+    pub compatible_candidate_count: u32,
     pub selected_score: Option<MixCompatibilityScore>,
     pub original_next_score: Option<MixCompatibilityScore>,
     pub selection_reason: String,

@@ -733,6 +733,7 @@ async fn play_track_inner_with_order(
                             target_lufs: -14.0,
                             preserve_pitch_tempo_sync: true,
                             max_tempo_shift_ratio: 0.06,
+                            timeline_mode: Default::default(),
                         },
                         &Default::default(),
                         0,
@@ -3769,13 +3770,22 @@ pub async fn shadow_compare_transition(
     preferred_crossfade_sec: f64,
 ) -> Result<crate::analysis_v2::ShadowComparisonReport, String> {
     let target_lufs = state.effects.read().await.loudness_target_lufs;
-    let auth_epoch = state.registry.read().await.yandex.auth_epoch();
+    let (account_scope, quality, auth_epoch) = {
+        let reg = state.registry.read().await;
+        (
+            reg.yandex.account_scope(),
+            reg.yandex.quality(),
+            reg.yandex.auth_epoch(),
+        )
+    };
     let queue_gen = state.player.read().await.queue_generation;
     Ok(state.analysis_v2.shadow_plan(
         &from_track,
         &to_track,
         preferred_crossfade_sec,
         target_lufs,
+        &account_scope,
+        quality,
         auth_epoch,
         queue_gen,
     ))
@@ -3788,9 +3798,17 @@ pub async fn plan_hybrid_transition(
     to_track: Track,
     preferred_crossfade_sec: f64,
     from_position_sec: Option<f64>,
+    timeline_mode: Option<String>,
 ) -> Result<crate::analysis_v2::HybridTransitionPlanDto, String> {
     let target_lufs = state.effects.read().await.loudness_target_lufs;
-    let auth_epoch = state.registry.read().await.yandex.auth_epoch();
+    let (account_scope, quality, auth_epoch) = {
+        let reg = state.registry.read().await;
+        (
+            reg.yandex.account_scope(),
+            reg.yandex.quality(),
+            reg.yandex.auth_epoch(),
+        )
+    };
     let (queue_gen, cur_pos) = {
         let p = state.player.read().await;
         (p.queue_generation, p.position_sec as f64)
@@ -3801,8 +3819,11 @@ pub async fn plan_hybrid_transition(
         preferred_crossfade_sec,
         from_position_sec.unwrap_or(cur_pos),
         target_lufs,
+        &account_scope,
+        quality,
         auth_epoch,
         queue_gen,
+        timeline_mode.as_deref(),
     ))
 }
 

@@ -264,6 +264,7 @@ pub fn apply_smart_mix_on_timeline_with_history(
         target_lufs: effects.loudness_target_lufs,
         preserve_pitch_tempo_sync: true,
         max_tempo_shift_ratio: 0.06,
+        timeline_mode: Default::default(),
     };
 
     let mut ranked_analyzed: Vec<(usize, f64)> = sampled_analyzed
@@ -952,9 +953,9 @@ mod tests {
             head_vocal: 0.15,
             tail_vocal: 0.15,
             phrases: vec![
-                TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.35, label: "intro".into() },
-                TrackPhraseSegment { start_sec: 12.0, end_sec: 165.0, energy: energy as f32, label: "chorus".into() },
-                TrackPhraseSegment { start_sec: 165.0, end_sec: dur, energy: 0.3, label: "outro".into() },
+                TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.35, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.7, repetition_score: 0.0 },
+                TrackPhraseSegment { start_sec: 12.0, end_sec: 165.0, energy: energy as f32, label: "chorus".into(), vocal_density: 0.4, vocal_confidence: 0.6, confidence: 0.8, repetition_score: 0.7 },
+                TrackPhraseSegment { start_sec: 165.0, end_sec: dur, energy: 0.3, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.7, repetition_score: 0.0 },
             ],
             head_cue_sec: 1.0,
             tail_cue_sec: 166.0,
@@ -1001,6 +1002,7 @@ mod tests {
                     target_lufs: -14.0,
                     preserve_pitch_tempo_sync: true,
                     max_tempo_shift_ratio: 0.06,
+                    timeline_mode: Default::default(),
                 },
                 weights: None,
                 window_size: 16,
@@ -1198,6 +1200,7 @@ mod tests {
                 target_lufs: -14.0,
                 preserve_pitch_tempo_sync: true,
                 max_tempo_shift_ratio: 0.06,
+                timeline_mode: Default::default(),
             },
             weights: None,
             window_size: 16,

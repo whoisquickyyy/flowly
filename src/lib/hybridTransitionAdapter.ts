@@ -11,6 +11,8 @@ export interface HybridExecutionParams {
   targetTempoRatio: number;
   reason: string;
   fallbackReason: string | null;
+  requestedRecipe: string | null;
+  executedRecipe: string | null;
   fxPlan: TransitionFxPlan | null;
 }
 
@@ -85,6 +87,8 @@ export function mapHybridPlanToExecution(
     targetTempoRatio: beatmatchAllowed ? plan.targetTempoRatio : 1.0,
     reason: plan.reasons[0] ?? `${plan.strategy} (conf ${Math.round(plan.confidence * 100)}%)`,
     fallbackReason: plan.fallbackReason,
+    requestedRecipe: plan.requestedRecipe?.recipeName ?? null,
+    executedRecipe: plan.executedRecipe ?? null,
     fxPlan: plan.fxPlan ?? null,
   };
 }

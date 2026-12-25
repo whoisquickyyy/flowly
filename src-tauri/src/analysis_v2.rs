@@ -8,8 +8,9 @@ use flowly_core::audio_analyzer::{
     AnalysisReliability, AudioAnalysisV2, AudioAnalyzerEngine, AUDIO_ANALYSIS_SCHEMA_VERSION,
 };
 use flowly_core::transition_planner::{
-    build_fx_plan_from_transition, AutoMixSettingsInput, TransitionFxPlan, TransitionPlan,
-    TransitionPlanRequest, TransitionPlannerEngine,
+    build_fx_plan_from_transition, AutoMixSettingsInput, AutoMixTimelineMode, TransitionFxPlan,
+    TransitionFxStyle, TransitionLoopMode, TransitionPlan, TransitionPlanRequest,
+    TransitionPlannerEngine, TransitionRecipe,
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::audio::SampleBuffer;
@@ -111,6 +112,68 @@ pub struct AnalysisDiagnostics {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct TransitionRecipeDto {
+    pub recipe_name: String,
+    pub gain_profile: String,
+    pub eq_mode: String,
+    pub filter_mode: String,
+    pub tempo_mode: String,
+    pub loop_mode: String,
+    pub loop_duration_beats: u32,
+    pub fx_style: String,
+    pub vocal_pocket_db: f64,
+    pub echo_tail_wet: f64,
+    pub reverb_wash_wet: f64,
+    pub drop_swap_active: bool,
+    pub suitability_score: f64,
+    pub selection_reasons: Vec<String>,
+}
+
+impl From<&TransitionRecipe> for TransitionRecipeDto {
+    fn from(r: &TransitionRecipe) -> Self {
+        Self {
+            recipe_name: r.recipe_name.clone(),
+            gain_profile: format!("{:?}", r.gain_profile),
+            eq_mode: format!("{:?}", r.eq_mode),
+            filter_mode: format!("{:?}", r.filter_mode),
+            tempo_mode: format!("{:?}", r.tempo_mode),
+            loop_mode: format!("{:?}", r.loop_mode),
+            loop_duration_beats: r.loop_duration_beats,
+            fx_style: format!("{:?}", r.fx_style),
+            vocal_pocket_db: r.vocal_pocket_db,
+            echo_tail_wet: r.echo_tail_wet,
+            reverb_wash_wet: r.reverb_wash_wet,
+            drop_swap_active: r.drop_swap_active,
+            suitability_score: r.suitability_score,
+            selection_reasons: r.selection_reasons.clone(),
+        }
+    }
+}
+
+/// Maps `TransitionRecipe` to what Desktop Native Audio (7.6A) can honestly execute
+/// before 7.6B adds per-deck BeatLoop / EchoOut / ReverbWash / VinylBrake to `fx_executor.rs`.
+pub fn map_recipe_to_desktop_executed_recipe(recipe: &TransitionRecipe) -> String {
+    let base_supported = match recipe.fx_style {
+        TransitionFxStyle::SmoothFade => "SmoothFade",
+        TransitionFxStyle::Rise => "Rise",
+        TransitionFxStyle::Muffle => "Muffle",
+        TransitionFxStyle::BassSwap => "BassSwap",
+        TransitionFxStyle::BassCut => "BassCut",
+        TransitionFxStyle::FilterCut => "FilterCut",
+        TransitionFxStyle::EchoTail => "BassCut (fallback from EchoTail)",
+        TransitionFxStyle::VinylBrake => "Muffle (fallback from VinylBrake)",
+        TransitionFxStyle::TapeWhoosh => "Rise (fallback from TapeWhoosh)",
+        TransitionFxStyle::CleanWhip => "FilterCut (fallback from CleanWhip)",
+    };
+    if recipe.loop_mode != TransitionLoopMode::None {
+        format!("{base_supported} (no-loop fallback)")
+    } else {
+        base_supported.to_string()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HybridTransitionPlanDto {
     pub from_track_id: String,
     pub to_track_id: String,
@@ -120,6 +183,7 @@ pub struct HybridTransitionPlanDto {
     pub out_start_source_sec: f64,
     pub out_end_source_sec: f64,
     pub in_start_source_sec: f64,
+    pub alternative_in_cues_sec: Vec<f64>,
     pub duration_sec: f64,
     pub from_bpm: Option<f64>,
     pub to_bpm: Option<f64>,
@@ -141,6 +205,9 @@ pub struct HybridTransitionPlanDto {
     pub to_analysis_ready: bool,
     pub reasons: Vec<String>,
     pub planning_time_us: u64,
+    pub timeline_mode: String,
+    pub requested_recipe: TransitionRecipeDto,
+    pub executed_recipe: String,
     pub fx_plan: TransitionFxPlan,
 }
 
@@ -401,6 +468,7 @@ pub fn decode_and_analyze_file(
 #[derive(Clone)]
 struct QueuedJob {
     track: Track,
+    effective_key: String,
     audio_path: PathBuf,
     #[allow(dead_code)]
     priority: AnalysisPriority,
@@ -431,6 +499,7 @@ fn now_epoch_ms() -> u64 {
 #[derive(Debug, Clone)]
 struct PendingCacheJob {
     track: Track,
+    effective_key: String,
     priority: AnalysisPriority,
     created_at_ms: u64,
     retries: u8,
@@ -594,6 +663,65 @@ impl AnalysisCoordinator {
             .map(|(p, _)| p)
     }
 
+    fn fnv1a_64_hex(s: &str) -> String {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in s.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    }
+
+    /// Unified cache/planning key across analysis, cache, planning, and preload.
+    /// Isolates UNCUT/UGC replacements, local overrides, account scope, and quality.
+    pub fn effective_analysis_key(track: &Track, account_scope: &str, quality: u8) -> String {
+        let scope = if account_scope.trim().is_empty() {
+            "default"
+        } else {
+            account_scope.trim()
+        };
+        let url = track.playback_url.as_deref().map(str::trim).unwrap_or("");
+        if track.source == SourceKind::Local || url.starts_with("local://") {
+            if url.is_empty() {
+                return track.id.clone();
+            }
+            return format!("{}#local_{}", track.id, Self::fnv1a_64_hex(url));
+        }
+        if track.source == SourceKind::Yandex {
+            let is_ym = url.is_empty()
+                || url.contains("yandex.net")
+                || url.contains("yandex.ru")
+                || url.contains("/get-mp3/");
+            if is_ym {
+                return format!("{}#ym_{}_q{}", track.id, scope, quality);
+            }
+            return format!("{}#ext_{}", track.id, Self::fnv1a_64_hex(url));
+        }
+        if url.is_empty() {
+            track.id.clone()
+        } else {
+            format!("{}#sc_{}", track.id, Self::fnv1a_64_hex(url))
+        }
+    }
+
+    pub fn get_cached_for_track(
+        &self,
+        track: &Track,
+        account_scope: &str,
+        quality: u8,
+    ) -> Option<AudioAnalysisV2> {
+        let eff_key = Self::effective_analysis_key(track, account_scope, quality);
+        if let Some(a) = self.engine.get_cached(&eff_key) {
+            return Some(a);
+        }
+        let is_replacement =
+            eff_key.contains("#ext_") || (track.id.starts_with("ym:") && eff_key.contains("#local_"));
+        if !is_replacement && eff_key != track.id {
+            return self.engine.get_cached(&track.id);
+        }
+        None
+    }
+
     fn effective_audio_version_key(
         track: &Track,
         account_scope: &str,
@@ -631,29 +759,35 @@ impl AnalysisCoordinator {
     ) -> Option<LegacyAnalysisSnapshot> {
         self.cancel_stale_pending();
         self.requested_count.fetch_add(1, Ordering::Relaxed);
+        let eff_key = Self::effective_analysis_key(&track, account_scope, quality);
         let version_key = Self::effective_audio_version_key(&track, account_scope, quality);
         let version_mismatch = version_key.as_ref().is_some_and(|vk| {
             self.analyzed_audio_keys
                 .lock()
                 .ok()
-                .and_then(|m| m.get(&track.id).cloned())
+                .and_then(|m| m.get(&eff_key).cloned())
                 .is_some_and(|prev| &prev != vk)
         });
+        let mut legacy_snapshot_for_fallback: Option<LegacyAnalysisSnapshot> = None;
         if !version_mismatch {
-            if let Some(cached) = self.engine.get_cached(&track.id) {
+            if let Some(cached) = self.engine.get_cached(&eff_key) {
                 if let Some(ref vk) = version_key {
                     if let Ok(mut m) = self.analyzed_audio_keys.lock() {
-                        m.entry(track.id.clone()).or_insert_with(|| vk.clone());
+                        m.entry(eff_key.clone()).or_insert_with(|| vk.clone());
                     }
                 }
-                self.cache_hits.fetch_add(1, Ordering::Relaxed);
-                self.set_job_state(&track.id, AnalysisJobState::Ready);
-                return Some(to_legacy_snapshot(&cached));
+                if cached.schema_version >= AUDIO_ANALYSIS_SCHEMA_VERSION {
+                    self.cache_hits.fetch_add(1, Ordering::Relaxed);
+                    self.set_job_state(&track.id, AnalysisJobState::Ready);
+                    return Some(to_legacy_snapshot(&cached));
+                }
+                // Lazy-migrated v2/v3 cache: usable for playback/normalization, NOT full v4
+                legacy_snapshot_for_fallback = Some(to_legacy_snapshot(&cached));
             }
         }
         if let Some(ref vk) = version_key {
             if let Ok(mut m) = self.analyzed_audio_keys.lock() {
-                m.insert(track.id.clone(), vk.clone());
+                m.insert(eff_key.clone(), vk.clone());
             }
         }
         self.cache_misses.fetch_add(1, Ordering::Relaxed);
@@ -662,8 +796,8 @@ impl AnalysisCoordinator {
             Self::resolve_ready_audio_path(&track, track_cache, account_scope, quality, auth_epoch)
         {
             self.audio_cache_hits.fetch_add(1, Ordering::Relaxed);
-            self.enqueue_with_path(track, priority, audio_path);
-            return None;
+            self.enqueue_with_path(track, eff_key, priority, audio_path);
+            return legacy_snapshot_for_fallback;
         }
 
         // Cache file is not ready yet (.part downloading or pending): register deferred job
@@ -687,6 +821,7 @@ impl AnalysisCoordinator {
                                 existing.priority = priority;
                             }
                             existing.track = track;
+                            existing.effective_key = eff_key;
                         }
                     } else {
                         if pending.len() >= 64 {
@@ -704,6 +839,7 @@ impl AnalysisCoordinator {
                             scoped_key,
                             PendingCacheJob {
                                 track,
+                                effective_key: eff_key,
                                 priority,
                                 created_at_ms: now_epoch_ms(),
                                 retries: 0,
@@ -732,7 +868,7 @@ impl AnalysisCoordinator {
                 *r = Some(format!("Local audio file missing for {}", track.id));
             }
         }
-        None
+        legacy_snapshot_for_fallback
     }
 
     pub fn on_cache_committed(self: &Arc<Self>, scoped_key: &str, path: &Path) {
@@ -743,7 +879,11 @@ impl AnalysisCoordinator {
             .ok()
             .and_then(|mut p| p.remove(scoped_key));
         if let Some(mut job) = job {
-            if self.engine.get_cached(&job.track.id).is_some() {
+            if self
+                .engine
+                .get_cached(&job.effective_key)
+                .is_some_and(|a| a.schema_version >= AUDIO_ANALYSIS_SCHEMA_VERSION)
+            {
                 self.set_job_state(&job.track.id, AnalysisJobState::Ready);
                 return;
             }
@@ -764,26 +904,27 @@ impl AnalysisCoordinator {
                 }
                 return;
             }
-            self.enqueue_with_path(job.track, job.priority, path.to_path_buf());
+            self.enqueue_with_path(job.track, job.effective_key, job.priority, path.to_path_buf());
         }
     }
 
     fn enqueue_with_path(
         self: &Arc<Self>,
         track: Track,
+        effective_key: String,
         priority: AnalysisPriority,
         audio_path: PathBuf,
     ) {
         {
             let inf = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if inf.contains(&track.id) {
+            if inf.contains(&effective_key) {
                 self.dedup_hits.fetch_add(1, Ordering::Relaxed);
                 return;
             }
         }
         {
             let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = q.iter_mut().find(|j| j.track.id == track.id) {
+            if let Some(existing) = q.iter_mut().find(|j| j.effective_key == effective_key) {
                 self.dedup_hits.fetch_add(1, Ordering::Relaxed);
                 if (priority as u8) < (existing.priority as u8) {
                     existing.priority = priority;
@@ -793,6 +934,7 @@ impl AnalysisCoordinator {
             self.set_job_state(&track.id, AnalysisJobState::Queued);
             let job = QueuedJob {
                 track,
+                effective_key,
                 audio_path,
                 priority,
             };
@@ -828,7 +970,7 @@ impl AnalysisCoordinator {
         };
         {
             let mut inf = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-            if !inf.insert(job.track.id.clone()) {
+            if !inf.insert(job.effective_key.clone()) {
                 return;
             }
         }
@@ -838,13 +980,14 @@ impl AnalysisCoordinator {
         let engine = Arc::clone(&self.engine);
         let index = Arc::clone(&self.index);
         let track_id = job.track.id.clone();
+        let effective_key = job.effective_key.clone();
         let source = job.track.source;
         let dur = job.track.duration as f64;
         let path = job.audio_path;
 
         let started = Instant::now();
         let res = tokio::task::spawn_blocking(move || {
-            decode_and_analyze_file(&engine, &track_id, &path, dur)
+            decode_and_analyze_file(&engine, &effective_key, &path, dur)
         })
         .await;
 
@@ -853,13 +996,14 @@ impl AnalysisCoordinator {
         self.in_flight
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&job.track.id);
+            .remove(&job.effective_key);
 
         match res {
             Ok(Ok((analysis, peak_bytes))) => {
-                let ready_id = analysis.track_id.clone();
-                self.set_job_state(&ready_id, AnalysisJobState::Ready);
-                index.upsert_from_analysis(source, &analysis);
+                let mut index_analysis = analysis;
+                index_analysis.track_id = track_id.clone();
+                self.set_job_state(&track_id, AnalysisJobState::Ready);
+                index.upsert_from_analysis(source, &index_analysis);
                 self.last_duration_ms.store(elapsed_ms, Ordering::Relaxed);
                 self.total_duration_ms.fetch_add(elapsed_ms, Ordering::Relaxed);
                 self.analyzed_count.fetch_add(1, Ordering::Relaxed);
@@ -868,7 +1012,7 @@ impl AnalysisCoordinator {
                 if let Ok(g) = self.app_handle.lock() {
                     if let Some(ref handle) = *g {
                         use tauri::Emitter;
-                        let _ = handle.emit("analysis-v2-ready", ready_id);
+                        let _ = handle.emit("analysis-v2-ready", track_id);
                     }
                 }
             }
@@ -936,13 +1080,13 @@ impl AnalysisCoordinator {
         to_track: &Track,
         preferred_crossfade_sec: f64,
         target_lufs: f64,
+        account_scope: &str,
+        quality: u8,
         account_epoch: u64,
         queue_generation: u64,
     ) -> ShadowComparisonReport {
-        let from_analysis = self.engine.get_cached(&from_track.id);
-        let to_analysis = self.engine.get_cached(&to_track.id);
-        let from_analysis_ready = from_analysis.is_some();
-        let to_analysis_ready = to_analysis.is_some();
+        let from_analysis = self.get_cached_for_track(from_track, account_scope, quality);
+        let to_analysis = self.get_cached_for_track(to_track, account_scope, quality);
         let plan: TransitionPlan = self.planner.plan(&TransitionPlanRequest {
             from_track_id: from_track.id.clone(),
             to_track_id: to_track.id.clone(),
@@ -958,6 +1102,7 @@ impl AnalysisCoordinator {
                 target_lufs,
                 preserve_pitch_tempo_sync: true,
                 max_tempo_shift_ratio: 0.12,
+                timeline_mode: AutoMixTimelineMode::Intelligent,
             },
             manual_override: None,
             account_epoch,
@@ -976,7 +1121,16 @@ impl AnalysisCoordinator {
         }
     }
 
+    pub fn parse_timeline_mode(raw: Option<&str>) -> AutoMixTimelineMode {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("classic") => AutoMixTimelineMode::Classic,
+            Some("djmix") | Some("dj_mix") | Some("dj-mix") => AutoMixTimelineMode::DjMix,
+            _ => AutoMixTimelineMode::Intelligent,
+        }
+    }
+
     /// Hybrid-mode transition planning via Core `TransitionPlannerEngine` (`flowly_core::transition_planner`).
+    #[allow(clippy::too_many_arguments)]
     pub fn plan_hybrid(
         &self,
         from_track: &Track,
@@ -984,13 +1138,21 @@ impl AnalysisCoordinator {
         preferred_crossfade_sec: f64,
         from_position_sec: f64,
         target_lufs: f64,
+        account_scope: &str,
+        quality: u8,
         account_epoch: u64,
         queue_generation: u64,
+        timeline_mode: Option<&str>,
     ) -> HybridTransitionPlanDto {
-        let from_analysis = self.engine.get_cached(&from_track.id);
-        let to_analysis = self.engine.get_cached(&to_track.id);
-        let from_analysis_ready = from_analysis.is_some();
-        let to_analysis_ready = to_analysis.is_some();
+        let mode = Self::parse_timeline_mode(timeline_mode);
+        let from_analysis = self.get_cached_for_track(from_track, account_scope, quality);
+        let to_analysis = self.get_cached_for_track(to_track, account_scope, quality);
+        let from_analysis_ready = from_analysis
+            .as_ref()
+            .is_some_and(|a| a.schema_version >= AUDIO_ANALYSIS_SCHEMA_VERSION);
+        let to_analysis_ready = to_analysis
+            .as_ref()
+            .is_some_and(|a| a.schema_version >= AUDIO_ANALYSIS_SCHEMA_VERSION);
         let plan: TransitionPlan = self.planner.plan(&TransitionPlanRequest {
             from_track_id: from_track.id.clone(),
             to_track_id: to_track.id.clone(),
@@ -1006,12 +1168,15 @@ impl AnalysisCoordinator {
                 target_lufs,
                 preserve_pitch_tempo_sync: true,
                 max_tempo_shift_ratio: 0.06,
+                timeline_mode: mode,
             },
             manual_override: None,
             account_epoch,
             queue_generation,
         });
         let fx_plan = build_fx_plan_from_transition(&plan, 0, 0.0);
+        let requested_recipe = TransitionRecipeDto::from(&plan.recipe);
+        let executed_recipe = map_recipe_to_desktop_executed_recipe(&plan.recipe);
         HybridTransitionPlanDto {
             from_track_id: plan.from_track_id,
             to_track_id: plan.to_track_id,
@@ -1021,6 +1186,7 @@ impl AnalysisCoordinator {
             out_start_source_sec: plan.out_start_source_sec,
             out_end_source_sec: plan.out_end_source_sec,
             in_start_source_sec: plan.in_start_source_sec,
+            alternative_in_cues_sec: plan.alternative_in_cues_sec,
             duration_sec: plan.duration_sec,
             from_bpm: plan.from_bpm,
             to_bpm: plan.to_bpm,
@@ -1042,6 +1208,9 @@ impl AnalysisCoordinator {
             to_analysis_ready,
             reasons: plan.reasons,
             planning_time_us: plan.planning_time_us,
+            timeline_mode: format!("{mode:?}"),
+            requested_recipe,
+            executed_recipe,
             fx_plan,
         }
     }
@@ -1164,7 +1333,7 @@ mod tests {
         assert!(st.diagnostics.active_workers <= 1);
 
         // Shadow plan returns valid report without touching playback
-        let report = coord.shadow_plan(&t1, &t2, 4.0, -14.0, 1, 1);
+        let report = coord.shadow_plan(&t1, &t2, 4.0, -14.0, "local", 0, 1, 1);
         assert_eq!(report.from_track_id, "local:1");
         assert_eq!(report.to_track_id, "local:2");
 
@@ -1215,9 +1384,9 @@ mod tests {
             head_vocal: 0.15,
             tail_vocal: 0.15,
             phrases: vec![
-                TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.35, label: "intro".into() },
-                TrackPhraseSegment { start_sec: 16.0, end_sec: 160.0, energy: 0.72, label: "chorus".into() },
-                TrackPhraseSegment { start_sec: 160.0, end_sec: dur, energy: 0.30, label: "outro".into() },
+                TrackPhraseSegment { start_sec: 0.0, end_sec: 16.0, energy: 0.35, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.7, repetition_score: 0.0 },
+                TrackPhraseSegment { start_sec: 16.0, end_sec: 160.0, energy: 0.72, label: "chorus".into(), vocal_density: 0.4, vocal_confidence: 0.6, confidence: 0.8, repetition_score: 0.7 },
+                TrackPhraseSegment { start_sec: 160.0, end_sec: dur, energy: 0.30, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.7, repetition_score: 0.0 },
             ],
             head_cue_sec: 2.0,
             tail_cue_sec: 164.0,
@@ -1248,7 +1417,7 @@ mod tests {
         coord.insert_test_analysis(&make_hybrid_analysis("ym:h4", 62.0, "9A"));
 
         // 1. Compatible BPM + Camelot -> musical beat/phrase/bass strategy, non-zero confidence
-        let compat = coord.plan_hybrid(&t_a, &t_b_compat, 5.0, 150.0, -14.0, 1, 1);
+        let compat = coord.plan_hybrid(&t_a, &t_b_compat, 5.0, 150.0, -14.0, "local", 0, 1, 1, None);
         assert!(compat.from_analysis_ready && compat.to_analysis_ready);
         assert!(compat.fallback_reason.is_none());
         assert_ne!(compat.strategy, "Gapless");
@@ -1259,15 +1428,15 @@ mod tests {
         assert!(compat.from_bpm.is_some() && compat.to_bpm.is_some());
 
         // 2. Incompatible BPM -> no forced beatmatching (tempo ratio ~ 1.0)
-        let incompat = coord.plan_hybrid(&t_a, &t_c_incompat, 5.0, 150.0, -14.0, 1, 1);
+        let incompat = coord.plan_hybrid(&t_a, &t_c_incompat, 5.0, 150.0, -14.0, "local", 0, 1, 1, None);
         assert!((incompat.target_tempo_ratio - 1.0).abs() < 0.001);
 
         // 3. Half/double-time (124 vs 62) -> half_double_matched == true
-        let half_double = coord.plan_hybrid(&t_a, &t_d_half, 5.0, 150.0, -14.0, 1, 1);
+        let half_double = coord.plan_hybrid(&t_a, &t_d_half, 5.0, 150.0, -14.0, "local", 0, 1, 1, None);
         assert!(half_double.half_double_matched);
 
         // 4. Missing analysis -> safe fallback with explicit fallback_reason, zero fabricated BPM
-        let missing = coord.plan_hybrid(&t_a, &t_e_missing, 5.0, 150.0, -14.0, 1, 1);
+        let missing = coord.plan_hybrid(&t_a, &t_e_missing, 5.0, 150.0, -14.0, "local", 0, 1, 1, None);
         assert!(missing.fallback_reason.is_some());
         assert!(missing.to_bpm.is_none());
 
@@ -1293,7 +1462,7 @@ mod tests {
         coord.insert_test_analysis(&make_hybrid_analysis("ym:s_a", 124.0, "8A"));
         // 1. Compatible BPM + harmonic Camelot -> BeatBlend or PhraseMix
         coord.insert_test_analysis(&make_hybrid_analysis("ym:s_beat", 125.0, "8A"));
-        let beat_plan = coord.plan_hybrid(&a, &b_beat, 6.0, 155.0, -14.0, 1, 1);
+        let beat_plan = coord.plan_hybrid(&a, &b_beat, 6.0, 155.0, -14.0, "local", 0, 1, 1, None);
         assert!(
             beat_plan.strategy == "BeatBlend" || beat_plan.strategy == "PhraseMix",
             "expected BeatBlend or PhraseMix, got {}",
@@ -1302,12 +1471,12 @@ mod tests {
 
         // 2. Compatible BPM + key clash (8A vs 3B) -> BassSwap
         coord.insert_test_analysis(&make_hybrid_analysis("ym:s_bass", 124.0, "3B"));
-        let bass_plan = coord.plan_hybrid(&a, &b_bass, 6.0, 155.0, -14.0, 1, 1);
+        let bass_plan = coord.plan_hybrid(&a, &b_bass, 6.0, 155.0, -14.0, "local", 0, 1, 1, None);
         assert_eq!(bass_plan.strategy, "BassSwap");
 
         // 3. Incompatible BPM (124 vs 92) -> EnergyMatch
         coord.insert_test_analysis(&make_hybrid_analysis("ym:s_energy", 92.0, "8A"));
-        let energy_plan = coord.plan_hybrid(&a, &b_energy, 6.0, 155.0, -14.0, 1, 1);
+        let energy_plan = coord.plan_hybrid(&a, &b_energy, 6.0, 155.0, -14.0, "local", 0, 1, 1, None);
         assert_eq!(energy_plan.strategy, "EnergyMatch");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1326,6 +1495,7 @@ mod tests {
         let mut q = coord.queue.lock().unwrap();
         q.push_back(QueuedJob {
             track: dummy_local_track("bg:1", Path::new("bg.mp3"), 120),
+            effective_key: "bg:1".to_string(),
             audio_path: PathBuf::from("bg.mp3"),
             priority: AnalysisPriority::Background,
         });
@@ -1337,6 +1507,7 @@ mod tests {
             insert_at,
             QueuedJob {
                 track: dummy_local_track("next:1", Path::new("next.mp3"), 120),
+                effective_key: "next:1".to_string(),
                 audio_path: PathBuf::from("next.mp3"),
                 priority: AnalysisPriority::Next,
             },
@@ -1374,5 +1545,80 @@ mod tests {
         assert_ne!(k_orig, k_rep);
         assert_ne!(k_rep, k_loc);
         assert_ne!(k_orig, k_loc);
+    }
+
+    #[test]
+    fn effective_analysis_key_isolates_uncut_ugc_and_quality() {
+        let mut ym = dummy_local_track("ym:101", Path::new("unused"), 180);
+        ym.source = SourceKind::Yandex;
+        ym.playback_url = Some("https://s1.storage.yandex.net/get-mp3/a/b".to_string());
+
+        let mut uncut = ym.clone();
+        uncut.playback_url = Some("https://cdn.example.com/uncut/101.flac".to_string());
+
+        let k_q0 = AnalysisCoordinator::effective_analysis_key(&ym, "acc1", 0);
+        let k_q2 = AnalysisCoordinator::effective_analysis_key(&ym, "acc1", 2);
+        let k_uncut = AnalysisCoordinator::effective_analysis_key(&uncut, "acc1", 2);
+
+        assert_ne!(k_q0, k_q2);
+        assert_ne!(k_q2, k_uncut);
+        assert!(k_uncut.contains("#ext_"));
+    }
+
+    #[test]
+    fn schema_v3_lazy_cache_not_treated_as_full_v4_and_schedules_upgrade() {
+        let dir = std::env::temp_dir().join(format!(
+            "flowly_pc76a_lazy_v4_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(1)
+        ));
+        let coord = AnalysisCoordinator::new(&dir);
+        let mut t_a = dummy_local_track("ym:v3_a", Path::new("a.mp3"), 180);
+        t_a.source = SourceKind::Yandex;
+        let t_b = dummy_local_track("ym:v4_b", Path::new("b.mp3"), 180);
+
+        let key_a = AnalysisCoordinator::effective_analysis_key(&t_a, "acc", 1);
+        let mut v3 = make_hybrid_analysis(&key_a, 124.0, "8A");
+        v3.schema_version = 3;
+        coord.insert_test_analysis(&v3);
+        coord.insert_test_analysis(&make_hybrid_analysis("ym:v4_b", 124.0, "8A"));
+
+        let plan = coord.plan_hybrid(&t_a, &t_b, 5.0, 150.0, -14.0, "acc", 1, 1, 1, Some("DjMix"));
+        assert!(!plan.from_analysis_ready, "schema_version=3 must NOT be treated as full v4 ready");
+        assert!(plan.to_analysis_ready);
+        assert_eq!(plan.timeline_mode, "DjMix");
+        assert!(!plan.requested_recipe.recipe_name.is_empty());
+        assert!(!plan.executed_recipe.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn map_recipe_to_desktop_executed_recipe_falls_back_honestly_for_76b_fx() {
+        use flowly_core::transition_planner::{
+            TransitionEqPlanMode, TransitionFilterMode, TransitionTimeStretchMode,
+            TransitionVolumeProfile,
+        };
+        let r = TransitionRecipe {
+            recipe_name: "EchoOut".to_string(),
+            gain_profile: TransitionVolumeProfile::Smooth,
+            eq_mode: TransitionEqPlanMode::CenterBassSwap,
+            filter_mode: TransitionFilterMode::HighPass,
+            tempo_mode: TransitionTimeStretchMode::PitchLock,
+            loop_mode: TransitionLoopMode::BeatLoop2Bar,
+            loop_duration_beats: 8,
+            fx_style: TransitionFxStyle::EchoTail,
+            vocal_pocket_db: -2.0,
+            echo_tail_wet: 0.25,
+            reverb_wash_wet: 0.0,
+            drop_swap_active: false,
+            suitability_score: 0.85,
+            selection_reasons: vec![],
+        };
+        let exec = map_recipe_to_desktop_executed_recipe(&r);
+        assert!(exec.contains("fallback from EchoTail"));
+        assert!(exec.contains("no-loop fallback"));
     }
 }

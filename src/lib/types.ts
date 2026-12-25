@@ -542,6 +542,25 @@ export interface TransitionFxPlan {
   headroomDb: number;
 }
 
+export type AutoMixTimelineMode = 'Classic' | 'Intelligent' | 'DjMix';
+
+export interface TransitionRecipeDto {
+  recipeName: string;
+  gainProfile: string;
+  eqMode: string;
+  filterMode: string;
+  tempoMode: string;
+  loopMode: string;
+  loopDurationBeats: number;
+  fxStyle: string;
+  vocalPocketDb: number;
+  echoTailWet: number;
+  reverbWashWet: number;
+  dropSwapActive: boolean;
+  suitabilityScore: number;
+  selectionReasons: string[];
+}
+
 export interface HybridTransitionPlan {
   fromTrackId: string;
   toTrackId: string;
@@ -551,6 +570,7 @@ export interface HybridTransitionPlan {
   outStartSourceSec: number;
   outEndSourceSec: number;
   inStartSourceSec: number;
+  alternativeInCuesSec?: number[];
   durationSec: number;
   fromBpm: number | null;
   toBpm: number | null;
@@ -572,6 +592,9 @@ export interface HybridTransitionPlan {
   toAnalysisReady: boolean;
   reasons: string[];
   planningTimeUs: number;
+  timelineMode?: AutoMixTimelineMode;
+  requestedRecipe?: TransitionRecipeDto;
+  executedRecipe?: string;
   fxPlan?: TransitionFxPlan;
 }
 
@@ -582,6 +605,8 @@ export type HybridPlanStatus = 'idle' | 'planning' | 'ready' | 'fallback' | 'err
 export interface TransitionHistoryEntry {
   strategy: string;
   executedPlanner: HybridExecutedPlanner;
+  requestedRecipe?: string | null;
+  executedRecipe?: string | null;
   readinessA: AnalysisReadiness;
   readinessB: AnalysisReadiness;
   planningTimeUs: number | null;

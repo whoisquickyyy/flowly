@@ -51,15 +51,15 @@ pub fn compute_adaptive_window_quota(
     let (base_unexplored, base_analyzed_cap, cadence) = if unexplored_total == 0 {
         (0usize, window_size, 0usize)
     } else if cov < 0.05 {
-        (8, 8, 2) // < 5% coverage: distribute unexplored every 2nd track, never dump all 10 analyzed at front
+        (8, 8, 2)
     } else if cov <= 0.15 {
-        (5, 11, 3) // 11 analyzed / 5 unexplored -> 1 unexplored every 3rd step
+        (5, 11, 3)
     } else if cov <= 0.50 {
-        (4, 12, 4) // 12 / 4 -> every 4th step
+        (4, 12, 4)
     } else if cov <= 0.85 {
-        (3, 13, 5) // 13 / 3 -> every 5th step
+        (3, 13, 5)
     } else {
-        (2, 14, 6) // 14 / 2 -> every 6th step
+        (2, 14, 6)
     };
 
     let scaled_unexplored = if window_size == 16 {
@@ -78,7 +78,6 @@ pub fn compute_adaptive_window_quota(
         .min(analyzed_total)
         .min(scaled_analyzed_cap);
 
-    // Backfill remaining slots if either pool is smaller than its target
     let used = analyzed_quota + unexplored_quota;
     if used < window_size {
         let extra_unexplored = (window_size - used).min(unexplored_total.saturating_sub(unexplored_quota));
@@ -106,6 +105,7 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
             reordered_track_ids: orig_ids,
             candidate_count: 0,
             analyzed_candidate_count: 0,
+            compatible_candidate_count: 0,
             selected_score: None,
             original_next_score: None,
             selection_reason: "No upcoming candidates".to_string(),
@@ -129,6 +129,7 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
                 .iter()
                 .filter(|c| c.analysis.is_some())
                 .count() as u32,
+            compatible_candidate_count: 0,
             selected_score: None,
             original_next_score: None,
             selection_reason: "Protected context order preserved".to_string(),
@@ -166,6 +167,7 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
             reordered_track_ids: orig_ids,
             candidate_count: window as u32,
             analyzed_candidate_count: analyzed_count,
+            compatible_candidate_count: 0,
             selected_score: Some(original_next_score.clone()),
             original_next_score: Some(original_next_score),
             selection_reason: "Manual Play Next track preserved".to_string(),
@@ -186,6 +188,7 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
             reordered_track_ids: orig_ids,
             candidate_count: window as u32,
             analyzed_candidate_count: analyzed_count,
+            compatible_candidate_count: 0,
             selected_score: Some(original_next_score.clone()),
             original_next_score: Some(original_next_score),
             selection_reason: "Original order preserved (analysis unavailable)".to_string(),
@@ -266,9 +269,58 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
                     best_followup = f_score.total_score;
                 }
             }
+            if req.lookahead_depth >= 3 {
+                // 3rd-hop lookahead: verify the second hop also has a viable musical continuation
+                if let Some((second_idx, _)) = slice
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, nc)| *j != cand_idx && nc.analysis.is_some())
+                    .max_by(|(_, a), (_, b)| {
+                        let sa = score_candidate_pair(&cand.track_id, &cand.artist, cand.analysis.as_ref(), cand.duration_sec, a, &req.recent_artists, &req.settings, &weights, req.account_epoch, req.queue_generation).total_score;
+                        let sb = score_candidate_pair(&cand.track_id, &cand.artist, cand.analysis.as_ref(), cand.duration_sec, b, &req.recent_artists, &req.settings, &weights, req.account_epoch, req.queue_generation).total_score;
+                        sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                {
+                    let second = &slice[second_idx];
+                    let mut best_hop3 = 50.0f64;
+                    for (k, third) in slice.iter().enumerate() {
+                        if k == cand_idx || k == second_idx || third.analysis.is_none() {
+                            continue;
+                        }
+                        let h3 = score_candidate_pair(
+                            &second.track_id,
+                            &second.artist,
+                            second.analysis.as_ref(),
+                            second.duration_sec,
+                            third,
+                            &req.recent_artists,
+                            &req.settings,
+                            &weights,
+                            req.account_epoch,
+                            req.queue_generation,
+                        );
+                        if h3.total_score > best_hop3 {
+                            best_hop3 = h3.total_score;
+                        }
+                    }
+                    best_followup = 0.70 * best_followup + 0.30 * best_hop3;
+                }
+            }
             scored[cand_idx].2 = 0.72 * scored[cand_idx].2 + 0.28 * best_followup;
         }
     }
+
+    let compatible_count = scored
+        .iter()
+        .filter(|(_, s, _)| {
+            matches!(
+                s.predicted_strategy,
+                crate::transition_planner::TransitionStrategy::PhraseMix
+                    | crate::transition_planner::TransitionStrategy::BeatBlend
+                    | crate::transition_planner::TransitionStrategy::BassSwap
+            )
+        })
+        .count() as u32;
 
     // Seeded near-tie winner selection among candidates within 5.0 points of the top score
     let max_rank = scored
@@ -327,6 +379,7 @@ pub fn plan_smart_queue(req: &SmartQueueRequest) -> SmartQueueDecision {
         reordered_track_ids: reordered,
         candidate_count: window as u32,
         analyzed_candidate_count: analyzed_count,
+        compatible_candidate_count: compatible_count,
         selected_score: Some(best_score),
         original_next_score: Some(original_next_score),
         selection_reason: reason,
@@ -453,8 +506,6 @@ pub fn plan_smart_queue_chain(
             let dec = if step == 0 {
                 first_decision.clone()
             } else {
-                // If previous step was an unexplored bridge track, anchor compatibility on last_known_analysis
-                // without fabricating musical metadata for the unexplored track itself.
                 let anchor_analysis = step_cur_analysis.clone().or_else(|| last_known_analysis.clone());
                 let d = plan_smart_queue(&SmartQueueRequest {
                     current_track_id: step_cur_id.clone(),

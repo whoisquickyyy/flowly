@@ -544,7 +544,8 @@ pub fn build_fx_plan_from_transition(
 mod tests {
     use super::*;
     use crate::transition_planner::models::{
-        KeyCompatibilityLevel, TransitionFilterMode, TRANSITION_PLANNER_VERSION,
+        KeyCompatibilityLevel, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+        TransitionRecipe, TransitionTimeStretchMode, TRANSITION_PLANNER_VERSION,
         TRANSITION_PLAN_SCHEMA_VERSION,
     };
 
@@ -562,6 +563,7 @@ mod tests {
             out_start_source_sec: 120.0,
             out_end_source_sec: 128.0,
             in_start_source_sec: 4.0,
+            alternative_in_cues_sec: Vec::new(),
             out_start_render_sec: 120.0,
             dsp_latency_compensation_sec: 0.0,
             duration_sec: 8.0,
@@ -580,10 +582,27 @@ mod tests {
             volume_profile: TransitionVolumeProfile::Overlap,
             eq_mode: TransitionEqPlanMode::CenterBassSwap,
             filter_mode: TransitionFilterMode::LowPass,
+            fx_style: TransitionFxStyle::BassSwap,
             bass_swap_midpoint_ratio: 0.5,
             outgoing_gain_linear: 0.92,
             incoming_gain_linear: 0.95,
             headroom_db: -1.5,
+            recipe: TransitionRecipe {
+                recipe_name: "BassSwap".to_string(),
+                gain_profile: TransitionVolumeProfile::Overlap,
+                eq_mode: TransitionEqPlanMode::CenterBassSwap,
+                filter_mode: TransitionFilterMode::LowPass,
+                tempo_mode: TransitionTimeStretchMode::PitchLock,
+                loop_mode: TransitionLoopMode::None,
+                loop_duration_beats: 0,
+                fx_style: TransitionFxStyle::BassSwap,
+                vocal_pocket_db: 0.0,
+                echo_tail_wet: 0.0,
+                reverb_wash_wet: 0.0,
+                drop_swap_active: false,
+                suitability_score: 0.9,
+                selection_reasons: vec!["Test recipe".to_string()],
+            },
             confidence: 0.9,
             reasons: vec!["Compatible BPM and key".to_string()],
             from_global_tempo_stability: None,

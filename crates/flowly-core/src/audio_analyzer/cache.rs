@@ -13,6 +13,7 @@ const DISK_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024; // 32 MB
 
 pub struct AnalysisCache {
     dir: PathBuf,
+    legacy_v3_dir: PathBuf,
     legacy_v2_dir: PathBuf,
     ram: Mutex<RamLru>,
     disk_lock: Mutex<()>,
@@ -70,10 +71,12 @@ impl RamLru {
 impl AnalysisCache {
     pub fn new(cache_root: &Path) -> Self {
         let dir = cache_root.join(format!("audio_analysis_v{}", AUDIO_ANALYSIS_SCHEMA_VERSION));
+        let legacy_v3_dir = cache_root.join("audio_analysis_v3");
         let legacy_v2_dir = cache_root.join("audio_analysis_v2");
         let _ = std::fs::create_dir_all(&dir);
         Self {
             dir,
+            legacy_v3_dir,
             legacy_v2_dir,
             ram: Mutex::new(RamLru::new()),
             disk_lock: Mutex::new(()),
@@ -110,14 +113,18 @@ impl AnalysisCache {
         let parsed = match parsed {
             Some(p) => p,
             None => {
-                // Fallback to v2 cache so Thermal/Eco preserves cached loudness, BPM, and key
-                let v2_path = Self::file_path_in(&self.legacy_v2_dir, track_id);
-                let v2_bytes = std::fs::read(&v2_path).ok()?;
-                let v2: AudioAnalysisV2 = serde_json::from_slice(&v2_bytes).ok()?;
-                if v2.schema_version != 2 || v2.track_id != track_id {
-                    return None;
-                }
-                v2
+                // Lazy migration: fallback to v3 then v2 cache so playback & priority preload are never blocked
+                let load_legacy = |legacy_dir: &Path, expected_ver: u32| -> Option<AudioAnalysisV2> {
+                    let legacy_path = Self::file_path_in(legacy_dir, track_id);
+                    let bytes = std::fs::read(&legacy_path).ok()?;
+                    let item: AudioAnalysisV2 = serde_json::from_slice(&bytes).ok()?;
+                    if item.schema_version != expected_ver || item.track_id != track_id {
+                        return None;
+                    }
+                    Some(item)
+                };
+                load_legacy(&self.legacy_v3_dir, 3)
+                    .or_else(|| load_legacy(&self.legacy_v2_dir, 2))?
             }
         };
 
