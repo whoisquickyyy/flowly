@@ -81,6 +81,10 @@ pub struct NativeAudioEngine {
     deck_a: DeckSlot,
     deck_b: DeckSlot,
     ring_capacity_frames: usize,
+    master_volume_lin: f32,
+    norm_gain_a: f32,
+    norm_gain_b: f32,
+    master_eq: Option<MasterEqSettings>,
 }
 
 impl NativeAudioEngine {
@@ -93,6 +97,10 @@ impl NativeAudioEngine {
             deck_a: DeckSlot::new(),
             deck_b: DeckSlot::new(),
             ring_capacity_frames: DEFAULT_RING_CAPACITY_FRAMES,
+            master_volume_lin: 1.0,
+            norm_gain_a: 1.0,
+            norm_gain_b: 1.0,
+            master_eq: None,
         }
     }
 
@@ -150,6 +158,18 @@ impl NativeAudioEngine {
         self.deck_b.ring_producer = Some(prod_b);
         self.cmd_producer = Some(cmd_prod);
         self.output = Some(stream);
+        self.send_cmd(MixerCommand::SetMasterVolume(self.master_volume_lin));
+        self.send_cmd(MixerCommand::SetDeckNormalization {
+            deck: DeckId::A,
+            gain_linear: self.norm_gain_a,
+        });
+        self.send_cmd(MixerCommand::SetDeckNormalization {
+            deck: DeckId::B,
+            gain_linear: self.norm_gain_b,
+        });
+        if let Some(eq) = self.master_eq {
+            self.send_cmd(MixerCommand::SetMasterEq(eq));
+        }
         Ok(sample_rate)
     }
 
@@ -363,12 +383,14 @@ impl NativeAudioEngine {
         } else {
             position_sec.max(0.0)
         };
+        let target_frames = (clamped * self.clock.sample_rate().max(1) as f64).round() as u64;
         let dc = self.clock.deck(deck);
         dc.set_intended_playing(was_playing);
         dc.set_state(EngineState::Buffering);
+        dc.reset_position(target_frames);
         dc.bump_seek_seq();
         decoder.request_seek(clamped, was_playing);
-        self.wait_until_deck_not_buffering(deck, 150);
+        self.wait_until_deck_not_buffering(deck, 200);
         Ok(())
     }
 
@@ -497,15 +519,31 @@ impl NativeAudioEngine {
     }
 
     pub fn set_deck_normalization(&mut self, deck: DeckId, gain_linear: f32) {
-        self.send_cmd(MixerCommand::SetDeckNormalization { deck, gain_linear });
+        let g = if gain_linear.is_finite() {
+            gain_linear.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        match deck {
+            DeckId::A => self.norm_gain_a = g,
+            DeckId::B => self.norm_gain_b = g,
+        }
+        self.send_cmd(MixerCommand::SetDeckNormalization { deck, gain_linear: g });
     }
 
     pub fn set_master_eq(&mut self, settings: MasterEqSettings) {
+        self.master_eq = Some(settings);
         self.send_cmd(MixerCommand::SetMasterEq(settings));
     }
 
     pub fn set_master_volume(&mut self, gain_linear: f32) {
-        self.send_cmd(MixerCommand::SetMasterVolume(gain_linear));
+        let v = if gain_linear.is_finite() {
+            gain_linear.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        self.master_volume_lin = v;
+        self.send_cmd(MixerCommand::SetMasterVolume(v));
     }
 
     /// Schedule a sample-accurate gapless handoff from `from` deck to `to` deck.

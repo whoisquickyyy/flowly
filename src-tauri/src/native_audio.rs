@@ -357,6 +357,10 @@ pub struct NativeAudioController {
     executed_fx_style: String,
     executed_loop_mode: String,
     beat_sync_ratio: f64,
+    master_volume: u8,
+    master_eq: Option<MasterEqSettings>,
+    norm_gain_a: f32,
+    norm_gain_b: f32,
 }
 
 impl NativeAudioController {
@@ -371,6 +375,10 @@ impl NativeAudioController {
             executed_fx_style: "none".to_string(),
             executed_loop_mode: "None".to_string(),
             beat_sync_ratio: 1.0,
+            master_volume: 100,
+            master_eq: None,
+            norm_gain_a: 1.0,
+            norm_gain_b: 1.0,
         }
     }
 
@@ -391,7 +399,17 @@ impl NativeAudioController {
     }
 
     fn ensure_engine(&mut self) -> &mut NativeAudioEngine {
-        self.engine.get_or_insert_with(NativeAudioEngine::new)
+        if self.engine.is_none() {
+            let mut eng = NativeAudioEngine::new();
+            eng.set_master_volume(Self::volume_to_linear(self.master_volume));
+            eng.set_deck_normalization(DeckId::A, self.norm_gain_a);
+            eng.set_deck_normalization(DeckId::B, self.norm_gain_b);
+            if let Some(eq) = self.master_eq {
+                eng.set_master_eq(eq);
+            }
+            self.engine = Some(eng);
+        }
+        self.engine.as_mut().unwrap()
     }
 
     fn volume_to_linear(volume: u8) -> f32 {
@@ -407,6 +425,7 @@ impl NativeAudioController {
     ) -> Result<(), String> {
         self.backend = AudioEngineBackend::Native;
         self.last_error = None;
+        self.master_volume = volume;
         let vol_lin = Self::volume_to_linear(volume);
 
         eprintln!(
@@ -417,6 +436,7 @@ impl NativeAudioController {
             PreparedNativeSource::Local(path) => {
                 self.source_kind = "local".to_string();
                 let eng = self.ensure_engine();
+                eng.cancel_transition();
                 eng.set_master_volume(vol_lin);
                 eng.load_deck_file(DeckId::A, &path, start_playing)
                     .map(|_| ())
@@ -428,6 +448,7 @@ impl NativeAudioController {
                     ext_hint.as_deref().unwrap_or("probe")
                 );
                 let eng = self.ensure_engine();
+                eng.cancel_transition();
                 eng.set_master_volume(vol_lin);
                 eng.load_deck_source(
                     DeckId::A,
@@ -442,6 +463,12 @@ impl NativeAudioController {
                 .map_err(|e| e.to_string())
             }
         };
+        if res.is_ok() {
+            self.executed_recipe = "none".to_string();
+            self.executed_fx_style = "none".to_string();
+            self.executed_loop_mode = "None".to_string();
+            self.beat_sync_ratio = 1.0;
+        }
 
         if let Err(ref e) = res {
             self.last_error = Some(e.clone());
@@ -470,6 +497,7 @@ impl NativeAudioController {
     }
 
     pub fn set_volume(&mut self, volume: u8) {
+        self.master_volume = volume;
         if let Some(eng) = self.engine.as_mut() {
             eng.set_master_volume(Self::volume_to_linear(volume));
         }
@@ -488,7 +516,15 @@ impl NativeAudioController {
         cue_sec: f64,
     ) -> Result<(), String> {
         let eng = self.ensure_engine();
-        let target_deck = eng.clock().active_deck().other();
+        let snap = eng.snapshot();
+        if matches!(
+            snap.transition_phase,
+            TransitionPhase::Scheduled | TransitionPhase::Mixing
+        ) || snap.crossfade_active
+        {
+            return Err("Transition active, deferring preload".to_string());
+        }
+        let target_deck = snap.active_deck.other();
         match prepared {
             PreparedNativeSource::Local(path) => eng
                 .load_deck_file(target_deck, &path, false)
@@ -605,23 +641,27 @@ impl NativeAudioController {
         bands_db: [f64; 10],
         bass_boost_db: f64,
     ) {
+        let settings = MasterEqSettings {
+            enabled,
+            preamp_db,
+            bands_db,
+            bass_boost_db,
+        };
+        self.master_eq = Some(settings);
         if let Some(eng) = self.engine.as_mut() {
-            eng.set_master_eq(MasterEqSettings {
-                enabled,
-                preamp_db,
-                bands_db,
-                bass_boost_db,
-            });
+            eng.set_master_eq(settings);
         }
     }
 
     pub fn set_deck_normalization(&mut self, deck: &str, gain_linear: f32) {
+        let id = if deck.eq_ignore_ascii_case("B") {
+            self.norm_gain_b = gain_linear;
+            DeckId::B
+        } else {
+            self.norm_gain_a = gain_linear;
+            DeckId::A
+        };
         if let Some(eng) = self.engine.as_mut() {
-            let id = if deck.eq_ignore_ascii_case("B") {
-                DeckId::B
-            } else {
-                DeckId::A
-            };
             eng.set_deck_normalization(id, gain_linear);
         }
     }

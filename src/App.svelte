@@ -224,6 +224,7 @@
   let nativeClockPlaying = false;
   let nativeSeekInFlightCount = 0;
   let nativeConfirmedSeekSeq = 0;
+  let nativeSeekRequestId = 0;
   let nativeSeekDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   let nativeLastSentPlaying: boolean | null = null;
 
@@ -286,7 +287,10 @@
   let hybridPreloadedNextTrack: Track | null = null;
   let nativePreloadedForTrackId = '';
   let nativeScheduledTransitionTrackId = '';
+  let nativeScheduledFromTrackId = '';
   let nativeLastAdvancedTransitionId = 0;
+  let nativeActiveDeck: 'A' | 'B' = 'A';
+  let nativeTransitionPhase: 'Idle' | 'Scheduled' | 'Mixing' | 'Completed' | 'Cancelled' = 'Idle';
   let automixTimelineMode = $state<import('./lib/types').AutoMixTimelineMode>(
     typeof localStorage !== 'undefined' &&
       (localStorage.getItem('flowly_automix_timeline_mode') === 'Classic' ||
@@ -628,10 +632,14 @@
       }
 
       // Native Audio AutoMix early trigger & TransitionRecipe execution
+      if (diag.transitionPhase) nativeTransitionPhase = diag.transitionPhase;
       const inNativeTransition =
         diag.transitionPhase === 'Scheduled' ||
         diag.transitionPhase === 'Mixing' ||
         Boolean(diag.crossfadeActive);
+      if (!inNativeTransition && diag.activeDeck) {
+        nativeActiveDeck = diag.activeDeck;
+      }
       const curTr = player.current_track;
       const nextTr = resolveUpcomingTrackForPlan();
       const dur = diag.durationSec > 1 ? diag.durationSec : (curTr?.duration ?? 0);
@@ -691,12 +699,19 @@
           void api.nativeAudioPreload(prox, cueSec).then((ok) => {
             if (ok && (player.current_track?.id ?? '') === trackId) {
               nativePreloadedForTrackId = trackId;
+              syncDeckLoudness(nativeActiveDeck === 'A' ? 'B' : 'A', preTr);
               hybridDiag = { ...hybridDiag, preloadReady: true };
               syncHybridDiagWindow();
               console.info(`[automix-native] safety-net preload ready next="${preTr.title}" cue=${cueSec.toFixed(1)}s`);
+            } else if ((player.current_track?.id ?? '') === trackId) {
+              nativePreloadInFlightForId = '';
             }
           });
-        }).catch(() => {});
+        }).catch(() => {
+          if ((player.current_track?.id ?? '') === trackId) {
+            nativePreloadInFlightForId = '';
+          }
+        });
       }
       if (
         !inNativeTransition &&
@@ -709,6 +724,7 @@
         player.repeat !== 'one' &&
         dur >= Math.max(xf + 4, 10) &&
         crossfadeTriggeredForId !== trackId &&
+        nativeScheduledFromTrackId !== trackId &&
         (nativePreloadedForTrackId === trackId || Boolean(diag.standbyDeckReady))
       ) {
         const plannedStartAt =
@@ -722,6 +738,7 @@
             : dur - posSec <= xf;
         if (shouldFire) {
           crossfadeTriggeredForId = trackId;
+          nativeScheduledFromTrackId = trackId;
           const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
           const delaySec = Math.max(0, plannedStartAt - posSec);
           const errMs = computeTimingErrorMs(plannedStartAt, posSec);
@@ -771,6 +788,8 @@
               nativeEofAdvanceTrackId = trackId;
               void handleNext();
             } else if (schedFrame === null) {
+              nativeScheduledFromTrackId = '';
+              crossfadeTriggeredForId = null;
               console.warn('[automix-native] schedule failed, falling back to EOF/normal advance');
             }
           });
@@ -933,6 +952,7 @@
           if (applied !== 'native') {
             rollbackToWebAudio('startup_backend_rejected');
           } else {
+            void api.nativeAudioSetVolume(player.volume);
             syncNativeEffects(effects);
           }
         })
@@ -2379,7 +2399,7 @@
     return Math.pow(10, gainDb / 20);
   }
 
-  let loudnessSeq = 0;
+  let loudnessSeqByDeck: Record<'A' | 'B', number> = { A: 0, B: 0 };
   function syncDeckLoudness(deck: 'A' | 'B', tr: Track | null | undefined) {
     const normOn = effects.normalize_volume;
     const targetLufs = effects.loudness_target_lufs ?? -14;
@@ -2399,11 +2419,11 @@
     // Пока трек ещё анализируется, ставим нейтральное -5 дБ (0.562), чтобы не было громкого удара на первой секунде
     audioEngine.setDeckNormalization(deck, trackKey, 0.562);
     if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, 0.562);
-    const seq = ++loudnessSeq;
+    const seq = ++loudnessSeqByDeck[deck];
     api
       .getCachedTrackLoudness(tr, targetLufs)
       .then((cached) => {
-        if (seq !== loudnessSeq) return null;
+        if (seq !== loudnessSeqByDeck[deck]) return null;
         if (cached) {
           loudnessMemoryCache.set(trackKey, cached.integrated_lufs);
           const deckEl = deck === 'A' ? audioA : audioB;
@@ -2415,7 +2435,7 @@
         return api.analyzeTrackLoudness(withEffectiveAudio(tr), targetLufs);
       })
       .then((analyzed) => {
-        if (seq !== loudnessSeq || !analyzed) return;
+        if (seq !== loudnessSeqByDeck[deck] || !analyzed) return;
         loudnessMemoryCache.set(trackKey, analyzed.integrated_lufs);
         audioEngine.applyDeckNormalizationGain(deck, trackKey, analyzed.gain_linear, false);
         if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, analyzed.gain_linear);
@@ -2426,7 +2446,7 @@
   $effect(() => {
     void effects.normalize_volume;
     void effects.loudness_target_lufs;
-    syncDeckLoudness(activeDeck, player.current_track);
+    syncDeckLoudness(audioEngineBackend === 'native' ? nativeActiveDeck : activeDeck, player.current_track);
   });
   $effect(() => {
     const tr = player.current_track;
@@ -2658,6 +2678,11 @@
                     ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${nextTr.source}&url=${encodeURIComponent(nextRaw)}`
                     : nextRaw;
               if (audioEngineBackend === 'native') {
+                if (nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing') {
+                  // Never preload onto the standby deck while a crossfade is active;
+                  // syncFromRustClock safety-net will preload as soon as phase == Completed.
+                  return;
+                }
                 preloadedForTrackId = preloadTrackId;
                 void api.protectNextQueueEntry();
                 const cueSec =
@@ -2669,6 +2694,7 @@
                 void api.nativeAudioPreload(nextProxy, cueSec).then((ok) => {
                   if (ok && player.current_track?.id === preloadTrackId) {
                     nativePreloadedForTrackId = preloadTrackId;
+                    syncDeckLoudness(nativeActiveDeck === 'A' ? 'B' : 'A', nextTr);
                     skipTelemetry.deckReadyMs = Math.round(performance.now() - preloadStartMs);
                     hybridDiag = { ...hybridDiag, preloadReady: true };
                     syncHybridDiagWindow();
@@ -2752,11 +2778,14 @@
           const trackId = player.current_track?.id ?? '';
           const wasScheduledRecipe =
             naturalEnd &&
-            nativeScheduledTransitionTrackId === trackId &&
-            nativePreloadedForTrackId === (outgoingTrackForMix?.id ?? '');
+            nativeScheduledTransitionTrackId === trackId;
           nativeScheduledTransitionTrackId = '';
+          nativeScheduledFromTrackId = '';
           nativePreloadedForTrackId = '';
+          nativePreloadInFlightForId = '';
           if (wasScheduledRecipe && outgoingTrackForMix && player.current_track) {
+            const nextDeck: 'A' | 'B' = nativeActiveDeck === 'A' ? 'B' : 'A';
+            nativeActiveDeck = nextDeck;
             const consumedExec = consumeExecutingTransition(
               hybridPlanSlots,
               outgoingTrackForMix.id,
@@ -2772,7 +2801,7 @@
             nativeClockAnchorPerfMs = performance.now();
             nativeClockPlaying = player.is_playing;
             nativeLastSentPlaying = player.is_playing;
-            syncDeckLoudness(activeDeck, player.current_track);
+            syncDeckLoudness(nextDeck, player.current_track);
             if (hp) {
               hybridDiag = {
                 ...hybridDiag,
@@ -2823,6 +2852,8 @@
             }
             return;
           }
+          nativeActiveDeck = 'A';
+          nativeTransitionPhase = 'Idle';
           const resumeAt = resumeSeekArmed ? Number(player.position_sec ?? 0) : 0;
           resumeSeekArmed = false;
           nativeEofAdvanceTrackId = '';
@@ -2832,6 +2863,8 @@
           nativeClockPlaying = player.is_playing;
           nativeLastSentPlaying = player.is_playing;
           nativeSeekInFlightCount += 1;
+          syncNativeEffects(effects);
+          syncDeckLoudness('A', player.current_track);
           void api
             .nativeAudioLoadAndPlay(url, player.volume, player.is_playing)
             .then((d) => {
@@ -4327,15 +4360,29 @@
       nativeClockAnchorPosSec = val;
       nativeClockAnchorPerfMs = performance.now();
       player.position_sec = Math.max(0, val);
-      if (nativeSeekDebounceTimer) clearTimeout(nativeSeekDebounceTimer);
+      const reqId = ++nativeSeekRequestId;
+      if (nativeSeekDebounceTimer) {
+        clearTimeout(nativeSeekDebounceTimer);
+        nativeSeekDebounceTimer = null;
+        nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+      }
+      nativeSeekInFlightCount += 1;
       nativeSeekDebounceTimer = setTimeout(() => {
         nativeSeekDebounceTimer = null;
-        if (audioEngineBackend !== 'native') return;
-        nativeSeekInFlightCount += 1;
+        if (audioEngineBackend !== 'native') {
+          nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+          return;
+        }
         void api
           .nativeAudioSeek(val)
           .then((d) => {
-            if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+            if (d) {
+              nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+              if (reqId === nativeSeekRequestId && !nativeSeekDebounceTimer) {
+                nativeClockAnchorPosSec = Number.isFinite(d.positionSec) ? Math.max(0, d.positionSec) : val;
+                nativeClockAnchorPerfMs = performance.now();
+              }
+            }
           })
           .finally(() => {
             nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);

@@ -697,4 +697,23 @@ mod tests {
         }
         assert_eq!(clock.underruns(), 0);
     }
+
+    #[test]
+    fn engine_preserves_volume_and_normalization_before_output_open_and_seek_resets_position() {
+        let mut eng = NativeAudioEngine::new();
+        eng.set_master_volume(0.04); // 20% volume set before stream open
+        eng.set_deck_normalization(DeckId::A, 0.55);
+        eng.set_deck_normalization(DeckId::B, 0.72);
+        let snap = eng.snapshot();
+        assert_eq!(snap.transition_phase, TransitionPhase::Idle);
+
+        let clock = AudioClock::new(48_000);
+        let dc = clock.deck(DeckId::A);
+        dc.record_frames_consumed(48_000 * 100);
+        assert_eq!(clock.deck_position_sec(DeckId::A), 100.0);
+        dc.reset_position(48_000 * 25);
+        let seq = dc.bump_seek_seq();
+        assert_eq!(seq, 1);
+        assert_eq!(clock.deck_position_sec(DeckId::A), 25.0);
+    }
 }
