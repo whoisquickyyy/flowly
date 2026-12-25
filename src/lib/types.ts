@@ -484,6 +484,11 @@ export interface NativeAudioDiagnostics {
   processRssMb: number;
   sourceKind: string;
   lastError: string | null;
+  executedRecipe?: string;
+  executedFxStyle?: string;
+  executedLoopMode?: string;
+  beatSyncRatio?: number;
+  timingErrorMs?: number;
 }
 
 export type LegacyFxPreset = 'fade' | 'rise' | 'muffle' | 'bass-swap' | 'bass-cut';
@@ -595,6 +600,8 @@ export interface HybridTransitionPlan {
   timelineMode?: AutoMixTimelineMode;
   requestedRecipe?: TransitionRecipeDto;
   executedRecipe?: string;
+  requestedLoop?: string;
+  executedLoop?: string;
   fxPlan?: TransitionFxPlan;
 }
 
@@ -607,6 +614,8 @@ export interface TransitionHistoryEntry {
   executedPlanner: HybridExecutedPlanner;
   requestedRecipe?: string | null;
   executedRecipe?: string | null;
+  requestedLoop?: string | null;
+  executedLoop?: string | null;
   readinessA: AnalysisReadiness;
   readinessB: AnalysisReadiness;
   planningTimeUs: number | null;

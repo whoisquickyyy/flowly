@@ -250,6 +250,24 @@
     return () => window.removeEventListener('flowly:hybrid-diag-updated', onDiag);
   });
 
+  let automixTimelineMode = $state<import('../types').AutoMixTimelineMode>(
+    typeof localStorage !== 'undefined' &&
+      (localStorage.getItem('flowly_automix_timeline_mode') === 'Classic' ||
+        localStorage.getItem('flowly_automix_timeline_mode') === 'DjMix')
+      ? (localStorage.getItem('flowly_automix_timeline_mode') as import('../types').AutoMixTimelineMode)
+      : 'Intelligent'
+  );
+
+  function setAutomixTimelineMode(mode: import('../types').AutoMixTimelineMode) {
+    automixTimelineMode = mode;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_automix_timeline_mode', mode);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('flowly:automix-timeline-changed', { detail: mode }));
+    }
+  }
+
   function setAutomixPlannerMode(mode: AutoMixPlannerMode) {
     automixPlannerMode = mode;
     if (typeof localStorage !== 'undefined') {
@@ -1916,7 +1934,26 @@
           <div class="cache-row-left"><span>Buffer / Underruns / Source / RSS</span></div>
           <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · {nativeAudioDiag.sourceKind} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
         </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Native DSP (Executed) · BeatSync · Timing</span></div>
+          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.executedRecipe ?? 'none'} ({nativeAudioDiag.executedFxStyle ?? '—'}) · loop={nativeAudioDiag.executedLoopMode ?? 'None'} · sync={(nativeAudioDiag.beatSyncRatio ?? 1).toFixed(3)} · err={(nativeAudioDiag.timingErrorMs ?? 0).toFixed(1)} ms</span></div>
+        </div>
       {/if}
+      <div class="cache-row">
+        <div class="cache-row-left"><span>AutoMix Timeline Mode</span></div>
+        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+          {#each ['Classic', 'Intelligent', 'DjMix'] as const as tm}
+            <button
+              type="button"
+              class="btn-sm"
+              style={automixTimelineMode === tm ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+              onclick={() => setAutomixTimelineMode(tm)}
+            >
+              {tm === 'DjMix' ? 'DJ Mix' : tm}
+            </button>
+          {/each}
+        </div>
+      </div>
       <div class="cache-row">
         <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
         <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
@@ -2606,7 +2643,26 @@
           <div class="cache-row-left"><span>Buffer / Underruns / Source / RSS</span></div>
           <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · {nativeAudioDiag.sourceKind} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
         </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Native DSP (Executed) · BeatSync · Timing</span></div>
+          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.executedRecipe ?? 'none'} ({nativeAudioDiag.executedFxStyle ?? '—'}) · loop={nativeAudioDiag.executedLoopMode ?? 'None'} · sync={(nativeAudioDiag.beatSyncRatio ?? 1).toFixed(3)} · err={(nativeAudioDiag.timingErrorMs ?? 0).toFixed(1)} ms</span></div>
+        </div>
       {/if}
+      <div class="cache-row">
+        <div class="cache-row-left"><span>AutoMix Timeline Mode</span></div>
+        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+          {#each ['Classic', 'Intelligent', 'DjMix'] as const as tm}
+            <button
+              type="button"
+              class="btn-sm"
+              style={automixTimelineMode === tm ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+              onclick={() => setAutomixTimelineMode(tm)}
+            >
+              {tm === 'DjMix' ? 'DJ Mix' : tm}
+            </button>
+          {/each}
+        </div>
+      </div>
       <div class="cache-row">
         <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
         <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">

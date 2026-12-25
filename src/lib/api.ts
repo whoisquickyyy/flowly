@@ -468,6 +468,7 @@ export async function planHybridTransition(
   preferredCrossfadeSec: number,
   fromPositionSec?: number,
   timelineMode?: import('./types').AutoMixTimelineMode,
+  audioBackend?: import('./types').AudioEngineBackend,
 ): Promise<HybridTransitionPlan | null> {
   if (!isTauri()) return null;
   return invoke<HybridTransitionPlan>('plan_hybrid_transition', {
@@ -476,6 +477,7 @@ export async function planHybridTransition(
     preferredCrossfadeSec,
     fromPositionSec,
     timelineMode,
+    audioBackend,
   });
 }
 
@@ -958,9 +960,11 @@ export async function nativeAudioSetVolume(volume: number): Promise<void> {
   return invoke<void>('native_audio_set_volume', { volume }).catch(() => {});
 }
 
-export async function nativeAudioPreload(url: string): Promise<void> {
-  if (!isTauri()) return;
-  return invoke<void>('native_audio_preload', { url }).catch(() => {});
+export async function nativeAudioPreload(url: string, cueSec?: number): Promise<boolean> {
+  if (!isTauri()) return false;
+  return invoke<void>('native_audio_preload', { url, cueSec })
+    .then(() => true)
+    .catch(() => false);
 }
 
 export async function nativeAudioScheduleTransition(
@@ -975,6 +979,25 @@ export async function nativeAudioScheduleTransition(
     curve,
     delaySec,
     durationSec,
+  }).catch(() => null);
+}
+
+export async function nativeAudioScheduleRecipeTransition(
+  fromTrack: Track,
+  toTrack: Track,
+  preferredCrossfadeSec: number,
+  fromPositionSec: number | undefined,
+  timelineMode: import('./types').AutoMixTimelineMode | undefined,
+  delaySec: number,
+): Promise<number | null> {
+  if (!isTauri()) return null;
+  return invoke<number>('native_audio_schedule_recipe_transition', {
+    fromTrack,
+    toTrack,
+    preferredCrossfadeSec,
+    fromPositionSec,
+    timelineMode,
+    delaySec,
   }).catch(() => null);
 }
 

@@ -3794,11 +3794,12 @@ pub async fn shadow_compare_transition(
 #[tauri::command]
 pub async fn plan_hybrid_transition(
     state: State<'_, AppState>,
-    from_track: Track,
-    to_track: Track,
+    mut from_track: Track,
+    mut to_track: Track,
     preferred_crossfade_sec: f64,
     from_position_sec: Option<f64>,
     timeline_mode: Option<String>,
+    audio_backend: Option<String>,
 ) -> Result<crate::analysis_v2::HybridTransitionPlanDto, String> {
     let target_lufs = state.effects.read().await.loudness_target_lufs;
     let (account_scope, quality, auth_epoch) = {
@@ -3811,6 +3812,18 @@ pub async fn plan_hybrid_transition(
     };
     let (queue_gen, cur_pos) = {
         let p = state.player.read().await;
+        if from_track.playback_url.is_none() {
+            if let Some(ref cur) = p.current_track {
+                if cur.id == from_track.id && cur.playback_url.is_some() {
+                    from_track.playback_url = cur.playback_url.clone();
+                }
+            }
+        }
+        if to_track.playback_url.is_none() {
+            if let Some(qtr) = p.queue.iter().find(|t| t.id == to_track.id && t.playback_url.is_some()) {
+                to_track.playback_url = qtr.playback_url.clone();
+            }
+        }
         (p.queue_generation, p.position_sec as f64)
     };
     Ok(state.analysis_v2.plan_hybrid(
@@ -3824,6 +3837,7 @@ pub async fn plan_hybrid_transition(
         auth_epoch,
         queue_gen,
         timeline_mode.as_deref(),
+        audio_backend.as_deref(),
     ))
 }
 

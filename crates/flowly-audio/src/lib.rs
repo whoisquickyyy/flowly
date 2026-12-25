@@ -537,4 +537,84 @@ mod tests {
         }
         assert!(echo_count <= 5, "EchoTail dominated 20 pairs: {echo_count}/20");
     }
+
+    #[test]
+    fn consecutive_natural_transitions_a_b_c_d_preserve_audio_and_clock() {
+        use flowly_core::transition_planner::{
+            TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+            TransitionVolumeProfile,
+        };
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 12, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 12, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        let gen_sine = |freq: f32, frames: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin() * 0.4;
+                v.push(s);
+                v.push(s);
+            }
+            v
+        };
+
+        // Load Track A on Deck A, Track B on Deck B
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.set_active_deck(DeckId::A);
+        let _ = prod_a.push_slice(&gen_sine(220.0, sr as usize * 4));
+        let _ = prod_b.push_slice(&gen_sine(261.6, sr as usize * 4));
+
+        let transitions = [
+            (DeckId::A, DeckId::B, 293.6f32, TransitionFxStyle::BassSwap, TransitionLoopMode::None, 0.0),
+            (DeckId::B, DeckId::A, 329.6f32, TransitionFxStyle::EchoTail, TransitionLoopMode::None, 0.25),
+            (DeckId::A, DeckId::B, 392.0f32, TransitionFxStyle::BassCut, TransitionLoopMode::BeatLoop1Bar, 0.0),
+        ];
+
+        let mut out = Vec::new();
+        for (step, &(from, to, next_freq, fx_style, loop_mode, echo_wet)) in transitions.iter().enumerate() {
+            let start_frame = clock.output_frames();
+            let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+                from,
+                to,
+                start_output_frame: start_frame,
+                duration_frames: sr as u64,
+                from_gen: clock.deck(from).generation(),
+                to_gen: clock.deck(to).generation(),
+                fx_style,
+                volume_profile: TransitionVolumeProfile::Smooth,
+                eq_mode: TransitionEqPlanMode::CenterBassSwap,
+                filter_mode: TransitionFilterMode::None,
+                loop_mode,
+                loop_duration_beats: 4,
+                vocal_pocket_db: -2.0,
+                echo_tail_wet: echo_wet,
+                reverb_wash_wet: 0.1,
+                from_bpm: Some(124.0),
+                target_tempo_ratio: 1.02,
+            });
+            for _ in 0..((sr as usize * 2) / 512) {
+                harness.render_stereo_frames(512, &mut out);
+                for &s in &out {
+                    assert!(s.is_finite() && s.abs() <= 1.0, "step {step}: invalid sample {s}");
+                }
+            }
+            assert_eq!(clock.active_deck(), to, "step {step}: expected active deck {to:?}");
+            // Preload next track (C, D) onto the now-stopped outgoing deck `from`
+            clock.deck(from).bump_generation();
+            clock.deck(from).set_state(EngineState::Ready);
+            if from == DeckId::A {
+                let _ = prod_a.push_slice(&gen_sine(next_freq, sr as usize * 4));
+            } else {
+                let _ = prod_b.push_slice(&gen_sine(next_freq, sr as usize * 4));
+            }
+        }
+        assert_eq!(clock.deck(DeckId::A).underruns(), 0);
+        assert_eq!(clock.deck(DeckId::B).underruns(), 0);
+    }
 }

@@ -208,6 +208,8 @@ pub struct HybridTransitionPlanDto {
     pub timeline_mode: String,
     pub requested_recipe: TransitionRecipeDto,
     pub executed_recipe: String,
+    pub requested_loop: String,
+    pub executed_loop: String,
     pub fx_plan: TransitionFxPlan,
 }
 
@@ -1183,6 +1185,7 @@ impl AnalysisCoordinator {
         account_epoch: u64,
         queue_generation: u64,
         timeline_mode: Option<&str>,
+        audio_backend: Option<&str>,
     ) -> HybridTransitionPlanDto {
         let mode = Self::parse_timeline_mode(timeline_mode);
         let from_analysis = self.get_cached_for_track(from_track, account_scope, quality);
@@ -1216,7 +1219,20 @@ impl AnalysisCoordinator {
         });
         let fx_plan = build_fx_plan_from_transition(&plan, 0, 0.0);
         let requested_recipe = TransitionRecipeDto::from(&plan.recipe);
-        let executed_recipe = map_recipe_to_desktop_executed_recipe(&plan.recipe);
+        let requested_loop = format!("{:?}", plan.recipe.loop_mode);
+        let is_native = audio_backend
+            .map(str::trim)
+            .is_some_and(|b| b.eq_ignore_ascii_case("native"));
+        let (executed_recipe, executed_loop) = if is_native {
+            (plan.recipe.recipe_name.clone(), requested_loop.clone())
+        } else {
+            let exec_l = if plan.recipe.loop_mode == TransitionLoopMode::None {
+                "None".to_string()
+            } else {
+                "None (webaudio no-loop fallback)".to_string()
+            };
+            (map_recipe_to_desktop_executed_recipe(&plan.recipe), exec_l)
+        };
         HybridTransitionPlanDto {
             from_track_id: plan.from_track_id,
             to_track_id: plan.to_track_id,
@@ -1251,6 +1267,8 @@ impl AnalysisCoordinator {
             timeline_mode: format!("{mode:?}"),
             requested_recipe,
             executed_recipe,
+            requested_loop,
+            executed_loop,
             fx_plan,
         }
     }
@@ -1457,7 +1475,7 @@ mod tests {
         coord.insert_test_analysis(&make_hybrid_analysis("ym:h4", 62.0, "9A"));
 
         // 1. Compatible BPM + Camelot -> musical beat/phrase/bass strategy, non-zero confidence
-        let compat = coord.plan_hybrid(&t_a, &t_b_compat, 5.0, 150.0, -14.0, "local", 0, 1, 1, None);
+        let compat = coord.plan_hybrid(&t_a, &t_b_compat, 5.0, 150.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert!(compat.from_analysis_ready && compat.to_analysis_ready);
         assert!(compat.fallback_reason.is_none());
         assert_ne!(compat.strategy, "Gapless");
@@ -1468,15 +1486,15 @@ mod tests {
         assert!(compat.from_bpm.is_some() && compat.to_bpm.is_some());
 
         // 2. Incompatible BPM -> no forced beatmatching (tempo ratio ~ 1.0)
-        let incompat = coord.plan_hybrid(&t_a, &t_c_incompat, 5.0, 150.0, -14.0, "local", 0, 1, 1, None);
+        let incompat = coord.plan_hybrid(&t_a, &t_c_incompat, 5.0, 150.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert!((incompat.target_tempo_ratio - 1.0).abs() < 0.001);
 
         // 3. Half/double-time (124 vs 62) -> half_double_matched == true
-        let half_double = coord.plan_hybrid(&t_a, &t_d_half, 5.0, 150.0, -14.0, "local", 0, 1, 1, None);
+        let half_double = coord.plan_hybrid(&t_a, &t_d_half, 5.0, 150.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert!(half_double.half_double_matched);
 
         // 4. Missing analysis -> safe fallback with explicit fallback_reason, zero fabricated BPM
-        let missing = coord.plan_hybrid(&t_a, &t_e_missing, 5.0, 150.0, -14.0, "local", 0, 1, 1, None);
+        let missing = coord.plan_hybrid(&t_a, &t_e_missing, 5.0, 150.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert!(missing.fallback_reason.is_some());
         assert!(missing.to_bpm.is_none());
 
@@ -1502,7 +1520,7 @@ mod tests {
         coord.insert_test_analysis(&make_hybrid_analysis("ym:s_a", 124.0, "8A"));
         // 1. Compatible BPM + harmonic Camelot -> BeatBlend or PhraseMix
         coord.insert_test_analysis(&make_hybrid_analysis("ym:s_beat", 125.0, "8A"));
-        let beat_plan = coord.plan_hybrid(&a, &b_beat, 6.0, 155.0, -14.0, "local", 0, 1, 1, None);
+        let beat_plan = coord.plan_hybrid(&a, &b_beat, 6.0, 155.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert!(
             beat_plan.strategy == "BeatBlend" || beat_plan.strategy == "PhraseMix",
             "expected BeatBlend or PhraseMix, got {}",
@@ -1511,12 +1529,12 @@ mod tests {
 
         // 2. Compatible BPM + key clash (8A vs 3B) -> BassSwap
         coord.insert_test_analysis(&make_hybrid_analysis("ym:s_bass", 124.0, "3B"));
-        let bass_plan = coord.plan_hybrid(&a, &b_bass, 6.0, 155.0, -14.0, "local", 0, 1, 1, None);
+        let bass_plan = coord.plan_hybrid(&a, &b_bass, 6.0, 155.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert_eq!(bass_plan.strategy, "BassSwap");
 
         // 3. Incompatible BPM (124 vs 92) -> EnergyMatch
         coord.insert_test_analysis(&make_hybrid_analysis("ym:s_energy", 92.0, "8A"));
-        let energy_plan = coord.plan_hybrid(&a, &b_energy, 6.0, 155.0, -14.0, "local", 0, 1, 1, None);
+        let energy_plan = coord.plan_hybrid(&a, &b_energy, 6.0, 155.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert_eq!(energy_plan.strategy, "EnergyMatch");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1625,12 +1643,16 @@ mod tests {
         coord.insert_test_analysis(&v3);
         coord.insert_test_analysis(&make_hybrid_analysis("ym:v4_b", 124.0, "8A"));
 
-        let plan = coord.plan_hybrid(&t_a, &t_b, 5.0, 150.0, -14.0, "acc", 1, 1, 1, Some("DjMix"));
+        let plan = coord.plan_hybrid(&t_a, &t_b, 5.0, 150.0, -14.0, "acc", 1, 1, 1, Some("DjMix"), Some("native"));
         assert!(!plan.from_analysis_ready, "schema_version=3 must NOT be treated as full v4 ready");
         assert!(plan.to_analysis_ready);
         assert_eq!(plan.timeline_mode, "DjMix");
         assert!(!plan.requested_recipe.recipe_name.is_empty());
-        assert!(!plan.executed_recipe.is_empty());
+        assert_eq!(plan.executed_recipe, plan.requested_recipe.recipe_name);
+        assert_eq!(plan.executed_loop, plan.requested_loop);
+
+        let web_plan = coord.plan_hybrid(&t_a, &t_b, 5.0, 150.0, -14.0, "acc", 1, 1, 1, Some("DjMix"), Some("webaudio"));
+        assert!(!web_plan.executed_recipe.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
