@@ -582,7 +582,14 @@ impl NativeAudioController {
         };
         let from = eng.clock().active_deck();
         let to = from.other();
-        let _ = eng.wait_deck_ready(to, 150);
+        let ready = eng.wait_deck_ready(to, 600);
+        if !ready {
+            eprintln!(
+                "[native-audio] schedule_recipe_transition: deck {:?} not ready after 600ms (state={:?})",
+                to,
+                eng.clock().deck(to).state()
+            );
+        }
         if duration_sec <= 0.1 {
             let res = eng
                 .schedule_gapless(from, to, delay_sec)
@@ -628,6 +635,14 @@ impl NativeAudioController {
         };
         let from = eng.clock().active_deck();
         let to = from.other();
+        let ready = eng.wait_deck_ready(to, 600);
+        if !ready {
+            eprintln!(
+                "[native-audio] schedule_fx_transition: deck {:?} not ready after 600ms (state={:?})",
+                to,
+                eng.clock().deck(to).state()
+            );
+        }
         let fx_preset = match preset.trim().to_ascii_lowercase().as_str() {
             "rise" => LegacyFxPreset::Rise,
             "muffle" => LegacyFxPreset::Muffle,

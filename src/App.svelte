@@ -603,7 +603,7 @@
     let stopped = false;
 
     const syncFromRustClock = async () => {
-      if (stopped || audioEngineBackend !== 'native') return;
+      if (stopped || audioEngineBackend !== 'native' || advanceInFlight) return;
       const trackId = player.current_track?.id ?? '';
       if (!trackId) return;
       const seqAtCall = nativeLoadSeq;
@@ -695,6 +695,10 @@
           syncHybridDiagWindow();
         }
       }
+      const plannedStartForPreload =
+        automixPlannerMode === 'hybrid' && safeStart
+          ? safeStart.plannedStartSec
+          : Math.max(posSec + 0.15, dur - xf);
       // Safety-net preload ONLY when no transition is actively Scheduled or Mixing
       if (
         !inNativeTransition &&
@@ -703,7 +707,7 @@
         xf > 0 &&
         mixConfig.enabled &&
         dur > 8 &&
-        dur - posSec <= Math.max(xf + 10, 16) &&
+        (dur - posSec <= Math.max(xf + 12, 18) || plannedStartForPreload - posSec <= 18) &&
         nativePreloadedForTrackId !== trackId &&
         nativePreloadInFlightForId !== trackId &&
         !(jamRoom.connected && !jamRoom.isHost) &&
@@ -711,14 +715,20 @@
       ) {
         nativePreloadInFlightForId = trackId;
         void api.preloadNextTrack().then((preTr) => {
-          if (!preTr || (player.current_track?.id ?? '') !== trackId) return;
+          if (!preTr || (player.current_track?.id ?? '') !== trackId) {
+            if ((player.current_track?.id ?? '') === trackId) nativePreloadInFlightForId = '';
+            return;
+          }
           hybridPreloadedNextTrack = preTr;
           if (automixPlannerMode === 'hybrid') {
             scheduleHybridPlanForPair(curTr, preTr, false);
           }
           const rep = censorSourceFor(preTr);
           const raw = rep ?? preTr.playbackUrl;
-          if (!raw) return;
+          if (!raw) {
+            nativePreloadInFlightForId = '';
+            return;
+          }
           const prox =
             audioProxyPort > 0 && raw.startsWith('local://')
               ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(raw.slice(8))}`

@@ -749,4 +749,105 @@ mod tests {
         assert_eq!(snap_reset.active_deck, DeckId::A);
         assert_eq!(snap_reset.deck_b.state, EngineState::Stopped);
     }
+
+    #[test]
+    fn recipe_transition_overlaps_both_decks_pcm_and_incoming_continues_after_handoff() {
+        use flowly_core::transition_planner::{
+            TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+            TransitionVolumeProfile,
+        };
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 8, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 8, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        let gen_sine = |freq: f32, frames: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin() * 0.4;
+                v.push(s);
+                v.push(s);
+            }
+            v
+        };
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.set_active_deck(DeckId::A);
+        let _ = prod_a.push_slice(&gen_sine(220.0, sr as usize * 3));
+        let _ = prod_b.push_slice(&gen_sine(660.0, sr as usize * 3));
+
+        let delay_frames = sr as u64 / 5; // 0.2s Scheduled window
+        let dur_frames = sr as u64; // 1.0s Mixing window
+        let _tid = clock.begin_transition_schedule(DeckId::B);
+        let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+            from: DeckId::A,
+            to: DeckId::B,
+            start_output_frame: clock.output_frames() + delay_frames,
+            duration_frames: dur_frames,
+            from_gen: clock.deck(DeckId::A).generation(),
+            to_gen: clock.deck(DeckId::B).generation(),
+            fx_style: TransitionFxStyle::BassSwap,
+            volume_profile: TransitionVolumeProfile::Smooth,
+            eq_mode: TransitionEqPlanMode::CenterBassSwap,
+            filter_mode: TransitionFilterMode::None,
+            loop_mode: TransitionLoopMode::None,
+            loop_duration_beats: 0,
+            vocal_pocket_db: 0.0,
+            echo_tail_wet: 0.0,
+            reverb_wash_wet: 0.0,
+            from_bpm: Some(124.0),
+            target_tempo_ratio: 1.0,
+        });
+
+        let mut tmp = Vec::new();
+        // 1. Run 0.1s inside Scheduled window
+        for _ in 0..10 {
+            harness.render_stereo_frames(480, &mut tmp);
+        }
+        assert_eq!(clock.transition_phase(), TransitionPhase::Scheduled);
+        assert_eq!(clock.active_deck(), DeckId::A);
+        assert!(clock.deck_position_sec(DeckId::A) > 0.05);
+        assert_eq!(clock.deck_position_sec(DeckId::B), 0.0);
+
+        // 2. Run into Mixing window (0.6s more -> 0.5s into crossfade)
+        let mut mixing_rms = 0.0f64;
+        for _ in 0..60 {
+            harness.render_stereo_frames(480, &mut tmp);
+            for &s in &tmp {
+                assert!(s.is_finite());
+                mixing_rms += (s as f64) * (s as f64);
+            }
+        }
+        assert_eq!(clock.transition_phase(), TransitionPhase::Mixing);
+        assert!(mixing_rms > 1.0, "Mixing PCM should be active and non-silent");
+        assert!(clock.deck_position_sec(DeckId::A) > 0.5);
+        assert!(clock.deck_position_sec(DeckId::B) > 0.3, "Deck B must consume PCM during Mixing");
+
+        // 3. Finish transition -> Completed
+        for _ in 0..60 {
+            harness.render_stereo_frames(480, &mut tmp);
+        }
+        assert_eq!(clock.transition_phase(), TransitionPhase::Completed);
+        assert_eq!(clock.active_deck(), DeckId::B);
+        assert_eq!(clock.deck(DeckId::A).state(), EngineState::Stopped);
+        assert_eq!(clock.deck(DeckId::B).state(), EngineState::Playing);
+
+        // 4. Post-handoff Deck B continues playing non-silent PCM
+        let b_before = clock.deck_position_sec(DeckId::B);
+        let mut post_rms = 0.0f64;
+        for _ in 0..30 {
+            harness.render_stereo_frames(480, &mut tmp);
+            for &s in &tmp {
+                assert!(s.is_finite());
+                post_rms += (s as f64) * (s as f64);
+            }
+        }
+        assert!(clock.deck_position_sec(DeckId::B) > b_before + 0.25);
+        assert!(post_rms > 1.0, "Deck B must continue playing PCM after handoff");
+    }
 }
