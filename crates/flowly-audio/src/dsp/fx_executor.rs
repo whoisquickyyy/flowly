@@ -832,6 +832,8 @@ impl DualDeckDsp {
         let frame = eval_dsp_frame(fx_style, t);
         let (out_vol, in_vol) = eval_volume_curve(volume_profile, t);
         let (out_bass, in_bass) = eval_bass_swap_gains(eq_mode, t);
+        let out_bass_db_from_mode = -24.0 * (1.0 - out_bass).clamp(0.0, 1.0);
+        let in_bass_db_from_mode = -24.0 * (1.0 - in_bass).clamp(0.0, 1.0);
 
         let (out_g, in_g, out_bass_db, in_bass_db) = match fx_style {
             TransitionFxStyle::EchoTail
@@ -839,7 +841,7 @@ impl DualDeckDsp {
             | TransitionFxStyle::TapeWhoosh
             | TransitionFxStyle::CleanWhip
             | TransitionFxStyle::FilterCut => (frame.out_gain, frame.in_gain, frame.out_bass_db as f64, frame.in_bass_db as f64),
-            _ => (out_vol as f32, in_vol as f32, out_bass, in_bass),
+            _ => (out_vol as f32, in_vol as f32, out_bass_db_from_mode, in_bass_db_from_mode),
         };
 
         let (flt_ty, flt_hz) = if !frame.out_filter_bypass {

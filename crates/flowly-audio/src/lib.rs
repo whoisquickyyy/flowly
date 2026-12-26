@@ -850,4 +850,118 @@ mod tests {
         assert!(clock.deck_position_sec(DeckId::B) > b_before + 0.25);
         assert!(post_rms > 1.0, "Deck B must continue playing PCM after handoff");
     }
+
+    #[test]
+    fn dsp_ab_pcm_all_effects_produce_measurable_differences() {
+        use flowly_core::transition_planner::{
+            TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+            TransitionVolumeProfile,
+        };
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let render_effect = |fx_style: TransitionFxStyle,
+                             eq_mode: TransitionEqPlanMode,
+                             filter_mode: TransitionFilterMode,
+                             loop_mode: TransitionLoopMode,
+                             vocal_pocket_db: f64,
+                             echo_wet: f64,
+                             reverb_wet: f64|
+         -> Vec<f32> {
+            let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 6, 2);
+            let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 6, 2);
+            let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+            let clock = AudioClock::new(sr);
+            let mut harness =
+                output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+            // Rich broadband source: 70 Hz bass + 1200 Hz vocal + 5500 Hz air
+            let frames = sr as usize * 3;
+            let mut src_a = Vec::with_capacity(frames * 2);
+            let mut src_b = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let t = i as f32 / sr as f32;
+                let sa = 0.28 * (2.0 * std::f32::consts::PI * 70.0 * t).sin()
+                    + 0.22 * (2.0 * std::f32::consts::PI * 1200.0 * t).sin()
+                    + 0.16 * (2.0 * std::f32::consts::PI * 5500.0 * t).sin();
+                let sb = 0.25 * (2.0 * std::f32::consts::PI * 95.0 * t).sin()
+                    + 0.20 * (2.0 * std::f32::consts::PI * 1600.0 * t).sin();
+                src_a.extend_from_slice(&[sa, sa]);
+                src_b.extend_from_slice(&[sb, sb]);
+            }
+            let _ = prod_a.push_slice(&src_a);
+            let _ = prod_b.push_slice(&src_b);
+            clock.deck(DeckId::A).set_state(EngineState::Playing);
+            clock.deck(DeckId::B).set_state(EngineState::Ready);
+            clock.set_active_deck(DeckId::A);
+
+            let _tid = clock.begin_transition_schedule(DeckId::B);
+            let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+                from: DeckId::A,
+                to: DeckId::B,
+                start_output_frame: clock.output_frames(),
+                duration_frames: sr as u64 * 2,
+                from_gen: clock.deck(DeckId::A).generation(),
+                to_gen: clock.deck(DeckId::B).generation(),
+                fx_style,
+                volume_profile: TransitionVolumeProfile::Smooth,
+                eq_mode,
+                filter_mode,
+                loop_mode,
+                loop_duration_beats: if loop_mode == TransitionLoopMode::None { 0 } else { 4 },
+                vocal_pocket_db,
+                echo_tail_wet: echo_wet,
+                reverb_wash_wet: reverb_wet,
+                from_bpm: Some(124.0),
+                target_tempo_ratio: 1.0,
+            });
+            let mut out = Vec::new();
+            harness.render_stereo_frames(sr as usize * 2 + 4800, &mut out);
+            out
+        };
+
+        let base = render_effect(
+            TransitionFxStyle::SmoothFade,
+            TransitionEqPlanMode::None,
+            TransitionFilterMode::None,
+            TransitionLoopMode::None,
+            0.0,
+            0.0,
+            0.0,
+        );
+        let diff_rms = |other: &[f32]| -> f64 {
+            let sum_sq: f64 = base
+                .iter()
+                .zip(other.iter())
+                .map(|(a, b)| {
+                    let d = (*a - *b) as f64;
+                    d * d
+                })
+                .sum();
+            (sum_sq / base.len().max(1) as f64).sqrt()
+        };
+
+        let cases = [
+            ("BassSwap", TransitionFxStyle::BassSwap, TransitionEqPlanMode::CenterBassSwap, TransitionFilterMode::None, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            ("BassCut", TransitionFxStyle::BassCut, TransitionEqPlanMode::EarlyBassSwap, TransitionFilterMode::HighPass, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            ("FilterSweep", TransitionFxStyle::Muffle, TransitionEqPlanMode::None, TransitionFilterMode::LowPass, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            ("VocalPocket", TransitionFxStyle::SmoothFade, TransitionEqPlanMode::None, TransitionFilterMode::None, TransitionLoopMode::None, -4.5, 0.0, 0.0),
+            ("EchoOut", TransitionFxStyle::EchoTail, TransitionEqPlanMode::CenterBassSwap, TransitionFilterMode::None, TransitionLoopMode::None, 0.0, 0.35, 0.0),
+            ("ReverbWash", TransitionFxStyle::SmoothFade, TransitionEqPlanMode::None, TransitionFilterMode::None, TransitionLoopMode::None, 0.0, 0.0, 0.20),
+            ("VinylBrake", TransitionFxStyle::VinylBrake, TransitionEqPlanMode::None, TransitionFilterMode::None, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            ("TapeWhoosh", TransitionFxStyle::TapeWhoosh, TransitionEqPlanMode::None, TransitionFilterMode::None, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            ("CleanWhip", TransitionFxStyle::CleanWhip, TransitionEqPlanMode::None, TransitionFilterMode::None, TransitionLoopMode::None, 0.0, 0.0, 0.0),
+            ("BeatLoop", TransitionFxStyle::BassSwap, TransitionEqPlanMode::CenterBassSwap, TransitionFilterMode::None, TransitionLoopMode::BeatLoop1Bar, 0.0, 0.0, 0.0),
+        ];
+
+        for (name, fx, eq, flt, lp, pocket, echo, rev) in cases {
+            let pcm = render_effect(fx, eq, flt, lp, pocket, echo, rev);
+            assert!(pcm.iter().all(|s| s.is_finite()), "{name} produced non-finite PCM");
+            let d = diff_rms(&pcm);
+            assert!(
+                d > 0.005,
+                "{name} A/B diff_rms={d:.6} too small — DSP effect not audible!"
+            );
+        }
+    }
 }

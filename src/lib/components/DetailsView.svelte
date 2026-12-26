@@ -216,6 +216,33 @@
   let cinemaVideoEl = $state<HTMLVideoElement | null>(null);
   const clipMemory = new Map<string, api.ClipInfo | null>();
 
+  let prevArtworkUrl = $state<string | null>(null);
+  let activeArtworkTrackId = '';
+  let activeArtworkUrl = '';
+  let artworkFadeTimer: ReturnType<typeof setTimeout> | null = null;
+
+  $effect(() => {
+    const tid = track?.id ?? '';
+    const art = track?.artwork ?? '';
+    if (tid !== activeArtworkTrackId) {
+      if (artworkFadeTimer) {
+        clearTimeout(artworkFadeTimer);
+        artworkFadeTimer = null;
+      }
+      if (activeArtworkUrl && activeArtworkUrl !== art) {
+        prevArtworkUrl = activeArtworkUrl;
+        artworkFadeTimer = setTimeout(() => {
+          prevArtworkUrl = null;
+          artworkFadeTimer = null;
+        }, 420);
+      } else {
+        prevArtworkUrl = null;
+      }
+      activeArtworkTrackId = tid;
+      activeArtworkUrl = art;
+    }
+  });
+
   async function requestClip(targetMode: 'clip' | 'cinema' = 'clip', force = false) {
     if (!track || clipLoading) return;
     const tid = track.id;
@@ -1743,6 +1770,14 @@
         >
           <div class="artwork-glow"></div>
           <div class="artwork-media-box">
+            {#if prevArtworkUrl}
+              <img
+                class="artwork-img artwork-prev"
+                src={prevArtworkUrl}
+                alt=""
+                aria-hidden="true"
+              />
+            {/if}
             {#key track.id}
               <img
                 class="artwork-img"
@@ -3425,7 +3460,13 @@
     transform: scale(0.94);
     opacity: 0.86;
     transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s ease, box-shadow 0.4s ease;
-    animation: cover-enter 0.28s cubic-bezier(0.22, 1, 0.36, 1);
+    animation: cover-enter 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .artwork-img.artwork-prev {
+    z-index: 0;
+    animation: cover-exit 0.42s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    pointer-events: none;
   }
 
   .artwork-wrap.playing .artwork-img {
@@ -3438,12 +3479,23 @@
 
   @keyframes cover-enter {
     from {
-      opacity: 0.65;
-      transform: scale(0.96);
+      opacity: 0;
+      transform: scale(0.94);
     }
     to {
       opacity: 1;
       transform: scale(1);
+    }
+  }
+
+  @keyframes cover-exit {
+    from {
+      opacity: 1;
+      transform: scale(1);
+    }
+    to {
+      opacity: 0;
+      transform: scale(1.04);
     }
   }
 

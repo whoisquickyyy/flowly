@@ -242,6 +242,15 @@
     }
   }
 
+  const preloadedArtworks = new Set<string>();
+  function preloadArtworkUrl(art?: string | null) {
+    if (!art || preloadedArtworks.has(art) || typeof window === 'undefined' || !window.Image) return;
+    preloadedArtworks.add(art);
+    if (preloadedArtworks.size > 64) preloadedArtworks.clear();
+    const img = new window.Image();
+    img.src = art;
+  }
+
   function clearNativeArmedTransition() {
     nativeArmedFromTrackId = '';
     nativeArmedToTrackId = '';
@@ -719,6 +728,7 @@
             if ((player.current_track?.id ?? '') === trackId) nativePreloadInFlightForId = '';
             return;
           }
+          preloadArtworkUrl(preTr.artwork);
           hybridPreloadedNextTrack = preTr;
           if (automixPlannerMode === 'hybrid') {
             scheduleHybridPlanForPair(curTr, preTr, false);
@@ -2706,6 +2716,7 @@
             const preloadStartMs = performance.now();
             void api.preloadNextTrack().then((nextTr) => {
               if (!nextTr || player.current_track?.id !== preloadTrackId) return;
+              preloadArtworkUrl(nextTr.artwork);
               hybridPreloadedNextTrack = nextTr;
               if (automixPlannerMode === 'hybrid' && mixConfig.enabled) {
                 scheduleHybridPlanForPair(player.current_track, nextTr, true);

@@ -3436,11 +3436,12 @@ pub async fn preload_next_track(state: State<'_, AppState>) -> Result<Option<Tra
             a_epoch,
         );
     }
-    // В фоне считаем EBU R128 громкость для предзагруженного трека, чтобы на старте гейн уже был готов
+    // В фоне считаем EBU R128 громкость и гарантируем кэш для AnalysisV2 (чтобы Next-трек не ждал окончания текущего трека)
     let bg_track = track.clone();
     let bg_loudness = std::sync::Arc::clone(&state.loudness_cache);
     let bg_track_cache = state.track_cache.clone();
     let bg_registry = std::sync::Arc::clone(&state.registry);
+    let bg_analysis_v2 = std::sync::Arc::clone(&state.analysis_v2);
     let bg_target_lufs = state.effects.read().await.loudness_target_lufs;
     tokio::spawn(async move {
         let _ = crate::loudness::analyze_and_cache_track(
@@ -3451,6 +3452,92 @@ pub async fn preload_next_track(state: State<'_, AppState>) -> Result<Option<Tra
             &bg_registry,
         )
         .await;
+        if bg_track.source != SourceKind::Local {
+            if let Some(url) = bg_track.playback_url.as_deref() {
+                let (source_tag, a_scope, a_q, a_epoch, client) = {
+                    let reg = bg_registry.read().await;
+                    match bg_track.source {
+                        SourceKind::Yandex => (
+                            "yandex",
+                            reg.yandex.account_scope(),
+                            reg.yandex.quality(),
+                            reg.yandex.auth_epoch(),
+                            reg.yandex.client().clone(),
+                        ),
+                        SourceKind::SoundCloud => (
+                            "soundcloud",
+                            "sc".to_string(),
+                            0u8,
+                            0u64,
+                            reg.soundcloud.client().clone(),
+                        ),
+                        SourceKind::Local => unreachable!(),
+                    }
+                };
+                let scoped_key =
+                    crate::track_cache::TrackCache::scoped_key(source_tag, &a_scope, a_q, url);
+                let allow_legacy = a_q == 0 && a_epoch <= 1;
+                if bg_track_cache
+                    .get_cached_scoped(&scoped_key, url, allow_legacy)
+                    .is_none()
+                    && !url.to_ascii_lowercase().contains(".m3u8")
+                {
+                    let dl_start = std::time::Instant::now();
+                    if let Ok(resp) = tokio::time::timeout(
+                        std::time::Duration::from_secs(20),
+                        client.get(url).send(),
+                    )
+                    .await
+                    {
+                        if let Ok(ok_resp) = resp {
+                            if ok_resp.status().is_success() {
+                                if let Ok(bytes) = ok_resp.bytes().await {
+                                    if bytes.len() >= 16 * 1024 && bytes.len() <= 60 * 1024 * 1024 {
+                                        if bg_track_cache
+                                            .v2()
+                                            .store_bytes_atomic(&scoped_key, &bytes)
+                                            .is_ok()
+                                        {
+                                            if let Some((cached_path, _)) = bg_track_cache
+                                                .get_cached_scoped(&scoped_key, url, allow_legacy)
+                                            {
+                                                let dl_ms = dl_start.elapsed().as_millis();
+                                                if let Ok(mut f) = std::fs::OpenOptions::new()
+                                                    .create(true)
+                                                    .append(true)
+                                                    .open(
+                                                        std::env::temp_dir()
+                                                            .join("flowly-native-trace.log"),
+                                                    )
+                                                {
+                                                    use std::io::Write;
+                                                    let ts = std::time::SystemTime::now()
+                                                        .duration_since(std::time::UNIX_EPOCH)
+                                                        .map(|d| d.as_secs_f64())
+                                                        .unwrap_or(0.0);
+                                                    let _ = writeln!(
+                                                        f,
+                                                        "[{ts:.3}] [analysis-v2-cache] track={} download_ms={dl_ms} bytes={}",
+                                                        bg_track.id,
+                                                        bytes.len()
+                                                    );
+                                                }
+                                                bg_analysis_v2
+                                                    .on_cache_committed(&scoped_key, &cached_path);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if let Some((cached_path, _)) =
+                    bg_track_cache.get_cached_scoped(&scoped_key, url, allow_legacy)
+                {
+                    bg_analysis_v2.on_cache_committed(&scoped_key, &cached_path);
+                }
+            }
+        }
     });
     Ok(Some(track))
 }

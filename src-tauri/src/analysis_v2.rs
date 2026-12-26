@@ -541,7 +541,7 @@ impl AnalysisCoordinator {
             engine: Arc::new(AudioAnalyzerEngine::new(app_data_dir)),
             planner: TransitionPlannerEngine::new(),
             index: Arc::new(MusicIndex::load(app_data_dir)),
-            worker_sem: Arc::new(Semaphore::new(1)),
+            worker_sem: Arc::new(Semaphore::new(2)),
             queue: Arc::new(Mutex::new(VecDeque::new())),
             in_flight: Arc::new(Mutex::new(HashSet::new())),
             pending_cache: Arc::new(Mutex::new(HashMap::new())),
@@ -1011,6 +1011,32 @@ impl AnalysisCoordinator {
                 self.analyzed_count.fetch_add(1, Ordering::Relaxed);
                 self.peak_decoded_buffer_bytes
                     .fetch_max(peak_bytes, Ordering::Relaxed);
+                let bpm_str = index_analysis
+                    .bpm
+                    .map(|b| format!("{b:.1}"))
+                    .unwrap_or_else(|| "none".to_string());
+                let key_str = index_analysis
+                    .camelot_key
+                    .as_deref()
+                    .unwrap_or("none")
+                    .to_string();
+                let tid_log = track_id.clone();
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(std::env::temp_dir().join("flowly-native-trace.log"))
+                {
+                    use std::io::Write;
+                    let ts = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs_f64())
+                        .unwrap_or(0.0);
+                    let _ = writeln!(
+                        f,
+                        "[{ts:.3}] [analysis-v2-timing] track={tid_log} prio={:?} total_ms={elapsed_ms} bpm={bpm_str} key={key_str}",
+                        job.priority
+                    );
+                }
                 if let Ok(g) = self.app_handle.lock() {
                     if let Some(ref handle) = *g {
                         use tauri::Emitter;
