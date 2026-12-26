@@ -438,6 +438,49 @@
     return null;
   }
 
+  function maybeStartPrerenderForPair(curTr: Track, nextTr: Track, baseXf: number, posNow: number) {
+    if (!hybridPrerenderEnabled || audioEngineBackend !== 'native') return;
+    const prKey = `${curTr.id}::${nextTr.id}`;
+    if (
+      prerenderInFlightKey === prKey ||
+      (readyPrerenderForPair?.fromId === curTr.id && readyPrerenderForPair?.toId === nextTr.id)
+    ) {
+      return;
+    }
+    const effCurTr = withEffectiveAudio(curTr);
+    const effNextTr = withEffectiveAudio(nextTr);
+    if (!effCurTr.playbackUrl || !effNextTr.playbackUrl) return;
+    prerenderInFlightKey = prKey;
+    void api
+      .prerenderHybridTransition(effCurTr, effNextTr, baseXf, posNow, automixTimelineMode)
+      .then((pr) => {
+        if (prerenderInFlightKey === prKey) prerenderInFlightKey = '';
+        if (pr && player.current_track?.id === curTr.id && hybridPrerenderEnabled) {
+          readyPrerenderForPair = { fromId: curTr.id, toId: nextTr.id, res: pr };
+          if (
+            nativePreloadedForTrackId === curTr.id &&
+            nativeTransitionPhase === 'Idle' &&
+            pr.inResumeSec > 0.5
+          ) {
+            const rep = censorSourceFor(nextTr);
+            const raw = rep ?? nextTr.playbackUrl;
+            if (raw) {
+              const prox =
+                audioProxyPort > 0 && raw.startsWith('local://')
+                  ? `http://127.0.0.1:${audioProxyPort}/local?path=${encodeURIComponent(raw.slice(8))}`
+                  : audioProxyPort > 0 && raw.startsWith('http')
+                    ? `http://127.0.0.1:${audioProxyPort}/proxy?source=${nextTr.source}&url=${encodeURIComponent(raw)}`
+                    : raw;
+              void api.nativeAudioPreload(prox, pr.inResumeSec);
+            }
+          }
+          console.info(
+            `[automix-prerender] ready rtf=${pr.rtf.toFixed(3)} time=${pr.renderTimeMs.toFixed(1)}ms bytes=${pr.cacheBytes} hit=${pr.cacheHit}`
+          );
+        }
+      });
+  }
+
   function scheduleHybridPlanForPair(curTr: Track, nextTr: Track, forceReplan = false, posOverrideSec?: number) {
     if (automixPlannerMode !== 'hybrid' || !mixConfig.enabled || curTr.id === nextTr.id) return;
     const pairKey = `${curTr.id}::${nextTr.id}`;
@@ -450,6 +493,14 @@
     if (!forceReplan && (hybridPlanInFlightKey === pairKey || (lastPlannedSignature === sig && hybridDiag.analysisReadinessB === 'ready'))) {
       hybridDiag = { ...hybridDiag, dedupHitsCount: hybridDiag.dedupHitsCount + 1 };
       syncHybridDiagWindow();
+      if (hybridDiag.analysisReadinessA === 'ready' && hybridDiag.analysisReadinessB === 'ready') {
+        const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
+        const posNow =
+          typeof posOverrideSec === 'number' && Number.isFinite(posOverrideSec)
+            ? Math.max(0, posOverrideSec)
+            : (getActiveAudio()?.currentTime ?? player.position_sec);
+        maybeStartPrerenderForPair(curTr, nextTr, baseXf, posNow);
+      }
       return;
     }
     if (
@@ -460,6 +511,12 @@
     ) {
       hybridDiag = { ...hybridDiag, dedupHitsCount: hybridDiag.dedupHitsCount + 1 };
       syncHybridDiagWindow();
+      const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
+      const posNow =
+        typeof posOverrideSec === 'number' && Number.isFinite(posOverrideSec)
+          ? Math.max(0, posOverrideSec)
+          : (getActiveAudio()?.currentTime ?? player.position_sec);
+      maybeStartPrerenderForPair(curTr, nextTr, baseXf, posNow);
       return;
     }
     hybridPlanInFlightKey = pairKey;
@@ -510,25 +567,8 @@
         const readA = hp.fromAnalysisReady ? 'ready' : 'missing';
         const readB = hp.toAnalysisReady ? 'ready' : 'missing';
         const execMapped = mapHybridPlanToExecution(hp, baseXf, nextTr.duration || 180);
-        if (readA === 'ready' && readB === 'ready' && hybridPrerenderEnabled && audioEngineBackend === 'native') {
-          const prKey = `${curTr.id}::${nextTr.id}`;
-          if (
-            prerenderInFlightKey !== prKey &&
-            !(readyPrerenderForPair?.fromId === curTr.id && readyPrerenderForPair?.toId === nextTr.id)
-          ) {
-            prerenderInFlightKey = prKey;
-            void api
-              .prerenderHybridTransition(effCurTr, effNextTr, baseXf, posNow, automixTimelineMode)
-              .then((pr) => {
-                if (prerenderInFlightKey === prKey) prerenderInFlightKey = '';
-                if (pr && player.current_track?.id === curTr.id && hybridPrerenderEnabled) {
-                  readyPrerenderForPair = { fromId: curTr.id, toId: nextTr.id, res: pr };
-                  console.info(
-                    `[automix-prerender] ready rtf=${pr.rtf.toFixed(3)} time=${pr.renderTimeMs.toFixed(1)}ms bytes=${pr.cacheBytes} hit=${pr.cacheHit}`
-                  );
-                }
-              });
-          }
+        if (readA === 'ready' && readB === 'ready') {
+          maybeStartPrerenderForPair(curTr, nextTr, baseXf, posNow);
         }
         hybridDiag = {
           ...hybridDiag,
@@ -855,16 +895,42 @@
           console.info(
             `[automix-native] trigger mode=${automixPlannerMode} pos=${posSec.toFixed(2)}/${dur.toFixed(1)}s planned=${roundedPlanned.toFixed(2)}s delay=${delaySec.toFixed(2)}s standby=${Boolean(diag.standbyDeckReady)}`
           );
+          const matchedPrerender =
+            hybridPrerenderEnabled &&
+            readyPrerenderForPair &&
+            readyPrerenderForPair.fromId === trackId &&
+            readyPrerenderForPair.toId === nextTr.id
+              ? readyPrerenderForPair.res
+              : null;
           const schedPromise =
             automixPlannerMode === 'hybrid'
-              ? api.nativeAudioScheduleRecipeTransition(
-                  withEffectiveAudio(curTr),
-                  withEffectiveAudio(nextTr),
-                  baseXf,
-                  posSec,
-                  automixTimelineMode,
-                  delaySec,
-                )
+              ? matchedPrerender
+                ? api
+                    .nativeAudioSchedulePrerenderTransition(
+                      matchedPrerender.wavPath,
+                      delaySec,
+                      pendingHybridPlan?.requestedRecipe?.recipeName ?? 'PreRender',
+                    )
+                    .then((r) =>
+                      r !== null
+                        ? r
+                        : api.nativeAudioScheduleRecipeTransition(
+                            withEffectiveAudio(curTr),
+                            withEffectiveAudio(nextTr),
+                            baseXf,
+                            posSec,
+                            automixTimelineMode,
+                            delaySec,
+                          ),
+                    )
+                : api.nativeAudioScheduleRecipeTransition(
+                    withEffectiveAudio(curTr),
+                    withEffectiveAudio(nextTr),
+                    baseXf,
+                    posSec,
+                    automixTimelineMode,
+                    delaySec,
+                  )
               : api.nativeAudioScheduleTransition(mixConfig.preset, mixConfig.curve, delaySec, xf);
           void schedPromise.then((schedFrame) => {
             if (schedFrame !== null) {
@@ -963,7 +1029,16 @@
     window.addEventListener('flowly:automix-timeline-changed', onTimelineChange);
     const onPrerenderToggle = (ev: Event) => {
       hybridPrerenderEnabled = Boolean((ev as CustomEvent<boolean>).detail);
-      if (!hybridPrerenderEnabled) clearHybridPrerenderState();
+      if (!hybridPrerenderEnabled) {
+        clearHybridPrerenderState();
+      } else if (automixPlannerMode === 'hybrid' && player.current_track) {
+        const nextTr = hybridPreloadedNextTrack ?? resolveUpcomingTrackForPlan();
+        if (nextTr) {
+          const baseXf = Math.max(1, Math.min(12, mixConfig.durationSec));
+          const posNow = getActiveAudio()?.currentTime ?? player.position_sec;
+          maybeStartPrerenderForPair(player.current_track, nextTr, baseXf, posNow);
+        }
+      }
     };
     window.addEventListener('flowly:hybrid-prerender-changed', onPrerenderToggle);
 
@@ -4456,7 +4531,9 @@
       }
     }
     if (audioEngineBackend === 'native') {
-      clearHybridPrerenderState();
+      if (!readyPrerenderForPair || val >= readyPrerenderForPair.res.outStartSec - 1.0) {
+        clearHybridPrerenderState();
+      }
       nativeClockAnchorPosSec = val;
       nativeClockAnchorPerfMs = performance.now();
       player.position_sec = Math.max(0, val);

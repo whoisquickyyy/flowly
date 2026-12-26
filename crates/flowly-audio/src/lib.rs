@@ -1105,4 +1105,89 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn prerender_executor_plays_wav_hands_off_to_deck_b_and_cancels_on_gen_bump() {
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 4, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 4, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        let gen_sine = |freq: f32, amp: f32, frames: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin() * amp;
+                v.push(s);
+                v.push(s);
+            }
+            v
+        };
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.set_active_deck(DeckId::A);
+        let _ = prod_a.push_slice(&gen_sine(220.0, 0.3, sr as usize * 2));
+        let _ = prod_b.push_slice(&gen_sine(660.0, 0.3, sr as usize * 2));
+
+        let pre_pcm = gen_sine(440.0, 0.4, sr as usize / 2); // 0.5s pre-rendered WAV PCM
+        let _tid = clock.begin_transition_schedule(DeckId::B);
+        let _ = cmd_prod.try_push(output::MixerCommand::SchedulePrerenderTransition {
+            from: DeckId::A,
+            to: DeckId::B,
+            start_output_frame: clock.output_frames() + 4800, // 0.1s delay
+            from_gen: clock.deck(DeckId::A).generation(),
+            to_gen: clock.deck(DeckId::B).generation(),
+            pcm_stereo: pre_pcm,
+        });
+
+        let mut tmp = Vec::new();
+        // 1. Scheduled window (0.05s)
+        for _ in 0..5 {
+            harness.render_stereo_frames(480, &mut tmp);
+        }
+        assert_eq!(clock.transition_phase(), TransitionPhase::Scheduled);
+        assert_eq!(clock.active_deck(), DeckId::A);
+
+        // 2. Mixing window (0.3s -> inside 0.5s pre-render PCM)
+        let mut mix_rms = 0.0f64;
+        for _ in 0..30 {
+            harness.render_stereo_frames(480, &mut tmp);
+            for &s in &tmp {
+                assert!(s.is_finite());
+                mix_rms += (s as f64) * (s as f64);
+            }
+        }
+        assert_eq!(clock.transition_phase(), TransitionPhase::Mixing);
+        assert!(mix_rms > 1.0);
+
+        // 3. Finish pre-render -> seamless Completed handoff to Deck B
+        for _ in 0..35 {
+            harness.render_stereo_frames(480, &mut tmp);
+        }
+        assert_eq!(clock.transition_phase(), TransitionPhase::Completed);
+        assert_eq!(clock.active_deck(), DeckId::B);
+        assert_eq!(clock.deck(DeckId::A).state(), EngineState::Stopped);
+        assert_eq!(clock.deck(DeckId::B).state(), EngineState::Playing);
+        assert!(clock.deck_position_sec(DeckId::B) > 0.05, "Deck B must play after pre-render handoff");
+
+        // 4. Generation-safe cancel
+        let _tid2 = clock.begin_transition_schedule(DeckId::A);
+        let _ = cmd_prod.try_push(output::MixerCommand::SchedulePrerenderTransition {
+            from: DeckId::B,
+            to: DeckId::A,
+            start_output_frame: clock.output_frames() + 4800,
+            from_gen: clock.deck(DeckId::B).generation(),
+            to_gen: clock.deck(DeckId::A).generation(),
+            pcm_stereo: gen_sine(330.0, 0.3, sr as usize / 2),
+        });
+        clock.deck(DeckId::A).bump_generation(); // simulate seek/skip cancel
+        for _ in 0..15 {
+            harness.render_stereo_frames(480, &mut tmp);
+        }
+        assert_eq!(clock.transition_phase(), TransitionPhase::Cancelled);
+    }
 }

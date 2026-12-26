@@ -538,6 +538,7 @@ pub fn run() {
             commands::cancel_hybrid_prerender,
             commands::get_hybrid_prerender_stats,
             commands::clear_hybrid_prerender_cache,
+            commands::native_audio_schedule_prerender_transition,
             together::commands::together_host,
             together::commands::together_join,
             together::commands::together_leave,

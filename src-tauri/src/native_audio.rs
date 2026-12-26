@@ -347,7 +347,7 @@ pub async fn prepare_native_source(
     Ok(PreparedNativeSource::Local(PathBuf::from(url_or_path)))
 }
 
-fn trace_file_log(msg: &str) {
+pub(crate) fn trace_file_log(msg: &str) {
     use std::io::Write;
     let path = std::env::temp_dir().join("flowly-native-trace.log");
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
@@ -635,6 +635,33 @@ impl NativeAudioController {
         let msg = format!(
             "[native-audio] schedule_recipe_transition from={from:?} to={to:?} recipe={} fx={:?} loop={:?} delay={delay_sec:.2}s dur={duration_sec:.2}s sync={target_tempo_ratio:.3}",
             recipe.recipe_name, recipe.fx_style, recipe.loop_mode
+        );
+        eprintln!("{msg}");
+        trace_file_log(&msg);
+        Ok(res)
+    }
+
+    pub fn schedule_prerender_transition(
+        &mut self,
+        wav_path: &str,
+        delay_sec: f64,
+        recipe_name: &str,
+    ) -> Result<u64, String> {
+        let Some(eng) = self.engine.as_mut() else {
+            return Err("Native audio engine is not initialized".to_string());
+        };
+        let from = eng.clock().active_deck();
+        let to = from.other();
+        let _ = eng.wait_deck_ready(to, 600);
+        let res = eng
+            .schedule_prerender_transition(from, to, delay_sec, std::path::Path::new(wav_path))
+            .map_err(|e| e.to_string())?;
+        self.executed_recipe = format!("PreRender:{recipe_name}");
+        self.executed_fx_style = "PreRender".to_string();
+        self.executed_loop_mode = "PreRender".to_string();
+        self.beat_sync_ratio = 1.0;
+        let msg = format!(
+            "[native-audio] schedule_prerender_transition from={from:?} to={to:?} recipe={recipe_name} delay={delay_sec:.2}s wav={wav_path}"
         );
         eprintln!("{msg}");
         trace_file_log(&msg);

@@ -1095,3 +1095,16 @@ export async function clearHybridPrerenderCache(): Promise<void> {
   return invoke<void>('clear_hybrid_prerender_cache').catch(() => {});
 }
 
+export async function nativeAudioSchedulePrerenderTransition(
+  wavPath: string,
+  delaySec: number,
+  recipeName: string,
+): Promise<number | null> {
+  if (!isTauri()) return null;
+  return invoke<number>('native_audio_schedule_prerender_transition', {
+    wavPath,
+    delaySec,
+    recipeName,
+  }).catch(() => null);
+}
+

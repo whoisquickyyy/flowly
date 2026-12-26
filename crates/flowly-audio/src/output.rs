@@ -19,7 +19,7 @@ use crate::fx_hook::TransitionFxStage;
 use crate::ring::{drain_consumer, pop_interleaved_or_silence, PcmConsumer};
 use crate::EngineError;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum MixerCommand {
     SetActiveDeck {
         deck: DeckId,
@@ -78,6 +78,14 @@ pub enum MixerCommand {
     SetMasterVolume(f32),
     SetMasterEq(MasterEqSettings),
     CancelTransition,
+    SchedulePrerenderTransition {
+        from: DeckId,
+        to: DeckId,
+        start_output_frame: u64,
+        from_gen: u64,
+        to_gen: u64,
+        pcm_stereo: Vec<f32>,
+    },
 }
 
 pub type MixerCmdProducer = ringbuf::HeapProd<MixerCommand>;
@@ -134,6 +142,16 @@ enum PendingTransition {
         target_tempo_ratio: f64,
         started: bool,
     },
+    Prerendered {
+        from: DeckId,
+        to: DeckId,
+        start_output_frame: u64,
+        from_gen: u64,
+        to_gen: u64,
+        cursor: usize,
+        total_samples: usize,
+        started: bool,
+    },
     ManualSkip {
         from: DeckId,
         to: DeckId,
@@ -156,6 +174,7 @@ struct DualDeckCallbackState {
     last_clear_a: u64,
     last_clear_b: u64,
     transition: PendingTransition,
+    prerender_pcm: Vec<f32>,
     outgoing_tail_deck: Option<DeckId>,
     brake_phase: f64,
     brake_prev_l: f32,
@@ -333,11 +352,33 @@ impl DualDeckCallbackState {
                 }
                 MixerCommand::CancelTransition => {
                     self.transition = PendingTransition::None;
+                    self.prerender_pcm.clear();
                     self.outgoing_tail_deck = None;
                     self.clock.set_crossfade_active(false);
                     self.clock.set_transition_phase(TransitionPhase::Cancelled);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
+                }
+                MixerCommand::SchedulePrerenderTransition {
+                    from,
+                    to,
+                    start_output_frame,
+                    from_gen,
+                    to_gen,
+                    pcm_stereo,
+                } => {
+                    let total_samples = pcm_stereo.len();
+                    self.prerender_pcm = pcm_stereo;
+                    self.transition = PendingTransition::Prerendered {
+                        from,
+                        to,
+                        start_output_frame,
+                        from_gen,
+                        to_gen,
+                        cursor: 0,
+                        total_samples,
+                        started: false,
+                    };
                 }
             }
         }
@@ -858,6 +899,97 @@ impl DualDeckCallbackState {
             }
         }
 
+        // 3c. Hybrid Pre-render WAV playback + sample-accurate handoff to incoming deck
+        if let PendingTransition::Prerendered {
+            from,
+            to,
+            start_output_frame,
+            from_gen,
+            to_gen,
+            mut cursor,
+            total_samples,
+            mut started,
+        } = self.transition
+        {
+            if block_end_frame > start_output_frame {
+                let valid_gens = self.clock.deck(from).generation() == from_gen
+                    && self.clock.deck(to).generation() == to_gen;
+                if !valid_gens || total_samples < 2 {
+                    self.transition = PendingTransition::None;
+                    self.prerender_pcm.clear();
+                    self.outgoing_tail_deck = None;
+                    self.clock.set_crossfade_active(false);
+                    self.clock.set_transition_phase(TransitionPhase::Cancelled);
+                    self.dsp.reset_deck_dsp(false);
+                    self.dsp.reset_deck_dsp(true);
+                } else {
+                    if !started {
+                        let actual_start = block_start_frame.max(start_output_frame);
+                        self.clock.set_crossfade_active(true);
+                        self.clock.set_transition_phase(TransitionPhase::Mixing);
+                        self.dsp.reset_deck_dsp(false);
+                        self.dsp.reset_deck_dsp(true);
+                        self.clock
+                            .record_transition_timing(start_output_frame, actual_start);
+                        started = true;
+                    }
+
+                    let pre_frames = if block_start_frame < start_output_frame {
+                        (start_output_frame - block_start_frame) as usize
+                    } else {
+                        0
+                    }
+                    .min(batch_frames);
+                    let pre_samples = pre_frames * 2;
+                    if pre_samples > 0 {
+                        self.read_deck_stereo(from, false, pre_samples);
+                        self.mix_scratch[..pre_samples].copy_from_slice(&self.scratch_a[..pre_samples]);
+                    }
+
+                    let rem_samples = samples.saturating_sub(pre_samples);
+                    let avail = total_samples.saturating_sub(cursor);
+                    let copy_samples = rem_samples.min(avail);
+                    if copy_samples > 0 {
+                        self.mix_scratch[pre_samples..pre_samples + copy_samples]
+                            .copy_from_slice(&self.prerender_pcm[cursor..cursor + copy_samples]);
+                        cursor += copy_samples;
+                    }
+
+                    let tail_samples = rem_samples.saturating_sub(copy_samples);
+                    if cursor >= total_samples {
+                        self.clock.deck(from).set_state(EngineState::Stopped);
+                        self.clock.deck(to).set_state(EngineState::Playing);
+                        self.clock.set_active_deck(to);
+                        self.clock.set_crossfade_active(false);
+                        self.clock.set_transition_phase(TransitionPhase::Completed);
+                        self.dsp.reset_deck_dsp(false);
+                        self.dsp.reset_deck_dsp(true);
+                        self.transition = PendingTransition::None;
+                        self.prerender_pcm.clear();
+                        if tail_samples > 0 {
+                            self.read_deck_stereo(to, true, tail_samples);
+                            let off = pre_samples + copy_samples;
+                            self.mix_scratch[off..off + tail_samples]
+                                .copy_from_slice(&self.scratch_b[..tail_samples]);
+                        }
+                    } else {
+                        self.transition = PendingTransition::Prerendered {
+                            from,
+                            to,
+                            start_output_frame,
+                            from_gen,
+                            to_gen,
+                            cursor,
+                            total_samples,
+                            started,
+                        };
+                    }
+                    self.finish_master_chain(samples, sample_rate, batch_frames);
+                    return;
+                }
+            }
+        }
+
         // 4. Steady-state single active deck playback (Unity Bypass when filters/EQ inactive).
         let active = self.clock.active_deck();
         self.read_deck_stereo(active, false, samples);
@@ -975,6 +1107,7 @@ pub fn open_dual_deck_stream(
         last_clear_a,
         last_clear_b,
         transition: PendingTransition::None,
+        prerender_pcm: Vec::new(),
         outgoing_tail_deck: None,
         brake_phase: 1.0,
         brake_prev_l: 0.0,
@@ -1068,6 +1201,7 @@ impl OfflineMixerHarness {
                 last_clear_a,
                 last_clear_b,
                 transition: PendingTransition::None,
+                prerender_pcm: Vec::new(),
                 outgoing_tail_deck: None,
                 brake_phase: 1.0,
                 brake_prev_l: 0.0,

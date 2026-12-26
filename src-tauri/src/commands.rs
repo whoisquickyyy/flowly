@@ -5226,6 +5226,57 @@ pub async fn get_native_audio_diagnostics(
     Ok(ctrl.diagnostics())
 }
 
+async fn ensure_cached_audio_for_prerender(
+    track: &Track,
+    track_cache: &crate::track_cache::TrackCache,
+    account_scope: &str,
+    quality: u8,
+    auth_epoch: u64,
+    yandex_client: &reqwest::Client,
+    soundcloud_client: &reqwest::Client,
+) -> Option<std::path::PathBuf> {
+    if let Some(p) = crate::analysis_v2::AnalysisCoordinator::resolve_ready_audio_path(
+        track,
+        track_cache,
+        account_scope,
+        quality,
+        auth_epoch,
+    ) {
+        return Some(p);
+    }
+    let url = track.playback_url.as_deref()?.trim();
+    if url.is_empty() || url.to_ascii_lowercase().contains(".m3u8") || url.starts_with("local://")
+    {
+        return None;
+    }
+    let (source_tag, client) = match track.source {
+        SourceKind::Yandex => ("yandex", yandex_client),
+        SourceKind::SoundCloud => ("soundcloud", soundcloud_client),
+        SourceKind::Local => return None,
+    };
+    let scoped_key =
+        crate::track_cache::TrackCache::scoped_key(source_tag, account_scope, quality, url);
+    let allow_legacy = quality == 0 && auth_epoch <= 1;
+    let resp = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        client.get(url).send(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let bytes = resp.bytes().await.ok()?;
+    if bytes.len() < 16 * 1024 || bytes.len() > 60 * 1024 * 1024 {
+        return None;
+    }
+    track_cache.v2().store_bytes_atomic(&scoped_key, &bytes).ok()?;
+    track_cache
+        .get_cached_scoped(&scoped_key, url, allow_legacy)
+        .map(|(p, _)| p)
+}
+
 #[tauri::command]
 pub async fn prerender_hybrid_transition(
     state: State<'_, AppState>,
@@ -5236,19 +5287,44 @@ pub async fn prerender_hybrid_transition(
     timeline_mode: Option<String>,
 ) -> Result<Option<crate::analysis_v2::PrerenderResultDto>, String> {
     let target_lufs = state.effects.read().await.loudness_target_lufs;
-    let (account_scope, quality, auth_epoch) = {
+    let (account_scope, quality, auth_epoch, yandex_client, soundcloud_client) = {
         let reg = state.registry.read().await;
         (
             reg.yandex.account_scope(),
             reg.yandex.quality(),
             reg.yandex.auth_epoch(),
+            reg.yandex.client().clone(),
+            reg.soundcloud.client().clone(),
         )
     };
+    let (from_ready, to_ready) = tokio::join!(
+        ensure_cached_audio_for_prerender(
+            &from_track,
+            &state.track_cache,
+            &account_scope,
+            quality,
+            auth_epoch,
+            &yandex_client,
+            &soundcloud_client,
+        ),
+        ensure_cached_audio_for_prerender(
+            &to_track,
+            &state.track_cache,
+            &account_scope,
+            quality,
+            auth_epoch,
+            &yandex_client,
+            &soundcloud_client,
+        ),
+    );
+    if from_ready.is_none() || to_ready.is_none() {
+        return Ok(None);
+    }
     let (queue_gen, cur_pos) = {
         let p = state.player.read().await;
         (p.queue_generation, p.position_sec as f64)
     };
-    Ok(state
+    let out = state
         .analysis_v2
         .prerender_transition_async(
             &from_track,
@@ -5263,7 +5339,22 @@ pub async fn prerender_hybrid_transition(
             queue_gen,
             timeline_mode.as_deref(),
         )
-        .await)
+        .await;
+    if let Some(ref pr) = out {
+        crate::native_audio::trace_file_log(&format!(
+            "[automix-prerender] ready from={} to={} out={:.2}s in_resume={:.2}s dur={:.2}s rtf={:.3} time={:.1}ms hit={} bytes={}",
+            from_track.id,
+            to_track.id,
+            pr.out_start_sec,
+            pr.in_resume_sec,
+            pr.duration_sec,
+            pr.rtf,
+            pr.render_time_ms,
+            pr.cache_hit,
+            pr.cache_bytes,
+        ));
+    }
+    Ok(out)
 }
 
 #[tauri::command]
@@ -5282,6 +5373,17 @@ pub async fn get_hybrid_prerender_stats(
 pub async fn clear_hybrid_prerender_cache(state: State<'_, AppState>) -> Result<(), String> {
     state.analysis_v2.clear_prerender_cache();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn native_audio_schedule_prerender_transition(
+    state: State<'_, AppState>,
+    wav_path: String,
+    delay_sec: f64,
+    recipe_name: String,
+) -> Result<u64, String> {
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.schedule_prerender_transition(&wav_path, delay_sec, &recipe_name)
 }
 
 #[cfg(test)]

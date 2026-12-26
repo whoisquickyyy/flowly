@@ -493,6 +493,65 @@ impl NativeAudioEngine {
         Ok(start_output_frame)
     }
 
+    pub fn schedule_prerender_transition(
+        &mut self,
+        from: DeckId,
+        to: DeckId,
+        delay_sec: f64,
+        wav_path: &Path,
+    ) -> Result<u64, EngineError> {
+        if !self.is_deck_ready(to) {
+            return Err(EngineError::NotPlaying);
+        }
+        let bytes = std::fs::read(wav_path).map_err(|e| EngineError::Output(e.to_string()))?;
+        if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+            return Err(EngineError::Output("Invalid prerender WAV header".to_string()));
+        }
+        let wav_sr = u32::from_le_bytes([bytes[24], bytes[25], bytes[26], bytes[27]]).max(1);
+        let data_bytes = &bytes[44..];
+        let mut pcm_in = Vec::with_capacity(data_bytes.len() / 2);
+        for chunk in data_bytes.chunks_exact(2) {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]) as f32 / 32768.0;
+            pcm_in.push(s);
+        }
+        let target_sr = self.clock.sample_rate().max(1);
+        let pcm_stereo = if wav_sr == target_sr {
+            pcm_in
+        } else {
+            let in_frames = pcm_in.len() / 2;
+            let out_frames = ((in_frames as f64) * (target_sr as f64) / (wav_sr as f64)).round() as usize;
+            let mut out = Vec::with_capacity(out_frames * 2);
+            for i in 0..out_frames {
+                let src_pos = (i as f64) * (wav_sr as f64) / (target_sr as f64);
+                let i0 = (src_pos.floor() as usize).min(in_frames.saturating_sub(1));
+                let i1 = (i0 + 1).min(in_frames.saturating_sub(1));
+                let frac = (src_pos - i0 as f64) as f32;
+                let l = pcm_in[i0 * 2] * (1.0 - frac) + pcm_in[i1 * 2] * frac;
+                let r = pcm_in[i0 * 2 + 1] * (1.0 - frac) + pcm_in[i1 * 2 + 1] * frac;
+                out.push(l);
+                out.push(r);
+            }
+            out
+        };
+        if pcm_stereo.len() < 4 {
+            return Err(EngineError::Output("Empty prerender PCM".to_string()));
+        }
+        let delay_frames = (delay_sec.max(0.0) * target_sr as f64).round() as u64;
+        let start_output_frame = self.clock.output_frames() + delay_frames;
+        let from_gen = self.clock.deck(from).generation();
+        let to_gen = self.clock.deck(to).generation();
+        let _tid = self.clock.begin_transition_schedule(to);
+        self.send_cmd(MixerCommand::SchedulePrerenderTransition {
+            from,
+            to,
+            start_output_frame,
+            from_gen,
+            to_gen,
+            pcm_stereo,
+        });
+        Ok(start_output_frame)
+    }
+
     pub fn set_deck_tempo_ratio(&mut self, deck: DeckId, ratio: f64) {
         self.send_cmd(MixerCommand::SetDeckTempoRatio { deck, ratio });
     }
