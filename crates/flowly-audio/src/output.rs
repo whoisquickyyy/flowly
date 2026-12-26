@@ -540,6 +540,16 @@ impl DualDeckCallbackState {
                         self.mix_scratch[idx + 1] = fr * out_g + tr * in_g;
                     }
 
+                    if !completed {
+                        let last_gf = block_start_frame + batch_frames.saturating_sub(1) as u64;
+                        let p = if last_gf < start_output_frame || duration_frames == 0 {
+                            0.0f32
+                        } else {
+                            ((last_gf - start_output_frame) as f64 / duration_frames as f64) as f32
+                        };
+                        self.clock
+                            .set_transition_progress(p, duration_frames as f32 / sample_rate.max(1) as f32);
+                    }
                     if completed {
                         self.clock.deck(from).set_state(EngineState::Stopped);
                         self.clock.set_active_deck(to);
@@ -650,6 +660,16 @@ impl DualDeckCallbackState {
                         self.mix_scratch[idx + 1] = fr * out_g + tr * in_g;
                     }
 
+                    if !completed {
+                        let last_gf = block_start_frame + batch_frames.saturating_sub(1) as u64;
+                        let p = if last_gf < start_output_frame || duration_frames == 0 {
+                            0.0f32
+                        } else {
+                            ((last_gf - start_output_frame) as f64 / duration_frames as f64) as f32
+                        };
+                        self.clock
+                            .set_transition_progress(p, duration_frames as f32 / sample_rate.max(1) as f32);
+                    }
                     if completed {
                         self.clock.deck(from).set_state(EngineState::Stopped);
                         self.clock.set_active_deck(to);
@@ -867,6 +887,16 @@ impl DualDeckCallbackState {
                         self.mix_scratch[idx + 1] = fr * eff_out_g + tr * eff_in_g;
                     }
 
+                    if !completed {
+                        let last_gf = block_start_frame + batch_frames.saturating_sub(1) as u64;
+                        let p = if last_gf < start_output_frame || duration_frames == 0 {
+                            0.0f32
+                        } else {
+                            ((last_gf - start_output_frame) as f64 / duration_frames as f64) as f32
+                        };
+                        self.clock
+                            .set_transition_progress(p, duration_frames as f32 / sample_rate.max(1) as f32);
+                    }
                     if completed {
                         self.clock.deck(from).set_state(EngineState::Stopped);
                         self.clock.set_active_deck(to);
@@ -973,6 +1003,15 @@ impl DualDeckCallbackState {
                                 .copy_from_slice(&self.scratch_b[..tail_samples]);
                         }
                     } else {
+                        let p = if total_samples == 0 {
+                            0.0f32
+                        } else {
+                            (cursor as f64 / total_samples as f64) as f32
+                        };
+                        self.clock.set_transition_progress(
+                            p,
+                            (total_samples / 2) as f32 / sample_rate.max(1) as f32,
+                        );
                         self.transition = PendingTransition::Prerendered {
                             from,
                             to,

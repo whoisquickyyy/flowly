@@ -1009,19 +1009,71 @@ fn compose_transition_recipe(
 
     let reliable_grid = fa.beat_grid_reliability != AnalysisReliability::Unavailable
         && ta.beat_grid_reliability != AnalysisReliability::Unavailable;
+    let strong_grid = fa.beat_grid_reliability == AnalysisReliability::Reliable
+        && ta.beat_grid_reliability != AnalysisReliability::Unavailable
+        && fa.bpm_confidence >= 0.65
+        && ta.bpm_confidence >= 0.65;
 
-    // 1. Vocal awareness: carve a subtle mid-band pocket if both edges have vocal energy
+    // 1. Vocal awareness & phrase-aware loop selection:
+    // Carve a mid-band pocket if both edges have vocal energy, and ONLY enable BeatLoop
+    // when the outgoing loop region has low vocal activity and strong beatgrid confidence.
     let vocal_clash = fa.tail_vocal >= 0.55 && ta.head_vocal >= 0.55;
+    let out_anchor = fa.tail_cue_sec.min(req.from_duration_sec);
+    let local_out_vocal = fa
+        .phrases
+        .iter()
+        .filter(|p| p.end_sec >= out_anchor - 8.0 && p.start_sec <= out_anchor + 4.0)
+        .map(|p| p.vocal_density as f64)
+        .fold(fa.tail_vocal, f64::max);
+    let in_instrumental_phrase = fa.phrases.iter().any(|p| {
+        p.end_sec >= out_anchor - 8.0
+            && p.start_sec <= out_anchor + 4.0
+            && matches!(p.label.as_str(), "outro" | "intro" | "instrumental" | "buildup" | "drop")
+            && p.vocal_density < 0.45
+    });
+    let loop_bpm = fa.bpm.unwrap_or(120.0).clamp(60.0, 200.0);
+    let grid_score = match fa.beat_grid_reliability {
+        AnalysisReliability::Reliable => 1.0,
+        AnalysisReliability::LowConfidence => 0.55,
+        AnalysisReliability::Unavailable => 0.2,
+    };
+    let loop_confidence = (0.45 * fa.bpm_confidence.clamp(0.0, 1.0)
+        + 0.30 * grid_score
+        + 0.25 * (1.0 - local_out_vocal.clamp(0.0, 1.0)))
+        .clamp(0.0, 1.0);
+
     if vocal_clash {
         vocal_pocket_db = -3.5;
         reasons.push(format!(
             "Vocal pocket -3.5dB (tail_vocal={:.2}, head_vocal={:.2})",
             fa.tail_vocal, ta.head_vocal
         ));
-        if reliable_grid && duration_sec >= 6.0 && fa.tail_cue_sec > req.from_duration_sec - 8.0 {
-            loop_mode = TransitionLoopMode::BeatLoop2Bar;
-            loop_duration_beats = 8; // strictly bounded <= 16 beats
-            reasons.push("Bounded 2-bar BeatLoop to avoid vocal collision".to_string());
+    }
+
+    let wants_loop = (vocal_clash || fa.tail_cue_sec > req.from_duration_sec - 8.0)
+        && duration_sec >= 5.5;
+    if wants_loop {
+        if strong_grid && local_out_vocal < 0.45 && (in_instrumental_phrase || local_out_vocal < 0.35) && loop_confidence >= 0.58 {
+            let (chosen_mode, chosen_beats) = if loop_bpm >= 145.0 && duration_sec >= 8.0 {
+                (TransitionLoopMode::BeatLoop4Bar, 16)
+            } else if loop_bpm >= 95.0 && duration_sec >= 5.5 {
+                (TransitionLoopMode::BeatLoop2Bar, 8)
+            } else {
+                (TransitionLoopMode::BeatLoop1Bar, 4)
+            };
+            loop_mode = chosen_mode;
+            loop_duration_beats = chosen_beats;
+            if out_eq == TransitionEqPlanMode::None {
+                out_eq = TransitionEqPlanMode::EarlyBassSwap;
+                out_fx = TransitionFxStyle::BassSwap;
+            }
+            reasons.push(format!(
+                "Adaptive {chosen_beats}-beat loop (conf={loop_confidence:.2}, vocal={local_out_vocal:.2}, bpm={loop_bpm:.1}) + beat-aligned BassSwap"
+            ));
+        } else {
+            reasons.push(format!(
+                "Skipped BeatLoop (vocal={local_out_vocal:.2}, conf={loop_confidence:.2}) -> clean blend fallback"
+            ));
         }
     }
 

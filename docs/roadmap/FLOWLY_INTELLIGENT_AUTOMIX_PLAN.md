@@ -68,8 +68,11 @@
 ### PC 7.6 — Echo Out, Filter Sweep, Reverb Tail, Phrase Cut (на Native DSP)
 - Реализация планирования (в Core) и sample-accurate DSP-исполнения (в Native DSP и WebAudio-фолбэке) для `Echo Out`, `Filter Sweep`, `Reverb Tail` и `Phrase Cut` с привязкой к beat grid и фразам.
 
-### PC 7.7 — Beat Loop, Loop Roll, Flanger, Beat Repeat (на Native DSP)
-- Beat-synced техники уровня Traktor (`Beat Loop`, `Loop Roll`, `Flanger`, `Beat Repeat`) на Native DSP с жёсткой проверкой `beat_grid_reliability` и автоматическим откатом при нестабильном темпе.
+### PC 7.7 — AutoMix Experience & Musicality (Выполнено в `desktop-native-audio`)
+- **7.7A (Visual Transition Synchronization):** Единый transition lifecycle с `transition_progress` (`0.0..=1.0`) и `transition_duration_sec` из Rust `AudioClock`, 60fps UI-интерполяция без покадровых IPC, кроссфейд обложек, интерполяция палитры фона, смена названия/артиста в середине перехода, синхронизация прогресс-бара, обработка pause/seek/cancel/skip.
+- **7.7B (Musical Loop Engine):** Phrase- и vocal-aware выбор лупов, `loop_confidence` scoring и fallback при высоком вокале, адаптивная длина `4/8/16` beats, 12-секундный `DeckBeatLoop` с 15ms equal-power wrap и ограниченным числом повторов (`2–3`), zero-crossing привязка границ в `offline_render.rs`, beat-aligned `BassSwap`.
+- **7.7C (Hybrid Pre-render Reliability):** Восстановление `scheduleHybridPlanForPair` после `nativeAudioSeek` при сохранении `readyPrerenderForPair` до точки микса.
+- **7.7D (Audio Quality Lab):** `inspect_transition_quality_lab` (Force Recipe, Preview/Replay/Export WAV, Loop diagnostics, Peak/RMS/LUFS/clipping, SVG waveform/gain/beatgrid) и 10 тестовых WAV-рендеров разных жанров/BPM/вокала.
 
 ### PC 7.8 — Интеллектуальное комбинирование техник и DSP Automation (на Native DSP)
 - Комбинирование техник (например, `Phrase Cut` + `Echo Out`, `Bass Swap` + `Filter Sweep`) по музыкальному контексту, энергии и вокалу, с точной кривой автоматизации и защитой от перегрузки.

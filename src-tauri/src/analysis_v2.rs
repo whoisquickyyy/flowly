@@ -572,6 +572,35 @@ pub struct PrerenderResultDto {
     pub cache_hit: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TransitionQualityLabDto {
+    pub wav_path: String,
+    pub exported_wav_path: Option<String>,
+    pub recipe_name: String,
+    pub fx_style: String,
+    pub duration_sec: f64,
+    pub loop_start_sec: f64,
+    pub loop_end_sec: f64,
+    pub loop_beats: u32,
+    pub repeat_count: u32,
+    pub beatgrid_confidence: f64,
+    pub vocal_activity_out: f64,
+    pub vocal_activity_in: f64,
+    pub bpm_ratio: f64,
+    pub confidence: f64,
+    pub selection_reason: String,
+    pub peak_dbfs: f64,
+    pub rms_dbfs: f64,
+    pub approx_lufs: f64,
+    pub clipped_samples: u64,
+    pub max_step_delta: f32,
+    pub waveform_bins: Vec<f32>,
+    pub gain_out_curve: Vec<f32>,
+    pub gain_in_curve: Vec<f32>,
+    pub beat_positions_norm: Vec<f32>,
+}
+
 impl AnalysisCoordinator {
     pub fn new(app_data_dir: &Path) -> Self {
         Self {
@@ -715,6 +744,256 @@ impl AnalysisCoordinator {
             echo_tail_applied: res.echo_tail_applied,
             reverb_wash_applied: res.reverb_wash_applied,
             cache_hit: was_cached,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn inspect_quality_lab_async(
+        self: &Arc<Self>,
+        from_track: &Track,
+        to_track: &Track,
+        preferred_crossfade_sec: f64,
+        from_position_sec: f64,
+        target_lufs: f64,
+        track_cache: &TrackCache,
+        account_scope: &str,
+        quality: u8,
+        auth_epoch: u64,
+        queue_generation: u64,
+        timeline_mode: Option<&str>,
+        force_recipe: Option<&str>,
+        export_wav: bool,
+    ) -> Option<TransitionQualityLabDto> {
+        use flowly_core::transition_planner::{
+            offline_render::eval_volume_curve, TransitionEqPlanMode, TransitionFxStyle,
+            TransitionLoopMode, TransitionVolumeProfile,
+        };
+        let from_path =
+            Self::resolve_ready_audio_path(from_track, track_cache, account_scope, quality, auth_epoch)?;
+        let to_path =
+            Self::resolve_ready_audio_path(to_track, track_cache, account_scope, quality, auth_epoch)?;
+        let mut plan = self.plan_core_transition(
+            from_track,
+            to_track,
+            preferred_crossfade_sec,
+            from_position_sec,
+            target_lufs,
+            account_scope,
+            quality,
+            auth_epoch,
+            queue_generation,
+            timeline_mode,
+        );
+        if let Some(forced) = force_recipe.map(str::trim).filter(|s| !s.is_empty() && *s != "Auto") {
+            plan.recipe.recipe_name = forced.to_string();
+            match forced {
+                "SmoothFade" => {
+                    plan.recipe.fx_style = TransitionFxStyle::SmoothFade;
+                    plan.recipe.eq_mode = TransitionEqPlanMode::None;
+                    plan.recipe.loop_mode = TransitionLoopMode::None;
+                    plan.recipe.loop_duration_beats = 0;
+                    plan.recipe.vocal_pocket_db = 0.0;
+                }
+                "PhraseBassSwap" => {
+                    plan.recipe.fx_style = TransitionFxStyle::BassSwap;
+                    plan.recipe.eq_mode = TransitionEqPlanMode::EarlyBassSwap;
+                    plan.recipe.loop_mode = TransitionLoopMode::None;
+                    plan.recipe.loop_duration_beats = 0;
+                }
+                "VocalPocketLoop" => {
+                    plan.recipe.fx_style = TransitionFxStyle::BassSwap;
+                    plan.recipe.eq_mode = TransitionEqPlanMode::EarlyBassSwap;
+                    plan.recipe.loop_mode = TransitionLoopMode::BeatLoop2Bar;
+                    plan.recipe.loop_duration_beats = 8;
+                    plan.recipe.vocal_pocket_db = -3.5;
+                }
+                "DropSwap" => {
+                    plan.recipe.fx_style = TransitionFxStyle::BassSwap;
+                    plan.recipe.eq_mode = TransitionEqPlanMode::EarlyBassSwap;
+                    plan.recipe.drop_swap_active = true;
+                }
+                "EchoOutWash" => {
+                    plan.recipe.fx_style = TransitionFxStyle::EchoTail;
+                    plan.recipe.echo_tail_wet = 0.28;
+                    plan.recipe.loop_mode = TransitionLoopMode::None;
+                    plan.recipe.loop_duration_beats = 0;
+                }
+                _ => {
+                    plan.recipe.fx_style = TransitionFxStyle::SmoothFade;
+                    plan.recipe.gain_profile = TransitionVolumeProfile::Smooth;
+                }
+            }
+            plan.recipe.selection_reasons = vec![format!("Forced diagnostic recipe: {forced}")];
+        }
+
+        let from_key = Self::effective_analysis_key(from_track, account_scope, quality);
+        let to_key = Self::effective_analysis_key(to_track, account_scope, quality);
+        let fa = self.engine.get_cached(&from_key);
+        let ta = self.engine.get_cached(&to_key);
+        let beatgrid_confidence = fa.as_ref().map(|a| a.bpm_confidence).unwrap_or(0.0);
+        let vocal_activity_out = fa.as_ref().map(|a| a.tail_vocal).unwrap_or(0.0);
+        let vocal_activity_in = ta.as_ref().map(|a| a.head_vocal).unwrap_or(0.0);
+        let from_bpm = plan.from_bpm.unwrap_or(120.0).clamp(60.0, 200.0);
+        let loop_beats = plan.recipe.loop_duration_beats;
+        let loop_len_sec = if loop_beats > 0 {
+            (loop_beats as f64 * 60.0 / from_bpm).min(12.0)
+        } else {
+            0.0
+        };
+        let loop_end_sec = if loop_beats > 0 { plan.out_start_source_sec } else { 0.0 };
+        let loop_start_sec = if loop_beats > 0 {
+            (loop_end_sec - loop_len_sec).max(0.0)
+        } else {
+            0.0
+        };
+        let repeat_count = if loop_len_sec > 0.1 {
+            let max_r = if loop_beats >= 12 { 2 } else { 3 };
+            ((plan.duration_sec / loop_len_sec).ceil() as u32).clamp(1, max_r)
+        } else {
+            0
+        };
+
+        let cache = Arc::clone(&self.prerender_cache);
+        let gen_arc = Arc::clone(&self.prerender_generation);
+        let expected_gen = self.prerender_generation.load(Ordering::Acquire);
+        let from_str = from_path.to_string_lossy().to_string();
+        let to_str = to_path.to_string_lossy().to_string();
+        let plan_for_render = plan.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            flowly_core::transition_planner::prerender_cache::prerender_transition_to_cache(
+                &cache,
+                &gen_arc,
+                &from_str,
+                &to_str,
+                &plan_for_render,
+                expected_gen,
+            )
+        })
+        .await
+        .ok()
+        .flatten()?;
+
+        let wav_path_clone = res.wav_path.clone();
+        let stats = tokio::task::spawn_blocking(move || {
+            let data = std::fs::read(&wav_path_clone).ok()?;
+            if data.len() < 44 {
+                return None;
+            }
+            let pcm = &data[44..];
+            let total_samples = pcm.len() / 2;
+            let total_frames = total_samples / 2;
+            if total_frames == 0 {
+                return None;
+            }
+            let mut peak = 0.0f32;
+            let mut sum_sq = 0.0f64;
+            let mut clipped = 0u64;
+            let mut max_delta = 0.0f32;
+            let mut prev_l = 0.0f32;
+            let bins = 64usize;
+            let mut wf = vec![0.0f32; bins];
+            for f in 0..total_frames {
+                let off = f * 4;
+                if off + 3 >= pcm.len() {
+                    break;
+                }
+                let l = i16::from_le_bytes([pcm[off], pcm[off + 1]]) as f32 / 32768.0;
+                let r = i16::from_le_bytes([pcm[off + 2], pcm[off + 3]]) as f32 / 32768.0;
+                let abs_m = l.abs().max(r.abs());
+                if abs_m > peak {
+                    peak = abs_m;
+                }
+                if abs_m >= 0.999 {
+                    clipped += 1;
+                }
+                if f > 0 {
+                    let d = (l - prev_l).abs();
+                    if d > max_delta {
+                        max_delta = d;
+                    }
+                }
+                prev_l = l;
+                sum_sq += 0.5 * ((l as f64) * (l as f64) + (r as f64) * (r as f64));
+                let b = (f * bins) / total_frames.max(1);
+                if b < bins && abs_m > wf[b] {
+                    wf[b] = abs_m;
+                }
+            }
+            let rms = (sum_sq / total_frames as f64).sqrt();
+            let peak_db = if peak > 1e-6 { 20.0 * (peak as f64).log10() } else { -120.0 };
+            let rms_db = if rms > 1e-6 { 20.0 * rms.log10() } else { -120.0 };
+            Some((peak_db, rms_db, rms_db - 0.691, clipped, max_delta, wf))
+        })
+        .await
+        .ok()
+        .flatten()?;
+
+        let exported_wav_path = if export_wav {
+            let export_dir = std::path::Path::new(&res.wav_path)
+                .parent()
+                .map(|p| p.join("lab_exports"))
+                .unwrap_or_else(|| std::env::temp_dir().join("lab_exports"));
+            let _ = std::fs::create_dir_all(&export_dir);
+            let safe_from = from_track.id.replace(':', "_");
+            let safe_to = to_track.id.replace(':', "_");
+            let dest = export_dir.join(format!("{safe_from}_to_{safe_to}_{}.wav", plan.recipe.recipe_name));
+            if std::fs::copy(&res.wav_path, &dest).is_ok() {
+                Some(dest.to_string_lossy().to_string())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let mut gain_out_curve = Vec::with_capacity(32);
+        let mut gain_in_curve = Vec::with_capacity(32);
+        for i in 0..32 {
+            let t = i as f64 / 31.0;
+            let (vo, vi) = eval_volume_curve(plan.recipe.gain_profile, t);
+            gain_out_curve.push(vo as f32);
+            gain_in_curve.push(vi as f32);
+        }
+        let mut beat_positions_norm = Vec::new();
+        let beat_sec = 60.0 / from_bpm;
+        if plan.duration_sec > 0.2 && beat_sec > 0.1 {
+            let mut b = beat_sec;
+            while b < plan.duration_sec && beat_positions_norm.len() < 48 {
+                beat_positions_norm.push((b / plan.duration_sec) as f32);
+                b += beat_sec;
+            }
+        }
+
+        Some(TransitionQualityLabDto {
+            wav_path: res.wav_path,
+            exported_wav_path,
+            recipe_name: plan.recipe.recipe_name.clone(),
+            fx_style: format!("{:?}", plan.recipe.fx_style),
+            duration_sec: res.duration_sec,
+            loop_start_sec: (loop_start_sec * 100.0).round() / 100.0,
+            loop_end_sec: (loop_end_sec * 100.0).round() / 100.0,
+            loop_beats,
+            repeat_count,
+            beatgrid_confidence: (beatgrid_confidence * 100.0).round() / 100.0,
+            vocal_activity_out: (vocal_activity_out * 100.0).round() / 100.0,
+            vocal_activity_in: (vocal_activity_in * 100.0).round() / 100.0,
+            bpm_ratio: (plan.target_tempo_ratio * 1000.0).round() / 1000.0,
+            confidence: plan.confidence,
+            selection_reason: plan
+                .recipe
+                .selection_reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("{:?}", plan.strategy)),
+            peak_dbfs: (stats.0 * 100.0).round() / 100.0,
+            rms_dbfs: (stats.1 * 100.0).round() / 100.0,
+            approx_lufs: (stats.2 * 100.0).round() / 100.0,
+            clipped_samples: stats.3,
+            max_step_delta: stats.4,
+            waveform_bins: stats.5,
+            gain_out_curve,
+            gain_in_curve,
+            beat_positions_norm,
         })
     }
 

@@ -5376,6 +5376,75 @@ pub async fn clear_hybrid_prerender_cache(state: State<'_, AppState>) -> Result<
 }
 
 #[tauri::command]
+pub async fn inspect_transition_quality_lab(
+    state: State<'_, AppState>,
+    from_track: Track,
+    to_track: Track,
+    preferred_crossfade_sec: f64,
+    from_position_sec: Option<f64>,
+    timeline_mode: Option<String>,
+    force_recipe: Option<String>,
+    export_wav: Option<bool>,
+) -> Result<Option<crate::analysis_v2::TransitionQualityLabDto>, String> {
+    let target_lufs = state.effects.read().await.loudness_target_lufs;
+    let (account_scope, quality, auth_epoch, yandex_client, soundcloud_client) = {
+        let reg = state.registry.read().await;
+        (
+            reg.yandex.account_scope(),
+            reg.yandex.quality(),
+            reg.yandex.auth_epoch(),
+            reg.yandex.client().clone(),
+            reg.soundcloud.client().clone(),
+        )
+    };
+    let (from_ready, to_ready) = tokio::join!(
+        ensure_cached_audio_for_prerender(
+            &from_track,
+            &state.track_cache,
+            &account_scope,
+            quality,
+            auth_epoch,
+            &yandex_client,
+            &soundcloud_client,
+        ),
+        ensure_cached_audio_for_prerender(
+            &to_track,
+            &state.track_cache,
+            &account_scope,
+            quality,
+            auth_epoch,
+            &yandex_client,
+            &soundcloud_client,
+        ),
+    );
+    if from_ready.is_none() || to_ready.is_none() {
+        return Ok(None);
+    }
+    let (queue_gen, cur_pos) = {
+        let p = state.player.read().await;
+        (p.queue_generation, p.position_sec as f64)
+    };
+    Ok(state
+        .analysis_v2
+        .inspect_quality_lab_async(
+            &from_track,
+            &to_track,
+            preferred_crossfade_sec,
+            from_position_sec.unwrap_or(cur_pos),
+            target_lufs,
+            &state.track_cache,
+            &account_scope,
+            quality,
+            auth_epoch,
+            queue_gen,
+            timeline_mode.as_deref(),
+            force_recipe.as_deref(),
+            export_wav.unwrap_or(false),
+        )
+        .await)
+}
+
+#[tauri::command]
 pub async fn native_audio_schedule_prerender_transition(
     state: State<'_, AppState>,
     wav_path: String,

@@ -1234,4 +1234,130 @@ mod tests {
         write_wav(&out_dir.join("after_clean_bass_swap.wav"), &clean_mix.pcm_stereo);
         println!("Generated A/B WAV files in {}", out_dir.display());
     }
+
+    #[test]
+    fn render_10_diverse_transitions_and_loop_ab_wavs() {
+        let engine = TransitionPlannerEngine::new();
+        let sr = 48_000usize;
+        let track_sec = 20.0f64;
+        let total_frames = (track_sec * sr as f64) as usize;
+        let synth_groove = |bpm: f64, bass_hz: f64, lead_hz: f64, vocal_amt: f32| -> Vec<f32> {
+            let beat_samples = (60.0 / bpm * sr as f64).round() as usize;
+            let mut out = vec![0.0f32; total_frames * 2];
+            for i in 0..total_frames {
+                let t = i as f64 / sr as f64;
+                let beat_pos = (i % beat_samples.max(1)) as f64 / beat_samples.max(1) as f64;
+                let kick = (-beat_pos * 14.0).exp() as f32 * (2.0 * std::f64::consts::PI * bass_hz * t).sin() as f32 * 0.42;
+                let chord = (2.0 * std::f64::consts::PI * lead_hz * t).sin() as f32 * 0.14;
+                let vocal = vocal_amt * (2.0 * std::f64::consts::PI * (lead_hz * 1.5) * t).sin() as f32 * (0.5 + 0.5 * (t * 3.0).sin() as f32) * 0.16;
+                let s = (kick + chord + vocal).clamp(-0.9, 0.9);
+                out[i * 2] = s;
+                out[i * 2 + 1] = s * 0.96;
+            }
+            out
+        };
+
+        let pairs: Vec<(&str, f64, &str, f64, f64, &str, f64, f64, &str)> = vec![
+            ("01_lofi_hiphop_85_88", 85.0, "4A", 0.15, 88.0, "4A", 0.12, -14.0, "outro"),
+            ("02_house_124_126_loop", 124.0, "8A", 0.20, 126.0, "8A", 0.15, -13.0, "outro"),
+            ("03_edm_dropswap_128_128", 128.0, "9B", 0.18, 128.0, "9B", 0.10, -11.0, "buildup"),
+            ("04_phonk_trap_140_142", 140.0, "1A", 0.25, 142.0, "2A", 0.20, -10.5, "outro"),
+            ("05_dnb_174_172_loop16", 174.0, "11A", 0.22, 172.0, "11A", 0.18, -11.0, "outro"),
+            ("06_half_double_92_184", 92.0, "6A", 0.20, 184.0, "6A", 0.20, -13.0, "outro"),
+            ("07_vocal_clash_skip_loop_118_120", 118.0, "7A", 0.80, 120.0, "7A", 0.78, -12.5, "chorus"),
+            ("08_energy_drop_echo_130_102", 130.0, "5A", 0.30, 102.0, "5A", 0.20, -12.0, "outro"),
+            ("09_key_clash_basscut_122_124", 122.0, "8A", 0.25, 124.0, "3B", 0.25, -12.0, "outro"),
+            ("10_synthpop_112_114", 112.0, "10B", 0.35, 114.0, "10A", 0.30, -13.5, "instrumental"),
+        ];
+
+        let export_dir = std::env::var("FLOWLY_EXPORT_77_WAVS").ok().map(std::path::PathBuf::from);
+        if let Some(ref dir) = export_dir {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        for (label, f_bpm, f_key, f_voc, t_bpm, t_key, t_voc, lufs, phrase_lbl) in pairs {
+            let mut fa = make_analysis(label, Some(f_bpm), Some(f_key), Some(lufs), 180.0);
+            fa.tail_vocal = f_voc;
+            fa.tail_cue_sec = 176.0;
+            fa.average_energy = if label.contains("energy_drop") { 0.88 } else { 0.68 };
+            fa.phrases = vec![TrackPhraseSegment {
+                start_sec: 164.0,
+                end_sec: 180.0,
+                energy: if phrase_lbl == "buildup" { 0.82 } else { 0.45 },
+                label: phrase_lbl.to_string(),
+                vocal_density: f_voc as f32,
+                vocal_confidence: 0.8,
+                confidence: 0.85,
+                repetition_score: 0.4,
+            }];
+            let mut ta = make_analysis(&format!("{label}_to"), Some(t_bpm), Some(t_key), Some(lufs), 180.0);
+            ta.head_vocal = t_voc;
+            ta.head_cue_sec = 0.0;
+            ta.average_energy = if label.contains("energy_drop") { 0.42 } else { 0.68 };
+            if label.contains("dropswap") {
+                ta.phrases = vec![TrackPhraseSegment {
+                    start_sec: 6.0,
+                    end_sec: 32.0,
+                    energy: 0.88,
+                    label: "drop".to_string(),
+                    vocal_density: 0.1,
+                    vocal_confidence: 0.8,
+                    confidence: 0.9,
+                    repetition_score: 0.6,
+                }];
+            }
+
+            let mut req = base_req(Some(fa), Some(ta));
+            req.from_track_id = label.into();
+            req.to_track_id = format!("{label}_to");
+            req.from_duration_sec = 180.0;
+            req.from_position_sec = 150.0;
+            req.to_duration_sec = 180.0;
+            req.settings.preferred_crossfade_sec = 8.0;
+            let mut plan = engine.plan(&req);
+
+            if label.contains("vocal_clash_skip_loop") {
+                assert_eq!(plan.recipe.loop_duration_beats, 0, "must NOT loop heavy vocal chorus");
+                assert!(plan.recipe.vocal_pocket_db <= -1.5, "should still carve vocal pocket");
+            }
+
+            plan.out_start_source_sec = 11.0;
+            plan.out_end_source_sec = 19.0;
+            plan.in_start_source_sec = 0.0;
+            plan.duration_sec = 7.5;
+
+            let out_pcm = synth_groove(f_bpm, 55.0, 220.0, f_voc as f32);
+            let in_pcm = synth_groove(t_bpm, 62.0, 261.6, t_voc as f32);
+            let rendered = crate::transition_planner::offline_render::render_composite_transition_stereo(
+                &out_pcm,
+                &in_pcm,
+                sr as u32,
+                &plan,
+            );
+            assert!(rendered.report.peak_dbfs < -0.1, "{label} clipped: {}", rendered.report.peak_dbfs);
+            assert!(rendered.pcm_stereo.iter().all(|s| s.is_finite()), "{label} has NaN");
+            if let Some(ref dir) = export_dir {
+                let path = dir.join(format!("{label}.wav"));
+                let mut f = std::fs::File::create(&path).unwrap();
+                use std::io::Write;
+                let data_bytes = (rendered.pcm_stereo.len() * 2) as u32;
+                f.write_all(b"RIFF").unwrap();
+                f.write_all(&(36 + data_bytes).to_le_bytes()).unwrap();
+                f.write_all(b"WAVEfmt ").unwrap();
+                f.write_all(&16u32.to_le_bytes()).unwrap();
+                f.write_all(&1u16.to_le_bytes()).unwrap();
+                f.write_all(&2u16.to_le_bytes()).unwrap();
+                f.write_all(&(sr as u32).to_le_bytes()).unwrap();
+                f.write_all(&((sr * 4) as u32).to_le_bytes()).unwrap();
+                f.write_all(&4u16.to_le_bytes()).unwrap();
+                f.write_all(&16u16.to_le_bytes()).unwrap();
+                f.write_all(b"data").unwrap();
+                f.write_all(&data_bytes.to_le_bytes()).unwrap();
+                for s in &rendered.pcm_stereo {
+                    let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    f.write_all(&q.to_le_bytes()).unwrap();
+                }
+            }
+        }
+    }
 }

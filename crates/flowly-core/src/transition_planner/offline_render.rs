@@ -236,15 +236,40 @@ pub fn render_composite_transition_stereo(
     let tail_frames = if echo_active { (0.60 * sr) as usize } else { 0 };
     let total_frames = overlap_frames + tail_frames;
 
-    // Seamless BeatLoop window from outgoing track right before out_start_frame (or out_start..out_end)
+    // Seamless BeatLoop window from outgoing track right before out_start_frame,
+    // snapped to a nearby zero-crossing / low-energy micro-boundary (±4ms) with equal-power wrap
+    // and bounded repeat count + musical exit.
     let from_bpm = plan.from_bpm.unwrap_or(124.0).clamp(60.0, 200.0);
     let loop_beats = recipe.loop_duration_beats.clamp(4, 16) as f64;
     let loop_len_frames = ((loop_beats * (60.0 / from_bpm) * sr).round() as usize)
-        .clamp((0.5 * sr) as usize, (8.0 * sr) as usize);
-    let loop_start_frame = out_start_frame.saturating_sub(loop_len_frames.min(out_start_frame));
-    let loop_available = out_start_frame.saturating_sub(loop_start_frame);
+        .clamp((0.5 * sr) as usize, (12.0 * sr) as usize);
+    let raw_loop_end = out_start_frame;
+    let raw_loop_start = raw_loop_end.saturating_sub(loop_len_frames.min(raw_loop_end));
+    let snap_window = ((0.004 * sr) as usize).max(16);
+    let snap_zero_cross = |center: usize| -> usize {
+        if from_frames < 4 {
+            return center;
+        }
+        let lo = center.saturating_sub(snap_window);
+        let hi = (center + snap_window).min(from_frames - 1);
+        let mut best_idx = center.min(from_frames - 1);
+        let mut best_energy = f32::MAX;
+        for idx in lo..=hi {
+            let e = from_stereo[idx * 2].abs() + from_stereo[idx * 2 + 1].abs();
+            if e < best_energy {
+                best_energy = e;
+                best_idx = idx;
+            }
+        }
+        best_idx
+    };
+    let loop_start_frame = snap_zero_cross(raw_loop_start);
+    let loop_end_frame = snap_zero_cross(raw_loop_end).max(loop_start_frame);
+    let loop_available = loop_end_frame.saturating_sub(loop_start_frame);
     let can_loop = beat_loop_active && loop_available >= (0.4 * sr) as usize;
-    let loop_xfade = ((0.015 * sr) as usize).min(loop_available / 4).max(1);
+    let loop_xfade = ((0.018 * sr) as usize).min(loop_available / 4).max(1);
+    let max_loop_repeats: usize = if loop_beats >= 12.0 { 2 } else { 3 };
+    let max_loop_frames = loop_available.saturating_mul(max_loop_repeats);
 
     // 1-pole 120 Hz bass split
     let rc_bass = 1.0 / (2.0 * PI * 120.0);
@@ -321,21 +346,23 @@ pub fn render_composite_transition_stereo(
         let mut wet_in = [0.0f64; 2];
 
         if in_overlap {
-            // Outgoing sample (BeatLoop or VinylBrake-scaled linear cursor)
-            let raw_out = if can_loop {
+            // Outgoing sample (bounded BeatLoop with equal-power crossfade & musical exit, or linear cursor)
+            let raw_out = if can_loop && i < max_loop_frames {
                 let lp = i % loop_available;
                 let primary = sample_stereo(from_stereo, from_frames, (loop_start_frame + lp) as f64);
+                out_cursor = (loop_start_frame + lp) as f64;
                 if lp < loop_xfade && i >= loop_available {
-                    // `out_start_frame + lp` is sample-adjacent to the end of the previous loop iteration
                     let cont = sample_stereo(
                         from_stereo,
                         from_frames,
-                        (out_start_frame + lp) as f64,
+                        (loop_end_frame + lp) as f64,
                     );
-                    let w = lp as f64 / loop_xfade as f64;
+                    let ang = (lp as f64 / loop_xfade as f64) * std::f64::consts::FRAC_PI_2;
+                    let g_cont = ang.cos();
+                    let g_prim = ang.sin();
                     [
-                        cont[0] * (1.0 - w) + primary[0] * w,
-                        cont[1] * (1.0 - w) + primary[1] * w,
+                        cont[0] * g_cont + primary[0] * g_prim,
+                        cont[1] * g_cont + primary[1] * g_prim,
                     ]
                 } else {
                     primary

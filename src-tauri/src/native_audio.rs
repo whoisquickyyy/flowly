@@ -67,6 +67,8 @@ pub struct NativeAudioDiagnostics {
     pub standby_deck_ready: bool,
     pub transition_id: u64,
     pub transition_phase: String,
+    pub transition_progress: f32,
+    pub transition_duration_sec: f64,
     pub active_deck: String,
 }
 
@@ -819,6 +821,8 @@ impl NativeAudioController {
                 standby_deck_ready: !in_transition && eng.is_deck_ready(snap.active_deck.other()),
                 transition_id: snap.transition_id,
                 transition_phase: snap.transition_phase.as_str().to_string(),
+                transition_progress: snap.transition_progress,
+                transition_duration_sec: snap.transition_duration_sec,
                 active_deck: match snap.active_deck {
                     DeckId::A => "A",
                     DeckId::B => "B",
@@ -853,6 +857,8 @@ impl NativeAudioController {
                 standby_deck_ready: false,
                 transition_id: 0,
                 transition_phase: "Idle".to_string(),
+                transition_progress: 0.0,
+                transition_duration_sec: 0.0,
                 active_deck: "A".to_string(),
             }
         }

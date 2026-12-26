@@ -612,26 +612,35 @@ impl DeckReverbWash {
     }
 }
 
-/// Pre-allocated seamless PCM BeatLoop buffer (up to 8.0s) with 5ms wrap crossfade.
+/// Pre-allocated seamless PCM BeatLoop buffer (up to 12.0s) with equal-power 15ms wrap crossfade
+/// and bounded repeat count with smooth musical exit.
 pub struct DeckBeatLoop {
     buf: Box<[f32]>,
     target_frames: usize,
     captured_frames: usize,
     play_idx: usize,
     fade_frames: usize,
+    repeat_count: u32,
+    max_repeats: u32,
+    exiting: bool,
+    exit_idx: usize,
     active: bool,
 }
 
 impl DeckBeatLoop {
     pub fn new(sample_rate: u32) -> Self {
         let sr = sample_rate.max(48_000) as usize;
-        let max_frames = sr * 8;
+        let max_frames = sr * 12;
         Self {
             buf: vec![0.0f32; max_frames * 2].into_boxed_slice(),
             target_frames: 0,
             captured_frames: 0,
             play_idx: 0,
-            fade_frames: (sr / 200).clamp(32, 512), // 5ms
+            fade_frames: ((sr * 15) / 1000).clamp(64, 1024), // 15ms equal-power
+            repeat_count: 0,
+            max_repeats: 3,
+            exiting: false,
+            exit_idx: 0,
             active: false,
         }
     }
@@ -641,7 +650,11 @@ impl DeckBeatLoop {
         self.target_frames = loop_frames.clamp(128, max_frames);
         self.captured_frames = 0;
         self.play_idx = 0;
-        self.fade_frames = (sample_rate.max(1) as usize / 200).clamp(32, self.target_frames / 4);
+        self.repeat_count = 0;
+        self.max_repeats = if self.target_frames >= sample_rate.max(1) as usize * 5 { 2 } else { 3 };
+        self.exiting = false;
+        self.exit_idx = 0;
+        self.fade_frames = ((sample_rate.max(1) as usize * 15) / 1000).clamp(64, (self.target_frames / 4).max(64));
         self.active = true;
     }
 
@@ -650,6 +663,9 @@ impl DeckBeatLoop {
         self.target_frames = 0;
         self.captured_frames = 0;
         self.play_idx = 0;
+        self.repeat_count = 0;
+        self.exiting = false;
+        self.exit_idx = 0;
     }
 
     pub fn process_in_place(&mut self, stereo: &mut [f32]) {
@@ -663,19 +679,47 @@ impl DeckBeatLoop {
                 self.buf[self.captured_frames * 2] = frame[0];
                 self.buf[self.captured_frames * 2 + 1] = frame[1];
                 self.captured_frames += 1;
+            } else if self.exiting {
+                let p = self.play_idx;
+                let loop_l = self.buf[p * 2];
+                let loop_r = self.buf[p * 2 + 1];
+                let t = (self.exit_idx as f32 / fade.max(1) as f32).clamp(0.0, 1.0);
+                let ang = t * std::f32::consts::FRAC_PI_2;
+                let g_loop = ang.cos();
+                let g_live = ang.sin();
+                frame[0] = loop_l * g_loop + frame[0] * g_live;
+                frame[1] = loop_r * g_loop + frame[1] * g_live;
+                self.play_idx = (p + 1) % target;
+                self.exit_idx += 1;
+                if self.exit_idx >= fade {
+                    self.active = false;
+                    return;
+                }
             } else {
                 let p = self.play_idx;
                 let mut l = self.buf[p * 2];
                 let mut r = self.buf[p * 2 + 1];
                 if p < fade && target > fade * 2 {
                     let tail_p = target - fade + p;
-                    let a = p as f32 / fade as f32;
-                    l = self.buf[tail_p * 2] * (1.0 - a) + l * a;
-                    r = self.buf[tail_p * 2 + 1] * (1.0 - a) + r * a;
+                    let ang = (p as f32 / fade as f32) * std::f32::consts::FRAC_PI_2;
+                    let g_tail = ang.cos();
+                    let g_head = ang.sin();
+                    l = self.buf[tail_p * 2] * g_tail + l * g_head;
+                    r = self.buf[tail_p * 2 + 1] * g_tail + r * g_head;
                 }
                 frame[0] = l;
                 frame[1] = r;
-                self.play_idx = (p + 1) % target;
+                let next_p = p + 1;
+                if next_p >= target {
+                    self.play_idx = 0;
+                    self.repeat_count += 1;
+                    if self.repeat_count >= self.max_repeats {
+                        self.exiting = true;
+                        self.exit_idx = 0;
+                    }
+                } else {
+                    self.play_idx = next_p;
+                }
             }
         }
     }
@@ -898,8 +942,8 @@ impl DualDeckDsp {
             TransitionLoopMode::BeatLoop2Bar => loop_beats.max(8),
             TransitionLoopMode::BeatLoop4Bar => loop_beats.max(16),
         };
-        let safe_bpm = bpm.filter(|b| b.is_finite() && *b > 30.0).unwrap_or(120.0).clamp(60.0, 190.0);
-        let sec = (beats as f64 * 60.0 / safe_bpm).min(8.0);
+        let safe_bpm = bpm.filter(|b| b.is_finite() && *b > 30.0).unwrap_or(120.0).clamp(60.0, 200.0);
+        let sec = (beats as f64 * 60.0 / safe_bpm).min(12.0);
         Some(((sec * sample_rate.max(1) as f64).round() as usize).max(128))
     }
 

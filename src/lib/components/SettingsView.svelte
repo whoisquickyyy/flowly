@@ -10,6 +10,7 @@
   import RadixSwitch from './ui/RadixSwitch.svelte';
   import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
+  import { convertFileSrc } from '@tauri-apps/api/core';
   import { audioEngine } from '../audioEngine';
   import {
     getAudioEngineBackend,
@@ -287,6 +288,56 @@
     typeof localStorage !== 'undefined' && localStorage.getItem('flowly_hybrid_prerender_enabled') === '1'
   );
   let prerenderStats = $state<api.HybridPrerenderStats | null>(null);
+  let labBusy = $state(false);
+  let labForceRecipe = $state('Auto');
+  let labResult = $state<api.TransitionQualityLabResult | null>(null);
+  let labError = $state('');
+  let labAudioEl: HTMLAudioElement | null = null;
+
+  async function runQualityLab(exportWav = false) {
+    if (labBusy) return;
+    labBusy = true;
+    labError = '';
+    try {
+      const ps = await api.getPlayerState();
+      const cur = ps.current_track;
+      const idx = cur ? ps.queue.findIndex((t) => t.id === cur.id) : -1;
+      const next = idx >= 0 && idx + 1 < ps.queue.length ? ps.queue[idx + 1] : null;
+      if (!cur || !next) {
+        labError = 'Нужны текущий и следующий трек в очереди.';
+        return;
+      }
+      const res = await api.inspectTransitionQualityLab(
+        cur,
+        next,
+        mix.durationSec || 6,
+        ps.position_sec,
+        automixTimelineMode,
+        labForceRecipe,
+        exportWav,
+      );
+      if (!res) {
+        labError = 'Не удалось отрендерить переход (дождитесь кеша обоих треков).';
+        return;
+      }
+      labResult = res;
+      if (labAudioEl) {
+        labAudioEl.src = convertFileSrc(res.wavPath);
+        labAudioEl.currentTime = 0;
+        void labAudioEl.play().catch(() => {});
+      }
+    } catch (e) {
+      labError = String(e);
+    } finally {
+      labBusy = false;
+    }
+  }
+
+  function replayQualityLab() {
+    if (!labResult || !labAudioEl) return;
+    labAudioEl.currentTime = 0;
+    void labAudioEl.play().catch(() => {});
+  }
 
   function toggleHybridPrerender() {
     hybridPrerenderEnabled = !hybridPrerenderEnabled;
@@ -2060,6 +2111,83 @@
           </div>
         {/if}
       {/if}
+      <div class="cache-row" style="margin-top:8px; flex-wrap:wrap; gap:8px;">
+        <div class="cache-row-left">
+          <span>Audio Quality Lab</span>
+          <span class="setting-hint">Force Recipe, Preview/Replay, Export WAV, Loop &amp; LUFS</span>
+        </div>
+        <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <select class="btn-sm" bind:value={labForceRecipe} aria-label="Force Recipe">
+            <option value="Auto">Auto</option>
+            <option value="SmoothFade">SmoothFade</option>
+            <option value="HarmonicBlend">HarmonicBlend</option>
+            <option value="PhraseBassSwap">PhraseBassSwap</option>
+            <option value="VocalPocketLoop">VocalPocketLoop</option>
+            <option value="DropSwap">DropSwap</option>
+            <option value="EchoOutWash">EchoOutWash</option>
+          </select>
+          <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(false)}>
+            {labBusy ? 'Рендер...' : 'Preview'}
+          </button>
+          <button type="button" class="btn-sm" disabled={!labResult} onclick={replayQualityLab}>
+            Replay
+          </button>
+          <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(true)}>
+            Export WAV
+          </button>
+        </div>
+      </div>
+      <audio bind:this={labAudioEl} style="display:none;"></audio>
+      {#if labError}
+        <div class="feedback err" style="margin-top:4px;">{labError}</div>
+      {/if}
+      {#if labResult}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Recipe · Conf · Reason</span></div>
+          <div class="cache-row-right"><span class="cache-size">{labResult.recipeName} ({labResult.fxStyle}) · {Math.round(labResult.confidence * 100)}% · {labResult.selectionReason}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Loop (start/end · len · repeats)</span></div>
+          <div class="cache-row-right"><span class="cache-size">{labResult.loopBeats > 0 ? `${labResult.loopStartSec.toFixed(2)}–${labResult.loopEndSec.toFixed(2)}s · ${labResult.loopBeats} beats · ×${labResult.repeatCount}` : 'None (no loop)'}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Beatgrid · Vocal (out/in) · BPM Ratio</span></div>
+          <div class="cache-row-right"><span class="cache-size">{Math.round(labResult.beatgridConfidence * 100)}% · {labResult.vocalActivityOut.toFixed(2)}/{labResult.vocalActivityIn.toFixed(2)} · {labResult.bpmRatio.toFixed(3)}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Peak · RMS · LUFS · Clip · StepΔ</span></div>
+          <div class="cache-row-right"><span class="cache-size">{labResult.peakDbfs.toFixed(2)} dBFS · {labResult.rmsDbfs.toFixed(2)} dBFS · {labResult.approxLufs.toFixed(1)} LUFS · clip={labResult.clippedSamples} · Δ={labResult.maxStepDelta.toFixed(4)}</span></div>
+        </div>
+        {#if labResult.exportedWavPath}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>Exported WAV</span></div>
+            <div class="cache-row-right"><span class="cache-size">{labResult.exportedWavPath}</span></div>
+          </div>
+        {/if}
+        <svg viewBox="0 0 320 64" style="width:100%;height:64px;background:rgba(255,255,255,0.03);border-radius:8px;margin-top:4px;">
+          {#each labResult.beatPositionsNorm as bx}
+            <line x1={bx * 320} y1="0" x2={bx * 320} y2="64" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
+          {/each}
+          {#each labResult.waveformBins as bin, idx}
+            {@const bh = Math.max(2, bin * 54)}
+            <rect x={idx * 5 + 1} y={(64 - bh) / 2} width="3" height={bh} rx="1" fill="rgba(255,255,255,0.38)" />
+          {/each}
+          {#if labResult.gainOutCurve.length > 1}
+            <polyline
+              fill="none"
+              stroke="#ff6b81"
+              stroke-width="1.5"
+              points={labResult?.gainOutCurve.map((g, i) => `${(i / ((labResult?.gainOutCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
+            />
+            <polyline
+              fill="none"
+              stroke="#38bdf8"
+              stroke-width="1.5"
+              points={labResult?.gainInCurve.map((g, i) => `${(i / ((labResult?.gainInCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
+            />
+          {/if}
+        </svg>
+      {/if}
       {#if abError}
         <div class="feedback err" style="margin-top:6px;">{abError}</div>
       {/if}
@@ -2795,6 +2923,83 @@
             <div class="cache-row-right"><span class="cache-size">{hybridDiag.transitionHistory.slice(0, 4).map((h) => `${h.strategy}(${h.executedPlanner})`).join(', ')}</span></div>
           </div>
         {/if}
+      {/if}
+      <div class="cache-row" style="margin-top:8px; flex-wrap:wrap; gap:8px;">
+        <div class="cache-row-left">
+          <span>Audio Quality Lab</span>
+          <span class="setting-hint">Force Recipe, Preview/Replay, Export WAV, Loop &amp; LUFS</span>
+        </div>
+        <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+          <select class="btn-sm" bind:value={labForceRecipe} aria-label="Force Recipe">
+            <option value="Auto">Auto</option>
+            <option value="SmoothFade">SmoothFade</option>
+            <option value="HarmonicBlend">HarmonicBlend</option>
+            <option value="PhraseBassSwap">PhraseBassSwap</option>
+            <option value="VocalPocketLoop">VocalPocketLoop</option>
+            <option value="DropSwap">DropSwap</option>
+            <option value="EchoOutWash">EchoOutWash</option>
+          </select>
+          <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(false)}>
+            {labBusy ? 'Рендер...' : 'Preview'}
+          </button>
+          <button type="button" class="btn-sm" disabled={!labResult} onclick={replayQualityLab}>
+            Replay
+          </button>
+          <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(true)}>
+            Export WAV
+          </button>
+        </div>
+      </div>
+      <audio bind:this={labAudioEl} style="display:none;"></audio>
+      {#if labError}
+        <div class="feedback err" style="margin-top:4px;">{labError}</div>
+      {/if}
+      {#if labResult}
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Recipe · Conf · Reason</span></div>
+          <div class="cache-row-right"><span class="cache-size">{labResult.recipeName} ({labResult.fxStyle}) · {Math.round(labResult.confidence * 100)}% · {labResult.selectionReason}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Loop (start/end · len · repeats)</span></div>
+          <div class="cache-row-right"><span class="cache-size">{labResult.loopBeats > 0 ? `${labResult.loopStartSec.toFixed(2)}–${labResult.loopEndSec.toFixed(2)}s · ${labResult.loopBeats} beats · ×${labResult.repeatCount}` : 'None (no loop)'}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Beatgrid · Vocal (out/in) · BPM Ratio</span></div>
+          <div class="cache-row-right"><span class="cache-size">{Math.round(labResult.beatgridConfidence * 100)}% · {labResult.vocalActivityOut.toFixed(2)}/{labResult.vocalActivityIn.toFixed(2)} · {labResult.bpmRatio.toFixed(3)}</span></div>
+        </div>
+        <div class="cache-row">
+          <div class="cache-row-left"><span>Peak · RMS · LUFS · Clip · StepΔ</span></div>
+          <div class="cache-row-right"><span class="cache-size">{labResult.peakDbfs.toFixed(2)} dBFS · {labResult.rmsDbfs.toFixed(2)} dBFS · {labResult.approxLufs.toFixed(1)} LUFS · clip={labResult.clippedSamples} · Δ={labResult.maxStepDelta.toFixed(4)}</span></div>
+        </div>
+        {#if labResult.exportedWavPath}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>Exported WAV</span></div>
+            <div class="cache-row-right"><span class="cache-size">{labResult.exportedWavPath}</span></div>
+          </div>
+        {/if}
+        <svg viewBox="0 0 320 64" style="width:100%;height:64px;background:rgba(255,255,255,0.03);border-radius:8px;margin-top:4px;">
+          {#each labResult.beatPositionsNorm as bx}
+            <line x1={bx * 320} y1="0" x2={bx * 320} y2="64" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
+          {/each}
+          {#each labResult.waveformBins as bin, idx}
+            {@const bh = Math.max(2, bin * 54)}
+            <rect x={idx * 5 + 1} y={(64 - bh) / 2} width="3" height={bh} rx="1" fill="rgba(255,255,255,0.38)" />
+          {/each}
+          {#if labResult.gainOutCurve.length > 1}
+            <polyline
+              fill="none"
+              stroke="#ff6b81"
+              stroke-width="1.5"
+              points={labResult?.gainOutCurve.map((g, i) => `${(i / ((labResult?.gainOutCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
+            />
+            <polyline
+              fill="none"
+              stroke="#38bdf8"
+              stroke-width="1.5"
+              points={labResult?.gainInCurve.map((g, i) => `${(i / ((labResult?.gainInCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
+            />
+          {/if}
+        </svg>
       {/if}
       {#if abError}
         <div class="feedback err" style="margin-top:6px;">{abError}</div>

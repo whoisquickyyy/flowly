@@ -233,3 +233,29 @@ export function getAccentTextColor(hex: string): string {
   const [r, g, b] = hslToRgb(h, s, textL);
   return rgbToHex(r, g, b);
 }
+
+function lerpHexColor(a: string, b: string, t: number): string {
+  const ca = parseHexRgb(a);
+  const cb = parseHexRgb(b);
+  if (!ca || !cb) return t >= 0.5 ? b : a;
+  const k = Math.max(0, Math.min(1, t));
+  return rgbToHex(
+    Math.round(ca[0] + (cb[0] - ca[0]) * k),
+    Math.round(ca[1] + (cb[1] - ca[1]) * k),
+    Math.round(ca[2] + (cb[2] - ca[2]) * k),
+  );
+}
+
+/** Плавная RGB-интерполяция палитры обложек для синхронизированного визуального перехода */
+export function lerpCoverPalette(a: CoverPalette, b: CoverPalette, t: number): CoverPalette {
+  const k = Math.max(0, Math.min(1, t));
+  if (k <= 0.001) return a;
+  if (k >= 0.999) return b;
+  return {
+    primary: lerpHexColor(a.primary, b.primary, k),
+    secondary: lerpHexColor(a.secondary, b.secondary, k),
+    tertiary: lerpHexColor(a.tertiary, b.tertiary, k),
+    quaternary: lerpHexColor(a.quaternary, b.quaternary, k),
+    quinary: lerpHexColor(a.quinary, b.quinary, k),
+  };
+}

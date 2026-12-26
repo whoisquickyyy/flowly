@@ -1108,3 +1108,51 @@ export async function nativeAudioSchedulePrerenderTransition(
   }).catch(() => null);
 }
 
+export interface TransitionQualityLabResult {
+  wavPath: string;
+  exportedWavPath: string | null;
+  recipeName: string;
+  fxStyle: string;
+  durationSec: number;
+  loopStartSec: number;
+  loopEndSec: number;
+  loopBeats: number;
+  repeatCount: number;
+  beatgridConfidence: number;
+  vocalActivityOut: number;
+  vocalActivityIn: number;
+  bpmRatio: number;
+  confidence: number;
+  selectionReason: string;
+  peakDbfs: number;
+  rmsDbfs: number;
+  approxLufs: number;
+  clippedSamples: number;
+  maxStepDelta: number;
+  waveformBins: number[];
+  gainOutCurve: number[];
+  gainInCurve: number[];
+  beatPositionsNorm: number[];
+}
+
+export async function inspectTransitionQualityLab(
+  fromTrack: Track,
+  toTrack: Track,
+  preferredCrossfadeSec: number,
+  fromPositionSec?: number,
+  timelineMode?: import('./types').AutoMixTimelineMode,
+  forceRecipe?: string,
+  exportWav?: boolean,
+): Promise<TransitionQualityLabResult | null> {
+  if (!isTauri()) return null;
+  return invoke<TransitionQualityLabResult | null>('inspect_transition_quality_lab', {
+    fromTrack,
+    toTrack,
+    preferredCrossfadeSec,
+    fromPositionSec: fromPositionSec ?? null,
+    timelineMode: timelineMode ?? null,
+    forceRecipe: forceRecipe ?? null,
+    exportWav: exportWav ?? false,
+  }).catch(() => null);
+}
+

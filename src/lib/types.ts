@@ -493,6 +493,8 @@ export interface NativeAudioDiagnostics {
   standbyDeckReady?: boolean;
   transitionId?: number;
   transitionPhase?: 'Idle' | 'Scheduled' | 'Mixing' | 'Completed' | 'Cancelled';
+  transitionProgress?: number;
+  transitionDurationSec?: number;
   activeDeck?: 'A' | 'B';
 }
 

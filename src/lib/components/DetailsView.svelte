@@ -86,6 +86,9 @@
     enabledSources?: SourceKind[];
     mix?: MixConfig;
     activeDjPreset?: MixPreset;
+    transitionActive?: boolean;
+    transitionProgress?: number;
+    transitionIncomingTrack?: Track | null;
     likedTracks?: Track[];
     recentTracks?: Track[];
     localPlaylists?: Playlist[];
@@ -155,6 +158,9 @@
     enabledSources = ['yandex', 'soundcloud'],
     mix = { enabled: true, preset: 'auto', curve: 'equal-power', durationSec: 6 },
     activeDjPreset = 'auto',
+    transitionActive = false,
+    transitionProgress = 0,
+    transitionIncomingTrack = null,
     likedTracks = [],
     recentTracks = [],
     localPlaylists = [],
@@ -215,6 +221,25 @@
   let clipVideoEl = $state<HTMLVideoElement | null>(null);
   let cinemaVideoEl = $state<HTMLVideoElement | null>(null);
   const clipMemory = new Map<string, api.ClipInfo | null>();
+
+  const displayTrack = $derived(
+    transitionActive && transitionIncomingTrack && transitionProgress >= 0.5
+      ? transitionIncomingTrack
+      : track,
+  );
+  const metaFadeOpacity = $derived.by(() => {
+    if (!transitionActive || !transitionIncomingTrack) return 1;
+    const p = Math.max(0, Math.min(1, transitionProgress));
+    if (p < 0.36) return 1;
+    if (p < 0.5) return Math.max(0, 1 - (p - 0.36) / 0.14);
+    if (p < 0.64) return Math.max(0, (p - 0.5) / 0.14);
+    return 1;
+  });
+  const displayDurationSec = $derived(
+    transitionActive && transitionIncomingTrack && transitionIncomingTrack.duration > 0
+      ? transitionIncomingTrack.duration
+      : (track?.duration ?? 0),
+  );
 
   let prevArtworkUrl = $state<string | null>(null);
   let activeArtworkTrackId = '';
@@ -1281,13 +1306,28 @@
     <div class="tv-left">
       {#if track}
         <div class="tv-cover-wrap" class:playing={isPlaying}>
-          <img class="tv-cover" src={track.artwork} alt={track.title} />
+          <img
+            class="tv-cover"
+            src={track.artwork}
+            alt={track.title}
+            style={transitionActive && transitionIncomingTrack?.artwork
+              ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); will-change: opacity, transform;`
+              : ''}
+          />
+          {#if transitionActive && transitionIncomingTrack?.artwork}
+            <img
+              class="tv-cover"
+              src={transitionIncomingTrack.artwork}
+              alt={transitionIncomingTrack.title}
+              style={`position: absolute; inset: 0; opacity: ${Math.max(0, Math.min(1, transitionProgress))}; transform: scale(${0.98 + 0.02 * transitionProgress}); will-change: opacity, transform;`}
+            />
+          {/if}
         </div>
-        <div class="tv-meta">
-          <h1 class="tv-title">{track.title}</h1>
+        <div class="tv-meta" style={`opacity: ${metaFadeOpacity}; will-change: opacity;`}>
+          <h1 class="tv-title">{displayTrack?.title ?? track.title}</h1>
           <div class="tv-artist-row">
-            <button type="button" class="artist-link" onclick={() => onOpenArtist(track.artist)}>
-              {track.artist}
+            <button type="button" class="artist-link" onclick={() => onOpenArtist((displayTrack ?? track).artist)}>
+              {(displayTrack ?? track).artist}
             </button>
             {#if enabledSources.length > 1 || track.source === 'local'}
               <SourceBadge source={track.source} showLabel={true} />
@@ -1307,7 +1347,7 @@
         </div>
 
         <div class="tv-controls">
-          <ProgressBarMD3 {positionSec} durationSec={track.duration} {isPlaying} {onSeek} />
+          <ProgressBarMD3 {positionSec} durationSec={displayDurationSec} {isPlaying} {onSeek} />
           <div class="tv-transport">
             <button type="button" class="circle-act" class:liked={isLiked} onclick={() => onToggleLike(track)} aria-label="Лайк">
               <Heart size={15} fill={isLiked ? 'currentColor' : 'none'} />
@@ -1734,9 +1774,12 @@
         {/key}
         <div class="np-caption">{sourceLabel}</div>
         {#key track.id}
-          <h1 class="np-heading">
-            {track.title}
-            <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+          <h1
+            class="np-heading"
+            style={transitionActive ? `opacity: ${metaFadeOpacity}; will-change: opacity;` : ''}
+          >
+            {(displayTrack ?? track).title}
+            <AiBadge show={behavior.aiLabels && isAiTrack((displayTrack ?? track).id)} />
           </h1>
         {/key}
 
@@ -1784,8 +1827,19 @@
                 class:media-out={clipMode === 'clip' && !!clipInfo?.streamUrl}
                 src={track.artwork}
                 alt={track.title}
+                style={transitionActive && transitionIncomingTrack?.artwork
+                  ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); will-change: opacity, transform;`
+                  : ''}
               />
             {/key}
+            {#if transitionActive && transitionIncomingTrack?.artwork}
+              <img
+                class="artwork-img"
+                src={transitionIncomingTrack.artwork}
+                alt={transitionIncomingTrack.title}
+                style={`opacity: ${Math.max(0, Math.min(1, transitionProgress))}; transform: scale(${0.98 + 0.02 * transitionProgress}); animation: none; will-change: opacity, transform;`}
+              />
+            {/if}
             {#if clipInfo?.streamUrl}
               <video
                 bind:this={clipVideoEl}
@@ -1854,19 +1908,22 @@
         </div>
 
         {#key track.id}
-          <div class="artist-row">
+          <div
+            class="artist-row"
+            style={transitionActive ? `opacity: ${metaFadeOpacity}; will-change: opacity;` : ''}
+          >
             <button
               type="button"
               class="artist-link"
-              onclick={() => onOpenArtist(track.artist)}
+              onclick={() => onOpenArtist((displayTrack ?? track).artist)}
               title="Открыть треки артиста"
             >
-              {track.artist}
+              {(displayTrack ?? track).artist}
             </button>
-            {#if enabledSources.length > 1 || track.source === 'local'}
-              <SourceBadge source={track.source} showLabel={true} />
+            {#if enabledSources.length > 1 || (displayTrack ?? track).source === 'local'}
+              <SourceBadge source={(displayTrack ?? track).source} showLabel={true} />
             {/if}
-            <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+            <AiBadge show={behavior.aiLabels && isAiTrack((displayTrack ?? track).id)} />
           </div>
         {/key}
 
@@ -1920,7 +1977,7 @@
 
           <ProgressBarMD3
             {positionSec}
-            durationSec={track.duration}
+            durationSec={displayDurationSec}
             {isPlaying}
             {onSeek}
             mixMarkerSec={showDebugHud && showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}

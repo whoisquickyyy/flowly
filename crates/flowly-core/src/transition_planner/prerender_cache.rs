@@ -393,7 +393,7 @@ pub fn prerender_transition_to_cache(
         });
     }
 
-    let loop_pad_sec = if plan.recipe.loop_duration_beats > 0 { 9.0 } else { 0.5 };
+    let loop_pad_sec = if plan.recipe.loop_duration_beats > 0 { 12.5 } else { 0.5 };
     let from_win_start = (plan.out_start_source_sec - loop_pad_sec).max(0.0);
     let from_win_end = plan.out_end_source_sec + 0.25;
     let to_win_start = plan.in_start_source_sec.max(0.0);

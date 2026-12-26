@@ -82,7 +82,7 @@
   import { ensureCensorList, censorUrl, isCensored, prefersOriginal, censorVersion } from './lib/censor.svelte';
   import { overrideUrl } from './lib/censorOverrides';
   import { ensureAiTracks, isAiTrack } from './lib/aiTag.svelte';
-  import { extractCoverPalette, normalizeAccentHex, getOnAccentColor, getAccentTextColor, type CoverPalette } from './lib/colorExtract';
+  import { extractCoverPalette, lerpCoverPalette, normalizeAccentHex, getOnAccentColor, getAccentTextColor, type CoverPalette } from './lib/colorExtract';
   import { getActiveAutoEq, refreshActiveAutoEqForDevice } from './lib/autoeq';
   import { planAutoTransition } from './lib/transitionPlanner';
   import {
@@ -243,12 +243,59 @@
   }
 
   const preloadedArtworks = new Set<string>();
+  const prefetchedPalettes = new Map<string, CoverPalette>();
   function preloadArtworkUrl(art?: string | null) {
     if (!art || preloadedArtworks.has(art) || typeof window === 'undefined' || !window.Image) return;
     preloadedArtworks.add(art);
     if (preloadedArtworks.size > 64) preloadedArtworks.clear();
     const img = new window.Image();
     img.src = art;
+  }
+  function prefetchTrackPalette(tr?: Track | null) {
+    if (!tr?.artwork || prefetchedPalettes.has(tr.id)) return;
+    const fallback = tr.accentColor ?? '#ff3b5c';
+    void extractCoverPalette(tr.artwork, fallback, audioProxyPort).then((res) => {
+      if (prefetchedPalettes.size > 64) prefetchedPalettes.clear();
+      prefetchedPalettes.set(tr.id, res);
+    });
+  }
+
+  let visualTransition = $state<{
+    active: boolean;
+    phase: 'Idle' | 'Scheduled' | 'Mixing' | 'Completed';
+    progress: number;
+    durationSec: number;
+    fromTrack: Track | null;
+    toTrack: Track | null;
+    toPalette: CoverPalette | null;
+  }>({
+    active: false,
+    phase: 'Idle',
+    progress: 0,
+    durationSec: 0,
+    fromTrack: null,
+    toTrack: null,
+    toPalette: null,
+  });
+  let nativeTransAnchorProgress = 0;
+  let nativeTransAnchorPerfMs = 0;
+  let nativeTransDurationSec = 0;
+
+  function resetVisualTransition() {
+    nativeTransAnchorProgress = 0;
+    nativeTransAnchorPerfMs = 0;
+    nativeTransDurationSec = 0;
+    if (visualTransition.active || visualTransition.phase !== 'Idle') {
+      visualTransition = {
+        active: false,
+        phase: 'Idle',
+        progress: 0,
+        durationSec: 0,
+        fromTrack: null,
+        toTrack: null,
+        toPalette: null,
+      };
+    }
   }
 
   let hybridPrerenderEnabled = $state(
@@ -271,6 +318,7 @@
     nativePreloadedForTrackId = '';
     nativePreloadInFlightForId = '';
     clearHybridPrerenderState();
+    resetVisualTransition();
   }
 
   function sendNativePlaying(playing: boolean) {
@@ -733,6 +781,51 @@
       if (!inNativeTransition && diag.activeDeck) {
         nativeActiveDeck = diag.activeDeck;
       }
+      const nextPreviewTr =
+        hybridPreloadedNextTrack ??
+        (nativeArmedToTrackId
+          ? player.queue.find((q) => q.id === nativeArmedToTrackId) ?? resolveUpcomingTrackForPlan()
+          : resolveUpcomingTrackForPlan());
+      if (nextPreviewTr) {
+        preloadArtworkUrl(nextPreviewTr.artwork);
+        prefetchTrackPalette(nextPreviewTr);
+      }
+      const curTrForVis = player.current_track;
+      if (diag.transitionPhase === 'Mixing' && curTrForVis && nextPreviewTr && curTrForVis.id !== nextPreviewTr.id) {
+        const rustP = Math.max(0, Math.min(1, diag.transitionProgress ?? 0));
+        const rustDur = diag.transitionDurationSec && diag.transitionDurationSec > 0.1
+          ? diag.transitionDurationSec
+          : Math.max(1, mixConfig.durationSec);
+        nativeTransAnchorProgress = rustP;
+        nativeTransAnchorPerfMs = performance.now();
+        nativeTransDurationSec = rustDur;
+        const nextPal = prefetchedPalettes.get(nextPreviewTr.id) ?? visualTransition.toPalette;
+        if (!visualTransition.active || visualTransition.toTrack?.id !== nextPreviewTr.id) {
+          visualTransition = {
+            active: true,
+            phase: 'Mixing',
+            progress: rustP,
+            durationSec: rustDur,
+            fromTrack: curTrForVis,
+            toTrack: nextPreviewTr,
+            toPalette: nextPal ?? null,
+          };
+        } else {
+          visualTransition.phase = 'Mixing';
+          visualTransition.progress = rustP;
+          visualTransition.durationSec = rustDur;
+          if (nextPal && !visualTransition.toPalette) visualTransition.toPalette = nextPal;
+        }
+      } else if (diag.transitionPhase === 'Completed') {
+        if (visualTransition.active) {
+          visualTransition.phase = 'Completed';
+          visualTransition.progress = 1;
+        }
+      } else if (diag.transitionPhase === 'Cancelled' || diag.transitionPhase === 'Idle') {
+        if (visualTransition.active) {
+          resetVisualTransition();
+        }
+      }
       const diagTid = diag.transitionId ?? 0;
       if (
         diag.transitionPhase === 'Completed' &&
@@ -802,6 +895,7 @@
             return;
           }
           preloadArtworkUrl(preTr.artwork);
+          prefetchTrackPalette(preTr);
           hybridPreloadedNextTrack = preTr;
           if (automixPlannerMode === 'hybrid') {
             scheduleHybridPlanForPair(curTr, preTr, false);
@@ -964,12 +1058,22 @@
       if (stopped || audioEngineBackend !== 'native') return;
       if (player.is_playing && nativeClockPlaying && nativeClockTrackId === (player.current_track?.id ?? '')) {
         const elapsed = Math.max(0, (performance.now() - nativeClockAnchorPerfMs) / 1000);
-        const dur = player.current_track?.duration ?? 0;
+        const dur =
+          visualTransition.active && visualTransition.toTrack && visualTransition.toTrack.duration > 0
+            ? visualTransition.toTrack.duration
+            : (player.current_track?.duration ?? 0);
         const est = nativeClockAnchorPosSec + elapsed;
         const clamped = dur > 0 ? Math.min(dur, est) : est;
         const sec = Math.max(0, Math.floor(clamped));
         if (player.position_sec !== sec) {
           player.position_sec = sec;
+        }
+        if (visualTransition.active && visualTransition.phase === 'Mixing' && nativeTransDurationSec > 0.1) {
+          const transElapsed = Math.max(0, (performance.now() - nativeTransAnchorPerfMs) / 1000);
+          const nextP = Math.max(0, Math.min(1, nativeTransAnchorProgress + transElapsed / nativeTransDurationSec));
+          if (Math.abs(nextP - visualTransition.progress) >= 0.004) {
+            visualTransition.progress = nextP;
+          }
         }
       }
       rafId = requestAnimationFrame(tickRaf);
@@ -2008,12 +2112,18 @@
     };
   });
 
+  const effectivePalette = $derived(
+    visualTransition.active && visualTransition.toPalette
+      ? lerpCoverPalette(palette, visualTransition.toPalette, visualTransition.progress)
+      : palette
+  );
+
   const rawAccentColor = $derived(
     bgMode === 'custom-image' && customBgConfig.accentFromBg && customBgAccent
       ? customBgAccent
       : behavior.adaptiveCoverAccent && coverAccent
         ? coverAccent
-        : palette.primary || player.current_track?.accentColor || '#ff3b5c'
+        : effectivePalette.primary || player.current_track?.accentColor || '#ff3b5c'
   );
   const accentColor = $derived(normalizeAccentHex(rawAccentColor));
   const onAccentColor = $derived(getOnAccentColor(accentColor));
@@ -4531,6 +4641,7 @@
       }
     }
     if (audioEngineBackend === 'native') {
+      resetVisualTransition();
       if (!readyPrerenderForPair || val >= readyPrerenderForPair.res.outStartSec - 1.0) {
         clearHybridPrerenderState();
       }
@@ -4558,6 +4669,12 @@
               if (reqId === nativeSeekRequestId && !nativeSeekDebounceTimer) {
                 nativeClockAnchorPosSec = Number.isFinite(d.positionSec) ? Math.max(0, d.positionSec) : val;
                 nativeClockAnchorPerfMs = performance.now();
+                if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track) {
+                  const nextTr = hybridPreloadedNextTrack ?? resolveUpcomingTrackForPlan();
+                  if (nextTr) {
+                    scheduleHybridPlanForPair(player.current_track, nextTr, true, nativeClockAnchorPosSec);
+                  }
+                }
               }
             }
           })
@@ -5016,7 +5133,7 @@
 <div
   class="shell"
   class:list-tab={!bgFullView}
-  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --ambient-1: {palette.primary}; --ambient-2: {palette.secondary}; --ambient-3: {palette.tertiary}; --ambient-4: {palette.quaternary}; --ambient-5: {palette.quinary}"
+  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --ambient-1: {effectivePalette.primary}; --ambient-2: {effectivePalette.secondary}; --ambient-3: {effectivePalette.tertiary}; --ambient-4: {effectivePalette.quaternary}; --ambient-5: {effectivePalette.quinary}"
 >
   {#if bgMode === 'custom-image' && customBgUrl && (!customBgConfig.detailsOnly || bgFullView)}
     <div class="bg-layer bg-custom-wrap">
@@ -5034,12 +5151,27 @@
          чистый графит. В режимах экономии тоже не рендерится -->
     {#if player.current_track?.artwork}
       <div class="bg-layer bg-vibe-wrap">
-        <img class="bg-vibe-img" src={player.current_track.artwork} alt="" />
+        <img
+          class="bg-vibe-img"
+          src={player.current_track.artwork}
+          alt=""
+          style={visualTransition.active && visualTransition.toTrack?.artwork
+            ? `opacity: ${(0.64 * Math.max(0, 1 - visualTransition.progress)).toFixed(3)}; will-change: opacity;`
+            : ''}
+        />
+        {#if visualTransition.active && visualTransition.toTrack?.artwork}
+          <img
+            class="bg-vibe-img"
+            src={visualTransition.toTrack.artwork}
+            alt=""
+            style={`opacity: ${(0.64 * Math.max(0, Math.min(1, visualTransition.progress))).toFixed(3)}; will-change: opacity;`}
+          />
+        {/if}
         <div class="bg-vibe-scrim"></div>
       </div>
     {/if}
     <VibeBackground
-      color={palette.primary}
+      color={effectivePalette.primary}
       playing={player.is_playing}
       likePulse={likePulse}
     />
@@ -5054,7 +5186,7 @@
     <ReactiveBackground
       mode={bgMode}
       track={player.current_track}
-      {palette}
+      palette={effectivePalette}
       isPlaying={player.is_playing}
       positionSec={player.position_sec}
       proxyPort={audioProxyPort}
@@ -5499,6 +5631,9 @@
           {enabledSources}
           mix={mixConfig}
           {activeDjPreset}
+          transitionActive={visualTransition.active}
+          transitionProgress={visualTransition.progress}
+          transitionIncomingTrack={visualTransition.toTrack}
           {likedTracks}
           {recentTracks}
           {localPlaylists}
@@ -5899,13 +6034,32 @@
       <div class="pb-top">
         <button type="button" class="np-left" onclick={() => (activeTab = 'details')}>
           {#if player.current_track}
-            <img src={player.current_track.artwork} alt={player.current_track.title} />
-            <div class="np-text">
-              <div class="np-title"><MarqueeText text={player.current_track.title} paused={ramSaverEnabled} /></div>
+            {@const barTrack = visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 ? visualTransition.toTrack : player.current_track}
+            {@const barTextOpacity = visualTransition.active && visualTransition.toTrack
+              ? (visualTransition.progress < 0.36 ? 1 : visualTransition.progress < 0.5 ? Math.max(0, 1 - (visualTransition.progress - 0.36) / 0.14) : visualTransition.progress < 0.64 ? Math.max(0, (visualTransition.progress - 0.5) / 0.14) : 1)
+              : 1}
+            <div style="position: relative; width: 40px; height: 40px; flex-shrink: 0;">
+              <img
+                src={player.current_track.artwork}
+                alt={player.current_track.title}
+                style={visualTransition.active && visualTransition.toTrack?.artwork
+                  ? `position: absolute; inset: 0; opacity: ${Math.max(0, 1 - visualTransition.progress)}; will-change: opacity;`
+                  : ''}
+              />
+              {#if visualTransition.active && visualTransition.toTrack?.artwork}
+                <img
+                  src={visualTransition.toTrack.artwork}
+                  alt={visualTransition.toTrack.title}
+                  style={`position: absolute; inset: 0; opacity: ${Math.max(0, Math.min(1, visualTransition.progress))}; will-change: opacity;`}
+                />
+              {/if}
+            </div>
+            <div class="np-text" style={`opacity: ${barTextOpacity}; will-change: opacity;`}>
+              <div class="np-title"><MarqueeText text={barTrack.title} paused={ramSaverEnabled} /></div>
               <div class="np-sub">
-                <span>{player.current_track.artist}</span>
-                {#if enabledSources.length > 1 || player.current_track.source === 'local'}
-                  <SourceBadge source={player.current_track.source} showLabel={false} />
+                <span>{barTrack.artist}</span>
+                {#if enabledSources.length > 1 || barTrack.source === 'local'}
+                  <SourceBadge source={barTrack.source} showLabel={false} />
                 {/if}
                 {#if behavior.censorBadge && censorReplacedNow}
                   <MicroBadge
@@ -6014,13 +6168,13 @@
         <RadixSlider
           value={Math.floor(player.position_sec)}
           min={0}
-          max={player.current_track?.duration ?? 100}
+          max={visualTransition.active && visualTransition.toTrack && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 100)}
           step={1}
           disabled={!player.current_track}
           ariaLabel="Позиция трека"
           onValueChange={handleSeekVal}
         />
-        <span>{formatTime(player.current_track?.duration ?? 0)}</span>
+        <span>{formatTime(visualTransition.active && visualTransition.toTrack ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0))}</span>
 </div>
     </footer>
   {/if}

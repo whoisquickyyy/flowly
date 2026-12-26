@@ -244,6 +244,8 @@ struct AudioClockInner {
     transition_to_deck: AtomicU8,
     last_transition_planned_frame: AtomicU64,
     last_transition_actual_frame: AtomicU64,
+    transition_progress_bits: std::sync::atomic::AtomicU32,
+    transition_duration_ms: std::sync::atomic::AtomicU32,
     deck_a: DeckClock,
     deck_b: DeckClock,
 }
@@ -271,6 +273,8 @@ impl AudioClock {
                 transition_to_deck: AtomicU8::new(DeckId::B as u8),
                 last_transition_planned_frame: AtomicU64::new(0),
                 last_transition_actual_frame: AtomicU64::new(0),
+                transition_progress_bits: std::sync::atomic::AtomicU32::new(0.0f32.to_bits()),
+                transition_duration_ms: std::sync::atomic::AtomicU32::new(0),
                 deck_a: DeckClock::new(),
                 deck_b: DeckClock::new(),
             }),
@@ -341,15 +345,56 @@ impl AudioClock {
         self.inner.transition_to_deck.store(to as u8, Ordering::Release);
         self.inner.transition_id.store(id, Ordering::Release);
         self.inner
+            .transition_progress_bits
+            .store(0.0f32.to_bits(), Ordering::Release);
+        self.inner
+            .transition_duration_ms
+            .store(0, Ordering::Release);
+        self.inner
             .transition_phase
             .store(TransitionPhase::Scheduled as u8, Ordering::Release);
         id
     }
 
     pub fn set_transition_phase(&self, phase: TransitionPhase) {
+        if matches!(phase, TransitionPhase::Idle | TransitionPhase::Cancelled) {
+            self.inner
+                .transition_progress_bits
+                .store(0.0f32.to_bits(), Ordering::Release);
+        } else if phase == TransitionPhase::Completed {
+            self.inner
+                .transition_progress_bits
+                .store(1.0f32.to_bits(), Ordering::Release);
+        }
         self.inner
             .transition_phase
             .store(phase as u8, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_transition_progress(&self, progress: f32, duration_sec: f32) {
+        let clamped = if progress.is_finite() {
+            progress.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.inner
+            .transition_progress_bits
+            .store(clamped.to_bits(), Ordering::Release);
+        if duration_sec.is_finite() && duration_sec > 0.0 {
+            self.inner
+                .transition_duration_ms
+                .store((duration_sec * 1000.0).round() as u32, Ordering::Release);
+        }
+    }
+
+    pub fn transition_progress(&self) -> f32 {
+        let p = f32::from_bits(self.inner.transition_progress_bits.load(Ordering::Acquire));
+        if p.is_finite() { p.clamp(0.0, 1.0) } else { 0.0 }
+    }
+
+    pub fn transition_duration_sec(&self) -> f64 {
+        self.inner.transition_duration_ms.load(Ordering::Acquire) as f64 / 1000.0
     }
 
     pub fn transition_phase(&self) -> TransitionPhase {
