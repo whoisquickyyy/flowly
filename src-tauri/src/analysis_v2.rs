@@ -532,7 +532,44 @@ pub struct AnalysisCoordinator {
     active_workers: AtomicUsize,
     peak_decoded_buffer_bytes: AtomicUsize,
     dedup_hits: AtomicU64,
+    prerender_cache: Arc<flowly_core::transition_planner::prerender_cache::TransitionPreRenderCache>,
+    prerender_generation: Arc<std::sync::atomic::AtomicU64>,
+    prerender_hits: AtomicU64,
+    prerender_misses: AtomicU64,
     app_handle: Mutex<Option<tauri::AppHandle>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrerenderStatsDto {
+    pub entry_count: u32,
+    pub total_bytes: u64,
+    pub max_entries: u32,
+    pub max_bytes: u64,
+    pub generation: u64,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrerenderResultDto {
+    pub wav_path: String,
+    pub cache_key: String,
+    pub out_start_sec: f64,
+    pub in_resume_sec: f64,
+    pub duration_sec: f64,
+    pub render_time_ms: f64,
+    pub rtf: f64,
+    pub cache_bytes: u64,
+    pub peak_dbfs: f64,
+    pub max_step_delta: f32,
+    pub beat_loop_applied: bool,
+    pub drop_swap_applied: bool,
+    pub vocal_pocket_applied: bool,
+    pub echo_tail_applied: bool,
+    pub reverb_wash_applied: bool,
+    pub cache_hit: bool,
 }
 
 impl AnalysisCoordinator {
@@ -560,8 +597,125 @@ impl AnalysisCoordinator {
             active_workers: AtomicUsize::new(0),
             peak_decoded_buffer_bytes: AtomicUsize::new(0),
             dedup_hits: AtomicU64::new(0),
+            prerender_cache: Arc::new(
+                flowly_core::transition_planner::prerender_cache::TransitionPreRenderCache::new(
+                    app_data_dir,
+                ),
+            ),
+            prerender_generation: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            prerender_hits: AtomicU64::new(0),
+            prerender_misses: AtomicU64::new(0),
             app_handle: Mutex::new(None),
         }
+    }
+
+    pub fn cancel_prerender(&self) -> u64 {
+        self.prerender_generation.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn clear_prerender_cache(&self) {
+        self.prerender_cache.clear();
+        self.prerender_hits.store(0, Ordering::Relaxed);
+        self.prerender_misses.store(0, Ordering::Relaxed);
+    }
+
+    pub fn prerender_stats(&self) -> PrerenderStatsDto {
+        let s = self.prerender_cache.stats();
+        PrerenderStatsDto {
+            entry_count: s.entry_count,
+            total_bytes: s.total_bytes,
+            max_entries: s.max_entries,
+            max_bytes: s.max_bytes,
+            generation: self.prerender_generation.load(Ordering::Acquire),
+            hits: self.prerender_hits.load(Ordering::Relaxed),
+            misses: self.prerender_misses.load(Ordering::Relaxed),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn prerender_transition_async(
+        self: &Arc<Self>,
+        from_track: &Track,
+        to_track: &Track,
+        preferred_crossfade_sec: f64,
+        from_position_sec: f64,
+        target_lufs: f64,
+        track_cache: &TrackCache,
+        account_scope: &str,
+        quality: u8,
+        auth_epoch: u64,
+        queue_generation: u64,
+        timeline_mode: Option<&str>,
+    ) -> Option<PrerenderResultDto> {
+        let from_path =
+            Self::resolve_ready_audio_path(from_track, track_cache, account_scope, quality, auth_epoch)?;
+        let to_path =
+            Self::resolve_ready_audio_path(to_track, track_cache, account_scope, quality, auth_epoch)?;
+        let plan = self.plan_core_transition(
+            from_track,
+            to_track,
+            preferred_crossfade_sec,
+            from_position_sec,
+            target_lufs,
+            account_scope,
+            quality,
+            auth_epoch,
+            queue_generation,
+            timeline_mode,
+        );
+        let cache_key = format!(
+            "{}:{}:{:.3}:{:.3}:{:.3}:{}:{}:{:?}",
+            plan.from_track_id,
+            plan.to_track_id,
+            plan.out_start_source_sec,
+            plan.in_start_source_sec,
+            plan.duration_sec,
+            plan.recipe.recipe_name,
+            plan.recipe.loop_duration_beats,
+            plan.recipe.fx_style
+        );
+        let was_cached = self.prerender_cache.get_wav_path(&cache_key).is_some();
+        let expected_gen = self.prerender_generation.load(Ordering::Acquire);
+        let cache = Arc::clone(&self.prerender_cache);
+        let gen_arc = Arc::clone(&self.prerender_generation);
+        let from_str = from_path.to_string_lossy().to_string();
+        let to_str = to_path.to_string_lossy().to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            flowly_core::transition_planner::prerender_cache::prerender_transition_to_cache(
+                &cache,
+                &gen_arc,
+                &from_str,
+                &to_str,
+                &plan,
+                expected_gen,
+            )
+        })
+        .await
+        .ok()
+        .flatten()?;
+        if was_cached {
+            self.prerender_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.prerender_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(PrerenderResultDto {
+            wav_path: res.wav_path,
+            cache_key: res.cache_key,
+            out_start_sec: res.out_start_sec,
+            in_resume_sec: res.in_resume_sec,
+            duration_sec: res.duration_sec,
+            render_time_ms: res.render_time_ms,
+            rtf: res.rtf,
+            cache_bytes: res.cache_bytes,
+            peak_dbfs: res.peak_dbfs,
+            max_step_delta: res.max_step_delta,
+            beat_loop_applied: res.beat_loop_applied,
+            drop_swap_applied: res.drop_swap_applied,
+            vocal_pocket_applied: res.vocal_pocket_applied,
+            echo_tail_applied: res.echo_tail_applied,
+            reverb_wash_applied: res.reverb_wash_applied,
+            cache_hit: was_cached,
+        })
     }
 
     pub fn set_app_handle(&self, handle: tauri::AppHandle) {

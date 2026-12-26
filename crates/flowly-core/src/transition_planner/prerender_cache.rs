@@ -371,6 +371,28 @@ pub fn prerender_transition_to_cache(
         plan.recipe.fx_style
     );
 
+    if let Some((cached_wav, cached_bytes)) = cache.get_wav_path(&cache_key) {
+        let render_time_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let dur_ms = (plan.duration_sec * 1000.0).max(1.0);
+        return Some(FfiPreRenderedTransition {
+            wav_path: cached_wav.to_string_lossy().to_string(),
+            cache_key,
+            out_start_sec: plan.out_start_source_sec,
+            in_resume_sec: (plan.in_start_source_sec + plan.duration_sec).max(0.0),
+            duration_sec: plan.duration_sec,
+            render_time_ms: (render_time_ms * 100.0).round() / 100.0,
+            rtf: ((render_time_ms / dur_ms) * 1000.0).round() / 1000.0,
+            cache_bytes: cached_bytes,
+            peak_dbfs: -1.0,
+            max_step_delta: 0.0,
+            beat_loop_applied: plan.recipe.loop_duration_beats > 0,
+            drop_swap_applied: false,
+            vocal_pocket_applied: plan.recipe.vocal_pocket_db < -0.5,
+            echo_tail_applied: plan.recipe.echo_tail_wet > 0.01,
+            reverb_wash_applied: plan.recipe.reverb_wash_wet > 0.01,
+        });
+    }
+
     let loop_pad_sec = if plan.recipe.loop_duration_beats > 0 { 9.0 } else { 0.5 };
     let from_win_start = (plan.out_start_source_sec - loop_pad_sec).max(0.0);
     let from_win_end = plan.out_end_source_sec + 0.25;

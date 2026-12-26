@@ -964,4 +964,145 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn prerender_parity_warm_cache_and_rtf_benchmark() {
+        use flowly_core::audio_analyzer::models::{
+            AnalysisReliability, AudioAnalysisV2, TrackPhraseSegment, AUDIO_ANALYSIS_SCHEMA_VERSION,
+        };
+        use flowly_core::transition_planner::models::{
+            AutoMixSettingsInput, AutoMixTimelineMode, TransitionPlanRequest,
+        };
+        use flowly_core::transition_planner::prerender_cache::{
+            prerender_transition_to_cache, TransitionPreRenderCache,
+        };
+        use flowly_core::transition_planner::TransitionPlannerEngine;
+        use std::sync::atomic::AtomicU64;
+
+        let dir = std::env::temp_dir().join(format!("flowly_76c_bench_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_wav = |name: &str, freq: f32, secs: usize| -> String {
+            let sr = 44_100u32;
+            let frames = sr as usize * secs;
+            let mut pcm = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = 0.35 * (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin()
+                    + 0.15 * (2.0 * std::f32::consts::PI * 90.0 * i as f32 / sr as f32).sin();
+                pcm.push(s);
+                pcm.push(s);
+            }
+            let c = TransitionPreRenderCache::new_with_limits(&dir, 4, 48 * 1024 * 1024);
+            let (p, _) = c.store_wav(name, &pcm, sr).unwrap();
+            p.to_string_lossy().to_string()
+        };
+
+        let from_wav = write_wav("src_from", 220.0, 30);
+        let to_wav = write_wav("src_to", 440.0, 55);
+        let cache = TransitionPreRenderCache::new(&dir);
+        let active_gen = AtomicU64::new(1);
+
+        let make_a = |id: &str, bpm: f64, dur: f64| AudioAnalysisV2 {
+            schema_version: AUDIO_ANALYSIS_SCHEMA_VERSION,
+            track_id: id.to_string(),
+            duration_sec: dur,
+            sample_rate_hz: 44_100,
+            channels: 2,
+            bpm: Some(bpm),
+            bpm_confidence: 0.92,
+            bpm_reliability: AnalysisReliability::Reliable,
+            tempo_stability: 0.95,
+            head_tempo_stability: 0.95,
+            tail_tempo_stability: 0.95,
+            half_double_ambiguous: false,
+            beat_grid_sec: (0..120).map(|i| i as f64 * (60.0 / bpm)).collect(),
+            downbeats_sec: (0..30).map(|i| i as f64 * (240.0 / bpm)).collect(),
+            first_downbeat_sec: Some(0.0),
+            beat_grid_confidence: 0.9,
+            downbeat_confidence: 0.9,
+            beat_grid_reliability: AnalysisReliability::Reliable,
+            key_name: Some("8A".to_string()),
+            camelot_key: Some("8A".to_string()),
+            key_confidence: 0.85,
+            key_reliability: AnalysisReliability::Reliable,
+            integrated_lufs: Some(-14.0),
+            loudness_range_lu: Some(6.0),
+            sample_peak_db: Some(-1.0),
+            loudness_reliability: AnalysisReliability::Reliable,
+            waveform_overview: vec![0.5; 64],
+            waveform_detail: vec![0.5; 256],
+            head_peaks: vec![0.5; 80],
+            tail_peaks: vec![0.5; 80],
+            energy_curve: vec![0.6; 16],
+            average_energy: 0.6,
+            head_vocal: 0.2,
+            tail_vocal: 0.2,
+            phrases: vec![
+                TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.35, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.7, confidence: 0.8, repetition_score: 0.0 },
+                TrackPhraseSegment { start_sec: 12.0, end_sec: dur - 10.0, energy: 0.75, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.7, confidence: 0.8, repetition_score: 0.7 },
+                TrackPhraseSegment { start_sec: dur - 10.0, end_sec: dur, energy: 0.35, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.7, confidence: 0.8, repetition_score: 0.0 },
+            ],
+            head_cue_sec: 2.0,
+            tail_cue_sec: dur - 10.0,
+            cue_reliability: AnalysisReliability::Reliable,
+            limitations: Vec::new(),
+        };
+
+        let plan = TransitionPlannerEngine::new().plan(&TransitionPlanRequest {
+            from_track_id: "track_a".to_string(),
+            to_track_id: "track_b".to_string(),
+            from_analysis: Some(make_a("track_a", 126.0, 30.0)),
+            to_analysis: Some(make_a("track_b", 128.0, 55.0)),
+            from_duration_sec: 30.0,
+            from_position_sec: 10.0,
+            to_duration_sec: 55.0,
+            settings: AutoMixSettingsInput {
+                enabled: true,
+                smart_automix_enabled: true,
+                preferred_crossfade_sec: 6.0,
+                target_lufs: -14.0,
+                preserve_pitch_tempo_sync: true,
+                max_tempo_shift_ratio: 0.06,
+                timeline_mode: AutoMixTimelineMode::DjMix,
+            },
+            manual_override: None,
+            account_epoch: 1,
+            queue_generation: 1,
+        });
+
+        // Cold render
+        let cold = prerender_transition_to_cache(&cache, &active_gen, &from_wav, &to_wav, &plan, 1)
+            .expect("cold prerender should succeed");
+        eprintln!(
+            "[7.6C-bench] strategy={:?} recipe={} cold_ms={:.2} rtf={:.3} bytes={} peak_dbfs={:.2} max_delta={:.4}",
+            plan.strategy,
+            plan.recipe.recipe_name,
+            cold.render_time_ms,
+            cold.rtf,
+            cold.cache_bytes,
+            cold.peak_dbfs,
+            cold.max_step_delta
+        );
+        assert!(cold.duration_sec >= 2.0);
+        assert!(cold.rtf < 0.5, "RTF={} too slow", cold.rtf);
+        assert!(cold.max_step_delta < 0.8);
+        assert!(cold.peak_dbfs <= 0.0);
+
+        // Warm cache hit
+        let warm = prerender_transition_to_cache(&cache, &active_gen, &from_wav, &to_wav, &plan, 1)
+            .expect("warm prerender should hit cache");
+        assert_eq!(warm.wav_path, cold.wav_path);
+        assert!(warm.render_time_ms < 25.0, "warm hit took {}ms", warm.render_time_ms);
+
+        // Generation cancel
+        active_gen.store(2, std::sync::atomic::Ordering::Release);
+        assert!(prerender_transition_to_cache(&cache, &active_gen, &from_wav, &to_wav, &plan, 1).is_none());
+
+        let stats = cache.stats();
+        assert!(stats.total_bytes <= 48 * 1024 * 1024);
+        assert!(stats.entry_count >= 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

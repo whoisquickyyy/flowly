@@ -283,6 +283,24 @@
     }
   }
 
+  let hybridPrerenderEnabled = $state(
+    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_hybrid_prerender_enabled') === '1'
+  );
+  let prerenderStats = $state<api.HybridPrerenderStats | null>(null);
+
+  function toggleHybridPrerender() {
+    hybridPrerenderEnabled = !hybridPrerenderEnabled;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_hybrid_prerender_enabled', hybridPrerenderEnabled ? '1' : '0');
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('flowly:hybrid-prerender-changed', { detail: hybridPrerenderEnabled }));
+    }
+    void api.getHybridPrerenderStats().then((s) => {
+      if (s) prerenderStats = s;
+    });
+  }
+
   async function refreshNativeAudioDiag() {
     nativeAudioDiag = await api.getNativeAudioDiagnostics();
   }
@@ -1983,6 +2001,33 @@
           </button>
         </div>
       </div>
+      <div class="cache-row">
+        <div class="cache-row-left">
+          <span>Hybrid Pre-render (Эксперимент)</span>
+          {#if prerenderStats}
+            <span class="cache-size" style="display:block;font-size:11px;opacity:0.75;">
+              {prerenderStats.entryCount}/{prerenderStats.maxEntries} · {(prerenderStats.totalBytes / (1024 * 1024)).toFixed(1)}/{(prerenderStats.maxBytes / (1024 * 1024)).toFixed(0)} MB · hits={prerenderStats.hits}/{prerenderStats.misses}
+            </span>
+          {/if}
+        </div>
+        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+          <button
+            type="button"
+            class="btn-sm"
+            style={hybridPrerenderEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={toggleHybridPrerender}
+          >
+            {hybridPrerenderEnabled ? 'ВКЛ' : 'ВЫКЛ'}
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={() => void api.clearHybridPrerenderCache().then(() => api.getHybridPrerenderStats().then((s) => (prerenderStats = s)))}
+          >
+            Очистить
+          </button>
+        </div>
+      </div>
       {#if debugHudEnabled && hybridDiag}
         <div class="cache-row">
           <div class="cache-row-left"><span>Requested / Executed · Status</span></div>
@@ -2689,6 +2734,33 @@
           </button>
           <button type="button" class="btn-sm" disabled={abBusy} onclick={runAutomixAbCompare}>
             <span>{abBusy ? '...' : 'A/B тест'}</span>
+          </button>
+        </div>
+      </div>
+      <div class="cache-row">
+        <div class="cache-row-left">
+          <span>Hybrid Pre-render (Эксперимент)</span>
+          {#if prerenderStats}
+            <span class="cache-size" style="display:block;font-size:11px;opacity:0.75;">
+              {prerenderStats.entryCount}/{prerenderStats.maxEntries} · {(prerenderStats.totalBytes / (1024 * 1024)).toFixed(1)}/{(prerenderStats.maxBytes / (1024 * 1024)).toFixed(0)} MB · hits={prerenderStats.hits}/{prerenderStats.misses}
+            </span>
+          {/if}
+        </div>
+        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+          <button
+            type="button"
+            class="btn-sm"
+            style={hybridPrerenderEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+            onclick={toggleHybridPrerender}
+          >
+            {hybridPrerenderEnabled ? 'ВКЛ' : 'ВЫКЛ'}
+          </button>
+          <button
+            type="button"
+            class="btn-sm"
+            onclick={() => void api.clearHybridPrerenderCache().then(() => api.getHybridPrerenderStats().then((s) => (prerenderStats = s)))}
+          >
+            Очистить
           </button>
         </div>
       </div>

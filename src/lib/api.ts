@@ -1034,3 +1034,64 @@ export async function getNativeAudioDiagnostics(): Promise<import('./types').Nat
   return invoke<import('./types').NativeAudioDiagnostics>('get_native_audio_diagnostics').catch(() => null);
 }
 
+export interface HybridPrerenderResult {
+  wavPath: string;
+  cacheKey: string;
+  outStartSec: number;
+  inResumeSec: number;
+  durationSec: number;
+  renderTimeMs: number;
+  rtf: number;
+  cacheBytes: number;
+  peakDbfs: number;
+  maxStepDelta: number;
+  beatLoopApplied: boolean;
+  dropSwapApplied: boolean;
+  vocalPocketApplied: boolean;
+  echoTailApplied: boolean;
+  reverbWashApplied: boolean;
+  cacheHit: boolean;
+}
+
+export interface HybridPrerenderStats {
+  entryCount: number;
+  totalBytes: number;
+  maxEntries: number;
+  maxBytes: number;
+  generation: number;
+  hits: number;
+  misses: number;
+}
+
+export async function prerenderHybridTransition(
+  fromTrack: Track,
+  toTrack: Track,
+  preferredCrossfadeSec: number,
+  fromPositionSec: number | undefined,
+  timelineMode: import('./types').AutoMixTimelineMode | undefined,
+): Promise<HybridPrerenderResult | null> {
+  if (!isTauri()) return null;
+  return invoke<HybridPrerenderResult | null>('prerender_hybrid_transition', {
+    fromTrack,
+    toTrack,
+    preferredCrossfadeSec,
+    fromPositionSec,
+    timelineMode,
+  }).catch(() => null);
+}
+
+export async function cancelHybridPrerender(): Promise<number> {
+  if (!isTauri()) return 0;
+  return invoke<number>('cancel_hybrid_prerender').catch(() => 0);
+}
+
+export async function getHybridPrerenderStats(): Promise<HybridPrerenderStats | null> {
+  if (!isTauri()) return null;
+  return invoke<HybridPrerenderStats>('get_hybrid_prerender_stats').catch(() => null);
+}
+
+export async function clearHybridPrerenderCache(): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('clear_hybrid_prerender_cache').catch(() => {});
+}
+

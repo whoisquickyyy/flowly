@@ -251,6 +251,18 @@
     img.src = art;
   }
 
+  let hybridPrerenderEnabled = $state(
+    typeof localStorage !== 'undefined' && localStorage.getItem('flowly_hybrid_prerender_enabled') === '1'
+  );
+  let readyPrerenderForPair: { fromId: string; toId: string; res: api.HybridPrerenderResult } | null = null;
+  let prerenderInFlightKey = '';
+
+  function clearHybridPrerenderState() {
+    readyPrerenderForPair = null;
+    prerenderInFlightKey = '';
+    if (api.isTauri()) void api.cancelHybridPrerender();
+  }
+
   function clearNativeArmedTransition() {
     nativeArmedFromTrackId = '';
     nativeArmedToTrackId = '';
@@ -258,6 +270,7 @@
     nativeScheduledFromTrackId = '';
     nativePreloadedForTrackId = '';
     nativePreloadInFlightForId = '';
+    clearHybridPrerenderState();
   }
 
   function sendNativePlaying(playing: boolean) {
@@ -497,6 +510,26 @@
         const readA = hp.fromAnalysisReady ? 'ready' : 'missing';
         const readB = hp.toAnalysisReady ? 'ready' : 'missing';
         const execMapped = mapHybridPlanToExecution(hp, baseXf, nextTr.duration || 180);
+        if (readA === 'ready' && readB === 'ready' && hybridPrerenderEnabled && audioEngineBackend === 'native') {
+          const prKey = `${curTr.id}::${nextTr.id}`;
+          if (
+            prerenderInFlightKey !== prKey &&
+            !(readyPrerenderForPair?.fromId === curTr.id && readyPrerenderForPair?.toId === nextTr.id)
+          ) {
+            prerenderInFlightKey = prKey;
+            void api
+              .prerenderHybridTransition(effCurTr, effNextTr, baseXf, posNow, automixTimelineMode)
+              .then((pr) => {
+                if (prerenderInFlightKey === prKey) prerenderInFlightKey = '';
+                if (pr && player.current_track?.id === curTr.id && hybridPrerenderEnabled) {
+                  readyPrerenderForPair = { fromId: curTr.id, toId: nextTr.id, res: pr };
+                  console.info(
+                    `[automix-prerender] ready rtf=${pr.rtf.toFixed(3)} time=${pr.renderTimeMs.toFixed(1)}ms bytes=${pr.cacheBytes} hit=${pr.cacheHit}`
+                  );
+                }
+              });
+          }
+        }
         hybridDiag = {
           ...hybridDiag,
           requestedPlanner: 'hybrid',
@@ -928,6 +961,11 @@
       }
     };
     window.addEventListener('flowly:automix-timeline-changed', onTimelineChange);
+    const onPrerenderToggle = (ev: Event) => {
+      hybridPrerenderEnabled = Boolean((ev as CustomEvent<boolean>).detail);
+      if (!hybridPrerenderEnabled) clearHybridPrerenderState();
+    };
+    window.addEventListener('flowly:hybrid-prerender-changed', onPrerenderToggle);
 
     const onBackendChange = async (ev: Event) => {
       const nextBackend: AudioEngineBackend =
@@ -4418,6 +4456,7 @@
       }
     }
     if (audioEngineBackend === 'native') {
+      clearHybridPrerenderState();
       nativeClockAnchorPosSec = val;
       nativeClockAnchorPerfMs = performance.now();
       player.position_sec = Math.max(0, val);

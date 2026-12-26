@@ -5226,6 +5226,64 @@ pub async fn get_native_audio_diagnostics(
     Ok(ctrl.diagnostics())
 }
 
+#[tauri::command]
+pub async fn prerender_hybrid_transition(
+    state: State<'_, AppState>,
+    from_track: Track,
+    to_track: Track,
+    preferred_crossfade_sec: f64,
+    from_position_sec: Option<f64>,
+    timeline_mode: Option<String>,
+) -> Result<Option<crate::analysis_v2::PrerenderResultDto>, String> {
+    let target_lufs = state.effects.read().await.loudness_target_lufs;
+    let (account_scope, quality, auth_epoch) = {
+        let reg = state.registry.read().await;
+        (
+            reg.yandex.account_scope(),
+            reg.yandex.quality(),
+            reg.yandex.auth_epoch(),
+        )
+    };
+    let (queue_gen, cur_pos) = {
+        let p = state.player.read().await;
+        (p.queue_generation, p.position_sec as f64)
+    };
+    Ok(state
+        .analysis_v2
+        .prerender_transition_async(
+            &from_track,
+            &to_track,
+            preferred_crossfade_sec,
+            from_position_sec.unwrap_or(cur_pos),
+            target_lufs,
+            &state.track_cache,
+            &account_scope,
+            quality,
+            auth_epoch,
+            queue_gen,
+            timeline_mode.as_deref(),
+        )
+        .await)
+}
+
+#[tauri::command]
+pub async fn cancel_hybrid_prerender(state: State<'_, AppState>) -> Result<u64, String> {
+    Ok(state.analysis_v2.cancel_prerender())
+}
+
+#[tauri::command]
+pub async fn get_hybrid_prerender_stats(
+    state: State<'_, AppState>,
+) -> Result<crate::analysis_v2::PrerenderStatsDto, String> {
+    Ok(state.analysis_v2.prerender_stats())
+}
+
+#[tauri::command]
+pub async fn clear_hybrid_prerender_cache(state: State<'_, AppState>) -> Result<(), String> {
+    state.analysis_v2.clear_prerender_cache();
+    Ok(())
+}
+
 #[cfg(test)]
 mod wave_regression_tests {
     use super::*;
