@@ -347,6 +347,18 @@ pub async fn prepare_native_source(
     Ok(PreparedNativeSource::Local(PathBuf::from(url_or_path)))
 }
 
+fn trace_file_log(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("flowly-native-trace.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let _ = writeln!(f, "[{ts:.3}] {msg}");
+    }
+}
+
 pub struct NativeAudioController {
     backend: AudioEngineBackend,
     engine: Option<NativeAudioEngine>,
@@ -430,10 +442,12 @@ impl NativeAudioController {
         self.master_volume = volume;
         let vol_lin = Self::volume_to_linear(volume);
 
-        eprintln!(
+        let msg = format!(
             "[native-audio] load_prepared start_playing={} vol={:.2} normA={:.2} normB={:.2}",
             start_playing, vol_lin, self.norm_gain_a, self.norm_gain_b
         );
+        eprintln!("{msg}");
+        trace_file_log(&msg);
         let res = match prepared {
             PreparedNativeSource::Local(path) => {
                 self.source_kind = "local".to_string();
@@ -562,10 +576,12 @@ impl NativeAudioController {
             eng.seek_deck(target_deck, cue_sec).map_err(|e| e.to_string())?;
         }
         let _ = eng.wait_deck_ready(target_deck, 200);
-        eprintln!(
+        let msg = format!(
             "[native-audio] preload_prepared_at_cue deck={target_deck:?} cue={cue_sec:.2}s ready={}",
             eng.is_deck_ready(target_deck)
         );
+        eprintln!("{msg}");
+        trace_file_log(&msg);
         Ok(())
     }
 
@@ -616,10 +632,12 @@ impl NativeAudioController {
         self.executed_fx_style = format!("{:?}", recipe.fx_style);
         self.executed_loop_mode = format!("{:?}", recipe.loop_mode);
         self.beat_sync_ratio = target_tempo_ratio;
-        eprintln!(
+        let msg = format!(
             "[native-audio] schedule_recipe_transition from={from:?} to={to:?} recipe={} fx={:?} loop={:?} delay={delay_sec:.2}s dur={duration_sec:.2}s sync={target_tempo_ratio:.3}",
             recipe.recipe_name, recipe.fx_style, recipe.loop_mode
         );
+        eprintln!("{msg}");
+        trace_file_log(&msg);
         Ok(res)
     }
 
@@ -727,7 +745,7 @@ impl NativeAudioController {
             let phase_str = snap.transition_phase.as_str().to_string();
             if phase_str != self.last_logged_phase {
                 self.last_logged_phase = phase_str.clone();
-                eprintln!(
+                let msg = format!(
                     "[native-trace] phase={} tid={} deck={:?} gen={} pos={:.2}s seekSeq={} vol={:.2} normA={:.2} normB={:.2} recipe={}",
                     phase_str,
                     snap.transition_id,
@@ -740,6 +758,8 @@ impl NativeAudioController {
                     self.norm_gain_b,
                     self.executed_recipe
                 );
+                eprintln!("{msg}");
+                trace_file_log(&msg);
             }
             let in_transition = matches!(
                 snap.transition_phase,
