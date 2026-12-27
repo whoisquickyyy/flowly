@@ -4567,6 +4567,35 @@ pub async fn reset_cache_dir(state: State<'_, AppState>) -> Result<String, Strin
     Ok(state.app_data_dir.join("track_cache").to_string_lossy().to_string())
 }
 
+#[cfg(target_os = "windows")]
+fn is_dev_target_exe(path_str: &str) -> bool {
+    let lower = path_str.to_ascii_lowercase();
+    lower.contains("\\target\\debug\\") || lower.contains("\\target\\release\\")
+}
+
+#[cfg(target_os = "windows")]
+fn resolve_installed_autostart_exe() -> Option<std::path::PathBuf> {
+    if !cfg!(debug_assertions) {
+        if let Ok(exe) = std::env::current_exe() {
+            let s = exe.to_string_lossy();
+            if !is_dev_target_exe(&s) && exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(std::path::PathBuf::from(local).join("Flowly").join("aura-music.exe"));
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(std::path::PathBuf::from(pf).join("Flowly").join("aura-music.exe"));
+    }
+    if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(std::path::PathBuf::from(pf86).join("Flowly").join("aura-music.exe"));
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
 #[tauri::command]
 pub fn get_autostart_enabled() -> bool {
     #[cfg(target_os = "windows")]
@@ -4583,7 +4612,11 @@ pub fn get_autostart_enabled() -> bool {
             .creation_flags(CREATE_NO_WINDOW)
             .output()
         {
-            return out.status.success();
+            if !out.status.success() {
+                return false;
+            }
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return !is_dev_target_exe(&stdout);
         }
         false
     }
@@ -4600,7 +4633,9 @@ pub fn set_autostart_enabled(enabled: bool) -> Result<bool, String> {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if enabled {
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+            let exe = resolve_installed_autostart_exe().ok_or_else(|| {
+                "Автозапуск доступен только для установленной standalone-версии Flowly".to_string()
+            })?;
             let val = format!("\"{}\"", exe.to_string_lossy());
             let out = Command::new("reg")
                 .args([
