@@ -16,8 +16,10 @@
   import RadixSlider from './ui/RadixSlider.svelte';
   import RadixSwitch from './ui/RadixSwitch.svelte';
   import RadixSelect from './ui/RadixSelect.svelte';
+  import { detectDefaultUiLang } from '../changelogParser';
   import type {
     AudioEffectsConfig,
+    AutoMixTimelineMode,
     CrossfadeCurve,
     MixConfig,
     MixPreset,
@@ -66,6 +68,62 @@
     { value: 's-curve', label: 'Естественный (S-Curve)' },
     { value: 'linear', label: 'Резкий (Linear)' },
   ];
+
+  const isEn = detectDefaultUiLang() === 'en';
+  const tr = (ru: string, en: string) => (isEn ? en : ru);
+  const isDevBuild = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+
+  let automixTimelineMode = $state<AutoMixTimelineMode>(
+    typeof localStorage !== 'undefined' &&
+      (localStorage.getItem('flowly_automix_timeline_mode') === 'Classic' ||
+        localStorage.getItem('flowly_automix_timeline_mode') === 'DjMix')
+      ? (localStorage.getItem('flowly_automix_timeline_mode') as AutoMixTimelineMode)
+      : 'Intelligent'
+  );
+  let automixIndicatorEnabled = $state<boolean>(
+    typeof localStorage !== 'undefined'
+      ? localStorage.getItem('flowly_automix_indicator') !== null
+        ? localStorage.getItem('flowly_automix_indicator') === '1'
+        : isDevBuild
+      : isDevBuild
+  );
+
+  function setAutomixTimelineMode(mode: AutoMixTimelineMode) {
+    automixTimelineMode = mode;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_automix_timeline_mode', mode);
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('flowly:automix-timeline-changed', { detail: mode }));
+    }
+  }
+
+  function toggleAutomixIndicator(next: boolean) {
+    automixIndicatorEnabled = next;
+    if (typeof localStorage !== 'undefined') {
+      localStorage.setItem('flowly_automix_indicator', next ? '1' : '0');
+    }
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('flowly:automix-indicator-changed', { detail: next }));
+    }
+  }
+
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const onTm = (ev: Event) => {
+      const m = (ev as CustomEvent<AutoMixTimelineMode>).detail;
+      if (m === 'Classic' || m === 'Intelligent' || m === 'DjMix') automixTimelineMode = m;
+    };
+    const onInd = (ev: Event) => {
+      automixIndicatorEnabled = Boolean((ev as CustomEvent<boolean>).detail);
+    };
+    window.addEventListener('flowly:automix-timeline-changed', onTm);
+    window.addEventListener('flowly:automix-indicator-changed', onInd);
+    return () => {
+      window.removeEventListener('flowly:automix-timeline-changed', onTm);
+      window.removeEventListener('flowly:automix-indicator-changed', onInd);
+    };
+  });
 
   const bandFreqs = [32, 64, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
   const bandLabels = ['32', '64', '125', '250', '500', '1k', '2k', '4k', '8k', '16k'];
@@ -726,6 +784,37 @@
           disabled={mix.preset === 'auto'}
           ariaLabel="Длительность перехода"
           onValueChange={(v) => onMixChange({ ...mix, durationSec: v })}
+        />
+      </div>
+
+      <div class="mix-setting-row">
+        <div class="mix-setting-info">
+          <span class="rg-lbl">{tr('Стиль AutoMix', 'AutoMix Style')}</span>
+          <span class="mix-setting-hint">{tr('Алгоритм подбора точек входа/выхода и эффектов', 'Transition timing and FX selection strategy')}</span>
+        </div>
+        <div class="eq-seg-group" role="radiogroup" aria-label={tr('Стиль AutoMix', 'AutoMix Style')}>
+          {#each ['Classic', 'Intelligent', 'DjMix'] as const as tm}
+            <button
+              type="button"
+              class="eq-seg-btn"
+              class:active={automixTimelineMode === tm}
+              onclick={() => setAutomixTimelineMode(tm)}
+            >
+              {tm === 'DjMix' ? 'DJ Mix' : tm}
+            </button>
+          {/each}
+        </div>
+      </div>
+
+      <div class="mix-setting-row">
+        <div class="mix-setting-info">
+          <span class="rg-lbl">{tr('Индикатор AutoMix в плеере', 'AutoMix Player Indicator')}</span>
+          <span class="mix-setting-hint">{tr('Показывать метку будущего перехода на полосе прогресса', 'Show upcoming transition marker on the progress bar')}</span>
+        </div>
+        <RadixSwitch
+          checked={automixIndicatorEnabled}
+          ariaLabel={tr('Индикатор AutoMix в плеере', 'AutoMix Player Indicator')}
+          onCheckedChange={toggleAutomixIndicator}
         />
       </div>
     {/if}

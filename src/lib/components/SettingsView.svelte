@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import QRCode from 'qrcode';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle, Heart, Crown, Bug, Copy, Check } from 'lucide-svelte';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle, Heart, Crown, Bug, Copy, Check, ChevronDown } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
+  import { detectDefaultUiLang } from '../changelogParser';
   import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
   import AccountModal from './AccountModal.svelte';
@@ -192,6 +193,9 @@
   }
 
   let waveSummary = $state<WaveSessionSummary | null>(null);
+  const isEn = detectDefaultUiLang() === 'en';
+  const tr = (ru: string, en: string) => (isEn ? en : ru);
+  let devToolsOpen = $state(false);
   let smartQueueDiag = $state<SmartQueueDiagnostics | null>(null);
   let diagOverview = $state<import('../types').DiagnosticsOverview | null>(null);
   const isDevBuild = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
@@ -252,8 +256,21 @@
     const onDiag = (ev: Event) => {
       hybridDiag = (ev as CustomEvent<AutoMixHybridDiagnostics>).detail;
     };
+    const onTm = (ev: Event) => {
+      const m = (ev as CustomEvent<import('../types').AutoMixTimelineMode>).detail;
+      if (m === 'Classic' || m === 'Intelligent' || m === 'DjMix') automixTimelineMode = m;
+    };
+    const onInd = (ev: Event) => {
+      automixIndicatorEnabled = Boolean((ev as CustomEvent<boolean>).detail);
+    };
     window.addEventListener('flowly:hybrid-diag-updated', onDiag);
-    return () => window.removeEventListener('flowly:hybrid-diag-updated', onDiag);
+    window.addEventListener('flowly:automix-timeline-changed', onTm);
+    window.addEventListener('flowly:automix-indicator-changed', onInd);
+    return () => {
+      window.removeEventListener('flowly:hybrid-diag-updated', onDiag);
+      window.removeEventListener('flowly:automix-timeline-changed', onTm);
+      window.removeEventListener('flowly:automix-indicator-changed', onInd);
+    };
   });
 
   let automixTimelineMode = $state<import('../types').AutoMixTimelineMode>(
@@ -347,9 +364,11 @@
     if (typeof window !== 'undefined') {
       window.dispatchEvent(new CustomEvent('flowly:hybrid-prerender-changed', { detail: hybridPrerenderEnabled }));
     }
-    void api.getHybridPrerenderStats().then((s) => {
-      if (s) prerenderStats = s;
-    });
+    if (devToolsOpen) {
+      void api.getHybridPrerenderStats().then((s) => {
+        if (s) prerenderStats = s;
+      });
+    }
   }
 
   async function refreshNativeAudioDiag() {
@@ -357,7 +376,15 @@
   }
 
   $effect(() => {
-    if (!debugHudEnabled || audioEngineBackend !== 'native') {
+    if (!devToolsOpen) return;
+    void refreshWaveRecorder();
+    void api.getHybridPrerenderStats().then((s) => {
+      if (s) prerenderStats = s;
+    });
+  });
+
+  $effect(() => {
+    if (!devToolsOpen || !debugHudEnabled || audioEngineBackend !== 'native') {
       nativeAudioDiag = null;
       return;
     }
@@ -598,7 +625,6 @@
 
   onMount(() => {
     void refreshAudioOutputs();
-    void refreshWaveRecorder();
     const md = navigator?.mediaDevices;
     if (!md?.addEventListener) return;
     const onDeviceChange = () => void refreshAudioOutputs();
@@ -705,7 +731,7 @@
     );
   });
 
-  const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; sub?: AdvancedSubTab; kw: string }[] = [
+  const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; sub?: AdvancedSubTab; devTools?: boolean; kw: string }[] = [
     { title: 'Закрытие окна и трей', path: 'Общие', tab: 'general', kw: 'закрытие крестик трей сворачивать' },
     { title: 'Автозапуск с Windows', path: 'Общие', tab: 'general', kw: 'автозапуск windows старт система' },
     { title: 'Режим экономии ОЗУ', path: 'Общие', tab: 'general', kw: 'озу память ресурсы экономия' },
@@ -718,7 +744,7 @@
     { title: 'Качество звука и Ynison', path: 'Звук', tab: 'sound', kw: 'flac качество 320 192 ynison синхронизация' },
     { title: 'Устройство вывода звука', path: 'Звук', tab: 'sound', kw: 'устройство вывод наушники колонки звук' },
     { title: 'Нормализация (EBU R128)', path: 'Звук', tab: 'sound', kw: 'баланс громкость lufs нормализация' },
-    { title: 'Кроссфейд и Automix', path: 'Звук', tab: 'sound', kw: 'кроссфейд automix микс переход' },
+    { title: tr('Настройки микса (AutoMix)', 'Mix settings (AutoMix)'), path: tr('Звук', 'Sound'), tab: 'sound', kw: 'кроссфейд automix микс переход настройки микса mix settings classic intelligent dj mix индикатор indicator' },
     { title: 'Профиль Flowly и друзья', path: 'Профиль', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
     { title: 'Подключение Яндекс Музыки', path: 'Подключения', tab: 'services', kw: 'яндекс вход токен площадки сервисы подключения' },
     { title: 'DNS-over-HTTPS и диагностика', path: 'Дополнительно · Сеть', tab: 'advanced', sub: 'network', kw: 'сеть doh dns диагностика пинг серверы' },
@@ -733,6 +759,7 @@
     { title: 'Обновления и помощь', path: 'О программе', tab: 'about', kw: 'версия обновления ota логи справка telegram' },
     { title: 'Поддержать Flowly и VIP', path: 'О программе', tab: 'about', kw: 'поддержать донат бусти boosty donationalerts vip подписка' },
     { title: 'Зал славы и баг-репорт', path: 'О программе', tab: 'about', kw: 'зал славы тестеры благодарности баг репорт ошибка логи диагностика' },
+    { title: tr('Для разработчиков', 'Developer tools'), path: tr('Внизу настроек', 'Bottom of Settings'), tab: 'advanced', sub: 'network', devTools: true, kw: 'для разработчиков developer debug hud audio engine planner hybrid pre-render audio quality lab smart mix analysisv2 логи logs wave' },
   ];
 
   // TODO: вставьте свои прямые ссылки на Boosty и DonationAlerts
@@ -802,6 +829,14 @@
   });
 
   function jumpToSetting(item: (typeof SETTINGS_SEARCH_INDEX)[number]) {
+    if (item.devTools) {
+      devToolsOpen = true;
+      settingsQuery = '';
+      requestAnimationFrame(() => {
+        document.getElementById('settings-dev-tools')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      });
+      return;
+    }
     settingsTab = item.tab;
     if (item.sub) advancedTab = item.sub;
     settingsQuery = '';
@@ -1816,453 +1851,6 @@
       </div>
     {/if}
   </div>
-  <!-- Диагностика Моей волны (PC 5.2.1) -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Bug size={16} />
-        <span class="net-title">Запись диагностики Моей волны</span>
-      </div>
-      <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-        <button
-          type="button"
-          class="btn-sm"
-          disabled={waveRecBusy}
-          onclick={handleToggleWaveRecording}
-        >
-          <span>{waveSummary?.recordingEnabled ? 'Остановить запись' : 'Начать запись Волны'}</span>
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          disabled={waveRecBusy}
-          onclick={() => handleExportWaveReport('txt')}
-        >
-          <Download size={12} />
-          <span>TXT</span>
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          disabled={waveRecBusy}
-          onclick={() => handleExportWaveReport('json')}
-        >
-          <Download size={12} />
-          <span>JSON</span>
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          disabled={waveRecBusy}
-          onclick={handleClearWaveRecorder}
-        >
-          <Trash2 size={12} />
-          <span>Очистить</span>
-        </button>
-      </div>
-    </div>
-    <p class="active-src-desc">
-      Локально записывает рекомендации Rotor и воспроизведение Волны (до 10 МБ, сохраняется между перезапусками).
-      {#if waveRecStatus} · {waveRecStatus}{/if}
-    </p>
-    {#if waveSummary}
-      <div class="cache-rows">
-        <div class="cache-row">
-          <div class="cache-row-left">
-            <span class="cache-dot" style="background: {waveSummary.recordingEnabled ? '#34d399' : '#94a3b8'}"></span>
-            <span>Статус: {waveSummary.recordingEnabled ? 'Запись активна' : 'Остановлена'}</span>
-          </div>
-          <div class="cache-row-right">
-            <span class="cache-size">
-              Треков: {waveSummary.totalPlayed} · Уник.: {waveSummary.uniqueTracks} · Артистов: {waveSummary.uniqueArtists}
-            </span>
-          </div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left">
-            <span>Повторы / между сессиями / ранее скипнутые</span>
-          </div>
-          <div class="cache-row-right">
-            <span class="cache-size">
-              {waveSummary.repeatedTracksCount} / {waveSummary.crossSessionRepeatsCount} / {waveSummary.previouslySkippedReappearedCount}
-            </span>
-          </div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left">
-            <span>Feedback (ok / err) · Батчи (ср. мс)</span>
-          </div>
-          <div class="cache-row-right">
-            <span class="cache-size">
-              {waveSummary.feedbackAccepted} / {waveSummary.feedbackFailed} · {waveSummary.batchRefreshCount} ({waveSummary.avgBatchFetchMs} мс)
-            </span>
-          </div>
-        </div>
-        {#if waveSummary.topArtists.length > 0}
-          <div class="cache-row">
-            <div class="cache-row-left">
-              <span>Топ артистов</span>
-            </div>
-            <div class="cache-row-right">
-              <span class="cache-size">
-                {waveSummary.topArtists.slice(0, 3).map((a) => `${a.artist} (${a.count})`).join(', ')}
-              </span>
-            </div>
-          </div>
-        {/if}
-      </div>
-    {/if}
-
-    {#if smartQueueDiag}
-      <div class="cache-breakdown" style="margin-top: 10px;">
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Smart Mix / Timeline ({smartQueueDiag.orderMode})</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.contextKey} · rev {smartQueueDiag.queueRevision}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Коллекция / Очередь / Покрытие</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.collectionSize} / {smartQueueDiag.queueSize} · {smartQueueDiag.musicIndexCoveragePct}% ({smartQueueDiag.analyzedTracksInQueue})</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Кандидаты · Время · Прогноз перехода</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.analyzedCandidateCount}/{smartQueueDiag.candidateCount} · {smartQueueDiag.planningTimeUs} µs · {smartQueueDiag.predictedStrategy ?? smartQueueDiag.fallbackReason ?? '—'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Выбор · Изменено поз. · BPM/Camelot</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · Δ{smartQueueDiag.changedPositionsCount ?? 0} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
-        </div>
-        {#if smartQueueDiag.noReorderReason}
-          <div class="cache-row">
-            <div class="cache-row-left"><span>Причина сохранения порядка</span></div>
-            <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.noReorderReason}</span></div>
-          </div>
-        {/if}
-        {#if smartQueueDiag.beforeTop10?.length}
-          <div class="cache-row">
-            <div class="cache-row-left"><span>До → После (топ-10)</span></div>
-            <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.beforeTop10.slice(0, 4).join(', ')} → {(smartQueueDiag.afterTop10 ?? []).slice(0, 4).join(', ')}</span></div>
-          </div>
-        {/if}
-      </div>
-    {/if}
-
-    <div class="cache-breakdown" style="margin-top: 10px;">
-      <div class="cache-row">
-        <div class="cache-row-left"><span>Индикатор AutoMix (плеер)</span></div>
-        <div class="cache-row-right">
-          <button
-            type="button"
-            class="btn-sm"
-            style={automixIndicatorEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => toggleAutomixIndicator(!automixIndicatorEnabled)}
-          >
-            {automixIndicatorEnabled ? 'Вкл' : 'Выкл'}
-          </button>
-        </div>
-      </div>
-      <div class="cache-row">
-        <div class="cache-row-left"><span>Показывать Debug HUD</span></div>
-        <div class="cache-row-right">
-          <button
-            type="button"
-            class="btn-sm"
-            style={debugHudEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => toggleDebugHud(!debugHudEnabled)}
-          >
-            {debugHudEnabled ? 'Вкл' : 'Выкл'}
-          </button>
-        </div>
-      </div>
-      <div class="cache-row">
-        <div class="cache-row-left"><span>Audio Engine (Experimental)</span></div>
-        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
-          <button
-            type="button"
-            class="btn-sm"
-            style={audioEngineBackend === 'webaudio' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => setAudioEngineBackend('webaudio')}
-          >
-            WebAudio
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            style={audioEngineBackend === 'native' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => setAudioEngineBackend('native')}
-          >
-            Native Rust
-          </button>
-        </div>
-      </div>
-      {#if debugHudEnabled && audioEngineBackend === 'native' && nativeAudioDiag}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Native Audio · State / Device</span></div>
-          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Buffer / Underruns / Source / RSS</span></div>
-          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · {nativeAudioDiag.sourceKind} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Native DSP (Executed) · BeatSync · Timing</span></div>
-          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.executedRecipe ?? 'none'} ({nativeAudioDiag.executedFxStyle ?? '—'}) · loop={nativeAudioDiag.executedLoopMode ?? 'None'} · sync={(nativeAudioDiag.beatSyncRatio ?? 1).toFixed(3)} · err={(nativeAudioDiag.timingErrorMs ?? 0).toFixed(1)} ms</span></div>
-        </div>
-      {/if}
-      <div class="cache-row">
-        <div class="cache-row-left"><span>AutoMix Timeline Mode</span></div>
-        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
-          {#each ['Classic', 'Intelligent', 'DjMix'] as const as tm}
-            <button
-              type="button"
-              class="btn-sm"
-              style={automixTimelineMode === tm ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-              onclick={() => setAutomixTimelineMode(tm)}
-            >
-              {tm === 'DjMix' ? 'DJ Mix' : tm}
-            </button>
-          {/each}
-        </div>
-      </div>
-      <div class="cache-row">
-        <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
-        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
-          <button
-            type="button"
-            class="btn-sm"
-            style={automixPlannerMode === 'legacy' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => setAutomixPlannerMode('legacy')}
-          >
-            Legacy
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            style={automixPlannerMode === 'hybrid' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => setAutomixPlannerMode('hybrid')}
-          >
-            Hybrid
-          </button>
-          <button type="button" class="btn-sm" disabled={abBusy} onclick={runAutomixAbCompare}>
-            <span>{abBusy ? '...' : 'A/B тест'}</span>
-          </button>
-        </div>
-      </div>
-      <div class="cache-row">
-        <div class="cache-row-left">
-          <span>Hybrid Pre-render (Эксперимент)</span>
-          {#if prerenderStats}
-            <span class="cache-size" style="display:block;font-size:11px;opacity:0.75;">
-              {prerenderStats.entryCount}/{prerenderStats.maxEntries} · {(prerenderStats.totalBytes / (1024 * 1024)).toFixed(1)}/{(prerenderStats.maxBytes / (1024 * 1024)).toFixed(0)} MB · hits={prerenderStats.hits}/{prerenderStats.misses}
-            </span>
-          {/if}
-        </div>
-        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
-          <button
-            type="button"
-            class="btn-sm"
-            style={hybridPrerenderEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={toggleHybridPrerender}
-          >
-            {hybridPrerenderEnabled ? 'ВКЛ' : 'ВЫКЛ'}
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={() => void api.clearHybridPrerenderCache().then(() => api.getHybridPrerenderStats().then((s) => (prerenderStats = s)))}
-          >
-            Очистить
-          </button>
-        </div>
-      </div>
-      {#if debugHudEnabled && hybridDiag}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Requested / Executed · Status</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.requestedPlanner} → {hybridDiag.executedPlanner} · {hybridDiag.planStatus} ({hybridDiag.planningTimeUs ?? '—'} µs)</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Readiness A / B · Strategy · Conf</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.analysisReadinessA}/{hybridDiag.analysisReadinessB} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>BPM · Camelot · Stretch</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.fromBpm?.toFixed(1) ?? '—'}→{hybridDiag.toBpm?.toFixed(1) ?? '—'} · {hybridDiag.fromCamelot ?? '—'}→{hybridDiag.toCamelot ?? '—'} · {hybridDiag.tempoStretchRatio?.toFixed(3) ?? '1.000'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Старт (plan/act) · Error · Entry/Exit</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannedStartSec?.toFixed(2) ?? '—'}/{hybridDiag.actualStartSec?.toFixed(2) ?? '—'}s · {hybridDiag.timingErrorMs ?? '—'} ms · in={hybridDiag.inStartSec?.toFixed(1) ?? '—'}s out={hybridDiag.outStartSec?.toFixed(1) ?? '—'}s</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Preload · Done/Cancel · Fallback</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.preloadReady ? 'ready' : 'idle'} · {hybridDiag.completedTransitions}/{hybridDiag.cancelledTransitions} · {hybridDiag.fallbackReason ?? '—'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Calls/s · Replan · Analysis · Dedup</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerCallsPerSec}/s ({hybridDiag.plannerCallsCount}) · {hybridDiag.replanCount} · {hybridDiag.analysisRequestsCount} · {hybridDiag.dedupHitsCount}{hybridDiag.lastCancelReason ? ` (${hybridDiag.lastCancelReason})` : ''}</span></div>
-        </div>
-        {#if hybridDiag.transitionHistory?.length}
-          <div class="cache-row">
-            <div class="cache-row-left"><span>Последние {hybridDiag.transitionHistory.length} переходов</span></div>
-            <div class="cache-row-right"><span class="cache-size">{hybridDiag.transitionHistory.slice(0, 4).map((h) => `${h.strategy}(${h.executedPlanner})`).join(', ')}</span></div>
-          </div>
-        {/if}
-      {/if}
-      <div class="cache-row" style="margin-top:8px; flex-wrap:wrap; gap:8px;">
-        <div class="cache-row-left">
-          <span>Audio Quality Lab</span>
-          <span class="setting-hint">Force Recipe, Preview/Replay, Export WAV, Loop &amp; LUFS</span>
-        </div>
-        <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <select class="btn-sm" bind:value={labForceRecipe} aria-label="Force Recipe">
-            <option value="Auto">Auto</option>
-            <option value="SmoothFade">SmoothFade</option>
-            <option value="HarmonicBlend">HarmonicBlend</option>
-            <option value="PhraseBassSwap">PhraseBassSwap</option>
-            <option value="VocalPocketLoop">VocalPocketLoop</option>
-            <option value="DropSwap">DropSwap</option>
-            <option value="EchoOutWash">EchoOutWash</option>
-          </select>
-          <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(false)}>
-            {labBusy ? 'Рендер...' : 'Preview'}
-          </button>
-          <button type="button" class="btn-sm" disabled={!labResult} onclick={replayQualityLab}>
-            Replay
-          </button>
-          <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(true)}>
-            Export WAV
-          </button>
-        </div>
-      </div>
-      <audio bind:this={labAudioEl} style="display:none;"></audio>
-      {#if labError}
-        <div class="feedback err" style="margin-top:4px;">{labError}</div>
-      {/if}
-      {#if labResult}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Recipe · Conf · Reason</span></div>
-          <div class="cache-row-right"><span class="cache-size">{labResult.recipeName} ({labResult.fxStyle}) · {Math.round(labResult.confidence * 100)}% · {labResult.selectionReason}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Loop (start/end · len · repeats)</span></div>
-          <div class="cache-row-right"><span class="cache-size">{labResult.loopBeats > 0 ? `${labResult.loopStartSec.toFixed(2)}–${labResult.loopEndSec.toFixed(2)}s · ${labResult.loopBeats} beats · ×${labResult.repeatCount}` : 'None (no loop)'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Beatgrid · Vocal (out/in) · BPM Ratio</span></div>
-          <div class="cache-row-right"><span class="cache-size">{Math.round(labResult.beatgridConfidence * 100)}% · {labResult.vocalActivityOut.toFixed(2)}/{labResult.vocalActivityIn.toFixed(2)} · {labResult.bpmRatio.toFixed(3)}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Peak · RMS · LUFS · Clip · StepΔ</span></div>
-          <div class="cache-row-right"><span class="cache-size">{labResult.peakDbfs.toFixed(2)} dBFS · {labResult.rmsDbfs.toFixed(2)} dBFS · {labResult.approxLufs.toFixed(1)} LUFS · clip={labResult.clippedSamples} · Δ={labResult.maxStepDelta.toFixed(4)}</span></div>
-        </div>
-        {#if labResult.exportedWavPath}
-          <div class="cache-row">
-            <div class="cache-row-left"><span>Exported WAV</span></div>
-            <div class="cache-row-right"><span class="cache-size">{labResult.exportedWavPath}</span></div>
-          </div>
-        {/if}
-        <svg viewBox="0 0 320 64" style="width:100%;height:64px;background:rgba(255,255,255,0.03);border-radius:8px;margin-top:4px;">
-          {#each labResult.beatPositionsNorm as bx}
-            <line x1={bx * 320} y1="0" x2={bx * 320} y2="64" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
-          {/each}
-          {#each labResult.waveformBins as bin, idx}
-            {@const bh = Math.max(2, bin * 54)}
-            <rect x={idx * 5 + 1} y={(64 - bh) / 2} width="3" height={bh} rx="1" fill="rgba(255,255,255,0.38)" />
-          {/each}
-          {#if labResult.gainOutCurve.length > 1}
-            <polyline
-              fill="none"
-              stroke="#ff6b81"
-              stroke-width="1.5"
-              points={labResult?.gainOutCurve.map((g, i) => `${(i / ((labResult?.gainOutCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
-            />
-            <polyline
-              fill="none"
-              stroke="#38bdf8"
-              stroke-width="1.5"
-              points={labResult?.gainInCurve.map((g, i) => `${(i / ((labResult?.gainInCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
-            />
-          {/if}
-        </svg>
-      {/if}
-      {#if abError}
-        <div class="feedback err" style="margin-top:6px;">{abError}</div>
-      {/if}
-      {#if abResult}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Пара A/B</span></div>
-          <div class="cache-row-right"><span class="cache-size">{abResult.pairLabel}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Legacy</span></div>
-          <div class="cache-row-right"><span class="cache-size">{abResult.legacySummary}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Hybrid (Core)</span></div>
-          <div class="cache-row-right"><span class="cache-size">{abResult.hybridSummary}</span></div>
-        </div>
-      {/if}
-      <div class="cache-row" style="margin-top:8px;">
-        <div class="cache-row-left">
-          <span>Логи AutoMix / Queue (JSON, до 30 МБ)</span>
-        </div>
-        <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={async () => {
-              diagOverview = await api.setDiagnosticsEnabled(
-                !(diagOverview?.automix.enabled ?? true),
-                undefined,
-              );
-            }}
-          >
-            <span>AutoMix: {diagOverview?.automix.enabled ?? true ? 'ВКЛ' : 'ВЫКЛ'}</span>
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={async () => {
-              diagOverview = await api.setDiagnosticsEnabled(
-                undefined,
-                !(diagOverview?.queue.enabled ?? true),
-              );
-            }}
-          >
-            <span>Queue: {diagOverview?.queue.enabled ?? true ? 'ВКЛ' : 'ВЫКЛ'}</span>
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={() => void api.openDiagnosticsFolder()}
-          >
-            <span>Открыть папку логов</span>
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={async () => {
-              diagOverview = await api.clearDiagnosticsLogs();
-            }}
-          >
-            <span>Очистить логи</span>
-          </button>
-        </div>
-      </div>
-      {#if diagOverview}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>AutoMix Recorder</span></div>
-          <div class="cache-row-right"><span class="cache-size">Событий: {diagOverview.automix.totalEvents} · Переходы: {diagOverview.automix.completedTransitions}/{diagOverview.automix.cancelledTransitions} · Replans: {diagOverview.automix.replanCount} · Preload: {diagOverview.automix.preloadDoneCount}/{diagOverview.automix.preloadCancelCount} · AvgErr: {diagOverview.automix.avgTimingErrorMs ?? '—'} ms</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Queue Recorder</span></div>
-          <div class="cache-row-right"><span class="cache-size">Треков: {diagOverview.queue.totalPlayed} (уник. {diagOverview.queue.uniqueTracks}) · Покрытие: {diagOverview.queue.musicIndexCoveragePct}% · Unexplored: {diagOverview.queue.unexploredRatioPct}% · Overlap: {diagOverview.queue.sessionOverlapWithPreviousPct}% · Compat: {diagOverview.queue.analyzedCompatibilityPct}% (ok={diagOverview.queue.analyzedCompatibleCount}/bad={diagOverview.queue.analyzedIncompatibleCount}/unk={diagOverview.queue.unknownCompatCount})</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Analysis V2 (req/pend/done/fail/hit)</span></div>
-          <div class="cache-row-right"><span class="cache-size">{diagOverview.queue.analysisRequestedCount ?? 0} / {diagOverview.queue.analysisPendingCount ?? 0} / {diagOverview.queue.analysisCompletedCount ?? 0} / {diagOverview.queue.analysisFailedCount ?? 0} / {diagOverview.queue.analysisCacheHits ?? 0}{diagOverview.queue.analysisLastFailureReason ? ` · ${diagOverview.queue.analysisLastFailureReason}` : ''}</span></div>
-        </div>
-      {/if}
-    </div>
-  </div>
   {/if}
 
   {#if settingsTab === 'advanced' && advancedTab === 'integrations'}
@@ -2628,453 +2216,6 @@
         {/each}
       </div>
     {/if}
-  </div>
-  <!-- Диагностика Моей волны (PC 5.2.1) -->
-  <div class="service-card">
-    <div class="card-top">
-      <div class="card-title">
-        <Bug size={16} />
-        <span class="net-title">Запись диагностики Моей волны</span>
-      </div>
-      <div style="display: flex; gap: 6px; flex-wrap: wrap;">
-        <button
-          type="button"
-          class="btn-sm"
-          disabled={waveRecBusy}
-          onclick={handleToggleWaveRecording}
-        >
-          <span>{waveSummary?.recordingEnabled ? 'Остановить запись' : 'Начать запись Волны'}</span>
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          disabled={waveRecBusy}
-          onclick={() => handleExportWaveReport('txt')}
-        >
-          <Download size={12} />
-          <span>TXT</span>
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          disabled={waveRecBusy}
-          onclick={() => handleExportWaveReport('json')}
-        >
-          <Download size={12} />
-          <span>JSON</span>
-        </button>
-        <button
-          type="button"
-          class="btn-sm"
-          disabled={waveRecBusy}
-          onclick={handleClearWaveRecorder}
-        >
-          <Trash2 size={12} />
-          <span>Очистить</span>
-        </button>
-      </div>
-    </div>
-    <p class="active-src-desc">
-      Локально записывает рекомендации Rotor и воспроизведение Волны (до 10 МБ, сохраняется между перезапусками).
-      {#if waveRecStatus} · {waveRecStatus}{/if}
-    </p>
-    {#if waveSummary}
-      <div class="cache-rows">
-        <div class="cache-row">
-          <div class="cache-row-left">
-            <span class="cache-dot" style="background: {waveSummary.recordingEnabled ? '#34d399' : '#94a3b8'}"></span>
-            <span>Статус: {waveSummary.recordingEnabled ? 'Запись активна' : 'Остановлена'}</span>
-          </div>
-          <div class="cache-row-right">
-            <span class="cache-size">
-              Треков: {waveSummary.totalPlayed} · Уник.: {waveSummary.uniqueTracks} · Артистов: {waveSummary.uniqueArtists}
-            </span>
-          </div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left">
-            <span>Повторы / между сессиями / ранее скипнутые</span>
-          </div>
-          <div class="cache-row-right">
-            <span class="cache-size">
-              {waveSummary.repeatedTracksCount} / {waveSummary.crossSessionRepeatsCount} / {waveSummary.previouslySkippedReappearedCount}
-            </span>
-          </div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left">
-            <span>Feedback (ok / err) · Батчи (ср. мс)</span>
-          </div>
-          <div class="cache-row-right">
-            <span class="cache-size">
-              {waveSummary.feedbackAccepted} / {waveSummary.feedbackFailed} · {waveSummary.batchRefreshCount} ({waveSummary.avgBatchFetchMs} мс)
-            </span>
-          </div>
-        </div>
-        {#if waveSummary.topArtists.length > 0}
-          <div class="cache-row">
-            <div class="cache-row-left">
-              <span>Топ артистов</span>
-            </div>
-            <div class="cache-row-right">
-              <span class="cache-size">
-                {waveSummary.topArtists.slice(0, 3).map((a) => `${a.artist} (${a.count})`).join(', ')}
-              </span>
-            </div>
-          </div>
-        {/if}
-      </div>
-    {/if}
-
-    {#if smartQueueDiag}
-      <div class="cache-breakdown" style="margin-top: 10px;">
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Smart Mix / Timeline ({smartQueueDiag.orderMode})</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.contextKey} · rev {smartQueueDiag.queueRevision}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Коллекция / Очередь / Покрытие</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.collectionSize} / {smartQueueDiag.queueSize} · {smartQueueDiag.musicIndexCoveragePct}% ({smartQueueDiag.analyzedTracksInQueue})</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Кандидаты · Время · Прогноз перехода</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.analyzedCandidateCount}/{smartQueueDiag.candidateCount} · {smartQueueDiag.planningTimeUs} µs · {smartQueueDiag.predictedStrategy ?? smartQueueDiag.fallbackReason ?? '—'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Выбор · Изменено поз. · BPM/Camelot</span></div>
-          <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · Δ{smartQueueDiag.changedPositionsCount ?? 0} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
-        </div>
-        {#if smartQueueDiag.noReorderReason}
-          <div class="cache-row">
-            <div class="cache-row-left"><span>Причина сохранения порядка</span></div>
-            <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.noReorderReason}</span></div>
-          </div>
-        {/if}
-        {#if smartQueueDiag.beforeTop10?.length}
-          <div class="cache-row">
-            <div class="cache-row-left"><span>До → После (топ-10)</span></div>
-            <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.beforeTop10.slice(0, 4).join(', ')} → {(smartQueueDiag.afterTop10 ?? []).slice(0, 4).join(', ')}</span></div>
-          </div>
-        {/if}
-      </div>
-    {/if}
-
-    <div class="cache-breakdown" style="margin-top: 10px;">
-      <div class="cache-row">
-        <div class="cache-row-left"><span>Индикатор AutoMix (плеер)</span></div>
-        <div class="cache-row-right">
-          <button
-            type="button"
-            class="btn-sm"
-            style={automixIndicatorEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => toggleAutomixIndicator(!automixIndicatorEnabled)}
-          >
-            {automixIndicatorEnabled ? 'Вкл' : 'Выкл'}
-          </button>
-        </div>
-      </div>
-      <div class="cache-row">
-        <div class="cache-row-left"><span>Показывать Debug HUD</span></div>
-        <div class="cache-row-right">
-          <button
-            type="button"
-            class="btn-sm"
-            style={debugHudEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => toggleDebugHud(!debugHudEnabled)}
-          >
-            {debugHudEnabled ? 'Вкл' : 'Выкл'}
-          </button>
-        </div>
-      </div>
-      <div class="cache-row">
-        <div class="cache-row-left"><span>Audio Engine (Experimental)</span></div>
-        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
-          <button
-            type="button"
-            class="btn-sm"
-            style={audioEngineBackend === 'webaudio' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => setAudioEngineBackend('webaudio')}
-          >
-            WebAudio
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            style={audioEngineBackend === 'native' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => setAudioEngineBackend('native')}
-          >
-            Native Rust
-          </button>
-        </div>
-      </div>
-      {#if debugHudEnabled && audioEngineBackend === 'native' && nativeAudioDiag}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Native Audio · State / Device</span></div>
-          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Buffer / Underruns / Source / RSS</span></div>
-          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · {nativeAudioDiag.sourceKind} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Native DSP (Executed) · BeatSync · Timing</span></div>
-          <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.executedRecipe ?? 'none'} ({nativeAudioDiag.executedFxStyle ?? '—'}) · loop={nativeAudioDiag.executedLoopMode ?? 'None'} · sync={(nativeAudioDiag.beatSyncRatio ?? 1).toFixed(3)} · err={(nativeAudioDiag.timingErrorMs ?? 0).toFixed(1)} ms</span></div>
-        </div>
-      {/if}
-      <div class="cache-row">
-        <div class="cache-row-left"><span>AutoMix Timeline Mode</span></div>
-        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
-          {#each ['Classic', 'Intelligent', 'DjMix'] as const as tm}
-            <button
-              type="button"
-              class="btn-sm"
-              style={automixTimelineMode === tm ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-              onclick={() => setAutomixTimelineMode(tm)}
-            >
-              {tm === 'DjMix' ? 'DJ Mix' : tm}
-            </button>
-          {/each}
-        </div>
-      </div>
-      <div class="cache-row">
-        <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
-        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
-          <button
-            type="button"
-            class="btn-sm"
-            style={automixPlannerMode === 'legacy' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => setAutomixPlannerMode('legacy')}
-          >
-            Legacy
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            style={automixPlannerMode === 'hybrid' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={() => setAutomixPlannerMode('hybrid')}
-          >
-            Hybrid
-          </button>
-          <button type="button" class="btn-sm" disabled={abBusy} onclick={runAutomixAbCompare}>
-            <span>{abBusy ? '...' : 'A/B тест'}</span>
-          </button>
-        </div>
-      </div>
-      <div class="cache-row">
-        <div class="cache-row-left">
-          <span>Hybrid Pre-render (Эксперимент)</span>
-          {#if prerenderStats}
-            <span class="cache-size" style="display:block;font-size:11px;opacity:0.75;">
-              {prerenderStats.entryCount}/{prerenderStats.maxEntries} · {(prerenderStats.totalBytes / (1024 * 1024)).toFixed(1)}/{(prerenderStats.maxBytes / (1024 * 1024)).toFixed(0)} MB · hits={prerenderStats.hits}/{prerenderStats.misses}
-            </span>
-          {/if}
-        </div>
-        <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
-          <button
-            type="button"
-            class="btn-sm"
-            style={hybridPrerenderEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
-            onclick={toggleHybridPrerender}
-          >
-            {hybridPrerenderEnabled ? 'ВКЛ' : 'ВЫКЛ'}
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={() => void api.clearHybridPrerenderCache().then(() => api.getHybridPrerenderStats().then((s) => (prerenderStats = s)))}
-          >
-            Очистить
-          </button>
-        </div>
-      </div>
-      {#if debugHudEnabled && hybridDiag}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Requested / Executed · Status</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.requestedPlanner} → {hybridDiag.executedPlanner} · {hybridDiag.planStatus} ({hybridDiag.planningTimeUs ?? '—'} µs)</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Readiness A / B · Strategy · Conf</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.analysisReadinessA}/{hybridDiag.analysisReadinessB} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>BPM · Camelot · Stretch</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.fromBpm?.toFixed(1) ?? '—'}→{hybridDiag.toBpm?.toFixed(1) ?? '—'} · {hybridDiag.fromCamelot ?? '—'}→{hybridDiag.toCamelot ?? '—'} · {hybridDiag.tempoStretchRatio?.toFixed(3) ?? '1.000'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Старт (plan/act) · Error · Entry/Exit</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannedStartSec?.toFixed(2) ?? '—'}/{hybridDiag.actualStartSec?.toFixed(2) ?? '—'}s · {hybridDiag.timingErrorMs ?? '—'} ms · in={hybridDiag.inStartSec?.toFixed(1) ?? '—'}s out={hybridDiag.outStartSec?.toFixed(1) ?? '—'}s</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Preload · Done/Cancel · Fallback</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.preloadReady ? 'ready' : 'idle'} · {hybridDiag.completedTransitions}/{hybridDiag.cancelledTransitions} · {hybridDiag.fallbackReason ?? '—'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Calls/s · Replan · Analysis · Dedup</span></div>
-          <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerCallsPerSec}/s ({hybridDiag.plannerCallsCount}) · {hybridDiag.replanCount} · {hybridDiag.analysisRequestsCount} · {hybridDiag.dedupHitsCount}{hybridDiag.lastCancelReason ? ` (${hybridDiag.lastCancelReason})` : ''}</span></div>
-        </div>
-        {#if hybridDiag.transitionHistory?.length}
-          <div class="cache-row">
-            <div class="cache-row-left"><span>Последние {hybridDiag.transitionHistory.length} переходов</span></div>
-            <div class="cache-row-right"><span class="cache-size">{hybridDiag.transitionHistory.slice(0, 4).map((h) => `${h.strategy}(${h.executedPlanner})`).join(', ')}</span></div>
-          </div>
-        {/if}
-      {/if}
-      <div class="cache-row" style="margin-top:8px; flex-wrap:wrap; gap:8px;">
-        <div class="cache-row-left">
-          <span>Audio Quality Lab</span>
-          <span class="setting-hint">Force Recipe, Preview/Replay, Export WAV, Loop &amp; LUFS</span>
-        </div>
-        <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-          <select class="btn-sm" bind:value={labForceRecipe} aria-label="Force Recipe">
-            <option value="Auto">Auto</option>
-            <option value="SmoothFade">SmoothFade</option>
-            <option value="HarmonicBlend">HarmonicBlend</option>
-            <option value="PhraseBassSwap">PhraseBassSwap</option>
-            <option value="VocalPocketLoop">VocalPocketLoop</option>
-            <option value="DropSwap">DropSwap</option>
-            <option value="EchoOutWash">EchoOutWash</option>
-          </select>
-          <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(false)}>
-            {labBusy ? 'Рендер...' : 'Preview'}
-          </button>
-          <button type="button" class="btn-sm" disabled={!labResult} onclick={replayQualityLab}>
-            Replay
-          </button>
-          <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(true)}>
-            Export WAV
-          </button>
-        </div>
-      </div>
-      <audio bind:this={labAudioEl} style="display:none;"></audio>
-      {#if labError}
-        <div class="feedback err" style="margin-top:4px;">{labError}</div>
-      {/if}
-      {#if labResult}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Recipe · Conf · Reason</span></div>
-          <div class="cache-row-right"><span class="cache-size">{labResult.recipeName} ({labResult.fxStyle}) · {Math.round(labResult.confidence * 100)}% · {labResult.selectionReason}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Loop (start/end · len · repeats)</span></div>
-          <div class="cache-row-right"><span class="cache-size">{labResult.loopBeats > 0 ? `${labResult.loopStartSec.toFixed(2)}–${labResult.loopEndSec.toFixed(2)}s · ${labResult.loopBeats} beats · ×${labResult.repeatCount}` : 'None (no loop)'}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Beatgrid · Vocal (out/in) · BPM Ratio</span></div>
-          <div class="cache-row-right"><span class="cache-size">{Math.round(labResult.beatgridConfidence * 100)}% · {labResult.vocalActivityOut.toFixed(2)}/{labResult.vocalActivityIn.toFixed(2)} · {labResult.bpmRatio.toFixed(3)}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Peak · RMS · LUFS · Clip · StepΔ</span></div>
-          <div class="cache-row-right"><span class="cache-size">{labResult.peakDbfs.toFixed(2)} dBFS · {labResult.rmsDbfs.toFixed(2)} dBFS · {labResult.approxLufs.toFixed(1)} LUFS · clip={labResult.clippedSamples} · Δ={labResult.maxStepDelta.toFixed(4)}</span></div>
-        </div>
-        {#if labResult.exportedWavPath}
-          <div class="cache-row">
-            <div class="cache-row-left"><span>Exported WAV</span></div>
-            <div class="cache-row-right"><span class="cache-size">{labResult.exportedWavPath}</span></div>
-          </div>
-        {/if}
-        <svg viewBox="0 0 320 64" style="width:100%;height:64px;background:rgba(255,255,255,0.03);border-radius:8px;margin-top:4px;">
-          {#each labResult.beatPositionsNorm as bx}
-            <line x1={bx * 320} y1="0" x2={bx * 320} y2="64" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
-          {/each}
-          {#each labResult.waveformBins as bin, idx}
-            {@const bh = Math.max(2, bin * 54)}
-            <rect x={idx * 5 + 1} y={(64 - bh) / 2} width="3" height={bh} rx="1" fill="rgba(255,255,255,0.38)" />
-          {/each}
-          {#if labResult.gainOutCurve.length > 1}
-            <polyline
-              fill="none"
-              stroke="#ff6b81"
-              stroke-width="1.5"
-              points={labResult?.gainOutCurve.map((g, i) => `${(i / ((labResult?.gainOutCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
-            />
-            <polyline
-              fill="none"
-              stroke="#38bdf8"
-              stroke-width="1.5"
-              points={labResult?.gainInCurve.map((g, i) => `${(i / ((labResult?.gainInCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
-            />
-          {/if}
-        </svg>
-      {/if}
-      {#if abError}
-        <div class="feedback err" style="margin-top:6px;">{abError}</div>
-      {/if}
-      {#if abResult}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Пара A/B</span></div>
-          <div class="cache-row-right"><span class="cache-size">{abResult.pairLabel}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Legacy</span></div>
-          <div class="cache-row-right"><span class="cache-size">{abResult.legacySummary}</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Hybrid (Core)</span></div>
-          <div class="cache-row-right"><span class="cache-size">{abResult.hybridSummary}</span></div>
-        </div>
-      {/if}
-      <div class="cache-row" style="margin-top:8px;">
-        <div class="cache-row-left">
-          <span>Логи AutoMix / Queue (JSON, до 30 МБ)</span>
-        </div>
-        <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;">
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={async () => {
-              diagOverview = await api.setDiagnosticsEnabled(
-                !(diagOverview?.automix.enabled ?? true),
-                undefined,
-              );
-            }}
-          >
-            <span>AutoMix: {diagOverview?.automix.enabled ?? true ? 'ВКЛ' : 'ВЫКЛ'}</span>
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={async () => {
-              diagOverview = await api.setDiagnosticsEnabled(
-                undefined,
-                !(diagOverview?.queue.enabled ?? true),
-              );
-            }}
-          >
-            <span>Queue: {diagOverview?.queue.enabled ?? true ? 'ВКЛ' : 'ВЫКЛ'}</span>
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={() => void api.openDiagnosticsFolder()}
-          >
-            <span>Открыть папку логов</span>
-          </button>
-          <button
-            type="button"
-            class="btn-sm"
-            onclick={async () => {
-              diagOverview = await api.clearDiagnosticsLogs();
-            }}
-          >
-            <span>Очистить логи</span>
-          </button>
-        </div>
-      </div>
-      {#if diagOverview}
-        <div class="cache-row">
-          <div class="cache-row-left"><span>AutoMix Recorder</span></div>
-          <div class="cache-row-right"><span class="cache-size">Событий: {diagOverview.automix.totalEvents} · Переходы: {diagOverview.automix.completedTransitions}/{diagOverview.automix.cancelledTransitions} · Replans: {diagOverview.automix.replanCount} · Preload: {diagOverview.automix.preloadDoneCount}/{diagOverview.automix.preloadCancelCount} · AvgErr: {diagOverview.automix.avgTimingErrorMs ?? '—'} ms</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Queue Recorder</span></div>
-          <div class="cache-row-right"><span class="cache-size">Треков: {diagOverview.queue.totalPlayed} (уник. {diagOverview.queue.uniqueTracks}) · Покрытие: {diagOverview.queue.musicIndexCoveragePct}% · Unexplored: {diagOverview.queue.unexploredRatioPct}% · Overlap: {diagOverview.queue.sessionOverlapWithPreviousPct}% · Compat: {diagOverview.queue.analyzedCompatibilityPct}% (ok={diagOverview.queue.analyzedCompatibleCount}/bad={diagOverview.queue.analyzedIncompatibleCount}/unk={diagOverview.queue.unknownCompatCount})</span></div>
-        </div>
-        <div class="cache-row">
-          <div class="cache-row-left"><span>Analysis V2 (req/pend/done/fail/hit)</span></div>
-          <div class="cache-row-right"><span class="cache-size">{diagOverview.queue.analysisRequestedCount ?? 0} / {diagOverview.queue.analysisPendingCount ?? 0} / {diagOverview.queue.analysisCompletedCount ?? 0} / {diagOverview.queue.analysisFailedCount ?? 0} / {diagOverview.queue.analysisCacheHits ?? 0}{diagOverview.queue.analysisLastFailureReason ? ` · ${diagOverview.queue.analysisLastFailureReason}` : ''}</span></div>
-        </div>
-      {/if}
-    </div>
   </div>
   {/if}
 
@@ -3889,23 +3030,54 @@
     </div>
   </div>
 
-  <!-- Плавные переходы и кроссфейд (Web Audio) -->
+  <!-- Настройки микса и AutoMix -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
       <div class="about-card-head">
         <span class="sc-icon-box"><Headphones size={15} /></span>
         <div>
-          <div class="net-title">Плавные переходы и Automix</div>
-          <div class="sc-sub-desc">Бесшовный кроссфейд между двумя деками или умный Automix с подгонкой темпа</div>
+          <div class="net-title">{tr('Настройки микса', 'Mix settings')}</div>
+          <div class="sc-sub-desc">{tr('Плавные переходы и AutoMix с подгонкой темпа между двумя деками', 'Seamless dual-deck crossfades and tempo-matched AutoMix transitions')}</div>
         </div>
       </div>
       <RadixSwitch
         checked={mix.enabled}
-        ariaLabel="Кроссфейд и микс"
+        ariaLabel={tr('Настройки микса', 'Mix settings')}
         onCheckedChange={(v) => onMixChange({ ...mix, enabled: v })}
       />
     </div>
     <div class="sc-card-body">
+      <div class="sc-row" class:sc-row-disabled={!mix.enabled}>
+        <div class="sc-row-info">
+          <div class="sc-row-title">{tr('Стиль AutoMix', 'AutoMix mode')}</div>
+          <div class="sc-row-desc">{tr('Классический кроссфейд, умный гармонический подбор или плотный DJ-микс', 'Classic fade, harmonic phrase matching, or club-style DJ transitions')}</div>
+        </div>
+        <div class="sc-seg" role="radiogroup" aria-label={tr('Стиль AutoMix', 'AutoMix mode')}>
+          {#each ['Classic', 'Intelligent', 'DjMix'] as const as tm}
+            <button
+              type="button"
+              class="sc-seg-item"
+              data-active={automixTimelineMode === tm ? 'true' : 'false'}
+              disabled={!mix.enabled}
+              onclick={() => setAutomixTimelineMode(tm)}
+            >
+              {tm === 'DjMix' ? 'DJ Mix' : tm}
+            </button>
+          {/each}
+        </div>
+      </div>
+      <div class="sc-row" class:sc-row-disabled={!mix.enabled}>
+        <div class="sc-row-info">
+          <div class="sc-row-title">{tr('Индикатор AutoMix в плеере', 'AutoMix indicator in player')}</div>
+          <div class="sc-row-desc">{tr('Показывать отметку следующего перехода на шкале воспроизведения', 'Show upcoming transition marker on the playback progress bar')}</div>
+        </div>
+        <RadixSwitch
+          checked={automixIndicatorEnabled}
+          disabled={!mix.enabled}
+          ariaLabel={tr('Индикатор AutoMix в плеере', 'AutoMix indicator in player')}
+          onCheckedChange={toggleAutomixIndicator}
+        />
+      </div>
       <div class="sc-row">
         <div class="sc-row-info">
           <div class="sc-row-title">Режим перехода</div>
@@ -4378,6 +3550,447 @@
     </div>
   </div>
   {/if}
+
+  <!-- Для разработчиков (по умолчанию закрыт, скрытый DOM не монтируется) -->
+  <div id="settings-dev-tools" class="service-card sc-card dev-tools-card">
+    <button
+      type="button"
+      class="sc-card-head dev-tools-toggle"
+      aria-expanded={devToolsOpen}
+      onclick={() => (devToolsOpen = !devToolsOpen)}
+    >
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Bug size={15} /></span>
+        <div>
+          <div class="net-title">{tr('Для разработчиков', 'Developer tools')}</div>
+          <div class="sc-sub-desc">{tr('Диагностика аудио, Debug HUD, Audio Engine, Planner, Hybrid Pre-render, Quality Lab и логи', 'Audio diagnostics, Debug HUD, Audio Engine, Planner, Hybrid Pre-render, Quality Lab & logs')}</div>
+        </div>
+      </div>
+      <ChevronDown size={16} class={devToolsOpen ? 'dev-chevron open' : 'dev-chevron'} />
+    </button>
+
+    {#if devToolsOpen}
+      <div class="dev-tools-body">
+        <div class="card-top">
+          <div class="card-title">
+            <Bug size={15} />
+            <span class="net-title">{tr('Запись диагностики Моей волны', 'My Wave Diagnostics Recorder')}</span>
+          </div>
+          <div style="display: flex; gap: 6px; flex-wrap: wrap;">
+            <button
+              type="button"
+              class="btn-sm"
+              disabled={waveRecBusy}
+              onclick={handleToggleWaveRecording}
+            >
+              <span>{waveSummary?.recordingEnabled ? tr('Остановить запись', 'Stop recording') : tr('Начать запись Волны', 'Start Wave recording')}</span>
+            </button>
+            <button
+              type="button"
+              class="btn-sm"
+              disabled={waveRecBusy}
+              onclick={() => handleExportWaveReport('txt')}
+            >
+              <Download size={12} />
+              <span>TXT</span>
+            </button>
+            <button
+              type="button"
+              class="btn-sm"
+              disabled={waveRecBusy}
+              onclick={() => handleExportWaveReport('json')}
+            >
+              <Download size={12} />
+              <span>JSON</span>
+            </button>
+            <button
+              type="button"
+              class="btn-sm"
+              disabled={waveRecBusy}
+              onclick={handleClearWaveRecorder}
+            >
+              <Trash2 size={12} />
+              <span>{tr('Очистить', 'Clear')}</span>
+            </button>
+          </div>
+        </div>
+        <p class="active-src-desc">
+          {tr('Локально записывает рекомендации Rotor и воспроизведение Волны (до 10 МБ, сохраняется между перезапусками).', 'Records Rotor recommendations and Wave playback locally (up to 10 MB, persisted across restarts).')}
+          {#if waveRecStatus} · {waveRecStatus}{/if}
+        </p>
+
+        {#if waveSummary}
+          <div class="cache-rows">
+            <div class="cache-row">
+              <div class="cache-row-left">
+                <span class="cache-dot" style="background: {waveSummary.recordingEnabled ? '#34d399' : '#94a3b8'}"></span>
+                <span>{tr('Статус', 'Status')}: {waveSummary.recordingEnabled ? tr('Запись активна', 'Recording') : tr('Остановлена', 'Stopped')}</span>
+              </div>
+              <div class="cache-row-right">
+                <span class="cache-size">
+                  {tr('Треков', 'Tracks')}: {waveSummary.totalPlayed} · {tr('Уник.', 'Unique')}: {waveSummary.uniqueTracks} · {tr('Артистов', 'Artists')}: {waveSummary.uniqueArtists}
+                </span>
+              </div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left">
+                <span>{tr('Повторы / между сессиями / ранее скипнутые', 'Repeats / cross-session / reappeared skips')}</span>
+              </div>
+              <div class="cache-row-right">
+                <span class="cache-size">
+                  {waveSummary.repeatedTracksCount} / {waveSummary.crossSessionRepeatsCount} / {waveSummary.previouslySkippedReappearedCount}
+                </span>
+              </div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left">
+                <span>{tr('Feedback (ok / err) · Батчи (ср. мс)', 'Feedback (ok / err) · Batches (avg ms)')}</span>
+              </div>
+              <div class="cache-row-right">
+                <span class="cache-size">
+                  {waveSummary.feedbackAccepted} / {waveSummary.feedbackFailed} · {waveSummary.batchRefreshCount} ({waveSummary.avgBatchFetchMs} ms)
+                </span>
+              </div>
+            </div>
+            {#if waveSummary.topArtists.length > 0}
+              <div class="cache-row">
+                <div class="cache-row-left">
+                  <span>{tr('Топ артистов', 'Top artists')}</span>
+                </div>
+                <div class="cache-row-right">
+                  <span class="cache-size">
+                    {waveSummary.topArtists.slice(0, 3).map((a) => `${a.artist} (${a.count})`).join(', ')}
+                  </span>
+                </div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        {#if smartQueueDiag}
+          <div class="cache-breakdown">
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Smart Mix / Timeline ({smartQueueDiag.orderMode})</span></div>
+              <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.contextKey} · rev {smartQueueDiag.queueRevision}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>{tr('Коллекция / Очередь / Покрытие', 'Collection / Queue / Coverage')}</span></div>
+              <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.collectionSize} / {smartQueueDiag.queueSize} · {smartQueueDiag.musicIndexCoveragePct}% ({smartQueueDiag.analyzedTracksInQueue})</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>{tr('Кандидаты · Время · Прогноз перехода', 'Candidates · Time · Predicted transition')}</span></div>
+              <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.analyzedCandidateCount}/{smartQueueDiag.candidateCount} · {smartQueueDiag.planningTimeUs} µs · {smartQueueDiag.predictedStrategy ?? smartQueueDiag.fallbackReason ?? '—'}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>{tr('Выбор · Изменено поз. · BPM/Camelot', 'Selection · Reordered · BPM/Camelot')}</span></div>
+              <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.selectionReason} · Δ{smartQueueDiag.changedPositionsCount ?? 0} · {smartQueueDiag.bpmCompatScore?.toFixed(2) ?? '—'} / {smartQueueDiag.harmonicCompatScore?.toFixed(2) ?? '—'}</span></div>
+            </div>
+            {#if smartQueueDiag.noReorderReason}
+              <div class="cache-row">
+                <div class="cache-row-left"><span>{tr('Причина сохранения порядка', 'Order preservation reason')}</span></div>
+                <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.noReorderReason}</span></div>
+              </div>
+            {/if}
+            {#if smartQueueDiag.beforeTop10?.length}
+              <div class="cache-row">
+                <div class="cache-row-left"><span>{tr('До → После (топ-10)', 'Before → After (top 10)')}</span></div>
+                <div class="cache-row-right"><span class="cache-size">{smartQueueDiag.beforeTop10.slice(0, 4).join(', ')} → {(smartQueueDiag.afterTop10 ?? []).slice(0, 4).join(', ')}</span></div>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="cache-breakdown">
+          <div class="cache-row">
+            <div class="cache-row-left"><span>{tr('Показывать Debug HUD', 'Show Debug HUD')}</span></div>
+            <div class="cache-row-right">
+              <button
+                type="button"
+                class="btn-sm"
+                style={debugHudEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+                onclick={() => toggleDebugHud(!debugHudEnabled)}
+              >
+                {debugHudEnabled ? tr('Вкл', 'On') : tr('Выкл', 'Off')}
+              </button>
+            </div>
+          </div>
+          <div class="cache-row">
+            <div class="cache-row-left"><span>Audio Engine (Experimental)</span></div>
+            <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+              <button
+                type="button"
+                class="btn-sm"
+                style={audioEngineBackend === 'webaudio' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+                onclick={() => setAudioEngineBackend('webaudio')}
+              >
+                WebAudio
+              </button>
+              <button
+                type="button"
+                class="btn-sm"
+                style={audioEngineBackend === 'native' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+                onclick={() => setAudioEngineBackend('native')}
+              >
+                Native Rust
+              </button>
+            </div>
+          </div>
+          {#if debugHudEnabled && audioEngineBackend === 'native' && nativeAudioDiag}
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Native Audio · State / Device</span></div>
+              <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz · {nativeAudioDiag.deviceName ?? 'Default'}{nativeAudioDiag.deviceLost ? ' (lost)' : ''}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Buffer / Underruns / Source / RSS</span></div>
+              <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.bufferFillPct}% · underruns={nativeAudioDiag.underrunCount} · {nativeAudioDiag.sourceKind} · RSS={nativeAudioDiag.processRssMb} MB{nativeAudioDiag.lastError ? ` · err=${nativeAudioDiag.lastError}` : ''}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Native DSP (Executed) · BeatSync · Timing</span></div>
+              <div class="cache-row-right"><span class="cache-size">{nativeAudioDiag.executedRecipe ?? 'none'} ({nativeAudioDiag.executedFxStyle ?? '—'}) · loop={nativeAudioDiag.executedLoopMode ?? 'None'} · sync={(nativeAudioDiag.beatSyncRatio ?? 1).toFixed(3)} · err={(nativeAudioDiag.timingErrorMs ?? 0).toFixed(1)} ms</span></div>
+            </div>
+          {/if}
+          <div class="cache-row">
+            <div class="cache-row-left"><span>AutoMix Planner (PC 7)</span></div>
+            <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+              <button
+                type="button"
+                class="btn-sm"
+                style={automixPlannerMode === 'legacy' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+                onclick={() => setAutomixPlannerMode('legacy')}
+              >
+                Legacy
+              </button>
+              <button
+                type="button"
+                class="btn-sm"
+                style={automixPlannerMode === 'hybrid' ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+                onclick={() => setAutomixPlannerMode('hybrid')}
+              >
+                Hybrid
+              </button>
+              <button type="button" class="btn-sm" disabled={abBusy} onclick={runAutomixAbCompare}>
+                <span>{abBusy ? '...' : tr('A/B тест', 'A/B test')}</span>
+              </button>
+            </div>
+          </div>
+          <div class="cache-row">
+            <div class="cache-row-left">
+              <span>{tr('Hybrid Pre-render (Эксперимент)', 'Hybrid Pre-render (Experimental)')}</span>
+              {#if prerenderStats}
+                <span class="cache-size" style="display:block;font-size:11px;opacity:0.75;">
+                  {prerenderStats.entryCount}/{prerenderStats.maxEntries} · {(prerenderStats.totalBytes / (1024 * 1024)).toFixed(1)}/{(prerenderStats.maxBytes / (1024 * 1024)).toFixed(0)} MB · hits={prerenderStats.hits}/{prerenderStats.misses}
+                </span>
+              {/if}
+            </div>
+            <div class="cache-row-right" style="display:flex;gap:6px;align-items:center;">
+              <button
+                type="button"
+                class="btn-sm"
+                style={hybridPrerenderEnabled ? 'border-color: var(--accent); color: var(--accent-text, var(--accent));' : ''}
+                onclick={toggleHybridPrerender}
+              >
+                {hybridPrerenderEnabled ? tr('ВКЛ', 'ON') : tr('ВЫКЛ', 'OFF')}
+              </button>
+              <button
+                type="button"
+                class="btn-sm"
+                onclick={() => void api.clearHybridPrerenderCache().then(() => api.getHybridPrerenderStats().then((s) => (prerenderStats = s)))}
+              >
+                {tr('Очистить', 'Clear')}
+              </button>
+            </div>
+          </div>
+          {#if debugHudEnabled && hybridDiag}
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Requested / Executed · Status</span></div>
+              <div class="cache-row-right"><span class="cache-size">{hybridDiag.requestedPlanner} → {hybridDiag.executedPlanner} · {hybridDiag.planStatus} ({hybridDiag.planningTimeUs ?? '—'} µs)</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Readiness A / B · Strategy · Conf</span></div>
+              <div class="cache-row-right"><span class="cache-size">{hybridDiag.analysisReadinessA}/{hybridDiag.analysisReadinessB} · {hybridDiag.strategy} · {hybridDiag.confidence !== null ? `${Math.round(hybridDiag.confidence * 100)}%` : '—'}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>BPM · Camelot · Stretch</span></div>
+              <div class="cache-row-right"><span class="cache-size">{hybridDiag.fromBpm?.toFixed(1) ?? '—'}→{hybridDiag.toBpm?.toFixed(1) ?? '—'} · {hybridDiag.fromCamelot ?? '—'}→{hybridDiag.toCamelot ?? '—'} · {hybridDiag.tempoStretchRatio?.toFixed(3) ?? '1.000'}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>{tr('Старт (plan/act) · Error · Entry/Exit', 'Start (plan/act) · Error · Entry/Exit')}</span></div>
+              <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannedStartSec?.toFixed(2) ?? '—'}/{hybridDiag.actualStartSec?.toFixed(2) ?? '—'}s · {hybridDiag.timingErrorMs ?? '—'} ms · in={hybridDiag.inStartSec?.toFixed(1) ?? '—'}s out={hybridDiag.outStartSec?.toFixed(1) ?? '—'}s</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Preload · Done/Cancel · Fallback</span></div>
+              <div class="cache-row-right"><span class="cache-size">{hybridDiag.preloadReady ? 'ready' : 'idle'} · {hybridDiag.completedTransitions}/{hybridDiag.cancelledTransitions} · {hybridDiag.fallbackReason ?? '—'}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Calls/s · Replan · Analysis · Dedup</span></div>
+              <div class="cache-row-right"><span class="cache-size">{hybridDiag.plannerCallsPerSec}/s ({hybridDiag.plannerCallsCount}) · {hybridDiag.replanCount} · {hybridDiag.analysisRequestsCount} · {hybridDiag.dedupHitsCount}{hybridDiag.lastCancelReason ? ` (${hybridDiag.lastCancelReason})` : ''}</span></div>
+            </div>
+            {#if hybridDiag.transitionHistory?.length}
+              <div class="cache-row">
+                <div class="cache-row-left"><span>{tr(`Последние ${hybridDiag.transitionHistory.length} переходов`, `Last ${hybridDiag.transitionHistory.length} transitions`)}</span></div>
+                <div class="cache-row-right"><span class="cache-size">{hybridDiag.transitionHistory.slice(0, 4).map((h) => `${h.strategy}(${h.executedPlanner})`).join(', ')}</span></div>
+              </div>
+            {/if}
+          {/if}
+          <div class="cache-row" style="margin-top:8px; flex-wrap:wrap; gap:8px;">
+            <div class="cache-row-left">
+              <span>Audio Quality Lab</span>
+              <span class="setting-hint">Force Recipe, Preview/Replay, Export WAV, Loop &amp; LUFS</span>
+            </div>
+            <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <select class="btn-sm" bind:value={labForceRecipe} aria-label="Force Recipe">
+                <option value="Auto">Auto</option>
+                <option value="SmoothFade">SmoothFade</option>
+                <option value="HarmonicBlend">HarmonicBlend</option>
+                <option value="PhraseBassSwap">PhraseBassSwap</option>
+                <option value="VocalPocketLoop">VocalPocketLoop</option>
+                <option value="DropSwap">DropSwap</option>
+                <option value="EchoOutWash">EchoOutWash</option>
+              </select>
+              <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(false)}>
+                {labBusy ? tr('Рендер...', 'Rendering...') : 'Preview'}
+              </button>
+              <button type="button" class="btn-sm" disabled={!labResult} onclick={replayQualityLab}>
+                Replay
+              </button>
+              <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(true)}>
+                Export WAV
+              </button>
+            </div>
+          </div>
+          <audio bind:this={labAudioEl} style="display:none;"></audio>
+          {#if labError}
+            <div class="feedback err" style="margin-top:4px;">{labError}</div>
+          {/if}
+          {#if labResult}
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Recipe · Conf · Reason</span></div>
+              <div class="cache-row-right"><span class="cache-size">{labResult.recipeName} ({labResult.fxStyle}) · {Math.round(labResult.confidence * 100)}% · {labResult.selectionReason}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Loop (start/end · len · repeats)</span></div>
+              <div class="cache-row-right"><span class="cache-size">{labResult.loopBeats > 0 ? `${labResult.loopStartSec.toFixed(2)}–${labResult.loopEndSec.toFixed(2)}s · ${labResult.loopBeats} beats · ×${labResult.repeatCount}` : 'None (no loop)'}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Beatgrid · Vocal (out/in) · BPM Ratio</span></div>
+              <div class="cache-row-right"><span class="cache-size">{Math.round(labResult.beatgridConfidence * 100)}% · {labResult.vocalActivityOut.toFixed(2)}/{labResult.vocalActivityIn.toFixed(2)} · {labResult.bpmRatio.toFixed(3)}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Peak · RMS · LUFS · Clip · StepΔ</span></div>
+              <div class="cache-row-right"><span class="cache-size">{labResult.peakDbfs.toFixed(2)} dBFS · {labResult.rmsDbfs.toFixed(2)} dBFS · {labResult.approxLufs.toFixed(1)} LUFS · clip={labResult.clippedSamples} · Δ={labResult.maxStepDelta.toFixed(4)}</span></div>
+            </div>
+            {#if labResult.exportedWavPath}
+              <div class="cache-row">
+                <div class="cache-row-left"><span>Exported WAV</span></div>
+                <div class="cache-row-right"><span class="cache-size">{labResult.exportedWavPath}</span></div>
+              </div>
+            {/if}
+            <svg viewBox="0 0 320 64" style="width:100%;height:64px;background:rgba(255,255,255,0.03);border-radius:8px;margin-top:4px;">
+              {#each labResult.beatPositionsNorm as bx}
+                <line x1={bx * 320} y1="0" x2={bx * 320} y2="64" stroke="rgba(255,255,255,0.12)" stroke-width="1" />
+              {/each}
+              {#each labResult.waveformBins as bin, idx}
+                {@const bh = Math.max(2, bin * 54)}
+                <rect x={idx * 5 + 1} y={(64 - bh) / 2} width="3" height={bh} rx="1" fill="rgba(255,255,255,0.38)" />
+              {/each}
+              {#if labResult.gainOutCurve.length > 1}
+                <polyline
+                  fill="none"
+                  stroke="#ff6b81"
+                  stroke-width="1.5"
+                  points={labResult?.gainOutCurve.map((g, i) => `${(i / ((labResult?.gainOutCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
+                />
+                <polyline
+                  fill="none"
+                  stroke="#38bdf8"
+                  stroke-width="1.5"
+                  points={labResult?.gainInCurve.map((g, i) => `${(i / ((labResult?.gainInCurve.length ?? 2) - 1)) * 320},${60 - g * 52}`).join(' ') ?? ''}
+                />
+              {/if}
+            </svg>
+          {/if}
+          {#if abError}
+            <div class="feedback err" style="margin-top:6px;">{abError}</div>
+          {/if}
+          {#if abResult}
+            <div class="cache-row">
+              <div class="cache-row-left"><span>{tr('Пара A/B', 'A/B Pair')}</span></div>
+              <div class="cache-row-right"><span class="cache-size">{abResult.pairLabel}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Legacy</span></div>
+              <div class="cache-row-right"><span class="cache-size">{abResult.legacySummary}</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Hybrid (Core)</span></div>
+              <div class="cache-row-right"><span class="cache-size">{abResult.hybridSummary}</span></div>
+            </div>
+          {/if}
+          <div class="cache-row" style="margin-top:8px;">
+            <div class="cache-row-left">
+              <span>{tr('Логи AutoMix / Queue (JSON, до 30 МБ)', 'AutoMix / Queue Logs (JSON, up to 30 MB)')}</span>
+            </div>
+            <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button
+                type="button"
+                class="btn-sm"
+                onclick={async () => {
+                  diagOverview = await api.setDiagnosticsEnabled(
+                    !(diagOverview?.automix.enabled ?? true),
+                    undefined,
+                  );
+                }}
+              >
+                <span>AutoMix: {diagOverview?.automix.enabled ?? true ? tr('ВКЛ', 'ON') : tr('ВЫКЛ', 'OFF')}</span>
+              </button>
+              <button
+                type="button"
+                class="btn-sm"
+                onclick={async () => {
+                  diagOverview = await api.setDiagnosticsEnabled(
+                    undefined,
+                    !(diagOverview?.queue.enabled ?? true),
+                  );
+                }}
+              >
+                <span>Queue: {diagOverview?.queue.enabled ?? true ? tr('ВКЛ', 'ON') : tr('ВЫКЛ', 'OFF')}</span>
+              </button>
+              <button
+                type="button"
+                class="btn-sm"
+                onclick={() => void api.openDiagnosticsFolder()}
+              >
+                <span>{tr('Открыть папку логов', 'Open logs folder')}</span>
+              </button>
+              <button
+                type="button"
+                class="btn-sm"
+                onclick={async () => {
+                  diagOverview = await api.clearDiagnosticsLogs();
+                }}
+              >
+                <span>{tr('Очистить логи', 'Clear logs')}</span>
+              </button>
+            </div>
+          </div>
+          {#if diagOverview}
+            <div class="cache-row">
+              <div class="cache-row-left"><span>AutoMix Recorder</span></div>
+              <div class="cache-row-right"><span class="cache-size">{tr('Событий', 'Events')}: {diagOverview.automix.totalEvents} · {tr('Переходы', 'Transitions')}: {diagOverview.automix.completedTransitions}/{diagOverview.automix.cancelledTransitions} · Replans: {diagOverview.automix.replanCount} · Preload: {diagOverview.automix.preloadDoneCount}/{diagOverview.automix.preloadCancelCount} · AvgErr: {diagOverview.automix.avgTimingErrorMs ?? '—'} ms</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Queue Recorder</span></div>
+              <div class="cache-row-right"><span class="cache-size">{tr('Треков', 'Tracks')}: {diagOverview.queue.totalPlayed} ({tr('уник.', 'uniq')} {diagOverview.queue.uniqueTracks}) · {tr('Покрытие', 'Coverage')}: {diagOverview.queue.musicIndexCoveragePct}% · Unexplored: {diagOverview.queue.unexploredRatioPct}% · Overlap: {diagOverview.queue.sessionOverlapWithPreviousPct}% · Compat: {diagOverview.queue.analyzedCompatibilityPct}% (ok={diagOverview.queue.analyzedCompatibleCount}/bad={diagOverview.queue.analyzedIncompatibleCount}/unk={diagOverview.queue.unknownCompatCount})</span></div>
+            </div>
+            <div class="cache-row">
+              <div class="cache-row-left"><span>Analysis V2 (req/pend/done/fail/hit)</span></div>
+              <div class="cache-row-right"><span class="cache-size">{diagOverview.queue.analysisRequestedCount ?? 0} / {diagOverview.queue.analysisPendingCount ?? 0} / {diagOverview.queue.analysisCompletedCount ?? 0} / {diagOverview.queue.analysisFailedCount ?? 0} / {diagOverview.queue.analysisCacheHits ?? 0}{diagOverview.queue.analysisLastFailureReason ? ` · ${diagOverview.queue.analysisLastFailureReason}` : ''}</span></div>
+            </div>
+          {/if}
+        </div>
+      </div>
+    {/if}
+  </div>
   </div>
 </section>
 
@@ -6087,5 +5700,39 @@
   .hall-role {
     font-size: 11px;
     color: var(--text-muted);
+  }
+
+  .dev-tools-card {
+    margin-top: 8px;
+  }
+
+  .dev-tools-toggle {
+    width: 100%;
+    background: none;
+    border: none;
+    padding: 0;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+    align-items: center;
+  }
+
+  .dev-tools-body {
+    margin-top: 12px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  :global(.dev-chevron) {
+    color: var(--text-muted);
+    transition: transform 0.18s ease;
+    flex-shrink: 0;
+  }
+
+  :global(.dev-chevron.open) {
+    transform: rotate(180deg);
   }
 </style>

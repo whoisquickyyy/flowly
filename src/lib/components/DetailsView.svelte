@@ -1038,7 +1038,7 @@
   });
 
   $effect(() => {
-    if (!showDebugHud || !showAutomixIndicator || !hybridDiag?.mixingActive || !isPlaying || typeof window === 'undefined') {
+    if ((!showDebugHud && !showAutomixIndicator) || !hybridDiag?.mixingActive || !isPlaying || typeof window === 'undefined') {
       mixingProgressPct = 0;
       return;
     }
@@ -1998,8 +1998,8 @@
             durationSec={displayDurationSec}
             {isPlaying}
             {onSeek}
-            mixMarkerSec={showDebugHud && showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
-            mixActive={Boolean(showDebugHud && showAutomixIndicator && hybridDiag?.mixingActive)}
+            mixMarkerSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
+            mixActive={Boolean(showAutomixIndicator && hybridDiag?.mixingActive)}
           />
 
           <button
@@ -2204,7 +2204,7 @@
           </div>
         </div>
 
-        {#if showDebugHud && showAutomixIndicator && mix?.enabled && hybridDiag}
+        {#if showDebugHud && mix?.enabled && hybridDiag}
           {@const remToMix =
             hybridDiag.plannedTriggerSec !== null && !hybridDiag.mixingActive
               ? Math.max(0, Math.round(hybridDiag.plannedTriggerSec - positionSec))
