@@ -22,11 +22,30 @@
     ariaLabel = 'Slider',
     onValueChange,
   }: Props = $props();
+
+  let prevMin: number | undefined;
+  let prevMax: number | undefined;
+  let boundsUpdating = false;
+  $effect.pre(() => {
+    if (prevMin === undefined) {
+      prevMin = min;
+      prevMax = max;
+      return;
+    }
+    if (min !== prevMin || max !== prevMax) {
+      prevMin = min;
+      prevMax = max;
+      boundsUpdating = true;
+      queueMicrotask(() => {
+        boundsUpdating = false;
+      });
+    }
+  });
 </script>
 
 <Slider.Root
   type="single"
-  {value}
+  value={Math.max(min, Math.min(max, value))}
   {min}
   {max}
   {step}
@@ -34,6 +53,7 @@
   {orientation}
   aria-label={ariaLabel}
   onValueChange={(v) => {
+    if (boundsUpdating) return;
     if (v !== value) onValueChange(v);
   }}
   class={`rx-slider-root ${orientation === 'vertical' ? 'is-vertical' : 'is-horizontal'}`}

@@ -236,7 +236,10 @@
     return 1;
   });
   const displayDurationSec = $derived(
-    transitionActive && transitionIncomingTrack && transitionIncomingTrack.duration > 0
+    transitionActive &&
+      transitionIncomingTrack &&
+      transitionProgress >= 0.5 &&
+      transitionIncomingTrack.duration > 0
       ? transitionIncomingTrack.duration
       : (track?.duration ?? 0),
   );
@@ -1270,8 +1273,8 @@
     onclick={bumpTvActivity}
   >
     <!-- Кинозал: размытый фон обложки + виньетка -->
-    {#if track?.artwork}
-      <div class="tv-bg-art" style="background-image: url({track.artwork})" aria-hidden="true"></div>
+    {#if (displayTrack ?? track)?.artwork}
+      <div class="tv-bg-art" style="background-image: url({(displayTrack ?? track)?.artwork})" aria-hidden="true"></div>
     {/if}
     <div class="tv-dim" aria-hidden="true"></div>
 
@@ -1329,19 +1332,20 @@
             <button type="button" class="artist-link" onclick={() => onOpenArtist((displayTrack ?? track).artist)}>
               {(displayTrack ?? track).artist}
             </button>
-            {#if enabledSources.length > 1 || track.source === 'local'}
-              <SourceBadge source={track.source} showLabel={true} />
+            {#if enabledSources.length > 1 || (displayTrack ?? track).source === 'local'}
+              <SourceBadge source={(displayTrack ?? track).source} showLabel={true} />
             {/if}
           </div>
-          {#if track.album || track.releaseYear || track.genre}
+          {#if (displayTrack ?? track).album || (displayTrack ?? track).releaseYear || (displayTrack ?? track).genre}
+            {@const tvMeta = displayTrack ?? track}
             <div class="tv-sub">
-              {#if track.album}
-                <button type="button" class="inline-meta-link" onclick={() => onOpenAlbum(track.artist, track.album)}>
-                  {track.album}
+              {#if tvMeta.album}
+                <button type="button" class="inline-meta-link" onclick={() => onOpenAlbum(tvMeta.artist, tvMeta.album)}>
+                  {tvMeta.album}
                 </button>
               {/if}
-              {#if track.releaseYear} · {track.releaseYear}{/if}
-              {#if track.genre} · {formatGenre(track.genre)}{/if}
+              {#if tvMeta.releaseYear} · {tvMeta.releaseYear}{/if}
+              {#if tvMeta.genre} · {formatGenre(tvMeta.genre)}{/if}
             </div>
           {/if}
         </div>

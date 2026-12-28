@@ -254,6 +254,7 @@ pub struct DiagnosticsRecorders {
     automix_started_ms: u64,
     automix_file: PathBuf,
     automix_events: Vec<AutoMixEvent>,
+    recorded_completed_transition_keys: HashSet<(String, String, u64)>,
     automix_dirty: bool,
     queue_session_id: String,
     queue_started_ms: u64,
@@ -299,6 +300,7 @@ impl DiagnosticsRecorders {
             automix_started_ms: ts,
             automix_file,
             automix_events: Vec::new(),
+            recorded_completed_transition_keys: HashSet::new(),
             automix_dirty: false,
             queue_session_id,
             queue_started_ms: ts,
@@ -341,6 +343,21 @@ impl DiagnosticsRecorders {
     pub fn record_automix_event(&mut self, ev: AutoMixEvent) {
         if !self.config.automix_enabled {
             return;
+        }
+        if matches!(
+            ev.event_kind.as_str(),
+            "transition_executed" | "transition_completed"
+        ) {
+            if let Some(tid) = ev.transition_id.filter(|&id| id > 0) {
+                let key = (
+                    ev.from_track_id.clone().unwrap_or_default(),
+                    ev.to_track_id.clone().unwrap_or_default(),
+                    tid,
+                );
+                if !self.recorded_completed_transition_keys.insert(key) {
+                    return;
+                }
+            }
         }
         self.automix_events.push(ev);
         if self.automix_events.len() > 2000 {
@@ -428,7 +445,7 @@ impl DiagnosticsRecorders {
                 "analysis_request" => analysis_reqs += 1,
                 "preload_done" => preload_done += 1,
                 "preload_cancel" => preload_cancel += 1,
-                "transition_executed" => completed += 1,
+                "transition_executed" | "transition_completed" => completed += 1,
                 "transition_cancelled" => cancelled += 1,
                 _ => {}
             }
@@ -449,7 +466,10 @@ impl DiagnosticsRecorders {
                 err_count += 1;
                 max_err = Some(max_err.map_or(err.abs(), |m| m.max(err.abs())));
             }
-            if ev.event_kind == "transition_executed" {
+            if matches!(
+                ev.event_kind.as_str(),
+                "transition_executed" | "transition_completed"
+            ) {
                 if let Some(ref s) = ev.executed_strategy {
                     *strategy_counts.entry(s.clone()).or_insert(0) += 1;
                 }
@@ -674,6 +694,7 @@ impl DiagnosticsRecorders {
 
     pub fn clear_all(&mut self) {
         self.automix_events.clear();
+        self.recorded_completed_transition_keys.clear();
         self.queue_events.clear();
         self.queue_played.clear();
         self.automix_dirty = false;
@@ -799,4 +820,59 @@ pub fn spawn_diagnostics_flusher(
             .await;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn record_automix_event_deduplicates_transition_completed_by_id() {
+        let tmp = std::env::temp_dir().join(format!("flowly_rec_test_{}", now_ms()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut rec = DiagnosticsRecorders::load(&tmp);
+        let mk = |kind: &str, tid: Option<u64>, to_id: &str| AutoMixEvent {
+            timestamp_ms: 1,
+            event_kind: kind.to_string(),
+            transition_id: tid,
+            from_track_id: Some("a".to_string()),
+            from_title: None,
+            from_artist: None,
+            to_track_id: Some(to_id.to_string()),
+            to_title: None,
+            to_artist: None,
+            from_bpm: None,
+            to_bpm: None,
+            from_camelot: None,
+            to_camelot: None,
+            confidence: None,
+            readiness_a: None,
+            readiness_b: None,
+            requested_planner: None,
+            planned_strategy: None,
+            executed_strategy: Some("BassSwap".to_string()),
+            planned_dsp_preset: None,
+            actual_dsp_preset: Some("BassSwap".to_string()),
+            in_start_sec: None,
+            out_start_sec: None,
+            duration_sec: None,
+            stretch_ratio: None,
+            planned_start_sec: None,
+            actual_start_sec: None,
+            timing_error_ms: Some(12),
+            fallback_reason: None,
+            cancel_reason: None,
+            replan_reason: None,
+            analysis_requests: None,
+            cache_hits: None,
+            cache_misses: None,
+            dedup_hits: None,
+        };
+        rec.record_automix_event(mk("transition_completed", Some(42), "b"));
+        rec.record_automix_event(mk("transition_executed", Some(42), "b"));
+        rec.record_automix_event(mk("transition_completed", Some(42), "c"));
+        let summary = rec.automix_summary();
+        assert_eq!(summary.completed_transitions, 2);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

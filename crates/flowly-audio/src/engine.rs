@@ -392,7 +392,7 @@ impl NativeAudioEngine {
         dc.reset_position(target_frames);
         dc.bump_seek_seq();
         decoder.request_seek(clamped, was_playing);
-        self.wait_until_deck_not_buffering(deck, 200);
+        self.wait_until_deck_not_buffering(deck, 450);
         Ok(())
     }
 

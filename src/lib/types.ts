@@ -496,6 +496,8 @@ export interface NativeAudioDiagnostics {
   transitionProgress?: number;
   transitionDurationSec?: number;
   activeDeck?: 'A' | 'B';
+  incomingPositionSec?: number;
+  incomingDurationSec?: number;
 }
 
 export type LegacyFxPreset = 'fade' | 'rise' | 'muffle' | 'bass-swap' | 'bass-cut';

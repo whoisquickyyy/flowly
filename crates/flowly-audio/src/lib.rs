@@ -733,6 +733,9 @@ mod tests {
         let snap_mix = eng.snapshot();
         assert_eq!(snap_mix.active_deck, DeckId::A);
         assert_eq!(snap_mix.transition_phase, TransitionPhase::Mixing);
+        eng.clock().deck(DeckId::B).reset_position(48_000 * 18);
+        let snap_mix2 = eng.snapshot();
+        assert!((snap_mix2.deck_b.position_sec - 18.0).abs() < 1e-6);
 
         eng.clock().set_active_deck(DeckId::B);
         eng.clock().deck(DeckId::B).set_state(EngineState::Playing);

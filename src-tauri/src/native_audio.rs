@@ -16,17 +16,17 @@ const HTTP_CHUNK_BYTES: usize = 256 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioEngineBackend {
-    #[default]
     Webaudio,
+    #[default]
     Native,
 }
 
 impl AudioEngineBackend {
     pub fn from_str_lossy(s: &str) -> Self {
-        if s.trim().eq_ignore_ascii_case("native") {
-            Self::Native
-        } else {
+        if s.trim().eq_ignore_ascii_case("webaudio") {
             Self::Webaudio
+        } else {
+            Self::Native
         }
     }
 
@@ -70,6 +70,8 @@ pub struct NativeAudioDiagnostics {
     pub transition_progress: f32,
     pub transition_duration_sec: f64,
     pub active_deck: String,
+    pub incoming_position_sec: f64,
+    pub incoming_duration_sec: f64,
 }
 
 fn ext_from_content_type(ct: Option<&str>) -> Option<String> {
@@ -115,6 +117,7 @@ pub struct HttpRangeMediaSource {
     extension_hint: Option<String>,
     chunk_start: u64,
     chunk_buf: Vec<u8>,
+    header_buf: Vec<u8>,
     available_bytes: Arc<AtomicU64>,
     complete: Arc<AtomicBool>,
 }
@@ -180,6 +183,11 @@ impl HttpRangeMediaSource {
         let avail = first_chunk.len() as u64;
         let is_complete = total_bytes.map(|t| avail >= t).unwrap_or(false);
 
+        let header_buf = if is_complete && status == reqwest::StatusCode::OK {
+            Vec::new()
+        } else {
+            first_chunk.clone()
+        };
         Ok(Self {
             url,
             client,
@@ -189,6 +197,7 @@ impl HttpRangeMediaSource {
             seekable,
             extension_hint,
             chunk_start: 0,
+            header_buf,
             chunk_buf: first_chunk,
             available_bytes: Arc::new(AtomicU64::new(avail)),
             complete: Arc::new(AtomicBool::new(is_complete)),
@@ -263,6 +272,13 @@ impl Read for HttpRangeMediaSource {
             if self.pos >= total {
                 return Ok(0);
             }
+        }
+        if self.pos < self.header_buf.len() as u64 {
+            let off = self.pos as usize;
+            let to_copy = (self.header_buf.len() - off).min(buf.len());
+            buf[..to_copy].copy_from_slice(&self.header_buf[off..off + to_copy]);
+            self.pos += to_copy as u64;
+            return Ok(to_copy);
         }
         let chunk_end = self.chunk_start + self.chunk_buf.len() as u64;
         if self.pos < self.chunk_start || self.pos >= chunk_end {
@@ -381,7 +397,7 @@ pub struct NativeAudioController {
 impl NativeAudioController {
     pub fn new() -> Self {
         Self {
-            backend: AudioEngineBackend::Webaudio,
+            backend: AudioEngineBackend::Native,
             engine: None,
             last_error: None,
             source_kind: "none".to_string(),
@@ -794,6 +810,10 @@ impl NativeAudioController {
                 snap.transition_phase,
                 TransitionPhase::Scheduled | TransitionPhase::Mixing
             ) || snap.crossfade_active;
+            let incoming_snap = match snap.active_deck.other() {
+                DeckId::A => &snap.deck_a,
+                DeckId::B => &snap.deck_b,
+            };
             NativeAudioDiagnostics {
                 backend: self.backend.as_str().to_string(),
                 active: snap.state != EngineState::Stopped,
@@ -828,6 +848,8 @@ impl NativeAudioController {
                     DeckId::B => "B",
                 }
                 .to_string(),
+                incoming_position_sec: incoming_snap.position_sec,
+                incoming_duration_sec: incoming_snap.duration_sec,
             }
         } else {
             NativeAudioDiagnostics {
@@ -860,6 +882,8 @@ impl NativeAudioController {
                 transition_progress: 0.0,
                 transition_duration_sec: 0.0,
                 active_deck: "A".to_string(),
+                incoming_position_sec: 0.0,
+                incoming_duration_sec: 0.0,
             }
         }
     }

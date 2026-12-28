@@ -124,6 +124,7 @@ pub fn spawn_source_decoder(
 
     let track_id = track.id;
     let codec_params = track.codec_params.clone();
+    let time_base = codec_params.time_base;
     let src_sample_rate = codec_params.sample_rate.unwrap_or(device_sample_rate).max(1);
     let src_channels = codec_params
         .channels
@@ -206,7 +207,7 @@ pub fn spawn_source_decoder(
 
                     let target_time =
                         Time::new(seek_sec.floor() as u64, seek_sec - seek_sec.floor());
-                    if format
+                    let seek_res = format
                         .seek(
                             SeekMode::Accurate,
                             SeekTo::Time {
@@ -214,20 +215,46 @@ pub fn spawn_source_decoder(
                                 track_id: Some(track_id),
                             },
                         )
-                        .is_ok()
-                    {
-                        decoder.reset();
-                        resampler.reset();
-                        let frame_offset = (seek_sec * current_dst_rate as f64).round() as u64;
-                        dc.reset_position(frame_offset);
-                        dc.bump_generation();
+                        .or_else(|err| {
+                            eprintln!(
+                                "[flowly-audio] accurate seek to {seek_sec:.2}s on {deck:?} failed ({err}), retrying coarse"
+                            );
+                            format.seek(
+                                SeekMode::Coarse,
+                                SeekTo::Time {
+                                    time: target_time,
+                                    track_id: Some(track_id),
+                                },
+                            )
+                        });
+                    match seek_res {
+                        Ok(seeked) => {
+                            decoder.reset();
+                            resampler.reset();
+                            let actual_sec = time_base
+                                .map(|tb| {
+                                    let t = tb.calc_time(seeked.actual_ts);
+                                    t.seconds as f64 + t.frac
+                                })
+                                .filter(|s| s.is_finite() && *s >= 0.0)
+                                .unwrap_or(seek_sec);
+                            let frame_offset =
+                                (actual_sec * base_dst_rate as f64).round() as u64;
+                            dc.reset_position(frame_offset);
+                            dc.bump_generation();
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[flowly-audio] seek to {seek_sec:.2}s on {deck:?} failed: {err}"
+                            );
+                        }
                     }
                     // Wait for the realtime callback to acknowledge draining stale PCM
                     // before pushing new seeked samples (eliminates post-seek underrun).
                     let ack_wait_start = std::time::Instant::now();
                     while dc.clear_ack_seq() < clear_seq
                         && !stop_clone.load(Ordering::Acquire)
-                        && ack_wait_start.elapsed() < Duration::from_millis(35)
+                        && ack_wait_start.elapsed() < Duration::from_millis(50)
                     {
                         thread::sleep(Duration::from_millis(1));
                     }

@@ -3353,23 +3353,50 @@ pub async fn get_track_samples(
 #[tauri::command]
 pub async fn preload_next_track(state: State<'_, AppState>) -> Result<Option<Track>, String> {
     let candidate = {
+        let wave_on = *state.wave_active.read().await;
         let player = state.player.read().await;
         if player.queue.len() <= 1 {
             return Ok(None);
         }
-        let wave_on = *state.wave_active.read().await;
-        let curr_id = player.current_track.as_ref().map(|c| c.id.as_str());
-        if player.shuffle && !wave_on {
-            player
-                .shuffle_order
-                .first()
-                .and_then(|id| player.queue.iter().find(|t| &t.id == id).cloned())
+        let tl_guard = state.timeline.read().await;
+        if !wave_on {
+            if let Some(ref tl) = *tl_guard {
+                let next_tid = if player.repeat == RepeatMode::One {
+                    tl.entries.get(tl.current_index).map(|e| e.track_id.as_str())
+                } else if tl.current_index + 1 < tl.entries.len() {
+                    tl.entries.get(tl.current_index + 1).map(|e| e.track_id.as_str())
+                } else if player.repeat == RepeatMode::All {
+                    tl.entries.first().map(|e| e.track_id.as_str())
+                } else {
+                    None
+                };
+                next_tid.and_then(|tid| player.queue.iter().find(|t| t.id == tid).cloned())
+            } else {
+                let curr_id = player.current_track.as_ref().map(|c| c.id.as_str());
+                if player.shuffle {
+                    player
+                        .shuffle_order
+                        .first()
+                        .and_then(|id| player.queue.iter().find(|t| &t.id == id).cloned())
+                } else {
+                    let curr_idx = curr_id.and_then(|id| player.queue.iter().position(|t| t.id == id));
+                    match curr_idx {
+                        Some(i) if i + 1 >= player.queue.len() => {
+                            if player.repeat == RepeatMode::All {
+                                Some(player.queue[0].clone())
+                            } else {
+                                None
+                            }
+                        }
+                        Some(i) => Some(player.queue[i + 1].clone()),
+                        None => None,
+                    }
+                }
+            }
         } else {
+            let curr_id = player.current_track.as_ref().map(|c| c.id.as_str());
             let curr_idx = curr_id.and_then(|id| player.queue.iter().position(|t| t.id == id));
             match curr_idx {
-                // Последний трек очереди: при repeat=all следующий — queue[0],
-                // при repeat=off next_track уйдёт в автопилот волны и предзагрузить
-                // его заранее нельзя (queue[0] — не тот трек)
                 Some(i) if i + 1 >= player.queue.len() => {
                     if player.repeat == RepeatMode::All {
                         Some(player.queue[0].clone())

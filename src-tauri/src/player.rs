@@ -345,6 +345,11 @@ impl AppState {
             None
         };
 
+        let queue_entry_seq = Arc::new(std::sync::atomic::AtomicU64::new(1));
+        if let Some(ref tl) = restored_timeline {
+            crate::smart_timeline::sync_player_from_timeline(&mut player, tl, &queue_entry_seq);
+        }
+
         Self {
             player: Arc::new(RwLock::new(player)),
             registry: Arc::new(RwLock::new(registry)),
@@ -366,7 +371,7 @@ impl AppState {
             sc_oauth: Arc::new(RwLock::new(sc_oauth)),
             sc_refresh_lock: tokio::sync::Mutex::new(()),
             wave_refill_lock: tokio::sync::Mutex::new(()),
-            queue_entry_seq: Arc::new(std::sync::atomic::AtomicU64::new(1)),
+            queue_entry_seq,
             current_play_id: Arc::new(RwLock::new(None)),
             lyrics_token,
             lyrics_engine,

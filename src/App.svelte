@@ -280,11 +280,13 @@
   let nativeTransAnchorProgress = 0;
   let nativeTransAnchorPerfMs = 0;
   let nativeTransDurationSec = 0;
+  let nativeMidpointClockApplied = false;
 
   function resetVisualTransition() {
     nativeTransAnchorProgress = 0;
     nativeTransAnchorPerfMs = 0;
     nativeTransDurationSec = 0;
+    nativeMidpointClockApplied = false;
     if (visualTransition.active || visualTransition.phase !== 'Idle') {
       visualTransition = {
         active: false,
@@ -370,6 +372,7 @@
   let nativeArmedFromTrackId = '';
   let nativeArmedToTrackId = '';
   let nativeLastAdvancedTransitionId = 0;
+  const nativeRecordedCompletedKeys = new Set<string>();
   let nativeActiveDeck: 'A' | 'B' = 'A';
   let nativeTransitionPhase: 'Idle' | 'Scheduled' | 'Mixing' | 'Completed' | 'Cancelled' = 'Idle';
   let automixTimelineMode = $state<import('./lib/types').AutoMixTimelineMode>(
@@ -746,19 +749,6 @@
       const diagPlaying = diag.state === 'Playing' && player.is_playing;
       nativeClockPlaying = diagPlaying;
 
-      if (nativeSeekInFlightCount === 0 && diag.seekSeq >= nativeConfirmedSeekSeq) {
-        nativeConfirmedSeekSeq = diag.seekSeq;
-        nativeClockTrackId = trackId;
-        nativeClockAnchorPosSec = Number.isFinite(diag.positionSec) ? Math.max(0, diag.positionSec) : 0;
-        nativeClockAnchorPerfMs = nowMs;
-        if (!diagPlaying) {
-          const sec = Math.max(0, Math.floor(nativeClockAnchorPosSec));
-          if (player.position_sec !== sec) {
-            player.position_sec = sec;
-          }
-        }
-      }
-
       if (
         diag.executedRecipe &&
         diag.executedRecipe !== 'none' &&
@@ -801,6 +791,7 @@
         nativeTransDurationSec = rustDur;
         const nextPal = prefetchedPalettes.get(nextPreviewTr.id) ?? visualTransition.toPalette;
         if (!visualTransition.active || visualTransition.toTrack?.id !== nextPreviewTr.id) {
+          nativeMidpointClockApplied = rustP >= 0.5;
           visualTransition = {
             active: true,
             phase: 'Mixing',
@@ -811,8 +802,10 @@
             toPalette: nextPal ?? null,
           };
         } else {
+          const monotonicP = Math.max(visualTransition.progress, rustP);
+          nativeTransAnchorProgress = Math.max(nativeTransAnchorProgress, monotonicP);
           visualTransition.phase = 'Mixing';
-          visualTransition.progress = rustP;
+          visualTransition.progress = monotonicP;
           visualTransition.durationSec = rustDur;
           if (nextPal && !visualTransition.toPalette) visualTransition.toPalette = nextPal;
         }
@@ -824,6 +817,23 @@
       } else if (diag.transitionPhase === 'Cancelled' || diag.transitionPhase === 'Idle') {
         if (visualTransition.active) {
           resetVisualTransition();
+        }
+      }
+      if (nativeSeekInFlightCount === 0 && diag.seekSeq >= nativeConfirmedSeekSeq) {
+        nativeConfirmedSeekSeq = diag.seekSeq;
+        nativeClockTrackId = trackId;
+        const useIncomingDeckClock =
+          diag.transitionPhase === 'Mixing' &&
+          Boolean(visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5) &&
+          Number.isFinite(diag.incomingPositionSec);
+        const rawPos = useIncomingDeckClock ? (diag.incomingPositionSec ?? 0) : diag.positionSec;
+        nativeClockAnchorPosSec = Number.isFinite(rawPos) ? Math.max(0, rawPos) : 0;
+        nativeClockAnchorPerfMs = nowMs;
+        if (!diagPlaying) {
+          const sec = Math.max(0, Math.floor(nativeClockAnchorPosSec));
+          if (player.position_sec !== sec) {
+            player.position_sec = sec;
+          }
         }
       }
       const diagTid = diag.transitionId ?? 0;
@@ -1064,9 +1074,28 @@
         return;
       }
       if (player.is_playing && nativeClockPlaying && nativeClockTrackId === (player.current_track?.id ?? '')) {
+        if (visualTransition.active && visualTransition.phase === 'Mixing' && nativeTransDurationSec > 0.1) {
+          const transElapsed = Math.max(0, (performance.now() - nativeTransAnchorPerfMs) / 1000);
+          const nextP = Math.max(
+            visualTransition.progress,
+            Math.min(1, nativeTransAnchorProgress + transElapsed / nativeTransDurationSec),
+          );
+          if (Math.abs(nextP - visualTransition.progress) >= 0.004 || (visualTransition.progress < 0.5 && nextP >= 0.5)) {
+            visualTransition.progress = nextP;
+          }
+          if (!nativeMidpointClockApplied && nextP >= 0.5) {
+            nativeMidpointClockApplied = true;
+            const cueFallback = Math.max(0, pendingHybridPlan?.inStartSourceSec ?? 0);
+            nativeClockAnchorPosSec = cueFallback + nextP * nativeTransDurationSec;
+            nativeClockAnchorPerfMs = performance.now();
+          }
+        }
         const elapsed = Math.max(0, (performance.now() - nativeClockAnchorPerfMs) / 1000);
         const dur =
-          visualTransition.active && visualTransition.toTrack && visualTransition.toTrack.duration > 0
+          visualTransition.active &&
+          visualTransition.toTrack &&
+          visualTransition.progress >= 0.5 &&
+          visualTransition.toTrack.duration > 0
             ? visualTransition.toTrack.duration
             : (player.current_track?.duration ?? 0);
         const est = nativeClockAnchorPosSec + elapsed;
@@ -1074,13 +1103,6 @@
         const sec = Math.max(0, Math.floor(clamped));
         if (player.position_sec !== sec) {
           player.position_sec = sec;
-        }
-        if (visualTransition.active && visualTransition.phase === 'Mixing' && nativeTransDurationSec > 0.1) {
-          const transElapsed = Math.max(0, (performance.now() - nativeTransAnchorPerfMs) / 1000);
-          const nextP = Math.max(0, Math.min(1, nativeTransAnchorProgress + transElapsed / nativeTransDurationSec));
-          if (Math.abs(nextP - visualTransition.progress) >= 0.004) {
-            visualTransition.progress = nextP;
-          }
         }
       }
       rafId = requestAnimationFrame(tickRaf);
@@ -3085,6 +3107,11 @@
           nativePreloadedForTrackId = '';
           nativePreloadInFlightForId = '';
           if (wasScheduledRecipe && outgoingTrackForMix && player.current_track) {
+            const preservedIncomingPos =
+              visualTransition.active && visualTransition.toTrack?.id === trackId && visualTransition.progress >= 0.5
+                ? player.position_sec
+                : null;
+            resetVisualTransition();
             const nextDeck: 'A' | 'B' = nativeActiveDeck === 'A' ? 'B' : 'A';
             nativeActiveDeck = nextDeck;
             const consumedExec = consumeExecutingTransition(
@@ -3098,12 +3125,17 @@
             const cueSec = hp && Number.isFinite(hp.inStartSourceSec) ? Math.max(0, hp.inStartSourceSec) : 0;
             nativeEofAdvanceTrackId = '';
             nativeClockTrackId = trackId;
-            nativeClockAnchorPosSec = cueSec;
+            nativeClockAnchorPosSec =
+              preservedIncomingPos !== null
+                ? Math.max(cueSec, preservedIncomingPos)
+                : cueSec;
             nativeClockAnchorPerfMs = performance.now();
             nativeClockPlaying = player.is_playing;
             nativeLastSentPlaying = player.is_playing;
             syncDeckLoudness(nextDeck, player.current_track);
             if (hp) {
+              const completedTid = consumedExec.executing?.transitionId || nativeLastAdvancedTransitionId || 0;
+              const dedupKey = `${outgoingTrackForMix.id}::${player.current_track.id}::${completedTid}`;
               hybridDiag = {
                 ...hybridDiag,
                 plannerMode: 'hybrid',
@@ -3142,10 +3174,93 @@
                 fallbackReason: hp.fallbackReason,
                 timestampMs: Date.now(),
               });
+              if (!(completedTid > 0 && nativeRecordedCompletedKeys.has(dedupKey))) {
+                if (completedTid > 0) nativeRecordedCompletedKeys.add(dedupKey);
+                void api.recordAutomixDiagnosticEvent({
+                  timestampMs: Date.now(),
+                  eventKind: 'transition_completed',
+                  transitionId: completedTid || null,
+                  fromTrackId: outgoingTrackForMix.id,
+                  fromTitle: outgoingTrackForMix.title,
+                  fromArtist: outgoingTrackForMix.artist,
+                  toTrackId: player.current_track.id,
+                  toTitle: player.current_track.title,
+                  toArtist: player.current_track.artist,
+                  fromBpm: hp.fromBpm,
+                  toBpm: hp.toBpm,
+                  fromCamelot: hp.fromCamelot,
+                  toCamelot: hp.toCamelot,
+                  confidence: hp.confidence,
+                  readinessA: hp.fromAnalysisReady ? 'ready' : 'missing',
+                  readinessB: hp.toAnalysisReady ? 'ready' : 'missing',
+                  requestedPlanner: automixPlannerMode,
+                  plannedStrategy: hp.strategy,
+                  executedStrategy: hp.strategy,
+                  plannedDspPreset: hp.requestedRecipe?.recipeName ?? hp.strategy,
+                  actualDspPreset: hp.executedRecipe ?? hp.requestedRecipe?.recipeName ?? hp.strategy,
+                  inStartSec: cueSec,
+                  outStartSec: hp.outStartSourceSec,
+                  durationSec: hp.durationSec,
+                  stretchRatio: hp.targetTempoRatio,
+                  plannedStartSec: hybridDiag.plannedStartSec,
+                  actualStartSec: hybridDiag.actualStartSec,
+                  timingErrorMs: hybridDiag.timingErrorMs,
+                  fallbackReason: hp.fallbackReason,
+                  cancelReason: null,
+                  replanReason: null,
+                  analysisRequests: hybridDiag.analysisRequestsCount,
+                  cacheHits: null,
+                  cacheMisses: null,
+                  dedupHits: hybridDiag.dedupHitsCount,
+                });
+              }
               console.info(
                 `[automix-native] ${hp.strategy} req=${hp.requestedRecipe?.recipeName ?? '—'} exec=${hp.executedRecipe ?? '—'} loop=${hp.requestedLoop ?? 'None'}→${hp.executedLoop ?? 'None'} fallback=${hp.fallbackReason ?? 'none'}`
               );
               syncHybridDiagWindow();
+            } else {
+              const completedTid = nativeLastAdvancedTransitionId || 0;
+              const dedupKey = `${outgoingTrackForMix.id}::${player.current_track.id}::${completedTid}`;
+              if (!(completedTid > 0 && nativeRecordedCompletedKeys.has(dedupKey))) {
+                if (completedTid > 0) nativeRecordedCompletedKeys.add(dedupKey);
+                void api.recordAutomixDiagnosticEvent({
+                  timestampMs: Date.now(),
+                  eventKind: 'transition_completed',
+                  transitionId: completedTid || null,
+                  fromTrackId: outgoingTrackForMix.id,
+                  fromTitle: outgoingTrackForMix.title,
+                  fromArtist: outgoingTrackForMix.artist,
+                  toTrackId: player.current_track.id,
+                  toTitle: player.current_track.title,
+                  toArtist: player.current_track.artist,
+                  fromBpm: hybridDiag.fromBpm,
+                  toBpm: hybridDiag.toBpm,
+                  fromCamelot: hybridDiag.fromCamelot,
+                  toCamelot: hybridDiag.toCamelot,
+                  confidence: hybridDiag.confidence,
+                  readinessA: hybridDiag.analysisReadinessA,
+                  readinessB: hybridDiag.analysisReadinessB,
+                  requestedPlanner: automixPlannerMode,
+                  plannedStrategy: hybridDiag.strategy,
+                  executedStrategy: hybridDiag.activeEffect ?? hybridDiag.strategy,
+                  plannedDspPreset: hybridDiag.activeEffect,
+                  actualDspPreset: hybridDiag.activeEffect,
+                  inStartSec: hybridDiag.inStartSec,
+                  outStartSec: hybridDiag.outStartSec,
+                  durationSec: hybridDiag.plannedDurationSec,
+                  stretchRatio: hybridDiag.tempoStretchRatio,
+                  plannedStartSec: hybridDiag.plannedStartSec,
+                  actualStartSec: hybridDiag.actualStartSec,
+                  timingErrorMs: hybridDiag.timingErrorMs,
+                  fallbackReason: hybridDiag.fallbackReason,
+                  cancelReason: null,
+                  replanReason: null,
+                  analysisRequests: hybridDiag.analysisRequestsCount,
+                  cacheHits: null,
+                  cacheMisses: null,
+                  dedupHits: hybridDiag.dedupHitsCount,
+                });
+              }
             }
             const nextAfter = resolveUpcomingTrackForPlan();
             if (automixPlannerMode === 'hybrid' && mixConfig.enabled && nextAfter) {
@@ -6188,17 +6303,17 @@
 </div>
 
       <div class="seek-row">
-        <span>{formatTime(player.position_sec)}</span>
+        <span>{formatTime(Math.min(Math.floor(player.position_sec), (visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100))}</span>
         <RadixSlider
-          value={Math.floor(player.position_sec)}
+          value={Math.min(Math.floor(player.position_sec), (visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100)}
           min={0}
-          max={visualTransition.active && visualTransition.toTrack && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 100)}
+          max={(visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100}
           step={1}
           disabled={!player.current_track}
           ariaLabel="Позиция трека"
           onValueChange={handleSeekVal}
         />
-        <span>{formatTime(visualTransition.active && visualTransition.toTrack ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0))}</span>
+        <span>{formatTime(visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0))}</span>
 </div>
     </footer>
   {/if}

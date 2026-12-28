@@ -8,9 +8,9 @@ export function readStoredPreferredBackend(
     : null,
 ): AudioEngineBackend {
   try {
-    return storage?.getItem(AUDIO_BACKEND_STORAGE_KEY) === 'native' ? 'native' : 'webaudio';
+    return storage?.getItem(AUDIO_BACKEND_STORAGE_KEY) === 'webaudio' ? 'webaudio' : 'native';
   } catch {
-    return 'webaudio';
+    return 'native';
   }
 }
 
