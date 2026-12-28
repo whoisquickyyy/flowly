@@ -1055,7 +1055,14 @@
     };
 
     const tickRaf = () => {
-      if (stopped || audioEngineBackend !== 'native') return;
+      if (stopped || audioEngineBackend !== 'native') {
+        rafId = 0;
+        return;
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
+        rafId = 0;
+        return;
+      }
       if (player.is_playing && nativeClockPlaying && nativeClockTrackId === (player.current_track?.id ?? '')) {
         const elapsed = Math.max(0, (performance.now() - nativeClockAnchorPerfMs) / 1000);
         const dur =
@@ -1079,6 +1086,16 @@
       rafId = requestAnimationFrame(tickRaf);
     };
 
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && !document.hidden && !stopped && audioEngineBackend === 'native') {
+        void syncFromRustClock();
+        if (!rafId) rafId = requestAnimationFrame(tickRaf);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', onVisibilityChange);
+    }
+
     void syncFromRustClock();
     const timer = setInterval(() => {
       void syncFromRustClock();
@@ -1089,6 +1106,9 @@
       stopped = true;
       clearInterval(timer);
       if (rafId) cancelAnimationFrame(rafId);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', onVisibilityChange);
+      }
     };
   });
 
@@ -2319,6 +2339,10 @@
         return;
       }
       pausedTicks = 0;
+      if (audioEngineBackend === 'native') {
+        if (audioBeatEnergy !== 0) audioBeatEnergy = 0;
+        return;
+      }
       const needVisualBeat = !document.hidden && !ecoMode && !ramSaverEnabled && bgMode !== 'graphite';
       if (!needVisualBeat && ramSaverEnabled) return;
 
