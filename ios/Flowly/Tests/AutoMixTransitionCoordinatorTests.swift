@@ -20,7 +20,8 @@ struct AutoMixTransitionCoordinatorTests {
         testStaleGenerationAndTransitionIdCallbacksAreIgnored()
         testDeadlineExpirationTransitionsToSingleFallback()
         testUnifiedLifecycleHappyPathAndCancelReason()
-        print("AutoMixTransitionCoordinatorTests: 4/4 passed")
+        testPreparationFailureFarFromEndDoesNotTriggerImmediateEarlyCrossfade()
+        print("AutoMixTransitionCoordinatorTests: 5/5 passed")
     }
 
     // 1. Regression test for the exact race:
@@ -114,5 +115,37 @@ struct AutoMixTransitionCoordinatorTests {
         assertTrue(coord.markCompleted(transitionId: tid, trackLoadGeneration: 7), "completed")
         assertEqual(coord.phase, .completed, "completed")
         assertEqual(coord.lastPrepWaitMs, 120.0, "prepWaitMs recorded")
+    }
+
+    // 5. Regression: failing to schedule AutoMix early in track (e.g. prep triggered far from end)
+    //    must NEVER trigger an immediate crossfade at livePos + 0.08s.
+    static func testPreparationFailureFarFromEndDoesNotTriggerImmediateEarlyCrossfade() {
+        assertTrue(
+            !AutoMixTransitionCoordinator.shouldAllowImmediateRecovery(
+                livePos: 8.0,
+                fromDur: 200.0,
+                plannedOutStartSec: 120.0,
+                crossfadeLeadSec: 10.0
+            ),
+            "Must NOT allow immediate crossfade at 8s into a 200s track"
+        )
+        assertTrue(
+            AutoMixTransitionCoordinator.shouldAllowImmediateRecovery(
+                livePos: 119.5,
+                fromDur: 200.0,
+                plannedOutStartSec: 120.0,
+                crossfadeLeadSec: 10.0
+            ),
+            "Should allow immediate recovery when actually at plannedOutStartSec"
+        )
+        assertTrue(
+            AutoMixTransitionCoordinator.shouldAllowImmediateRecovery(
+                livePos: 193.0,
+                fromDur: 200.0,
+                plannedOutStartSec: 195.0,
+                crossfadeLeadSec: 10.0
+            ),
+            "Should allow immediate recovery when within crossfadeLeadSec of track end"
+        )
     }
 }

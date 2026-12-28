@@ -1,10 +1,120 @@
-import AVFoundation
 import Foundation
+#if canImport(AVFoundation)
+import AVFoundation
+#endif
+#if canImport(MediaPlayer)
 import MediaPlayer
+#endif
+#if canImport(UIKit)
 import UIKit
+#endif
 
+struct NowPlayingSnapshot: Equatable {
+    let trackId: String
+    let generation: UInt64
+    let title: String
+    let artist: String
+    let album: String
+    let duration: TimeInterval
+    let elapsed: TimeInterval
+    let playbackRate: Double
+    let isPlaying: Bool
+    let hasNewArtwork: Bool
+    let clearArtwork: Bool
+}
+
+/// Pure, deterministic state coordinator for System Now Playing.
+/// Guarantees atomic track-switch resets and rejects stale async updates from older tracks/generations.
+struct NowPlayingStateCoordinator {
+    private(set) var activeTrackId: String = ""
+    private(set) var activeGeneration: UInt64 = 0
+
+    static func sanitizeDuration(_ raw: TimeInterval) -> TimeInterval {
+        raw.isFinite && raw > 0 ? raw : 0.0
+    }
+
+    static func sanitizeElapsed(_ raw: TimeInterval, duration: TimeInterval) -> TimeInterval {
+        guard raw.isFinite else { return 0.0 }
+        return min(max(0.0, raw), max(0.0, duration))
+    }
+
+    @discardableResult
+    mutating func resetForTrackSwitch(
+        trackId: String,
+        generation: UInt64,
+        title: String = "",
+        artist: String = "",
+        album: String = "",
+        duration: TimeInterval = 0,
+        elapsed: TimeInterval = 0,
+        isPlaying: Bool = false,
+        playbackRate: Float = 1.0
+    ) -> NowPlayingSnapshot {
+        activeTrackId = trackId
+        activeGeneration = generation
+        let safeDuration = Self.sanitizeDuration(duration)
+        let safeElapsed = Self.sanitizeElapsed(elapsed, duration: safeDuration)
+        let safeRate = isPlaying ? (playbackRate.isFinite && playbackRate > 0 ? Double(playbackRate) : 1.0) : 0.0
+        return NowPlayingSnapshot(
+            trackId: trackId,
+            generation: generation,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: safeDuration,
+            elapsed: safeElapsed,
+            playbackRate: safeRate,
+            isPlaying: isPlaying,
+            hasNewArtwork: false,
+            clearArtwork: true
+        )
+    }
+
+    mutating func applyUpdate(
+        trackId: String,
+        generation: UInt64,
+        title: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval,
+        elapsed: TimeInterval,
+        isPlaying: Bool,
+        playbackRate: Float = 1.0,
+        hasNewArtwork: Bool,
+        clearArtwork: Bool
+    ) -> NowPlayingSnapshot? {
+        guard !trackId.isEmpty else { return nil }
+        if !activeTrackId.isEmpty || activeGeneration > 0 {
+            guard trackId == activeTrackId, generation >= activeGeneration else {
+                return nil
+            }
+        } else {
+            activeTrackId = trackId
+        }
+        activeGeneration = max(activeGeneration, generation)
+        let safeDuration = Self.sanitizeDuration(duration)
+        let safeElapsed = Self.sanitizeElapsed(elapsed, duration: safeDuration)
+        let safeRate = isPlaying ? (playbackRate.isFinite && playbackRate > 0 ? Double(playbackRate) : 1.0) : 0.0
+        return NowPlayingSnapshot(
+            trackId: trackId,
+            generation: activeGeneration,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: safeDuration,
+            elapsed: safeElapsed,
+            playbackRate: safeRate,
+            isPlaying: isPlaying,
+            hasNewArtwork: hasNewArtwork,
+            clearArtwork: clearArtwork
+        )
+    }
+}
+
+#if canImport(MediaPlayer) && canImport(UIKit)
 final class NowPlayingService {
     private let commandCenter = MPRemoteCommandCenter.shared()
+    private var stateCoordinator = NowPlayingStateCoordinator()
     private var activeTrackId: String?
     private var activeGeneration: UInt64 = 0
     private var motionTask: Task<Void, Never>?
@@ -71,23 +181,61 @@ final class NowPlayingService {
         commandCenter.likeCommand.localizedTitle = isLiked ? "Убрать лайк" : "Нравится"
     }
 
-    /// Immediately clears stale static and animated artwork on track switch so previous cover never pairs with new metadata.
-    func resetForTrackSwitch(trackId: String, generation: UInt64) {
+    /// Atomically resets Now Playing on track switch so stale completed duration/elapsed/artwork never persist.
+    func resetForTrackSwitch(
+        trackId: String,
+        generation: UInt64,
+        title: String = "",
+        artist: String = "",
+        album: String = "",
+        duration: TimeInterval = 0,
+        elapsed: TimeInterval = 0,
+        isPlaying: Bool = false,
+        playbackRate: Float = 1.0,
+        isLiked: Bool? = nil
+    ) {
         activeTrackId = trackId
         activeGeneration = generation
         motionTask?.cancel()
         motionTask = nil
 
-        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
-        info.removeValue(forKey: MPMediaItemPropertyArtwork)
-        if #available(iOS 26.0, *) {
-            info.removeValue(forKey: MPNowPlayingInfoProperty3x4AnimatedArtwork)
-            info.removeValue(forKey: MPNowPlayingInfoProperty1x1AnimatedArtwork)
+        if let isLiked {
+            updateLikeStatus(isLiked)
         }
+
+        let snapshot = stateCoordinator.resetForTrackSwitch(
+            trackId: trackId,
+            generation: generation,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: duration,
+            elapsed: elapsed,
+            isPlaying: isPlaying,
+            playbackRate: playbackRate
+        )
+
+        if trackId.isEmpty {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+
+        let info: [String: Any] = [
+            MPMediaItemPropertyTitle: snapshot.title,
+            MPMediaItemPropertyArtist: snapshot.artist,
+            MPMediaItemPropertyAlbumTitle: snapshot.album,
+            MPMediaItemPropertyPlaybackDuration: snapshot.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: snapshot.elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: snapshot.playbackRate,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
+        ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
 
     func update(
+        trackId: String? = nil,
+        generation: UInt64? = nil,
         title: String,
         artist: String,
         album: String,
@@ -99,18 +247,38 @@ final class NowPlayingService {
         clearArtwork: Bool = false,
         isLiked: Bool? = nil
     ) {
+        let resolvedTrackId = trackId ?? stateCoordinator.activeTrackId
+        let resolvedGen = generation ?? stateCoordinator.activeGeneration
+        guard let snapshot = stateCoordinator.applyUpdate(
+            trackId: resolvedTrackId,
+            generation: resolvedGen,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: duration,
+            elapsed: elapsed,
+            isPlaying: isPlaying,
+            playbackRate: playbackRate,
+            hasNewArtwork: artwork != nil,
+            clearArtwork: clearArtwork
+        ) else {
+            return
+        }
+
         if let isLiked {
             updateLikeStatus(isLiked)
         }
 
         let currentCenterInfo = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
         var info: [String: Any] = [
-            MPMediaItemPropertyTitle: title,
-            MPMediaItemPropertyArtist: artist,
-            MPMediaItemPropertyAlbumTitle: album,
-            MPMediaItemPropertyPlaybackDuration: duration,
-            MPNowPlayingInfoPropertyElapsedPlaybackTime: elapsed,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0
+            MPMediaItemPropertyTitle: snapshot.title,
+            MPMediaItemPropertyArtist: snapshot.artist,
+            MPMediaItemPropertyAlbumTitle: snapshot.album,
+            MPMediaItemPropertyPlaybackDuration: snapshot.duration,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: snapshot.elapsed,
+            MPNowPlayingInfoPropertyPlaybackRate: snapshot.playbackRate,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0,
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
         ]
         if let artwork {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: artwork.size) { _ in artwork }
@@ -494,3 +662,4 @@ final class NowPlayingService {
         return pixelBuffer
     }
 }
+#endif

@@ -1904,8 +1904,8 @@ impl FlowlyCore {
             let mut last_host = String::new();
             let (resp, ttfb_ms, active_url, active_client) = loop {
                 let url_t0 = std::time::Instant::now();
-                let (url, client) = if is_direct_url {
-                    (track_id.clone(), network::proxy::shared_direct_client())
+                let (url, client, use_shared_direct) = if is_direct_url {
+                    (track_id.clone(), network::proxy::shared_direct_client(), true)
                 } else {
                     let ym = self.yandex.read().await;
                     if ym.auth_epoch() != start_epoch {
@@ -1913,12 +1913,13 @@ impl FlowlyCore {
                             msg: "Account changed during progressive stream resolution".to_string(),
                         });
                     }
+                    let is_direct = ym.is_direct_proxy();
                     let url = ym.resolve_playback_url(&track_id).await?.ok_or_else(|| {
                         FlowlyError::NotFound {
                             msg: format!("No playback URL for track {track_id}"),
                         }
                     })?;
-                    (url, ym.client().clone())
+                    (url, ym.http_client(), is_direct)
                 };
                 total_url_ms += url_t0.elapsed().as_secs_f64() * 1000.0;
                 if let Ok(parsed) = url::Url::parse(&url) {
@@ -1927,7 +1928,15 @@ impl FlowlyCore {
 
                 let ttfb_t0 = std::time::Instant::now();
                 let (resp_res, attempt_retries) =
-                    network::proxy::send_idempotent_with_retry_counted(2, || client.get(&url).send()).await;
+                    network::proxy::send_idempotent_with_retry_counted(2, || {
+                        let req_client = if use_shared_direct {
+                            network::proxy::shared_direct_client()
+                        } else {
+                            client.clone()
+                        };
+                        req_client.get(&url).send()
+                    })
+                    .await;
                 total_retries = total_retries.saturating_add(attempt_retries as u32);
                 let resp = resp_res.map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
                 let ttfb_ms = ttfb_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2277,13 +2286,14 @@ impl FlowlyCore {
             };
         }
         let t0 = std::time::Instant::now();
-        self.rt.block_on(async {
-            network::doh::clear_dns_cache();
-            network::proxy::refresh_direct_client();
-            let mut ym = self.yandex.write().await;
+        network::doh::clear_dns_cache();
+        network::proxy::refresh_direct_client();
+        if let Ok(mut ym) = self.yandex.try_write() {
             ym.clear_resolve_cache();
             ym.refresh_http_client();
-        });
+        } else if let Ok(ym) = self.yandex.try_read() {
+            ym.clear_resolve_cache();
+        }
         let reason = if network_changed && idle_secs >= 60 {
             "foreground_idle_and_network_change"
         } else if network_changed {
@@ -2489,8 +2499,8 @@ impl FlowlyCore {
 
             let out_path = loop {
                 let url_t0 = std::time::Instant::now();
-                let (url, client) = if is_direct_url {
-                    (track_id.clone(), network::proxy::shared_direct_client())
+                let (url, client, use_shared_direct) = if is_direct_url {
+                    (track_id.clone(), network::proxy::shared_direct_client(), true)
                 } else {
                     let ym = self.yandex.read().await;
                     if ym.auth_epoch() != start_epoch {
@@ -2498,12 +2508,13 @@ impl FlowlyCore {
                             msg: "Account changed during track resolution".to_string(),
                         });
                     }
+                    let is_direct = ym.is_direct_proxy();
                     let url = ym.resolve_playback_url(&track_id).await?.ok_or_else(|| {
                         FlowlyError::NotFound {
                             msg: format!("No playback URL for track {track_id}"),
                         }
                     })?;
-                    (url, ym.client().clone())
+                    (url, ym.http_client(), is_direct)
                 };
                 total_url_ms += url_t0.elapsed().as_secs_f64() * 1000.0;
                 if let Ok(parsed) = url::Url::parse(&url) {
@@ -2512,7 +2523,15 @@ impl FlowlyCore {
 
                 let ttfb_t0 = std::time::Instant::now();
                 let (resp_res, attempt_retries) =
-                    network::proxy::send_idempotent_with_retry_counted(2, || client.get(&url).send()).await;
+                    network::proxy::send_idempotent_with_retry_counted(2, || {
+                        let req_client = if use_shared_direct {
+                            network::proxy::shared_direct_client()
+                        } else {
+                            client.clone()
+                        };
+                        req_client.get(&url).send()
+                    })
+                    .await;
                 retries = retries.saturating_add(attempt_retries as u32);
                 let resp = resp_res.map_err(|e| FlowlyError::Network { msg: e.to_string() })?;
                 last_ttfb_ms = ttfb_t0.elapsed().as_secs_f64() * 1000.0;
@@ -2671,6 +2690,43 @@ mod core_phase11c_tests {
         assert!(net_rec.did_refresh);
         assert_eq!(net_rec.reason, "network_recovered");
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn prepare_network_for_resume_does_not_block_on_yandex_read_lock() {
+        let base = std::env::temp_dir().join(format!("flowly_resume_nonblock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let core = std::sync::Arc::new(
+            FlowlyCore::new(
+                base.to_string_lossy().to_string(),
+                base.join("cache").to_string_lossy().to_string(),
+            )
+            .unwrap(),
+        );
+
+        // Hold yandex read lock on runtime (simulating an in-flight stalled request)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let core_bg = std::sync::Arc::clone(&core);
+        let handle = std::thread::spawn(move || {
+            core_bg.rt.block_on(async {
+                let _guard = core_bg.yandex.read().await;
+                let _ = tx.send(());
+                tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+            });
+        });
+        rx.recv().unwrap();
+
+        let t0 = std::time::Instant::now();
+        let res = core.prepare_network_for_resume(0, true);
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert!(res.did_refresh);
+        assert!(
+            elapsed_ms < 200,
+            "prepare_network_for_resume blocked for {elapsed_ms}ms behind yandex read lock!"
+        );
+
+        handle.join().unwrap();
         let _ = std::fs::remove_dir_all(&base);
     }
 

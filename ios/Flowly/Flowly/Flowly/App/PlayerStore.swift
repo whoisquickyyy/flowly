@@ -295,6 +295,9 @@ final class PlayerStore {
         return queue[idx + 1]
     }
     private var networkMonitor: NWPathMonitor?
+    @ObservationIgnored private var networkRouteTracker = NetworkRouteTracker()
+    @ObservationIgnored private var networkRouteDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var networkRecoveryGeneration: UInt64 = 0
     @ObservationIgnored private var saveStateTask: Task<Void, Never>?
     @ObservationIgnored private var saveStateGeneration: UInt64 = 0
 
@@ -787,6 +790,8 @@ final class PlayerStore {
             guard let self, let track = self.currentTrack else { return }
             PerformanceCoordinator.shared.handoffAndSeekDiagnostics.uiPositionSec = actualSec
             self.nowPlaying.update(
+                trackId: track.id,
+                generation: self.artworkGeneration,
                 title: track.title,
                 artist: track.artist,
                 album: track.album,
@@ -2086,7 +2091,18 @@ final class PlayerStore {
         isLoadingTrack = true
         errorMessage = nil
 
-        nowPlaying.resetForTrackSwitch(trackId: track.id, generation: myArtGen)
+        nowPlaying.resetForTrackSwitch(
+            trackId: track.id,
+            generation: myArtGen,
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            duration: Double(track.durationSec),
+            elapsed: max(0, startAtOverride ?? 0),
+            isPlaying: false,
+            playbackRate: audioEngine.basePlaybackRate,
+            isLiked: isCurrentLiked
+        )
 
         if !useCrossfade {
             audioEngine.stopForTrackSwitch()
@@ -2360,11 +2376,13 @@ final class PlayerStore {
                             isLoadingTrack = false
                             activeAudioBadge = audioEngine.activeAudioDetails?.categoryLabel ?? "Standard"
                             nowPlaying.update(
+                                trackId: track.id,
+                                generation: myArtGen,
                                 title: track.title,
                                 artist: track.artist,
                                 album: track.album,
                                 duration: audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(track.durationSec),
-                                elapsed: 0,
+                                elapsed: max(0, startAtOverride ?? 0),
                                 isPlaying: true,
                                 playbackRate: audioEngine.basePlaybackRate,
                                 artwork: currentArtwork,
@@ -2631,11 +2649,13 @@ final class PlayerStore {
             }
 
             nowPlaying.update(
+                trackId: track.id,
+                generation: myArtGen,
                 title: track.title,
                 artist: track.artist,
                 album: track.album,
                 duration: audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(track.durationSec),
-                elapsed: 0,
+                elapsed: max(0, startAtOverride ?? 0),
                 isPlaying: true,
                 playbackRate: audioEngine.basePlaybackRate,
                 artwork: currentArtwork,
@@ -2822,6 +2842,8 @@ final class PlayerStore {
         saveState()
         if let track = currentTrack {
             nowPlaying.update(
+                trackId: track.id,
+                generation: artworkGeneration,
                 title: track.title,
                 artist: track.artist,
                 album: track.album,
@@ -2896,6 +2918,16 @@ final class PlayerStore {
             } else {
                 "other"
             }
+            let interfaceNames = path.availableInterfaces.map { "\($0.name):\($0.type)" }
+            let gateways = path.gateways.map(\.debugDescription)
+            let signature = NetworkRouteSignature(
+                isSatisfied: satisfied,
+                interfaceKind: interfaceKind,
+                interfaceNames: interfaceNames,
+                gateways: gateways,
+                isExpensive: path.isExpensive,
+                isConstrained: path.isConstrained
+            )
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let recovered = !self.wasNetworkSatisfied && satisfied
@@ -2906,19 +2938,46 @@ final class PlayerStore {
                 if satisfied {
                     self.lastNetworkInterfaceKind = interfaceKind
                 }
-                if recovered || interfaceChanged {
+
+                guard self.networkRouteTracker.evaluate(signature) else { return }
+                self.networkRouteDebounceTask?.cancel()
+                self.networkRecoveryGeneration &+= 1
+                let recoveryGen = self.networkRecoveryGeneration
+
+                self.networkRouteDebounceTask = Task { @MainActor [weak self] in
+                    // Coalesce rapid VPN handshake / Wi-Fi<->LTE flaps (180ms)
+                    try? await Task.sleep(for: .milliseconds(180))
+                    guard !Task.isCancelled,
+                          let self,
+                          self.networkRecoveryGeneration == recoveryGen else { return }
+
+                    let routeReason = interfaceChanged && !recovered
+                        ? "interface_\(interfaceKind)"
+                        : (recovered ? "network_recovered" : "route_changed_\(interfaceKind)")
+
+                    // Cancel hung non-active preload/analysis tasks without touching active playback, queue, or auth
+                    let activeId = self.currentTrack?.id
+                    for (pid, pTask) in self.activePreloadTasks where pid != activeId {
+                        pTask.cancel()
+                    }
                     if let core = self.core {
                         let res = await Task.detached(priority: .userInitiated) {
-                            core.prepareNetworkForResume(idleSecs: 0, networkChanged: true)
+                            await TrackAnalyzer.shared.cancelBackgroundAnalysis(except: activeId)
+                            return core.prepareNetworkForResume(idleSecs: 0, networkChanged: true)
                         }.value
+                        guard !Task.isCancelled, self.networkRecoveryGeneration == recoveryGen else { return }
                         var rd = PerformanceCoordinator.shared.resumeDiagnostics
-                        rd.lastReconnectReason = interfaceChanged && !recovered ? "interface_\(interfaceKind)" : res.reason
+                        rd.lastReconnectReason = routeReason
                         if res.didRefresh {
                             rd.staleConnectionRecoveries += 1
                         }
                         rd.lastTimeToReadyMs = res.timeToReadyMs
                         rd.lastResumeAt = ISO8601DateFormatter().string(from: Date())
                         PerformanceCoordinator.shared.resumeDiagnostics = rd
+                        PerformanceCoordinator.shared.recordEvent(
+                            category: "NetRoute",
+                            message: String(format: "reason=%@ ready=%.1fms ifaces=%d", routeReason, res.timeToReadyMs, signature.interfaceNames.count)
+                        )
                     }
                     if self.authState == .offlineAuthenticated,
                        let tok = KeychainHelper.load(key: Self.tokenKey),
@@ -2955,6 +3014,8 @@ final class PlayerStore {
         }
         if let track = currentTrack {
             nowPlaying.update(
+                trackId: track.id,
+                generation: artworkGeneration,
                 title: track.title,
                 artist: track.artist,
                 album: track.album,
@@ -5426,7 +5487,20 @@ final class PlayerStore {
                 self.artworkTask?.cancel()
                 self.artworkGeneration &+= 1
                 let artGen = self.artworkGeneration
-                self.nowPlaying.resetForTrackSwitch(trackId: toId, generation: artGen)
+                let handoffDuration = self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(nextTrack.durationSec)
+                let handoffElapsed = max(self.audioEngine.currentTimeSec, plan.inStartSourceSec)
+                self.nowPlaying.resetForTrackSwitch(
+                    trackId: toId,
+                    generation: artGen,
+                    title: nextTrack.title,
+                    artist: nextTrack.artist,
+                    album: nextTrack.album,
+                    duration: handoffDuration,
+                    elapsed: handoffElapsed,
+                    isPlaying: true,
+                    playbackRate: self.audioEngine.basePlaybackRate,
+                    isLiked: self.isLiked(toId)
+                )
                 self.artworkTask = Task { await self.loadArtwork(for: nextTrack, generation: artGen) }
                 self.lyricsTask?.cancel()
                 self.lyricsGeneration &+= 1
@@ -5440,11 +5514,13 @@ final class PlayerStore {
                     self.videoshotTask = Task { await self.loadVideoshot(for: nextTrack, generation: artGen) }
                 }
                 self.nowPlaying.update(
+                    trackId: toId,
+                    generation: artGen,
                     title: nextTrack.title,
                     artist: nextTrack.artist,
                     album: nextTrack.album,
-                    duration: self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(nextTrack.durationSec),
-                    elapsed: plan.inStartSourceSec,
+                    duration: handoffDuration,
+                    elapsed: handoffElapsed,
                     isPlaying: true,
                     playbackRate: self.audioEngine.basePlaybackRate,
                     artwork: self.currentArtwork,
@@ -5521,7 +5597,13 @@ final class PlayerStore {
                 if nextProgressiveStream != nil || nextURL != nil {
                     let livePos = self.audioEngine.liveCurrentTimeSec()
                     let rem = fromDur - livePos
-                    if rem > 0.25 {
+                    let allowImmediate = AutoMixTransitionCoordinator.shouldAllowImmediateRecovery(
+                        livePos: livePos,
+                        fromDur: fromDur,
+                        plannedOutStartSec: plan.outStartSourceSec,
+                        crossfadeLeadSec: self.audioEngine.crossfadeLeadSec
+                    )
+                    if rem > 0.25 && allowImmediate {
                         let immediateDur = min(max(self.crossfadeSec, 2.0), max(0.2, rem - 0.12))
                         var immediatePlan = plan
                         immediatePlan.strategy = .smoothFade
@@ -5554,10 +5636,42 @@ final class PlayerStore {
                             self.currentTrack = nextTrack
                             self.uncutStatus = (self.resolvedPathCache[toId]?.isClean == true) ? .confirmedUncut : .unknownOriginal
                             self.activeTransitionCue = nil
-                self.shadowPlanUpgradedKey = nil
-                self.trackStartedAtMonotonic = CACurrentMediaTime()
-                PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
+                            self.shadowPlanUpgradedKey = nil
+                            self.trackStartedAtMonotonic = CACurrentMediaTime()
+                            PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
                             self.isCurrentLiked = self.isLiked(toId)
+                            self.artworkTask?.cancel()
+                            self.artworkGeneration &+= 1
+                            let artGen = self.artworkGeneration
+                            let recDur = self.audioEngine.durationSec > 0 ? self.audioEngine.durationSec : Double(nextTrack.durationSec)
+                            let recElapsed = max(self.audioEngine.currentTimeSec, immediatePlan.inStartSourceSec)
+                            self.nowPlaying.resetForTrackSwitch(
+                                trackId: toId,
+                                generation: artGen,
+                                title: nextTrack.title,
+                                artist: nextTrack.artist,
+                                album: nextTrack.album,
+                                duration: recDur,
+                                elapsed: recElapsed,
+                                isPlaying: true,
+                                playbackRate: self.audioEngine.basePlaybackRate,
+                                isLiked: self.isCurrentLiked
+                            )
+                            self.artworkTask = Task { await self.loadArtwork(for: nextTrack, generation: artGen) }
+                            self.nowPlaying.update(
+                                trackId: toId,
+                                generation: artGen,
+                                title: nextTrack.title,
+                                artist: nextTrack.artist,
+                                album: nextTrack.album,
+                                duration: recDur,
+                                elapsed: recElapsed,
+                                isPlaying: true,
+                                playbackRate: self.audioEngine.basePlaybackRate,
+                                artwork: self.currentArtwork,
+                                clearArtwork: self.currentArtwork == nil,
+                                isLiked: self.isCurrentLiked
+                            )
                             if let nextStream = nextProgressiveStream {
                                 self.startProgressiveStreamObserver(
                                     streamInfo: nextStream,
@@ -5987,7 +6101,7 @@ final class PlayerStore {
         let fromEffKey = effectiveAnalysisKey(for: fromId)
         let toEffKey = effectiveAnalysisKey(for: toId)
         let fromDur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(current.durationSec)
-        let fromPos = audioEngine.currentTimeSec
+        let fromPos = audioEngine.liveCurrentTimeSec()
         let toDur = Double(nextTrack.durationSec)
         let gen = shadowQueueGeneration
         let epoch = UInt64(authGeneration)
@@ -6239,10 +6353,12 @@ final class PlayerStore {
             coverPalette = palette
 
             nowPlaying.update(
+                trackId: track.id,
+                generation: generation,
                 title: track.title,
                 artist: track.artist,
                 album: track.album,
-                duration: audioEngine.durationSec,
+                duration: audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(track.durationSec),
                 elapsed: audioEngine.currentTimeSec,
                 isPlaying: audioEngine.isPlaying,
                 playbackRate: audioEngine.basePlaybackRate,

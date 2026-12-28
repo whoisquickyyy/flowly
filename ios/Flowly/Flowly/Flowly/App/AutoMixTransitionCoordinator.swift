@@ -178,4 +178,24 @@ final class AutoMixTransitionCoordinator {
         lastCancelReason = "not_scheduled_at_approaching_end"
         return .triggerFallback(reason: "not_scheduled_at_approaching_end")
     }
+
+    /// Immediate fallback crossfade (`livePos + 0.08`) is ONLY safe when playback has
+    /// actually reached the planned transition window or is within `crossfadeLeadSec` of track end.
+    static func shouldAllowImmediateRecovery(
+        livePos: Double,
+        fromDur: Double,
+        plannedOutStartSec: Double,
+        crossfadeLeadSec: Double
+    ) -> Bool {
+        guard livePos.isFinite, fromDur.isFinite, fromDur > 0 else { return false }
+        let remaining = max(0.0, fromDur - livePos)
+        let leadWindow = max(crossfadeLeadSec, 2.0)
+        if remaining <= leadWindow {
+            return true
+        }
+        if plannedOutStartSec.isFinite && plannedOutStartSec > 0 {
+            return livePos >= (plannedOutStartSec - 1.5)
+        }
+        return false
+    }
 }

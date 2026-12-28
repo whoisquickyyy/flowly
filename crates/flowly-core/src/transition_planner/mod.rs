@@ -946,6 +946,50 @@ mod tests {
     }
 
     #[test]
+    fn premature_tail_cue_never_schedules_transition_near_track_start_in_any_mode() {
+        let engine = TransitionPlannerEngine::new();
+        // Simulate a 200s track whose tail_cue_sec was detected early (e.g. quiet breakdown at 14s)
+        let mut f = make_analysis("early_a", Some(124.0), Some("8A"), Some(-14.0), 200.0);
+        f.tail_cue_sec = 14.0;
+        f.tail_vocal = 0.05;
+        f.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 12.0, energy: 0.30, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 12.0, end_sec: 48.0, energy: 0.65, label: "verse".into(), vocal_density: 0.3, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.2 },
+            TrackPhraseSegment { start_sec: 48.0, end_sec: 90.0, energy: 0.85, label: "chorus".into(), vocal_density: 0.3, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.85 },
+            TrackPhraseSegment { start_sec: 90.0, end_sec: 135.0, energy: 0.65, label: "verse".into(), vocal_density: 0.3, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.3 },
+            TrackPhraseSegment { start_sec: 135.0, end_sec: 200.0, energy: 0.88, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.90, repetition_score: 0.90 },
+        ];
+        let mut t = make_analysis("early_b", Some(124.0), Some("8A"), Some(-14.0), 190.0);
+        t.phrases = f.phrases.clone();
+
+        for mode in [AutoMixTimelineMode::Classic, AutoMixTimelineMode::Intelligent, AutoMixTimelineMode::DjMix] {
+            let mut req = base_req(Some(f.clone()), Some(t.clone()));
+            req.from_track_id = "early_a".into();
+            req.to_track_id = "early_b".into();
+            req.from_duration_sec = 200.0;
+            req.from_position_sec = 2.0;
+            req.to_duration_sec = 190.0;
+            req.settings.timeline_mode = mode;
+
+            let p = engine.plan(&req);
+            assert!(
+                p.out_start_source_sec >= 50.0,
+                "Mode {:?} scheduled premature transition at {:.2}s on 200s track",
+                mode,
+                p.out_start_source_sec
+            );
+            if mode != AutoMixTimelineMode::DjMix {
+                assert!(
+                    p.out_end_source_sec >= 165.0,
+                    "Mode {:?} must exit near end of 200s track, got {:.2}s",
+                    mode,
+                    p.out_end_source_sec
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recommend_dsp_preset_selects_intelligent_presets_for_normal_energy_tracks() {
         let mut f = make_analysis("r1", Some(124.0), Some("8A"), Some(-14.0), 180.0);
         f.average_energy = 0.38;

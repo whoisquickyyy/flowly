@@ -41,6 +41,17 @@ fn shared_cache() -> Arc<RwLock<HashMap<String, CachedEntry>>> {
 pub fn clear_dns_cache() {
     if let Ok(mut cache) = shared_cache().try_write() {
         cache.clear();
+    } else {
+        // Fallback if a reader is active: replace entries via blocking_write when safe,
+        // or spawn a short-lived clear on tokio if inside runtime.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let cache = shared_cache();
+            handle.spawn(async move {
+                cache.write().await.clear();
+            });
+        } else {
+            shared_cache().blocking_write().clear();
+        }
     }
 }
 
@@ -209,31 +220,48 @@ fn parse_dns_wire_response(buf: &[u8]) -> Option<(Vec<IpAddr>, u64)> {
 
 /// Встроенный DNS-over-HTTPS (DoH) резолвер с поддержкой RFC 8484 wire-format и JSON API.
 pub struct DohResolver {
-    doh_client: Client,
+    doh_client: Arc<std::sync::RwLock<Client>>,
     cache: Arc<RwLock<HashMap<String, CachedEntry>>>,
 }
 
 impl DohResolver {
-    pub fn new() -> Self {
-        let doh_client = Client::builder()
+    fn build_doh_client() -> Client {
+        Client::builder()
             .connect_timeout(Duration::from_millis(1200))
             .timeout(Duration::from_millis(1500))
             .http1_only()
             .tcp_nodelay(true)
             .no_proxy()
             .build()
-            .unwrap_or_else(|_| Client::new());
+            .unwrap_or_else(|_| Client::new())
+    }
+
+    pub fn new() -> Self {
         Self {
-            doh_client,
+            doh_client: Arc::new(std::sync::RwLock::new(Self::build_doh_client())),
             cache: shared_cache(),
         }
+    }
+
+    pub fn refresh_doh_client(&self) {
+        let fresh = Self::build_doh_client();
+        if let Ok(mut g) = self.doh_client.write() {
+            *g = fresh;
+        }
+    }
+
+    fn current_doh_client(&self) -> Client {
+        self.doh_client
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Client::new())
     }
 
     async fn query_doh_endpoint(&self, endpoint: &str, host: &str) -> Option<(Vec<IpAddr>, u64)> {
         // 1. Сначала пробуем RFC 8484 wire-format (поддерживается всеми DoH серверами)
         let wire_query = build_dns_a_query(host);
-        match self
-            .doh_client
+        let client = self.current_doh_client();
+        match client
             .post(endpoint)
             .header("Content-Type", "application/dns-message")
             .header("Accept", "application/dns-message")
@@ -255,8 +283,7 @@ impl DohResolver {
         }
 
         // 2. Fallback на JSON DoH API (если сервер предпочитает application/dns-json)
-        let resp = self
-            .doh_client
+        let resp = client
             .get(endpoint)
             .query(&[("name", host), ("type", "A")])
             .header("Accept", "application/dns-json")

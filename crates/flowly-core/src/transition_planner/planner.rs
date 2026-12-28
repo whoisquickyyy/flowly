@@ -192,11 +192,11 @@ fn select_musical_exit_end(
 
     let mut candidates: Vec<(f64, f64)> = vec![(from_dur, 0.2)]; // (end_sec, score)
 
-    // Candidate from tail_cue_sec (energy drop / outro)
+    // Candidate from tail_cue_sec (energy drop / outro) — only valid inside the tail window
     let tail_end = (fa.tail_cue_sec + duration_sec * 0.65).clamp(min_end, from_dur);
-    let tail_skip = (from_dur - tail_end).clamp(0.0, 32.0);
-    if tail_skip >= 4.0 && fa.tail_vocal < 0.45 {
-        let mut s = 0.55 + (tail_skip / 30.0).min(0.35);
+    let raw_tail_skip = from_dur - tail_end;
+    if (4.0..=36.0).contains(&raw_tail_skip) && fa.tail_vocal < 0.45 {
+        let mut s = 0.55 + (raw_tail_skip / 30.0).min(0.35);
         if fa.tail_vocal < 0.25 {
             s += 0.20;
         }

@@ -2221,6 +2221,9 @@ final class AudioEngineManager {
         isPlaying = false
         stopPositionTimer()
         currentTimeSec = 0
+        durationSec = 0
+        approachingEndFired = false
+        prepTransitionFired = false
     }
 
     func togglePlayPause() {

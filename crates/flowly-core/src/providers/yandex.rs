@@ -417,6 +417,18 @@ impl YandexMusicProvider {
         }
     }
 
+    pub fn is_direct_proxy(&self) -> bool {
+        self.proxy.mode == crate::models::ProxyMode::Direct
+    }
+
+    pub fn http_client(&self) -> Client {
+        if self.proxy.mode == crate::models::ProxyMode::Direct {
+            crate::network::proxy::shared_direct_client()
+        } else {
+            self.client.clone()
+        }
+    }
+
     pub fn quality(&self) -> u8 {
         self.quality
     }
