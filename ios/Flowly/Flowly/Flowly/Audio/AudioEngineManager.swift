@@ -2240,6 +2240,9 @@ final class AudioEngineManager {
                 isPlaying = false
                 wasPlayingBeforeInterruption = false
                 stopPositionTimer()
+                if engine.isRunning {
+                    engine.pause()
+                }
                 onPlaybackStateChanged?(false)
             } else {
                 do {
@@ -2270,17 +2273,29 @@ final class AudioEngineManager {
             isPlaying = false
             wasPlayingBeforeInterruption = false
             stopPositionTimer()
+            if engine.isRunning {
+                engine.pause()
+            }
             onPlaybackStateChanged?(false)
         } else {
             do {
                 try? AVAudioSession.sharedInstance().setActive(true)
-                if !engine.isRunning {
+                let wasStopped = !engine.isRunning
+                if wasStopped {
                     try engine.start()
                 }
-                node.play()
-                isPlaying = true
+                // If iOS reclaimed/stopped the engine while paused, re-schedule the file at currentTimeSec
+                // so AVAudioPlayerNode never plays an empty schedule.
+                if wasStopped && node.lastRenderTime == nil {
+                    let resumeAt = currentTimeSec
+                    isPlaying = true
+                    seek(to: resumeAt)
+                } else {
+                    node.play()
+                    isPlaying = true
+                    startPositionTimer()
+                }
                 wasPlayingBeforeInterruption = false
-                startPositionTimer()
                 onPlaybackStateChanged?(true)
             } catch {
                 PerformanceCoordinator.shared.recordEvent(category: "Audio", message: "File resume failed: \(error.localizedDescription)")

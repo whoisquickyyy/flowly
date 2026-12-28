@@ -216,22 +216,34 @@ final class NowPlayingService {
         onSeek: @escaping (TimeInterval) -> Void,
         onLike: @escaping () -> Void
     ) {
+        runOnMainSync {
+            UIApplication.shared.beginReceivingRemoteControlEvents()
+        }
         commandCenter.playCommand.isEnabled = true
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.playCommand.addTarget { [weak self] _ in
-            self?.runOnMainSync { onPlay() }
+            self?.runOnMainSync {
+                PerformanceCoordinator.shared.recordEvent(category: "RemoteCmd", message: "playCommand")
+                onPlay()
+            }
             return .success
         }
         commandCenter.pauseCommand.isEnabled = true
         commandCenter.pauseCommand.removeTarget(nil)
         commandCenter.pauseCommand.addTarget { [weak self] _ in
-            self?.runOnMainSync { onPause() }
+            self?.runOnMainSync {
+                PerformanceCoordinator.shared.recordEvent(category: "RemoteCmd", message: "pauseCommand")
+                onPause()
+            }
             return .success
         }
         commandCenter.togglePlayPauseCommand.isEnabled = true
         commandCenter.togglePlayPauseCommand.removeTarget(nil)
         commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
-            self?.runOnMainSync { onTogglePlayPause() }
+            self?.runOnMainSync {
+                PerformanceCoordinator.shared.recordEvent(category: "RemoteCmd", message: "togglePlayPauseCommand")
+                onTogglePlayPause()
+            }
             return .success
         }
         commandCenter.nextTrackCommand.isEnabled = true
