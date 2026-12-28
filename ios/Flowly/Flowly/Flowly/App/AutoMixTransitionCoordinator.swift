@@ -198,4 +198,28 @@ final class AutoMixTransitionCoordinator {
         }
         return false
     }
+
+    /// Normal seeks before the planned transition point preserve the existing valid cue points
+    /// (even if `.scheduled` — execution re-arms at `transitionPrepLeadSec` without replanning cues).
+    /// Full replanning is only needed when seeking past the cue, during active `.mixing`, or when next track changed.
+    static func shouldReplanAfterSeek(
+        seekToSec: Double,
+        existingCueOutStartSec: Double?,
+        existingIncomingTrackId: String?,
+        nextTrackId: String?,
+        isCurrentlyMixing: Bool
+    ) -> Bool {
+        if isCurrentlyMixing {
+            return true
+        }
+        guard let existingOut = existingCueOutStartSec,
+              let existingNext = existingIncomingTrackId,
+              let nextTrackId,
+              existingNext == nextTrackId,
+              existingOut.isFinite,
+              existingOut > 0 else {
+            return true
+        }
+        return seekToSec >= (existingOut - 1.5)
+    }
 }

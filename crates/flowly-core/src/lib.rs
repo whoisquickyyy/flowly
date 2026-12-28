@@ -1716,9 +1716,9 @@ impl FlowlyCore {
         })
     }
 
-    /// Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
+    /// Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet or currently writing).
     pub fn resolve_clean_track_id(&self, track_id: String) -> Option<String> {
-        let guard = self.censor_map.blocking_read();
+        let guard = self.censor_map.try_read().ok()?;
         let map = guard.as_ref()?;
         let raw = track_id.strip_prefix("ym:").unwrap_or(&track_id);
         map.get(raw).cloned()
@@ -1849,36 +1849,37 @@ impl FlowlyCore {
         self.rt.block_on(async {
             let is_direct_url =
                 track_id.starts_with("http://") || track_id.starts_with("https://");
-            let (start_epoch, account_scope, quality) = {
-                let ym = self.yandex.read().await;
-                (ym.auth_epoch(), ym.account_scope(), ym.quality())
+            let fast_scope = self.cached_scope.read().map(|g| g.clone()).unwrap_or_else(|_| "ym_anon".to_string());
+            let fast_quality = self.cached_quality.load(Ordering::Relaxed);
+
+            let make_cache_key = |scope: &str, q: u8| -> String {
+                if is_direct_url {
+                    use md5::{Digest, Md5};
+                    let mut h = Md5::new();
+                    h.update(track_id.as_bytes());
+                    format!("public_direct_{:x}", h.finalize())
+                } else {
+                    let safe_id: String = track_id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    format!("{scope}_ym_q{q}_{safe_id}")
+                }
             };
 
-            let cache_key: String = if is_direct_url {
-                use md5::{Digest, Md5};
-                let mut h = Md5::new();
-                h.update(track_id.as_bytes());
-                format!("public_direct_{:x}", h.finalize())
-            } else {
-                let safe_id: String = track_id
-                    .chars()
-                    .map(|c| {
-                        if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                            c
-                        } else {
-                            '_'
-                        }
-                    })
-                    .collect();
-                format!("{account_scope}_ym_q{quality}_{safe_id}")
-            };
-
-            if let Some(hit) = self.ios_audio_cache.lookup(&cache_key) {
+            let fast_key = make_cache_key(&fast_scope, fast_quality);
+            if let Some(hit) = self.ios_audio_cache.lookup(&fast_key) {
                 return Ok(FfiProgressiveStreamInfo {
                     stream_id: 0,
                     raw_ptr: 0,
                     generation: 0,
-                    cache_key,
+                    cache_key: fast_key,
                     cached_path: Some(hit.to_string_lossy().to_string()),
                     sample_rate: 0,
                     channels: 0,
@@ -1896,6 +1897,38 @@ impl FlowlyCore {
                     buffer_ready_ms: 0.0,
                     retries_count: 0,
                 });
+            }
+
+            let (start_epoch, account_scope, quality) = {
+                let ym = self.yandex.read().await;
+                (ym.auth_epoch(), ym.account_scope(), ym.quality())
+            };
+            let cache_key = make_cache_key(&account_scope, quality);
+            if cache_key != fast_key {
+                if let Some(hit) = self.ios_audio_cache.lookup(&cache_key) {
+                    return Ok(FfiProgressiveStreamInfo {
+                        stream_id: 0,
+                        raw_ptr: 0,
+                        generation: 0,
+                        cache_key,
+                        cached_path: Some(hit.to_string_lossy().to_string()),
+                        sample_rate: 0,
+                        channels: 0,
+                        codec_name: String::new(),
+                        bit_depth: None,
+                        bitrate_kbps: None,
+                        is_lossless: false,
+                        is_seekable: true,
+                        endpoint_host: "cache://AudioCacheV2".to_string(),
+                        url_resolve_ms: 0.0,
+                        http_ttfb_ms: 0.0,
+                        initial_buffer_ms: 0.0,
+                        probe_ms: 0.0,
+                        first_pcm_ms: 0.0,
+                        buffer_ready_ms: 0.0,
+                        retries_count: 0,
+                    });
+                }
             }
 
             let mut retried_expired = false;

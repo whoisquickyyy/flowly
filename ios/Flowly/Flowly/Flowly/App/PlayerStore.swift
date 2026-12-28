@@ -2114,10 +2114,15 @@ final class PlayerStore {
             audioEngine.stopForTrackSwitch()
         }
 
-        artworkTask = Task { await loadArtwork(for: track, generation: myArtGen) }
-        Task { await checkAi(tracks: [track]) }
-        if videoshotsEnabled && currentVideoshotURL == nil && !PerformanceCoordinator.shared.isFrequentSkipMode {
-            videoshotTask = Task { await loadVideoshot(for: track, generation: myArtGen) }
+        // Defer secondary metadata/artwork/videoshot requests until after audio starts (or local path resolves)
+        // so they never compete with cold-start audio TTFA.
+        let triggerSecondaryMetadata = { [weak self] in
+            guard let self, self.trackLoadGeneration == myGen, self.artworkGeneration == myArtGen else { return }
+            self.artworkTask = Task { await self.loadArtwork(for: track, generation: myArtGen) }
+            Task { await self.checkAi(tracks: [track]) }
+            if self.videoshotsEnabled && self.currentVideoshotURL == nil && !PerformanceCoordinator.shared.isFrequentSkipMode {
+                self.videoshotTask = Task { await self.loadVideoshot(for: track, generation: myArtGen) }
+            }
         }
 
         do {
@@ -2155,7 +2160,7 @@ final class PlayerStore {
                     let fastResult: String? = await withTaskGroup(of: String?.self) { group in
                         group.addTask { await inflight.value }
                         group.addTask {
-                            try? await Task.sleep(nanoseconds: 250_000_000)
+                            try? await Task.sleep(nanoseconds: 35_000_000)
                             return nil
                         }
                         let first = await group.next() ?? nil
@@ -2201,8 +2206,8 @@ final class PlayerStore {
                 cancelTransitionPreRender()
                 Task.detached(priority: .userInitiated) { [tid = track.id] in
                     core.cancelAllPreloadDownloads(exceptTrackId: tid)
+                    await TrackAnalyzer.shared.cancelBackgroundAnalysis(except: tid)
                 }
-                await TrackAnalyzer.shared.cancelBackgroundAnalysis(except: track.id)
                 progressiveObserverTask?.cancel()
                 progressiveObserverTask = nil
 
@@ -2404,6 +2409,7 @@ final class PlayerStore {
                                 )
                             }
                             preloadNextTrack()
+                            triggerSecondaryMetadata()
                             saveState()
                             startProgressiveStreamObserver(
                                 streamInfo: info,
@@ -2678,8 +2684,10 @@ final class PlayerStore {
             }
 
             preloadNextTrack()
+            triggerSecondaryMetadata()
             saveState()
         } catch {
+            triggerSecondaryMetadata()
             isLoadingTrack = false
             if !Task.isCancelled,
                Self.isPermanentTrackUnavailabilityError(error) {
@@ -3041,15 +3049,40 @@ final class PlayerStore {
     }
 
     func seek(to seconds: Double) {
-        cancelTransitionPreRender()
-        shadowPlanUpgradedKey = nil
+        let isCurrentlyMixing = (audioEngine.transitionState == .mixing)
+        let nextTrackId: String? = {
+            guard let cur = currentTrack,
+                  let idx = queue.firstIndex(where: { $0.id == cur.id }),
+                  idx + 1 < queue.count else { return nil }
+            return queue[idx + 1].id
+        }()
+        let needsReplan = AutoMixTransitionCoordinator.shouldReplanAfterSeek(
+            seekToSec: seconds,
+            existingCueOutStartSec: activeTransitionCue?.outStartSourceSec,
+            existingIncomingTrackId: activeTransitionCue?.incomingTrackId,
+            nextTrackId: nextTrackId,
+            isCurrentlyMixing: isCurrentlyMixing
+        )
+
+        if needsReplan {
+            cancelTransitionPreRender()
+        }
         audioEngine.seek(to: seconds)
-        if audioEngine.transitionState == .cancelled || audioEngine.transitionState == .idle {
+        if needsReplan {
+            let reason = isCurrentlyMixing
+                ? "seek_during_active_mixing"
+                : (activeTransitionCue == nil ? "no_existing_cue" : "seek_past_cue_or_next_changed")
+            PerformanceCoordinator.shared.recordEvent(
+                category: "AutoMixPlan",
+                message: String(format: "Replan after seek (pos=%.1fs, reason=%@)", seconds, reason)
+            )
             activeTransitionCue = nil
-        shadowPlanUpgradedKey = nil
-        trackStartedAtMonotonic = CACurrentMediaTime()
-        PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
+            shadowPlanUpgradedKey = nil
+            trackStartedAtMonotonic = CACurrentMediaTime()
+            PerformanceCoordinator.shared.autoMixReadiness.transitionPlanReady = false
             scheduleShadowTransitionPlanIfPossible()
+            preloadNextTrack()
+        } else {
             preloadNextTrack()
         }
         if let track = currentTrack {

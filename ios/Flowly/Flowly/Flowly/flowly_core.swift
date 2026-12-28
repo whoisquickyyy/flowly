@@ -891,7 +891,7 @@ public protocol FlowlyCoreProtocol : AnyObject {
     func resolveAndCacheTrackForPreload(trackId: String) throws  -> FfiTrackResolveResult
     
     /**
-     * Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
+     * Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet or currently writing).
      */
     func resolveCleanTrackId(trackId: String)  -> String?
     
@@ -1601,7 +1601,7 @@ open func resolveAndCacheTrackForPreload(trackId: String)throws  -> FfiTrackReso
 }
     
     /**
-     * Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet).
+     * Non-blocking lookup in the in-memory censor map (returns `None` if not warmed yet or currently writing).
      */
 open func resolveCleanTrackId(trackId: String) -> String? {
     return try!  FfiConverterOptionString.lift(try! rustCall() {
@@ -10611,7 +10611,7 @@ private var initializationResult: InitializationResult = {
     if (uniffi_flowly_core_checksum_method_flowlycore_resolve_and_cache_track_for_preload() != 18433) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_flowly_core_checksum_method_flowlycore_resolve_clean_track_id() != 54946) {
+    if (uniffi_flowly_core_checksum_method_flowlycore_resolve_clean_track_id() != 13967) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_flowly_core_checksum_method_flowlycore_restore_wave_history() != 10050) {

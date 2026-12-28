@@ -990,6 +990,45 @@ mod tests {
     }
 
     #[test]
+    fn dj_mix_193s_track_does_not_exit_at_0_55_while_preserving_middle_to_middle() {
+        let engine = TransitionPlannerEngine::new();
+        // Mirrors clarion - Human Attire (3:13 = 193s) with early chorus at 45..70s and second chorus at 110..145s
+        let mut f = make_analysis("human_attire", Some(122.0), Some("8A"), Some(-9.5), 193.0);
+        f.phrases = vec![
+            TrackPhraseSegment { start_sec: 0.0, end_sec: 14.0, energy: 0.35, label: "intro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+            TrackPhraseSegment { start_sec: 14.0, end_sec: 44.0, energy: 0.60, label: "verse".into(), vocal_density: 0.3, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.2 },
+            TrackPhraseSegment { start_sec: 44.0, end_sec: 70.0, energy: 0.88, label: "chorus".into(), vocal_density: 0.25, vocal_confidence: 0.6, confidence: 0.94, repetition_score: 0.95 },
+            TrackPhraseSegment { start_sec: 70.0, end_sec: 110.0, energy: 0.65, label: "verse".into(), vocal_density: 0.3, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.3 },
+            TrackPhraseSegment { start_sec: 110.0, end_sec: 145.0, energy: 0.84, label: "chorus".into(), vocal_density: 0.2, vocal_confidence: 0.6, confidence: 0.88, repetition_score: 0.80 },
+            TrackPhraseSegment { start_sec: 145.0, end_sec: 193.0, energy: 0.32, label: "outro".into(), vocal_density: 0.1, vocal_confidence: 0.6, confidence: 0.85, repetition_score: 0.0 },
+        ];
+        let mut t = make_analysis("next_track", Some(122.0), Some("8A"), Some(-10.0), 190.0);
+        t.phrases = f.phrases.clone();
+
+        let mut req = base_req(Some(f), Some(t));
+        req.from_track_id = "human_attire".into();
+        req.to_track_id = "next_track".into();
+        req.from_duration_sec = 193.0;
+        req.from_position_sec = 2.0;
+        req.to_duration_sec = 190.0;
+        req.settings.timeline_mode = AutoMixTimelineMode::DjMix;
+
+        let p = engine.plan(&req);
+        // Must NOT chop off >70% of the track at 0:55 (55s)
+        assert!(
+            p.out_start_source_sec >= 85.0,
+            "DJ Mix exited prematurely at {:.2}s on 193s track",
+            p.out_start_source_sec
+        );
+        // Must still preserve middle-to-middle capability (before outro)
+        assert!(
+            p.out_end_source_sec <= 165.0,
+            "DJ Mix should allow middle-to-middle exit, got {:.2}s",
+            p.out_end_source_sec
+        );
+    }
+
+    #[test]
     fn recommend_dsp_preset_selects_intelligent_presets_for_normal_energy_tracks() {
         let mut f = make_analysis("r1", Some(124.0), Some("8A"), Some(-14.0), 180.0);
         f.average_energy = 0.38;

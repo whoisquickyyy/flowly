@@ -3621,7 +3621,7 @@ impl MusicProvider for YandexMusicProvider {
             raw_id
         );
         let info_resp = send_idempotent_with_retry(2, || {
-            self.client
+            self.http_client()
                 .get(&info_url)
                 .header("Authorization", format!("OAuth {}", token))
                 .send()
@@ -3760,7 +3760,7 @@ impl YandexMusicProvider {
         sg.pop();
 
         let resp = send_idempotent_with_retry(2, || {
-            self.client
+            self.http_client()
                 .get("https://api.music.yandex.net/get-file-info")
                 .header("Authorization", format!("OAuth {}", token))
                 .header("User-Agent", "Yandex-Music-API")

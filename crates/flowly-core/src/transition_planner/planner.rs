@@ -305,11 +305,11 @@ fn select_musical_entry_start(
 }
 
 fn adaptive_min_listen_sec(from_a: Option<&AudioAnalysisV2>, from_dur: f64) -> f64 {
-    let base = (from_dur * 0.28).clamp(18.0, 42.0);
+    let base = (from_dur * 0.34).clamp(18.0, 68.0);
     if let Some(fa) = from_a {
         if fa.phrases.len() >= 2 {
             let first_main_end = fa.phrases[1].end_sec;
-            return first_main_end.max(base).clamp(18.0, 45.0);
+            return first_main_end.max(base).clamp(18.0, 80.0);
         }
     }
     base
@@ -391,7 +391,8 @@ fn select_transition_candidate_pair(
                         score += 0.16;
                     }
                     if in_start >= 12.0 && out_end <= from_dur - 18.0 {
-                        score += 0.12;
+                        let ratio = (out_end / from_dur.max(1.0)).clamp(0.0, 1.0);
+                        score += (ratio - 0.38).clamp(0.0, 0.45) * 0.25;
                     }
                     score += ((fp.confidence + tp.confidence) * 0.5) as f64 * 0.15;
                     match key_compat {
@@ -725,7 +726,15 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
                 out_end_source_sec = cand_out;
                 alternative_in_cues_sec = cand_alts;
                 if let Some(ref arch) = cand_archetype {
-                    reasons.push(format!("Adaptive DJ Candidate: {}", arch));
+                    reasons.push(format!(
+                        "Adaptive DJ Candidate: {} (exit={:.1}s/{:.1}s, mode={:?})",
+                        arch, out_end_source_sec, from_dur, req.settings.timeline_mode
+                    ));
+                } else {
+                    reasons.push(format!(
+                        "Exit point: {:.1}s/{:.1}s (mode={:?})",
+                        out_end_source_sec, from_dur, req.settings.timeline_mode
+                    ));
                 }
 
                 // Strategy choice based on phrase/energy/key

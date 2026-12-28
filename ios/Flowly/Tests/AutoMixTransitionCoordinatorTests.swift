@@ -21,7 +21,8 @@ struct AutoMixTransitionCoordinatorTests {
         testDeadlineExpirationTransitionsToSingleFallback()
         testUnifiedLifecycleHappyPathAndCancelReason()
         testPreparationFailureFarFromEndDoesNotTriggerImmediateEarlyCrossfade()
-        print("AutoMixTransitionCoordinatorTests: 5/5 passed")
+        testSeekBeforePlannedTransitionPreservesExistingPlan()
+        print("AutoMixTransitionCoordinatorTests: 6/6 passed")
     }
 
     // 1. Regression test for the exact race:
@@ -146,6 +147,51 @@ struct AutoMixTransitionCoordinatorTests {
                 crossfadeLeadSec: 10.0
             ),
             "Should allow immediate recovery when within crossfadeLeadSec of track end"
+        )
+    }
+
+    // 6. Seek before planned transition point must preserve existing valid plan;
+    //    seek past it or during active transition must replan.
+    static func testSeekBeforePlannedTransitionPreservesExistingPlan() {
+        assertTrue(
+            !AutoMixTransitionCoordinator.shouldReplanAfterSeek(
+                seekToSec: 45.0,
+                existingCueOutStartSec: 145.0,
+                existingIncomingTrackId: "B",
+                nextTrackId: "B",
+                isCurrentlyMixing: false
+            ),
+            "Seek to 45s with planned/scheduled transition at 145s MUST preserve existing cue"
+        )
+        assertTrue(
+            AutoMixTransitionCoordinator.shouldReplanAfterSeek(
+                seekToSec: 150.0,
+                existingCueOutStartSec: 145.0,
+                existingIncomingTrackId: "B",
+                nextTrackId: "B",
+                isCurrentlyMixing: false
+            ),
+            "Seek past 145s MUST replan"
+        )
+        assertTrue(
+            AutoMixTransitionCoordinator.shouldReplanAfterSeek(
+                seekToSec: 30.0,
+                existingCueOutStartSec: 145.0,
+                existingIncomingTrackId: "B",
+                nextTrackId: "B",
+                isCurrentlyMixing: true
+            ),
+            "Seek during active .mixing transition MUST replan"
+        )
+        assertTrue(
+            AutoMixTransitionCoordinator.shouldReplanAfterSeek(
+                seekToSec: 30.0,
+                existingCueOutStartSec: 145.0,
+                existingIncomingTrackId: "B",
+                nextTrackId: "C",
+                isCurrentlyMixing: false
+            ),
+            "Seek when next track changed MUST replan"
         )
     }
 }
