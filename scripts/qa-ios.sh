@@ -6,7 +6,14 @@ CRATE_DIR="$ROOT_DIR/crates/flowly-core"
 TESTS_DIR="$ROOT_DIR/ios/Flowly/Tests"
 APP_SRC="$ROOT_DIR/ios/Flowly/Flowly/Flowly"
 TMP_BIN_DIR="/tmp/flowly_qa_tests_$$"
-BUNDLE_ID="${FLOWLY_BUNDLE_ID:-dev.whoisquickyyy.Flowly}"
+ACTIVE_BUNDLE_FILE="${FLOWLY_SIGNING_DIR:-$HOME/.config/flowly/ios-signing}/bundle-id"
+if [[ -n "${FLOWLY_BUNDLE_ID:-}" ]]; then
+  BUNDLE_ID="$FLOWLY_BUNDLE_ID"
+elif [[ -f "$ACTIVE_BUNDLE_FILE" ]]; then
+  BUNDLE_ID="$(tr -d '[:space:]' < "$ACTIVE_BUNDLE_FILE")"
+else
+  BUNDLE_ID="dev.whoisquickyyy.Flowly"
+fi
 
 MODE="unit"
 QA_SUITE="smoke"
@@ -15,6 +22,7 @@ usage() {
   cat <<EOF
 Usage:
   $(basename "$0") --unit                 Run all Rust + Swift unit & invariant tests
+  $(basename "$0") --swift                Run all Swift unit & invariant tests (skip Rust target/debug)
   $(basename "$0") --device [suite]       Run on-device QA suite via devicectl (smoke|playback_stress|automix_30|ui_stress|all)
   $(basename "$0") --check-env            Check disk space, physical iPhone availability, and signing status
 EOF
@@ -24,6 +32,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --unit)
       MODE="unit"
+      shift
+      ;;
+    --swift)
+      MODE="swift"
       shift
       ;;
     --device)
@@ -73,12 +85,13 @@ if [[ "$MODE" == "check-env" ]]; then
   exit 0
 fi
 
-if [[ "$MODE" == "unit" ]]; then
+if [[ "$MODE" == "unit" || "$MODE" == "swift" ]]; then
   mkdir -p "$TMP_BIN_DIR"
-  echo "=== 1. Rust Core Tests (flowly-core) ==="
-  cargo test --manifest-path "$CRATE_DIR/Cargo.toml"
-
-  echo ""
+  if [[ "$MODE" == "unit" ]]; then
+    echo "=== 1. Rust Core Tests (flowly-core) ==="
+    cargo test --manifest-path "$CRATE_DIR/Cargo.toml"
+    echo ""
+  fi
   echo "=== 2. Swift Unit & Invariant Tests ==="
   run_swift_test "ArtistProfileTests" \
     "$TESTS_DIR/ArtistProfileTests.swift" \
@@ -154,13 +167,78 @@ PY
   rm -f "$DEVICE_JSON"
 
   echo "Target device ID: $DEVICE_ID"
-  echo "Launching $BUNDLE_ID with --qa-suite=$QA_SUITE --qa-auto-exit ..."
-  xcrun devicectl device process launch \
-    --device "$DEVICE_ID" \
-    --terminate-existing \
-    --activate \
-    --console \
-    "$BUNDLE_ID" \
-    "--qa-suite=$QA_SUITE" \
-    "--qa-auto-exit"
+  echo "Launching $BUNDLE_ID with --qa-suite=$QA_SUITE ..."
+  LAUNCH_OK=0
+  for attempt in 1 2 3; do
+    if xcrun devicectl device process launch \
+      --device "$DEVICE_ID" \
+      --terminate-existing \
+      --activate \
+      "$BUNDLE_ID" \
+      "--qa-suite=$QA_SUITE"; then
+      LAUNCH_OK=1
+      break
+    fi
+    echo "Launch attempt $attempt failed, retrying in 2s..." >&2
+    sleep 2
+  done
+  if (( LAUNCH_OK == 0 )); then
+    echo "ERROR: Failed to launch $BUNDLE_ID after 3 attempts." >&2
+    exit 1
+  fi
+
+  PULL_DIR="$(mktemp -d)"
+  REPORT_LOCAL="$PULL_DIR/qa_report.json"
+  MAX_WAIT_SEC=900
+  ELAPSED=0
+  MISSING_COUNT=0
+  echo "Waiting for QA report from device (timeout=${MAX_WAIT_SEC}s)..."
+  while (( ELAPSED < MAX_WAIT_SEC )); do
+    sleep 4
+    ELAPSED=$((ELAPSED + 4))
+    PROC_OUT=""
+    if PROC_OUT="$(xcrun devicectl device info processes --device "$DEVICE_ID" --timeout 10 2>&1)"; then
+      if echo "$PROC_OUT" | grep -q "Flowly.app/Flowly"; then
+        MISSING_COUNT=0
+      else
+        MISSING_COUNT=$((MISSING_COUNT + 1))
+        echo "Note: Flowly not in process list at ${ELAPSED}s (consecutive=${MISSING_COUNT})" >&2
+      fi
+    else
+      echo "Note: devicectl process query transient failure at ${ELAPSED}s (ignoring)" >&2
+    fi
+
+    if xcrun devicectl device copy from \
+      --device "$DEVICE_ID" \
+      --domain-type appDataContainer \
+      --domain-identifier "$BUNDLE_ID" \
+      --source Documents/qa_report.json \
+      --destination "$REPORT_LOCAL" \
+      --timeout 10 >/dev/null 2>&1; then
+      STATUS="$(python3 -c "import json,sys; print(json.load(open(sys.argv[1])).get('status','UNKNOWN'))" "$REPORT_LOCAL" 2>/dev/null || echo "UNKNOWN")"
+      if [[ "$STATUS" != "RUNNING" && "$STATUS" != "UNKNOWN" ]]; then
+        echo ""
+        echo "=== QA Report ($STATUS) ==="
+        cat "$REPORT_LOCAL"
+        rm -rf "$PULL_DIR"
+        if [[ "$STATUS" == "PASS" ]]; then
+          exit 0
+        else
+          exit 1
+        fi
+      fi
+    fi
+
+    if (( MISSING_COUNT >= 3 )); then
+      echo "ERROR: Flowly process terminated unexpectedly at ${ELAPSED}s!" >&2
+      if [[ -f "$REPORT_LOCAL" ]]; then
+        cat "$REPORT_LOCAL" >&2
+      fi
+      rm -rf "$PULL_DIR"
+      exit 1
+    fi
+  done
+  rm -rf "$PULL_DIR"
+  echo "ERROR: Timed out waiting for qa_report.json after ${MAX_WAIT_SEC}s" >&2
+  exit 1
 fi

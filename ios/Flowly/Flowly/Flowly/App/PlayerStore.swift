@@ -142,9 +142,18 @@ final class PlayerStore {
     }() {
         didSet { UserDefaults.standard.set(preferredBackdropStyle, forKey: "flowly_backdrop") }
     }
+    #if DEBUG
+    @ObservationIgnored var isQASessionActive: Bool = false
+    #endif
     var crossfadeSec: Double = UserDefaults.standard.object(forKey: "flowly_crossfade") as? Double ?? 4.0 {
         didSet {
+            #if DEBUG
+            if !isQASessionActive {
+                UserDefaults.standard.set(crossfadeSec, forKey: "flowly_crossfade")
+            }
+            #else
             UserDefaults.standard.set(crossfadeSec, forKey: "flowly_crossfade")
+            #endif
             audioEngine.crossfadeLeadSec = crossfadeSec
         }
     }
@@ -183,7 +192,13 @@ final class PlayerStore {
         return FlowlyAutoMixTimelineMode(rawValue: raw) ?? .intelligent
     }() {
         didSet {
+            #if DEBUG
+            if !isQASessionActive {
+                UserDefaults.standard.set(autoMixTimelineMode.rawValue, forKey: "flowly_automix_timeline_mode")
+            }
+            #else
             UserDefaults.standard.set(autoMixTimelineMode.rawValue, forKey: "flowly_automix_timeline_mode")
+            #endif
             shadowPlanUpgradedKey = nil
             scheduleShadowTransitionPlanIfPossible()
         }
@@ -821,6 +836,12 @@ final class PlayerStore {
         audioEngine.onApproachingEnd = { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                // Do not cut off the final track early when repeatMode == .off in a finite queue
+                if !self.playbackContext.isWave && self.repeatMode == .off,
+                   let idx = self.resolvedCurrentQueueIndex,
+                   idx + 1 >= self.queue.count {
+                    return
+                }
                 let action = self.autoMixCoordinator.handleApproachingEnd(
                     trackLoadGeneration: self.trackLoadGeneration,
                     fromTrackId: self.currentTrack?.id,
@@ -2691,6 +2712,7 @@ final class PlayerStore {
             saveState()
         } catch {
             guard trackLoadGeneration == myGen else { return }
+            PerformanceCoordinator.shared.recordEvent(category: "PlayTrackErr", message: "id=\(track.id) err=\(error.localizedDescription)")
             triggerSecondaryMetadata()
             isLoadingTrack = false
             if !Task.isCancelled,
@@ -2709,10 +2731,18 @@ final class PlayerStore {
         let prevTrack = currentTrack
         let prevPlayed = audioEngine.currentTimeSec
         let prevCtx = playbackContext.apiContext
+        PerformanceCoordinator.shared.recordEvent(category: "PlayNext", message: "enter fin=\(finished) xf=\(useCrossfade) cur=\(prevTrack?.id ?? "nil") q=\(queue.count) idx=\(currentQueueIndex ?? -1) rep=\(repeatMode.rawValue)")
 
         if prevTrack != nil, prevPlayed > 1.0 {
+            #if DEBUG
+            if !isQASessionActive {
+                totalListeningSeconds += min(prevPlayed, 3600.0)
+                UserDefaults.standard.set(totalListeningSeconds, forKey: "flowly_listening_seconds")
+            }
+            #else
             totalListeningSeconds += min(prevPlayed, 3600.0)
             UserDefaults.standard.set(totalListeningSeconds, forKey: "flowly_listening_seconds")
+            #endif
         }
 
         if !finished {
@@ -2731,6 +2761,7 @@ final class PlayerStore {
             return
         }
 
+        pruneUnavailableFromQueue()
         guard let idx = resolvedCurrentQueueIndex else {
             if playbackContext.isWave {
                 await continueWave(prevTrack: prevTrack, prevPlayed: prevPlayed, finished: finished, skipRotorFeedback: skipRotorFeedback)
@@ -2740,7 +2771,6 @@ final class PlayerStore {
             }
             return
         }
-        pruneUnavailableFromQueue()
         let nextIdx = idx + 1
         if nextIdx < queue.count {
             let upcomingTrack = queue[nextIdx]
@@ -2769,6 +2799,8 @@ final class PlayerStore {
         } else {
             if audioEngine.isPlaying {
                 audioEngine.togglePlayPause()
+            } else {
+                syncNowPlayingPlaybackState(isPlaying: false)
             }
             saveState()
             reportPlayInBackground(track: prevTrack, playedSec: prevPlayed, finished: finished, apiContext: prevCtx)
@@ -3072,6 +3104,7 @@ final class PlayerStore {
             cancelTransitionPreRender()
         }
         audioEngine.seek(to: seconds)
+        autoMixCoordinator.resetForTrackSwitch(newTrackLoadGeneration: trackLoadGeneration, reason: "seek")
         if needsReplan {
             let reason = isCurrentlyMixing
                 ? "seek_during_active_mixing"
@@ -5251,6 +5284,7 @@ final class PlayerStore {
                 prepStatus = "cancelled"
                 prepCancelReason = "track_changed_or_stopped"
                 self.autoMixCoordinator.markFallback(transitionId: prepTransitionId, trackLoadGeneration: startGen, reason: "track_changed_or_stopped")
+                self.audioEngine.markAutoMixFallbackFromStore()
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.cancelReason = "track_changed_or_stopped"
                 return
             }
@@ -5259,6 +5293,7 @@ final class PlayerStore {
                 prepCancelReason = "incoming_resolution_failed"
                 let prepWaitMs = (CFAbsoluteTimeGetCurrent() - prepT0) * 1000.0
                 self.autoMixCoordinator.markFallback(transitionId: prepTransitionId, trackLoadGeneration: startGen, reason: "incoming_resolution_failed")
+                self.audioEngine.markAutoMixFallbackFromStore()
                 PerformanceCoordinator.shared.autoMixReadiness.audioReady = false
                 PerformanceCoordinator.shared.autoMixReadiness.mixReady = false
                 PerformanceCoordinator.shared.autoMixExecutionDiagnostics.prepWaitMs = prepWaitMs
@@ -5502,8 +5537,15 @@ final class PlayerStore {
                 self.trackLoadGeneration += 1
                 let playedSec = max(fromPos, plan.outStartSourceSec)
                 if playedSec > 1.0 {
+                    #if DEBUG
+                    if !self.isQASessionActive {
+                        self.totalListeningSeconds += min(playedSec, 3600.0)
+                        UserDefaults.standard.set(self.totalListeningSeconds, forKey: "flowly_listening_seconds")
+                    }
+                    #else
                     self.totalListeningSeconds += min(playedSec, 3600.0)
                     UserDefaults.standard.set(self.totalListeningSeconds, forKey: "flowly_listening_seconds")
+                    #endif
                 }
                 if ctx.isWave {
                     if core.waveQueueFeedback(kind: "trackFinished", trackId: fromId, playedSec: playedSec) {
@@ -6512,6 +6554,9 @@ final class PlayerStore {
     }
 
     private func flushSaveState(expectedGen: UInt64) {
+        #if DEBUG
+        if isQASessionActive { return }
+        #endif
         syncQueueEntryIdsIfNeeded()
         let curIdx = resolvedCurrentQueueIndex ?? 0
         let windowStart = max(0, curIdx - 50)

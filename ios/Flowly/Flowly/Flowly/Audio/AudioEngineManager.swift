@@ -313,6 +313,7 @@ final class AudioEngineManager {
     var basePlaybackRate: Float = 1.0
 
     private var playbackGeneration = 0
+    private var scheduledSegmentGeneration: UInt64 = 0
     private var transitionGeneration = 0
     private var positionTimer: Timer?
     private var crossfadeTimer: Timer?
@@ -636,6 +637,7 @@ final class AudioEngineManager {
         transitionGeneration += 1
         let transGen = transitionGeneration
         playbackGeneration += 1
+        scheduledSegmentGeneration &+= 1
 
         if shouldCrossfade {
             if incomingDeck == .a {
@@ -763,7 +765,8 @@ final class AudioEngineManager {
         eqMode: TransitionEqMode = .centerBassSwap,
         effectMode: TransitionEffectMode = .none,
         preopenedFile: AVAudioFile? = nil,
-        preopenedDetails: AudioStreamDetails? = nil
+        preopenedDetails: AudioStreamDetails? = nil,
+        startPlaying: Bool = true
     ) throws {
         ensureGraphConfigured()
         if !engine.isRunning {
@@ -822,12 +825,16 @@ final class AudioEngineManager {
         if shouldCrossfade {
             activeDeck = (outgoingDeck == .a) ? .b : .a
         } else {
-            // Ensure any prior outgoing deck from an interrupted crossfade is stopped & silenced
-            outgoingNode.stop()
-            detachProgressiveDeck(outgoingDeck)
-            outgoingMixer.outputVolume = 0.0
-            outgoingEq.bands[0].gain = 0.0
-            outgoingEq.bands[1].bypass = true
+            // Ensure any prior inactive deck from an interrupted crossfade is stopped & silenced
+            let inactiveDeck: Deck = (activeDeck == .a) ? .b : .a
+            let inactiveNode = inactiveDeck == .a ? deckA : deckB
+            let inactiveMixer = inactiveDeck == .a ? mixerA : mixerB
+            let inactiveEq = inactiveDeck == .a ? deckEqA : deckEqB
+            inactiveNode.stop()
+            detachProgressiveDeck(inactiveDeck)
+            inactiveMixer.outputVolume = 0.0
+            inactiveEq.bands[0].gain = 0.0
+            inactiveEq.bands[1].bypass = true
         }
 
         let node = activeDeck == .a ? deckA : deckB
@@ -838,6 +845,7 @@ final class AudioEngineManager {
         node.stop()
         detachProgressiveDeck(activeDeck)
         playbackGeneration += 1
+        scheduledSegmentGeneration &+= 1
         let gen = playbackGeneration
 
         if activeDeck == .a {
@@ -886,7 +894,16 @@ final class AudioEngineManager {
         outgoingPitch.rate = 1.0
         outgoingPitch.bypass = !usePitchForCents
 
-        guard remainingFrames > 0 else { return }
+        guard remainingFrames > 0 else {
+            if startPlaying {
+                isPlaying = false
+                stopPositionTimer()
+                onPlaybackStateChanged?(false)
+                onTrackFinished?()
+            }
+            return
+        }
+        let deckForSegment = activeDeck
         node.scheduleSegment(
             file,
             startingFrame: startFrame,
@@ -898,15 +915,22 @@ final class AudioEngineManager {
                 guard let self,
                       !self.isRecoveringConfiguration,
                       self.playbackGeneration == gen,
+                      self.activeDeck == deckForSegment,
                       self.isPlaying else { return }
                 self.isPlaying = false
                 self.stopPositionTimer()
+                self.onPlaybackStateChanged?(false)
                 self.onTrackFinished?()
             }
         }
-        node.play()
-        isPlaying = true
-        startPositionTimer()
+        if startPlaying {
+            node.play()
+            isPlaying = true
+            startPositionTimer()
+        } else {
+            isPlaying = false
+            stopPositionTimer()
+        }
 
         if shouldCrossfade {
             isCrossfading = true
@@ -1149,6 +1173,7 @@ final class AudioEngineManager {
         crossfadeTimer = nil
         resetTransitionFxNodes()
         transitionGeneration += 1
+        scheduledSegmentGeneration &+= 1
         isCrossfading = false
 
         if let sDeck = scheduledDeck {
@@ -1175,6 +1200,12 @@ final class AudioEngineManager {
             }
             commitCurrentTransitionHistory(state: AutoMixTransitionState.cancelled.rawValue)
             activeTransitionId = nil
+        }
+    }
+
+    func markAutoMixFallbackFromStore() {
+        if transitionState == .idle || transitionState == .preparing {
+            transitionState = .fallback
         }
     }
 
@@ -1492,8 +1523,8 @@ final class AudioEngineManager {
             // NEVER lock bands[1] to a 120 Hz lowPass on the incoming track!
         }
 
-        playbackGeneration += 1
-        let nextGen = playbackGeneration
+        scheduledSegmentGeneration &+= 1
+        let segGen = scheduledSegmentGeneration
         incomingNode.stop()
         detachProgressiveDeck(incomingDeck)
         if incomingDeck == .a {
@@ -1522,10 +1553,12 @@ final class AudioEngineManager {
                 Task { @MainActor [weak self] in
                     guard let self,
                           !self.isRecoveringConfiguration,
-                          self.playbackGeneration == nextGen,
+                          self.scheduledSegmentGeneration == segGen,
+                          self.activeDeck == incomingDeck,
                           self.isPlaying else { return }
                     self.isPlaying = false
                     self.stopPositionTimer()
+                    self.onPlaybackStateChanged?(false)
                     self.onTrackFinished?()
                 }
             }
@@ -1615,7 +1648,7 @@ final class AudioEngineManager {
                     Task { @MainActor [weak self] in
                         for _ in 0..<24 {
                             try? await Task.sleep(nanoseconds: 15_000_000)
-                            guard let self, self.playbackGeneration == nextGen else { return }
+                            guard let self, self.scheduledSegmentGeneration == segGen else { return }
                             if inStream.renderedFramesPtr.pointee > 0 {
                                 PerformanceCoordinator.shared.handoffAndSeekDiagnostics.handoffGapMs = (CACurrentMediaTime() - handoffT0) * 1000.0
                                 return
@@ -1638,6 +1671,7 @@ final class AudioEngineManager {
                     PerformanceCoordinator.shared.preRenderBenchmark.ramMb = PerformanceCoordinator.shared.latestRamMb
                 }
                 self.isBufferingSeek = false
+                self.playbackGeneration += 1
                 self.activeDeck = incomingDeck
                 self.scheduledDeck = nil
                 if inStreamOpt != nil, let info = incomingStream {
@@ -1666,7 +1700,7 @@ final class AudioEngineManager {
                 if let incomingFile = incomingFileOpt {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
                         guard let self,
-                              self.playbackGeneration == nextGen,
+                              self.scheduledSegmentGeneration == segGen,
                               self.activeDeck == incomingDeck,
                               self.isPlaying else { return }
                         let renderedFrames: AVAudioFramePosition = {
@@ -1689,10 +1723,12 @@ final class AudioEngineManager {
                                 Task { @MainActor [weak self] in
                                     guard let self,
                                           !self.isRecoveringConfiguration,
-                                          self.playbackGeneration == nextGen,
+                                          self.scheduledSegmentGeneration == segGen,
+                                          self.activeDeck == incomingDeck,
                                           self.isPlaying else { return }
                                     self.isPlaying = false
                                     self.stopPositionTimer()
+                                    self.onPlaybackStateChanged?(false)
                                     self.onTrackFinished?()
                                 }
                             }
@@ -2055,8 +2091,8 @@ final class AudioEngineManager {
         let useImmediate = rawDeltaSec <= 0.10
         let scheduledAudioTime: AVAudioTime? = useImmediate ? nil : AVAudioTime(hostTime: targetHostTime)
 
-        playbackGeneration += 1
-        let nextGen = playbackGeneration
+        scheduledSegmentGeneration &+= 1
+        let segGen = scheduledSegmentGeneration
         if incomingDeck == .a {
             fileA = toFile
             startFrameA = inResumeFrame - renderedFile.length
@@ -2079,7 +2115,7 @@ final class AudioEngineManager {
             completionCallbackType: .dataPlayedBack
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.playbackGeneration == nextGen else { return }
+                guard let self, self.scheduledSegmentGeneration == segGen else { return }
                 incomingMixer.outputVolume = inGain
             }
         }
@@ -2093,10 +2129,12 @@ final class AudioEngineManager {
             Task { @MainActor [weak self] in
                 guard let self,
                       !self.isRecoveringConfiguration,
-                      self.playbackGeneration == nextGen,
+                      self.scheduledSegmentGeneration == segGen,
+                      self.activeDeck == incomingDeck,
                       self.isPlaying else { return }
                 self.isPlaying = false
                 self.stopPositionTimer()
+                self.onPlaybackStateChanged?(false)
                 self.onTrackFinished?()
             }
         }
@@ -2129,6 +2167,7 @@ final class AudioEngineManager {
                 outgoingMixer.outputVolume = 0.0
                 incomingMixer.outputVolume = 1.0
                 self.activeTrackNormalizationGain = inGain
+                self.playbackGeneration += 1
                 self.activeDeck = incomingDeck
                 self.scheduledDeck = nil
                 self.durationSec = Double(toFile.length) / inSR
@@ -2182,6 +2221,7 @@ final class AudioEngineManager {
 
     func markApproachingTransitionStarted() {
         playbackGeneration += 1
+        scheduledSegmentGeneration &+= 1
         approachingEndFired = true
     }
 
@@ -2292,7 +2332,9 @@ final class AudioEngineManager {
                     startPositionTimer()
                 }
                 wasPlayingBeforeInterruption = false
-                onPlaybackStateChanged?(true)
+                if isPlaying {
+                    onPlaybackStateChanged?(true)
+                }
             } catch {
                 PerformanceCoordinator.shared.recordEvent(category: "Audio", message: "File resume failed: \(error.localizedDescription)")
                 isPlaying = false
@@ -2309,9 +2351,10 @@ final class AudioEngineManager {
             if let stream = (activeDeck == .a ? streamA : streamB) {
                 let clamped = min(max(seconds, 0), durationSec)
                 if let cachedURL = stream.cachedURL {
+                    let wasPlaying = isPlaying
                     isBufferingSeek = false
                     let norm = activeTrackNormalizationGain
-                    try? playLocalFile(url: cachedURL, startAtSec: clamped, normalizationGain: norm)
+                    try? playLocalFile(url: cachedURL, startAtSec: clamped, normalizationGain: norm, startPlaying: wasPlaying)
                     PerformanceCoordinator.shared.handoffAndSeekDiagnostics.requestedPositionSec = clamped
                     PerformanceCoordinator.shared.handoffAndSeekDiagnostics.actualPositionSec = clamped
                     PerformanceCoordinator.shared.handoffAndSeekDiagnostics.uiPositionSec = clamped
@@ -2362,6 +2405,11 @@ final class AudioEngineManager {
                         self.onProgressiveSeekCompleted?(self.currentTimeSec, res.accepted)
                     }
                 }
+            } else {
+                // Restored paused track before audio file/stream is loaded: keep currentTimeSec in sync
+                // so UI, NowPlaying, and subsequent Play start at the sought position.
+                let clamped = durationSec > 0 ? min(max(seconds, 0), durationSec) : max(seconds, 0)
+                currentTimeSec = clamped
             }
             return
         }
@@ -2406,14 +2454,13 @@ final class AudioEngineManager {
         PerformanceCoordinator.shared.handoffAndSeekDiagnostics.seekAccepted = true
         PerformanceCoordinator.shared.handoffAndSeekDiagnostics.seekFallbackReason = nil
         PerformanceCoordinator.shared.handoffAndSeekDiagnostics.seekLatencyMs = (CACurrentMediaTime() - fileSeekT0) * 1000.0
-        if durationSec > crossfadeLeadSec + 8, (durationSec - clamped) > crossfadeLeadSec {
+        if transitionState != .mixing {
             approachingEndFired = false
-        }
-        if durationSec > transitionPrepLeadSec + 8, (durationSec - clamped) > transitionPrepLeadSec {
             prepTransitionFired = false
         }
 
         if remaining > 0 {
+            let deckForSegment = activeDeck
             node.scheduleSegment(
                 file,
                 startingFrame: frame,
@@ -2425,9 +2472,11 @@ final class AudioEngineManager {
                     guard let self,
                           !self.isRecoveringConfiguration,
                           self.playbackGeneration == gen,
+                          self.activeDeck == deckForSegment,
                           self.isPlaying else { return }
                     self.isPlaying = false
                     self.stopPositionTimer()
+                    self.onPlaybackStateChanged?(false)
                     self.onTrackFinished?()
                 }
             }
@@ -2435,6 +2484,11 @@ final class AudioEngineManager {
                 node.play()
                 startPositionTimer()
             }
+        } else if wasPlaying {
+            isPlaying = false
+            stopPositionTimer()
+            onPlaybackStateChanged?(false)
+            onTrackFinished?()
         }
     }
 
@@ -2523,10 +2577,11 @@ final class AudioEngineManager {
                 let renderedSec = stream.seekBaseSec + Double(stream.renderedFramesPtr.pointee) / stream.sampleRate
                 currentTimeSec = durationSec > 0 ? min(max(renderedSec, 0), durationSec) : max(renderedSec, 0)
             }
-            if stream.stateCodePtr.pointee == 3 && !stream.eofHandled && !isBufferingSeek {
+            if stream.stateCodePtr.pointee == 3 && !stream.eofHandled && !isBufferingSeek && !approachingEndFired && !isCrossfading {
                 stream.eofHandled = true
                 isPlaying = false
                 stopPositionTimer()
+                onPlaybackStateChanged?(false)
                 if let cb = onProgressiveStreamEnded {
                     cb()
                 } else {
@@ -2787,16 +2842,22 @@ final class AudioEngineManager {
             if !engine.isRunning {
                 try? engine.start()
             }
+            guard engine.isRunning else {
+                isPlaying = false
+                stopPositionTimer()
+                onPlaybackStateChanged?(false)
+                return
+            }
         }
         seek(to: resumeSec)
         if shouldResume {
             if let stream = (activeDeck == .a ? streamA : streamB) {
                 if !isBufferingSeek {
                     stream.pausedPtr.pointee = 0
-                    isPlaying = true
-                    startPositionTimer()
-                    onPlaybackStateChanged?(true)
                 }
+                isPlaying = true
+                startPositionTimer()
+                onPlaybackStateChanged?(true)
             } else {
                 let node = activeDeck == .a ? deckA : deckB
                 node.play()

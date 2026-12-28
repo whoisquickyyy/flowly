@@ -593,6 +593,7 @@ final class PerformanceCoordinator {
     private var memorySamplesMB: [Double] = []
     var latestCpuPct: Double { cpuSamples.last ?? 0 }
     var latestRamMb: Double { memorySamplesMB.last ?? 0 }
+    var currentHitchCount: Int { dlHitchCount }
     private var cadenceSamplesHz: [Double] = []
     private(set) var sessionTimeSeries: [DiagnosticSample] = []
     private var sessionDisplayLink: CADisplayLink?

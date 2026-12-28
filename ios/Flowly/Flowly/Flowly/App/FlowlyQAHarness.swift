@@ -1,6 +1,7 @@
 #if DEBUG
 import Foundation
 import Observation
+import UIKit
 
 @MainActor
 @Observable
@@ -29,6 +30,26 @@ final class FlowlyQAHarness {
     @ObservationIgnored private var hasHandledLaunchArgs = false
     @ObservationIgnored private var lastTrackIdSeen: String?
     @ObservationIgnored private var lastTrackSwitchDate = Date()
+    @ObservationIgnored private var qaLogs: [String] = []
+    @ObservationIgnored private var ramStartMb: Double = 0
+    @ObservationIgnored private var ramPeakMb: Double = 0
+
+    private struct QASnapshot {
+        let crossfadeSec: Double
+        let autoMixTimelineMode: PlayerStore.FlowlyAutoMixTimelineMode
+        let useAutoMixV2Execution: Bool
+        let repeatMode: PlayerStore.RepeatMode
+        let queue: [FfiTrack]
+        let currentTrack: FfiTrack?
+        let currentQueueIndex: Int?
+    }
+    @ObservationIgnored private var savedSnapshot: QASnapshot?
+    @ObservationIgnored private var savedIdleTimerDisabled: Bool = false
+
+    private static var reportURL: URL {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        return docs.appendingPathComponent("qa_report.json")
+    }
 
     private init() {}
 
@@ -72,9 +93,28 @@ final class FlowlyQAHarness {
         isRunning = true
         activeSuiteName = suite.rawValue
         violations = []
+        qaLogs = []
         progressFraction = 0
         statusMessage = "Starting \(suite.rawValue)..."
         lastSummaryJSON = nil
+        ramStartMb = PerformanceCoordinator.shared.latestRamMb
+        ramPeakMb = ramStartMb
+        savedIdleTimerDisabled = UIApplication.shared.isIdleTimerDisabled
+        UIApplication.shared.isIdleTimerDisabled = true
+        playerStore.isQASessionActive = true
+        savedSnapshot = QASnapshot(
+            crossfadeSec: playerStore.crossfadeSec,
+            autoMixTimelineMode: playerStore.autoMixTimelineMode,
+            useAutoMixV2Execution: playerStore.useAutoMixV2Execution,
+            repeatMode: playerStore.repeatMode,
+            queue: playerStore.queue,
+            currentTrack: playerStore.currentTrack,
+            currentQueueIndex: playerStore.currentQueueIndex
+        )
+        if !PerformanceCoordinator.shared.isDiagnosticSessionActive {
+            PerformanceCoordinator.shared.startDiagnosticSession(title: "QA-\(suite.rawValue)")
+        }
+        writeReport(status: "RUNNING", suite: suite.rawValue, elapsedSec: 0)
 
         startInvariantMonitor(playerStore: playerStore, audioEngine: audioEngine)
 
@@ -94,32 +134,36 @@ final class FlowlyQAHarness {
                 await executeUIStress(onSwitchTab: onSwitchTab, onToggleFullPlayer: onToggleFullPlayer)
             case .all:
                 await executeSmoke(playerStore: playerStore, audioEngine: audioEngine, onSwitchTab: onSwitchTab, onToggleFullPlayer: onToggleFullPlayer)
-                await executeUIStress(onSwitchTab: onSwitchTab, onToggleFullPlayer: onToggleFullPlayer)
-                await executePlaybackStress(playerStore: playerStore, audioEngine: audioEngine)
-                await executeAutoMix30(playerStore: playerStore, audioEngine: audioEngine)
+                if !Task.isCancelled {
+                    await executeUIStress(onSwitchTab: onSwitchTab, onToggleFullPlayer: onToggleFullPlayer)
+                }
+                if !Task.isCancelled {
+                    await executePlaybackStress(playerStore: playerStore, audioEngine: audioEngine)
+                }
+                if !Task.isCancelled {
+                    await executeAutoMix30(playerStore: playerStore, audioEngine: audioEngine)
+                }
             }
 
             let elapsedSec = Date().timeIntervalSince(start)
             stopInvariantMonitor()
+            if PerformanceCoordinator.shared.isDiagnosticSessionActive {
+                PerformanceCoordinator.shared.stopDiagnosticSession()
+            }
+            restoreSnapshot(playerStore: playerStore)
+            playerStore.isQASessionActive = false
+            UIApplication.shared.isIdleTimerDisabled = savedIdleTimerDisabled
+
+            if Task.isCancelled {
+                statusMessage = "Cancelled"
+                isRunning = false
+                return
+            }
 
             let p0Count = violations.filter { $0.severity == .p0 }.count
             let p1Count = violations.filter { $0.severity == .p1 }.count
-            let summary: [String: Any] = [
-                "suite": suite.rawValue,
-                "durationSec": round(elapsedSec * 100) / 100,
-                "p0Violations": p0Count,
-                "p1Violations": p1Count,
-                "totalViolations": violations.count,
-                "underruns": Int(PerformanceCoordinator.shared.progressiveStreamDiagnostics.underrunCount),
-                "stalls": PerformanceCoordinator.shared.playbackStallDiagnostics.stallCount,
-                "hitches": PerformanceCoordinator.shared.sessionHitchCount,
-                "status": (p0Count == 0 && p1Count == 0) ? "PASS" : "FAIL"
-            ]
-            if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.sortedKeys]),
-               let json = String(data: data, encoding: .utf8) {
-                lastSummaryJSON = json
-                log("SUMMARY", json)
-            }
+            let finalStatus = (p0Count == 0 && p1Count == 0) ? "PASS" : "FAIL"
+            writeReport(status: finalStatus, suite: suite.rawValue, elapsedSec: elapsedSec)
 
             statusMessage = (p0Count == 0 && p1Count == 0)
                 ? "PASS (\(suite.rawValue), \(String(format: "%.1fs", elapsedSec)))"
@@ -136,10 +180,19 @@ final class FlowlyQAHarness {
 
     func stop() {
         runnerTask?.cancel()
-        runnerTask = nil
         stopInvariantMonitor()
-        isRunning = false
-        statusMessage = "Cancelled"
+        statusMessage = "Cancelling..."
+    }
+
+    private func restoreSnapshot(playerStore: PlayerStore) {
+        guard let snap = savedSnapshot else { return }
+        savedSnapshot = nil
+        playerStore.crossfadeSec = snap.crossfadeSec
+        playerStore.autoMixTimelineMode = snap.autoMixTimelineMode
+        playerStore.useAutoMixV2Execution = snap.useAutoMixV2Execution
+        while playerStore.repeatMode != snap.repeatMode {
+            playerStore.cycleRepeatMode()
+        }
     }
 
     // MARK: - Invariant Monitor
@@ -162,7 +215,9 @@ final class FlowlyQAHarness {
                 }
 
                 let audio = audioEngine.qaAudioState
-                let np = NowPlayingService.shared.qaNowPlayingState
+                let np = playerStore.nowPlaying.qaNowPlayingState
+                let curRam = PerformanceCoordinator.shared.latestRamMb
+                if curRam > self.ramPeakMb { self.ramPeakMb = curRam }
                 let curUnderruns = PerformanceCoordinator.shared.progressiveStreamDiagnostics.underrunCount
                 let delta = curUnderruns >= lastUnderruns ? (curUnderruns - lastUnderruns) : 0
                 lastUnderruns = curUnderruns
@@ -180,7 +235,7 @@ final class FlowlyQAHarness {
                     nowPlayingIsPlaying: np.isPlaying,
                     timeSinceTrackSwitchSec: Date().timeIntervalSince(self.lastTrackSwitchDate),
                     mainActorStallMs: 0,
-                    underrunDelta: delta,
+                    underrunDelta: UInt64(delta),
                     isColdStream: true
                 )
                 let found = QAInvariantChecker.evaluateRuntime(snap)
@@ -201,16 +256,44 @@ final class FlowlyQAHarness {
 
     // MARK: - Scenarios
 
-    private func ensureSeedQueue(playerStore: PlayerStore) async -> Bool {
-        if playerStore.currentTrack != nil { return true }
-        let candidates = playerStore.queue.isEmpty ? playerStore.likedTracks : playerStore.queue
-        guard let first = candidates.first else {
-            log("WARN", "No tracks in queue or likedTracks; skipping playback actions")
+    private func ensureSeedQueue(playerStore: PlayerStore, audioEngine: AudioEngineManager) async -> Bool {
+        // Wait briefly for library hydration on cold launch if likedTracks is still empty
+        for _ in 0..<10 {
+            if playerStore.likedTracks.count >= 10 || playerStore.queue.count >= 10 { break }
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
+        let pool = playerStore.likedTracks.count >= 10 ? playerStore.likedTracks : playerStore.queue
+        let seedQueue = Array(pool.prefix(40))
+        guard let first = seedQueue.first ?? playerStore.currentTrack else {
+            log("WARN", "No tracks in queue (\(playerStore.queue.count)) or likedTracks (\(playerStore.likedTracks.count))")
             return false
         }
-        await playerStore.playTrack(first, queueContext: Array(candidates.prefix(40)), contextName: "QA Harness")
-        try? await Task.sleep(nanoseconds: 1_500_000_000)
+        log("SEED", "Playing \(first.title) from index 0 with queue=\(seedQueue.count) liked=\(playerStore.likedTracks.count)")
+        await playerStore.playTrack(first, queueContext: seedQueue.isEmpty ? nil : seedQueue, contextName: "QA Harness")
+        try? await Task.sleep(nanoseconds: 2_500_000_000)
         return playerStore.currentTrack != nil
+    }
+
+    private func recordViolation(_ code: String, severity: QAInvariantSeverity, message: String) {
+        let v = QAInvariantViolation(code: code, severity: severity, message: message)
+        if !violations.contains(v) {
+            violations.append(v)
+            log("VIOLATION", "[\(v.severity.rawValue)] \(v.code): \(v.message)")
+        }
+    }
+
+    private func verifyAudioTimeAdvances(audioEngine: AudioEngineManager, label: String) async {
+        guard audioEngine.isPlaying else { return }
+        let t0 = audioEngine.currentTimeSec
+        try? await Task.sleep(nanoseconds: 1_100_000_000)
+        let t1 = audioEngine.currentTimeSec
+        if audioEngine.isPlaying && !audioEngine.isBufferingSeek && (t1 - t0) < 0.25 {
+            recordViolation(
+                "audio_time_stuck_\(label)",
+                severity: .p0,
+                message: "Playback time stuck during \(label): t0=\(String(format: "%.2f", t0))s, t1=\(String(format: "%.2f", t1))s"
+            )
+        }
     }
 
     private func executeSmoke(
@@ -220,17 +303,34 @@ final class FlowlyQAHarness {
         onToggleFullPlayer: ((Bool) -> Void)?
     ) async {
         statusMessage = "Smoke: UI & Playback"
-        guard await ensureSeedQueue(playerStore: playerStore) else { return }
+        guard await ensureSeedQueue(playerStore: playerStore, audioEngine: audioEngine) else { return }
+
+        await verifyAudioTimeAdvances(audioEngine: audioEngine, label: "smoke_initial")
 
         if audioEngine.isPlaying {
             playerStore.togglePlayPause()
             try? await Task.sleep(nanoseconds: 700_000_000)
+            if audioEngine.isPlaying {
+                recordViolation("pause_failed", severity: .p0, message: "togglePlayPause() did not pause playback")
+            }
             playerStore.togglePlayPause()
             try? await Task.sleep(nanoseconds: 700_000_000)
+            if !audioEngine.isPlaying {
+                recordViolation("resume_failed", severity: .p0, message: "togglePlayPause() did not resume playback")
+            }
+            await verifyAudioTimeAdvances(audioEngine: audioEngine, label: "smoke_after_resume")
         }
         if audioEngine.durationSec > 20 {
-            playerStore.seek(to: audioEngine.durationSec * 0.35)
-            try? await Task.sleep(nanoseconds: 800_000_000)
+            let target = audioEngine.durationSec * 0.35
+            playerStore.seek(to: target)
+            try? await Task.sleep(nanoseconds: 1_000_000_000)
+            if !audioEngine.isBufferingSeek && abs(audioEngine.currentTimeSec - target) > 3.5 {
+                recordViolation(
+                    "seek_position_mismatch",
+                    severity: .p1,
+                    message: "Seek target=\(String(format: "%.1f", target))s, actual=\(String(format: "%.1f", audioEngine.currentTimeSec))s"
+                )
+            }
         }
         onToggleFullPlayer?(true)
         try? await Task.sleep(nanoseconds: 600_000_000)
@@ -263,7 +363,7 @@ final class FlowlyQAHarness {
     }
 
     private func executePlaybackStress(playerStore: PlayerStore, audioEngine: AudioEngineManager) async {
-        guard await ensureSeedQueue(playerStore: playerStore) else { return }
+        guard await ensureSeedQueue(playerStore: playerStore, audioEngine: audioEngine) else { return }
 
         // 100 rapid skips
         for i in 1...100 {
@@ -300,11 +400,23 @@ final class FlowlyQAHarness {
     }
 
     private func executeAutoMix30(playerStore: PlayerStore, audioEngine: AudioEngineManager) async {
-        guard await ensureSeedQueue(playerStore: playerStore) else { return }
-        let modes: [FlowlyAutoMixTimelineMode] = [.classic, .intelligent, .djMix]
+        guard await ensureSeedQueue(playerStore: playerStore, audioEngine: audioEngine) else { return }
+        let modes: [PlayerStore.FlowlyAutoMixTimelineMode] = [.classic, .intelligent, .djMix]
+        var executedCount = 0
+        let suiteStart = Date()
+
+        let savedRepeatMode = playerStore.repeatMode
+        while playerStore.repeatMode != .all {
+            playerStore.cycleRepeatMode()
+        }
+        let savedCrossfade = playerStore.crossfadeSec
+        if playerStore.crossfadeSec <= 0 {
+            playerStore.crossfadeSec = 4.0
+        }
+        playerStore.useAutoMixV2Execution = true
 
         for i in 1...30 {
-            if Task.isCancelled { return }
+            if Task.isCancelled { break }
             let mode = modes[(i - 1) % modes.count]
             if playerStore.autoMixTimelineMode != mode {
                 playerStore.autoMixTimelineMode = mode
@@ -312,21 +424,109 @@ final class FlowlyQAHarness {
             statusMessage = "AutoMix \(i)/30 (\(mode.rawValue))"
             progressFraction = Double(i) / 30.0
 
-            // Wait for duration to settle, then seek ~12s before end to exercise real AutoMix transition
-            try? await Task.sleep(nanoseconds: 1_200_000_000)
+            let beforeTrackId = playerStore.currentTrack?.id
+            let beforeHistoryCount = PerformanceCoordinator.shared.transitionHistory.count
+
+            // Wait briefly for track duration & shadow transition cue to settle
+            for _ in 0..<6 {
+                if audioEngine.durationSec > 10 && playerStore.activeTransitionCue != nil { break }
+                try? await Task.sleep(nanoseconds: 400_000_000)
+            }
+
             let dur = audioEngine.durationSec
             if dur > 25 {
-                playerStore.seek(to: max(0, dur - 12.0))
-                try? await Task.sleep(nanoseconds: 8_500_000_000)
+                let cueOut = playerStore.activeTransitionCue?.outStartSourceSec ?? max(0, dur - 6.0)
+                let seekPos = max(0, min(cueOut - 16.0, dur - 18.0))
+                log("AUTOMIX_SEEK", "\(i)/30 dur=\(Int(dur))s cueOut=\(Int(cueOut))s seek=\(Int(seekPos))s playing=\(audioEngine.isPlaying) q=\(playerStore.queue.count)")
+                playerStore.seek(to: seekPos)
+
+                // Poll up to 24s for real AutoMix transition & handoff completion
+                for _ in 0..<48 {
+                    if Task.isCancelled { break }
+                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    let switched = (playerStore.currentTrack?.id != beforeTrackId)
+                    let mixing = audioEngine.qaAudioState.isAutoMixMixing
+                    if switched && !mixing {
+                        break
+                    }
+                }
             } else {
+                log("AUTOMIX_SKIP", "\(i)/30 dur=\(Int(dur))s playing=\(audioEngine.isPlaying) err=\(playerStore.errorMessage ?? "none")")
                 await playerStore.playNext(finished: true, useCrossfade: true, skipRotorFeedback: true)
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+
+            let switched = (playerStore.currentTrack?.id != beforeTrackId)
+            let historyGrew = (PerformanceCoordinator.shared.transitionHistory.count > beforeHistoryCount)
+            if switched || historyGrew {
+                executedCount += 1
+            } else {
+                log("AUTOMIX_STALL", "\(i)/30 pos=\(Int(audioEngine.currentTimeSec))/\(Int(audioEngine.durationSec))s playing=\(audioEngine.isPlaying) bufSeek=\(audioEngine.isBufferingSeek) tState=\(audioEngine.transitionState) qIdx=\(playerStore.currentQueueIndex ?? -1) err=\(playerStore.errorMessage ?? "none")")
+            }
+            log("AUTOMIX", "\(i)/30 mode=\(mode.rawValue) switched=\(switched) hist=\(PerformanceCoordinator.shared.transitionHistory.count)")
+            writeReport(status: "RUNNING", suite: activeSuiteName ?? "automix_30", elapsedSec: Date().timeIntervalSince(suiteStart))
+        }
+
+        playerStore.crossfadeSec = savedCrossfade
+        while playerStore.repeatMode != savedRepeatMode {
+            playerStore.cycleRepeatMode()
+        }
+
+        if !Task.isCancelled && executedCount < 25 {
+            recordViolation(
+                "automix_low_execution_rate",
+                severity: .p1,
+                message: "Only \(executedCount)/30 AutoMix transitions advanced track/history"
+            )
+        }
+    }
+
+    private func writeReport(status: String, suite: String, elapsedSec: Double) {
+        let p0Count = violations.filter { $0.severity == .p0 }.count
+        let p1Count = violations.filter { $0.severity == .p1 }.count
+        let perf = PerformanceCoordinator.shared
+        let ttfaValues = perf.launchHistory.map(\.tapToStartMs).sorted()
+        let ttfaMedian = ttfaValues.isEmpty ? 0 : ttfaValues[ttfaValues.count / 2]
+        let ttfbValues = perf.launchHistory.map(\.ttfbMs).filter { $0 > 0 }.sorted()
+        let ttfbMedian = ttfbValues.isEmpty ? 0 : ttfbValues[ttfbValues.count / 2]
+        let violationDicts: [[String: String]] = violations.map {
+            ["code": $0.code, "severity": $0.severity.rawValue, "message": $0.message]
+        }
+        let summary: [String: Any] = [
+            "suite": suite,
+            "status": status,
+            "durationSec": round(elapsedSec * 100) / 100,
+            "p0Violations": p0Count,
+            "p1Violations": p1Count,
+            "totalViolations": violations.count,
+            "violations": violationDicts,
+            "ramStartMb": round(ramStartMb * 10) / 10,
+            "ramEndMb": round(perf.latestRamMb * 10) / 10,
+            "ramPeakMb": round(ramPeakMb * 10) / 10,
+            "cpuPct": round(perf.latestCpuPct * 10) / 10,
+            "ttfaMedianMs": round(ttfaMedian * 10) / 10,
+            "ttfbMedianMs": round(ttfbMedian * 10) / 10,
+            "underruns": Int(perf.progressiveStreamDiagnostics.underrunCount),
+            "stalls": perf.playbackStallDiagnostics.stallCount,
+            "hitches": perf.currentHitchCount,
+            "transitionsRecorded": perf.transitionHistory.count,
+            "launchesRecorded": perf.launchHistory.count,
+            "perfEvents": perf.events.suffix(25).map { "[\($0.category)] \($0.message)" },
+            "logs": Array(qaLogs.suffix(80))
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: summary, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: Self.reportURL, options: .atomic)
+            if status != "RUNNING", let json = String(data: data, encoding: .utf8) {
+                lastSummaryJSON = json
+                log("SUMMARY", json)
             }
         }
     }
 
     private func log(_ tag: String, _ message: String) {
-        print("[FLOWLY-QA] [\(tag)] \(message)")
+        let line = "[FLOWLY-QA] [\(tag)] \(message)"
+        qaLogs.append(line)
+        print(line)
     }
 }
 #endif
