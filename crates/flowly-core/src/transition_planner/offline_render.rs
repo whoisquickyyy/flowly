@@ -39,8 +39,8 @@ pub fn eval_volume_curve(profile: TransitionVolumeProfile, t: f64) -> (f64, f64)
             (out_f, in_f)
         }
         TransitionVolumeProfile::Fade => {
-            let out_f = (1.0 - t * 1.85).max(0.0);
-            let in_f = ((t - 0.45) / 0.55).max(0.0);
+            let out_f = (1.0 - t / 0.72).clamp(0.0, 1.0);
+            let in_f = ((t - 0.24) / 0.66).clamp(0.0, 1.0);
             (out_f, in_f)
         }
         TransitionVolumeProfile::Smooth => {
@@ -52,26 +52,19 @@ pub fn eval_volume_curve(profile: TransitionVolumeProfile, t: f64) -> (f64, f64)
 }
 
 /// Evaluates the Phase 12C bass-swap low-band attenuation `[0, 1]` for outgoing and incoming decks.
+/// Uses equal-power cosine/sine crossover so `b_out^2 + b_in^2 == 1.0` (prevents mid-transition bass hole and double-bass mud).
 pub fn eval_bass_swap_gains(mode: TransitionEqPlanMode, t: f64) -> (f64, f64) {
     let t = t.clamp(0.0, 1.0);
-    match mode {
-        TransitionEqPlanMode::CenterBassSwap => {
-            let out_cut = (t * 2.2).min(1.0);
-            let in_raise = ((t - 0.35) / 0.65).clamp(0.0, 1.0);
-            (1.0 - out_cut, in_raise)
-        }
-        TransitionEqPlanMode::EarlyBassSwap => {
-            let out_cut = (t * 3.5).min(1.0);
-            let in_raise = ((t - 0.12) / 0.50).clamp(0.0, 1.0);
-            (1.0 - out_cut, in_raise)
-        }
-        TransitionEqPlanMode::LateBassSwap => {
-            let out_cut = ((t - 0.35) / 0.50).clamp(0.0, 1.0);
-            let in_raise = ((t - 0.58) / 0.42).clamp(0.0, 1.0);
-            (1.0 - out_cut, in_raise)
-        }
-        TransitionEqPlanMode::None => (1.0, 1.0),
-    }
+    let (center, width) = match mode {
+        TransitionEqPlanMode::CenterBassSwap => (0.48, 0.34),
+        TransitionEqPlanMode::EarlyBassSwap => (0.30, 0.32),
+        TransitionEqPlanMode::LateBassSwap => (0.62, 0.32),
+        TransitionEqPlanMode::None => return (1.0, 1.0),
+    };
+    let start = center - width * 0.5;
+    let p = ((t - start) / width).clamp(0.0, 1.0);
+    let ang = p * std::f64::consts::FRAC_PI_2;
+    (ang.cos(), ang.sin())
 }
 
 /// Renders an offline mono/stereo transition mix from two PCM signals according to `TransitionPlan`
@@ -233,7 +226,7 @@ pub fn render_composite_transition_stereo(
     let reverb_active = recipe.reverb_wash_wet > 0.01 && overlap_frames > (0.2 * sr) as usize;
     let vocal_pocket_active = recipe.vocal_pocket_db < -0.5;
     let beat_loop_active = recipe.loop_mode != TransitionLoopMode::None && recipe.loop_duration_beats > 0;
-    let tail_frames = if echo_active { (0.60 * sr) as usize } else { 0 };
+    let tail_frames = if echo_active || reverb_active { (0.60 * sr) as usize } else { 0 };
     let total_frames = overlap_frames + tail_frames;
 
     // Seamless BeatLoop window from outgoing track right before out_start_frame,
@@ -317,6 +310,8 @@ pub fn render_composite_transition_stereo(
     let ceiling = 0.944f64;
     let mut out_cursor = out_start_frame as f64;
     let mut in_cursor = in_start_frame as f64;
+    let mut last_overlap_echo_wet = 0.0f64;
+    let mut last_overlap_rev_wet = 0.0f64;
 
     let sample_stereo = |buf: &[f32], max_f: usize, pos: f64| -> [f64; 2] {
         if max_f == 0 {
@@ -339,8 +334,21 @@ pub fn render_composite_transition_stereo(
             1.0
         };
         let dsp = eval_dsp_frame(recipe.fx_style, t);
-        let (vol_out, vol_in) = eval_volume_curve(recipe.gain_profile, t);
-        let (bass_out, bass_in) = eval_bass_swap_gains(recipe.eq_mode, t);
+        let (mode_vol_out, mode_vol_in) = eval_volume_curve(recipe.gain_profile, t);
+        let (mode_bass_out, mode_bass_in) = eval_bass_swap_gains(recipe.eq_mode, t);
+        let (vol_out, vol_in, bass_out, bass_in) = match recipe.fx_style {
+            TransitionFxStyle::EchoTail
+            | TransitionFxStyle::VinylBrake
+            | TransitionFxStyle::TapeWhoosh
+            | TransitionFxStyle::CleanWhip
+            | TransitionFxStyle::FilterCut => (
+                dsp.out_gain as f64,
+                dsp.in_gain as f64,
+                10.0f64.powf(dsp.out_bass_db as f64 / 20.0),
+                10.0f64.powf(dsp.in_bass_db as f64 / 20.0),
+            ),
+            _ => (mode_vol_out, mode_vol_in, mode_bass_out, mode_bass_in),
+        };
 
         let mut wet_out = [0.0f64; 2];
         let mut wet_in = [0.0f64; 2];
@@ -408,14 +416,14 @@ pub fn render_composite_transition_stereo(
                     };
                 }
 
-                // Vocal pocket (~1.8 kHz ducking)
+                // Vocal pocket (~1.8 kHz normalized SVF ducking)
                 if vocal_pocket_active {
                     let hp_vp = o - vp_lp[ch] - vp_q * vp_bp[ch];
                     vp_bp[ch] += vp_f * hp_vp;
                     vp_lp[ch] += vp_f * vp_bp[ch];
                     let duck_db = recipe.vocal_pocket_db * (t * PI).sin();
                     let duck_lin = 10.0f64.powf(duck_db / 20.0);
-                    o += vp_bp[ch] * (duck_lin - 1.0);
+                    o += (vp_bp[ch] * vp_q) * (duck_lin - 1.0);
                 }
 
                 wet_out[ch] = o * vol_out * plan.outgoing_gain_linear;
@@ -452,22 +460,31 @@ pub fn render_composite_transition_stereo(
             delay_buf[delay_idx] = lp_delay;
             delay_idx = (delay_idx + 1) % delay_samples;
             let wet = if in_overlap {
-                if recipe.fx_style == TransitionFxStyle::EchoTail {
+                let w = if recipe.fx_style == TransitionFxStyle::EchoTail {
                     (dsp.delay_wet_pct as f64 / 100.0).clamp(0.0, 0.34)
                 } else {
                     recipe.echo_tail_wet.min(0.28) * (t * PI).sin()
-                }
+                };
+                last_overlap_echo_wet = w;
+                w
             } else {
-                let rem = 1.0 - ((i - overlap_frames) as f64 / tail_frames.max(1) as f64);
-                recipe.echo_tail_wet.min(0.26).max(0.16) * rem * rem
+                let rem = (1.0 - ((i - overlap_frames) as f64 / tail_frames.max(1) as f64)).clamp(0.0, 1.0);
+                last_overlap_echo_wet * rem * rem
             };
             echo_sig = [delayed[0] * wet, delayed[1] * wet];
         }
 
-        // ReverbWash 4-comb stereo wash
+        // ReverbWash 4-comb stereo wash with smooth tail decay
         let mut rev_sig = [0.0f64; 2];
         if reverb_active {
-            let rev_wet = recipe.reverb_wash_wet * if in_overlap { (t * PI).sin() } else { 0.0 };
+            let rev_wet = if in_overlap {
+                let w = recipe.reverb_wash_wet * (t * PI).sin();
+                last_overlap_rev_wet = w;
+                w
+            } else {
+                let rem = (1.0 - ((i - overlap_frames) as f64 / tail_frames.max(1) as f64)).clamp(0.0, 1.0);
+                last_overlap_rev_wet * rem * rem
+            };
             let mut sum_l = 0.0;
             let mut sum_r = 0.0;
             for c in 0..4 {
@@ -605,7 +622,7 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
                 in_gain: in_g as f32,
                 out_bass_db: (-24.0 * (1.0 - b_out)) as f32,
                 in_bass_db: (-24.0 * (1.0 - b_in)) as f32,
-                out_filter_hz: eval_exp_freq(60.0, 2800.0, u) as f32,
+                out_filter_hz: eval_exp_freq(50.0, 1100.0, u) as f32,
                 out_filter_is_highpass: true,
                 out_filter_bypass: false,
                 out_rate: 1.0,
@@ -648,7 +665,7 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
                 in_gain: eq_in as f32,
                 out_bass_db: (-24.0 * (1.0 - b_out)) as f32,
                 in_bass_db: (-24.0 * (1.0 - b_in)) as f32,
-                out_filter_hz: eval_exp_freq(40.0, 1400.0, u) as f32,
+                out_filter_hz: eval_exp_freq(35.0, 320.0, u) as f32,
                 out_filter_is_highpass: true,
                 out_filter_bypass: false,
                 out_rate: 1.0,
@@ -664,7 +681,7 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
                 in_gain: in_g as f32,
                 out_bass_db: (-24.0 * (1.0 - b_out)) as f32,
                 in_bass_db: (-24.0 * (1.0 - b_in)) as f32,
-                out_filter_hz: eval_exp_freq(4500.0, 280.0, u) as f32,
+                out_filter_hz: eval_exp_freq(6500.0, 420.0, u) as f32,
                 out_filter_is_highpass: false,
                 out_filter_bypass: false,
                 out_rate: 1.0,
@@ -673,9 +690,9 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
             }
         }
         TransitionFxStyle::VinylBrake => {
-            // Musical vinyl brake: hold normal speed until u=0.50, then smooth deceleration 1.0 -> 0.42
-            let out_g = (1.0 - ((u - 0.15).max(0.0) / 0.85).powf(1.2)).clamp(0.0, 1.0);
-            let in_g = ((u - 0.30) / 0.50).clamp(0.0, 1.0);
+            // Musical vinyl brake: hold normal speed until u=0.50, then smooth deceleration 1.0 -> 0.42 while incoming blends cleanly
+            let out_g = (1.0 - ((u - 0.20).max(0.0) / 0.78).powf(1.3)).clamp(0.0, 1.0);
+            let in_g = ((u - 0.20) / 0.58).clamp(0.0, 1.0);
             let brake_u = ((u - 0.50) / 0.50).clamp(0.0, 1.0);
             let rate = (1.0 - 0.58 * (brake_u * brake_u)).clamp(0.42, 1.0);
             FfiDspFrame {
@@ -683,7 +700,7 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
                 in_gain: in_g as f32,
                 out_bass_db: 0.0,
                 in_bass_db: 0.0,
-                out_filter_hz: eval_exp_freq(4000.0, 240.0, u) as f32,
+                out_filter_hz: eval_exp_freq(5000.0, 320.0, u) as f32,
                 out_filter_is_highpass: false,
                 out_filter_bypass: false,
                 out_rate: rate as f32,
@@ -692,15 +709,15 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
             }
         }
         TransitionFxStyle::TapeWhoosh => {
-            // Matches Desktop tape-whoosh: highpass 80 -> 2200 Hz + bandpass whoosh buffer at start
-            let out_g = (1.0 - u / 0.82).clamp(0.0, 1.0);
-            let in_g = ((u - 0.35) / 0.55).clamp(0.0, 1.0);
+            // Smooth airy highpass sweep (80 -> 1500 Hz) while incoming glides in cleanly under whoosh
+            let out_g = (1.0 - u / 0.80).clamp(0.0, 1.0);
+            let in_g = ((u - 0.18) / 0.68).clamp(0.0, 1.0);
             FfiDspFrame {
                 out_gain: out_g as f32,
                 in_gain: in_g as f32,
                 out_bass_db: 0.0,
                 in_bass_db: 0.0,
-                out_filter_hz: eval_exp_freq(80.0, 2200.0, u) as f32,
+                out_filter_hz: eval_exp_freq(80.0, 1500.0, u) as f32,
                 out_filter_is_highpass: true,
                 out_filter_bypass: false,
                 out_rate: 1.0,
@@ -709,31 +726,31 @@ pub fn eval_dsp_frame(style: TransitionFxStyle, t: f64) -> FfiDspFrame {
             }
         }
         TransitionFxStyle::CleanWhip => {
-            // Matches Desktop clean-whip: crisp outgoing cut + separation + punchy incoming
-            let out_g = (1.0 - u / 0.38).clamp(0.0, 1.0);
-            let in_g = ((u - 0.55) / 0.34).clamp(0.0, 1.0);
+            // Crisp DJ snap-whip without dead silence hole: outgoing whips out 0..0.54 with LP sweep, incoming punches in 0.34..0.84
+            let out_g = (1.0 - u / 0.54).clamp(0.0, 1.0);
+            let in_g = ((u - 0.34) / 0.50).clamp(0.0, 1.0);
             FfiDspFrame {
                 out_gain: out_g as f32,
                 in_gain: in_g as f32,
                 out_bass_db: 0.0,
                 in_bass_db: 0.0,
-                out_filter_hz: 20000.0,
+                out_filter_hz: eval_exp_freq(16000.0, 1800.0, u) as f32,
                 out_filter_is_highpass: false,
-                out_filter_bypass: true,
+                out_filter_bypass: false,
                 out_rate: 1.0,
                 delay_wet_pct: 0.0,
                 trigger_whoosh: false,
             }
         }
         TransitionFxStyle::EchoTail => {
-            // Musical EchoOut: equal-power crossfade + gentle high-pass (140 -> 1400 Hz) + bell wet (0 -> 28% -> 13%)
+            // Musical EchoOut: equal-power crossfade + clean low-cut (110 -> 950 Hz) + bell wet (0 -> 28% -> 13%)
             let wet = 28.0 * (u * PI * 0.85).sin().max(0.0);
             FfiDspFrame {
                 out_gain: eq_out as f32,
                 in_gain: eq_in as f32,
                 out_bass_db: (-18.0 * u.min(1.0)) as f32,
                 in_bass_db: 0.0,
-                out_filter_hz: eval_exp_freq(140.0, 1400.0, u) as f32,
+                out_filter_hz: eval_exp_freq(110.0, 950.0, u) as f32,
                 out_filter_is_highpass: true,
                 out_filter_bypass: false,
                 out_rate: 1.0,
@@ -809,5 +826,33 @@ mod legacy_dsp_tests {
 
         let f_mid = eval_exp_freq(18000.0, 250.0, 0.5);
         assert!((f_mid - (18000.0_f64 * 250.0).sqrt()).abs() < 0.5);
+    }
+
+    #[test]
+    fn clean_whip_and_bass_swap_eliminate_silence_and_bass_holes() {
+        // CleanWhip must never leave both decks silent simultaneously
+        for step in 0..=50 {
+            let t = step as f64 / 50.0;
+            let f = eval_dsp_frame(TransitionFxStyle::CleanWhip, t);
+            assert!(
+                f.out_gain + f.in_gain >= 0.25,
+                "Silence hole in CleanWhip at t={t:.2}: out={}, in={}",
+                f.out_gain,
+                f.in_gain
+            );
+        }
+        // BassSwap equal-power crossover must maintain constant sub-bass power (b_out^2 + b_in^2 == 1.0)
+        for mode in [
+            TransitionEqPlanMode::CenterBassSwap,
+            TransitionEqPlanMode::EarlyBassSwap,
+            TransitionEqPlanMode::LateBassSwap,
+        ] {
+            for step in 0..=50 {
+                let t = step as f64 / 50.0;
+                let (b_out, b_in) = eval_bass_swap_gains(mode, t);
+                let p = b_out * b_out + b_in * b_in;
+                assert!((p - 1.0).abs() < 1e-6, "Bass power dip/surge for {mode:?} at t={t:.2}: {p}");
+            }
+        }
     }
 }

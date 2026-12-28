@@ -785,8 +785,14 @@ impl DeckDspChain {
 /// Zero heap allocations, zero locks, zero I/O, zero IPC during processing.
 pub struct DualDeckDsp {
     sample_rate: u32,
+    pub norm_gain_target_a: f32,
+    pub norm_gain_target_b: f32,
     pub norm_gain_a: f32,
     pub norm_gain_b: f32,
+    pub norm_played_any_a: bool,
+    pub norm_played_any_b: bool,
+    pub norm_locked_a: bool,
+    pub norm_locked_b: bool,
     pub filter_a: StereoBiquad,
     pub filter_b: StereoBiquad,
     pub deck_a: DeckDspChain,
@@ -801,8 +807,14 @@ impl DualDeckDsp {
     pub fn new(sample_rate: u32) -> Self {
         Self {
             sample_rate: sample_rate.max(1),
+            norm_gain_target_a: 1.0,
+            norm_gain_target_b: 1.0,
             norm_gain_a: 1.0,
             norm_gain_b: 1.0,
+            norm_played_any_a: false,
+            norm_played_any_b: false,
+            norm_locked_a: false,
+            norm_locked_b: false,
             filter_a: StereoBiquad::new(sample_rate),
             filter_b: StereoBiquad::new(sample_rate),
             deck_a: DeckDspChain::new(sample_rate),
@@ -811,6 +823,90 @@ impl DualDeckDsp {
             limiter: MasterLimiter::new(sample_rate),
             whoosh: WhooshBurst::new(sample_rate),
             echo_tail: EchoTailBuffer::new(sample_rate),
+        }
+    }
+
+    pub fn set_deck_normalization(&mut self, is_b: bool, gain_linear: f32) {
+        let g = if gain_linear.is_finite() {
+            gain_linear.clamp(0.1, 4.0)
+        } else {
+            1.0
+        };
+        if is_b {
+            if self.norm_locked_b {
+                return;
+            }
+            self.norm_gain_target_b = g;
+            if !self.norm_played_any_b {
+                self.norm_gain_b = g;
+            }
+        } else {
+            if self.norm_locked_a {
+                return;
+            }
+            self.norm_gain_target_a = g;
+            if !self.norm_played_any_a {
+                self.norm_gain_a = g;
+            }
+        }
+    }
+
+    pub fn lock_deck_normalization(&mut self, is_b: bool, locked: bool) {
+        if is_b {
+            self.norm_locked_b = locked;
+        } else {
+            self.norm_locked_a = locked;
+        }
+    }
+
+    pub fn reset_norm_played(&mut self, is_b: bool) {
+        if is_b {
+            self.norm_played_any_b = false;
+            self.norm_locked_b = false;
+            self.norm_gain_b = self.norm_gain_target_b;
+        } else {
+            self.norm_played_any_a = false;
+            self.norm_locked_a = false;
+            self.norm_gain_a = self.norm_gain_target_a;
+        }
+    }
+
+    #[inline]
+    pub fn apply_deck_norm_slewed(&mut self, is_b: bool, stereo: &mut [f32]) {
+        let (cur, target, played) = if is_b {
+            (
+                &mut self.norm_gain_b,
+                self.norm_gain_target_b,
+                &mut self.norm_played_any_b,
+            )
+        } else {
+            (
+                &mut self.norm_gain_a,
+                self.norm_gain_target_a,
+                &mut self.norm_played_any_a,
+            )
+        };
+        if !*played {
+            *cur = target;
+            *played = true;
+        }
+        let diff = (target - *cur).abs();
+        if diff <= 1e-5 {
+            *cur = target;
+            if (*cur - 1.0).abs() > 1e-5 {
+                let g = *cur;
+                for s in stereo.iter_mut() {
+                    *s *= g;
+                }
+            }
+            return;
+        }
+        // Gentle exponential slew (~1.5-2.0s convergence, strictly click-free)
+        let alpha = 1.0 / (self.sample_rate.max(1) as f32 * 0.55);
+        for frame in stereo.chunks_exact_mut(2) {
+            *cur += (target - *cur) * alpha;
+            frame[0] *= *cur;
+            frame[1] *= *cur;
         }
     }
 

@@ -184,6 +184,7 @@
     })(),
   );
   const loudnessMemoryCache = new Map<string, number>();
+  const loudnessTruePeakCache = new Map<string, number>();
   let player = $state<PlayerState>({
     current_track: null,
     is_playing: false,
@@ -2716,51 +2717,107 @@
     }).catch(() => {});
   });
 
-  function calcGainLinearFromLufs(integratedLufs: number, targetLufs: number): number {
-    const gainDb = Math.max(-18, Math.min(12, targetLufs - integratedLufs));
-    return Math.pow(10, gainDb / 20);
+  function calcGainLinearFromLufs(
+    integratedLufs: number,
+    targetLufs: number,
+    truePeakLinear = 0,
+  ): number {
+    let gainDb = Math.max(-15, Math.min(6, targetLufs - integratedLufs));
+    if (Number.isFinite(truePeakLinear) && truePeakLinear > 1e-6) {
+      const peakDb = 20 * Math.log10(truePeakLinear);
+      const maxSafeDb = -2.0 - peakDb;
+      if (gainDb > maxSafeDb) {
+        gainDb = Math.max(-15, Math.min(6, maxSafeDb));
+      }
+    }
+    return Math.max(0.18, Math.min(2.0, Math.pow(10, gainDb / 20)));
   }
 
   let loudnessSeqByDeck: Record<'A' | 'B', number> = { A: 0, B: 0 };
+  const COLD_CACHE_PROVISIONAL_GAIN = 0.53;
   function syncDeckLoudness(deck: 'A' | 'B', tr: Track | null | undefined) {
+    const seq = ++loudnessSeqByDeck[deck];
     const normOn = effects.normalize_volume;
     const targetLufs = effects.loudness_target_lufs ?? -14;
+    if (
+      audioEngineBackend === 'native' &&
+      (nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing')
+    ) {
+      // Never mutate normalization gain mid-transition (Rust also locks deck norm)
+      return;
+    }
     if (!tr || !normOn) {
       audioEngine.setDeckNormalization(deck, null);
       if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, 1.0);
       return;
     }
-    const trackKey = `${tr.source}:${tr.id}`;
-    const memLufs = loudnessMemoryCache.get(trackKey);
+    const effTr = withEffectiveAudio(tr);
+    const isReplacedAudio = effTr !== tr;
+    const trackKey =
+      isReplacedAudio && effTr.playbackUrl
+        ? `${effTr.source}:${effTr.id}:${effTr.playbackUrl.slice(-16)}`
+        : `${effTr.source}:${effTr.id}`;
+    // Strict UNCUT/UGC isolation: never fall back to original track's LUFS when replacement audio is active
+    const memLufs =
+      loudnessMemoryCache.get(trackKey) ??
+      (!isReplacedAudio ? loudnessMemoryCache.get(`${tr.source}:${tr.id}`) : undefined);
     if (typeof memLufs === 'number' && Number.isFinite(memLufs)) {
-      const g = calcGainLinearFromLufs(memLufs, targetLufs);
+      const memTp =
+        loudnessTruePeakCache.get(trackKey) ??
+        (!isReplacedAudio ? loudnessTruePeakCache.get(`${tr.source}:${tr.id}`) : undefined) ??
+        0;
+      const g = calcGainLinearFromLufs(memLufs, targetLufs, memTp);
       audioEngine.setDeckNormalization(deck, trackKey, g);
       if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, g);
       return;
     }
-    // Пока трек ещё анализируется, ставим нейтральное -5 дБ (0.562), чтобы не было громкого удара на первой секунде
-    audioEngine.setDeckNormalization(deck, trackKey, 0.562);
-    if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, 0.562);
-    const seq = ++loudnessSeqByDeck[deck];
+    // Cold-cache provisional gain (-5.5 dB) to avoid loud spike before first PCM
+    audioEngine.setDeckNormalization(deck, trackKey, COLD_CACHE_PROVISIONAL_GAIN);
+    if (audioEngineBackend === 'native') {
+      void api.nativeAudioSetNormalization(deck, COLD_CACHE_PROVISIONAL_GAIN);
+    }
     api
-      .getCachedTrackLoudness(tr, targetLufs)
+      .getCachedTrackLoudness(effTr, targetLufs)
       .then((cached) => {
-        if (seq !== loudnessSeqByDeck[deck]) return null;
+        if (seq !== loudnessSeqByDeck[deck] || !effects.normalize_volume) return null;
         if (cached) {
           loudnessMemoryCache.set(trackKey, cached.integrated_lufs);
+          if (cached.true_peak > 0) loudnessTruePeakCache.set(trackKey, cached.true_peak);
           const deckEl = deck === 'A' ? audioA : audioB;
           const atStart = !deckEl || deckEl.paused || deckEl.currentTime < 0.08;
           audioEngine.applyDeckNormalizationGain(deck, trackKey, cached.gain_linear, atStart);
-          if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, cached.gain_linear);
+          if (
+            audioEngineBackend === 'native' &&
+            nativeTransitionPhase !== 'Scheduled' &&
+            nativeTransitionPhase !== 'Mixing'
+          ) {
+            void api.nativeAudioSetNormalization(deck, cached.gain_linear);
+          }
           return null;
         }
-        return api.analyzeTrackLoudness(withEffectiveAudio(tr), targetLufs);
+        return api.analyzeTrackLoudness(effTr, targetLufs);
       })
       .then((analyzed) => {
-        if (seq !== loudnessSeqByDeck[deck] || !analyzed) return;
+        if (seq !== loudnessSeqByDeck[deck] || !effects.normalize_volume || !analyzed) return;
         loudnessMemoryCache.set(trackKey, analyzed.integrated_lufs);
-        audioEngine.applyDeckNormalizationGain(deck, trackKey, analyzed.gain_linear, false);
-        if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, analyzed.gain_linear);
+        if (analyzed.true_peak > 0) loudnessTruePeakCache.set(trackKey, analyzed.true_peak);
+        if (
+          audioEngineBackend === 'native' &&
+          (nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing')
+        ) {
+          return;
+        }
+        // Limit mid-play cold-cache correction relative to provisional gain (±3.5 dB, slewed smoothly over ~2s in Rust)
+        const minSafe = COLD_CACHE_PROVISIONAL_GAIN * 0.668;
+        const maxSafe = COLD_CACHE_PROVISIONAL_GAIN * 1.496;
+        const webDeckEl = deck === 'A' ? audioA : audioB;
+        const pos = audioEngineBackend === 'native' ? nativeClockAnchorPosSec : (webDeckEl?.currentTime ?? 0);
+        const targetGain =
+          deck === (audioEngineBackend === 'native' ? nativeActiveDeck : activeDeck) && pos > 0.35
+            ? Math.max(minSafe, Math.min(maxSafe, analyzed.gain_linear))
+            : analyzed.gain_linear;
+        audioEngine.applyDeckNormalizationGain(deck, trackKey, targetGain, false);
+        if (audioEngineBackend === 'native') void api.nativeAudioSetNormalization(deck, targetGain);
       })
       .catch(() => {});
   }
@@ -4590,22 +4647,34 @@
             scheduleHybridPlanForPair(player.current_track, nextTr);
           }
           const inactiveDeck: 'A' | 'B' = activeDeck === 'A' ? 'B' : 'A';
-          const nextKey = `${nextTr.source}:${nextTr.id}`;
+          const effNext = withEffectiveAudio(nextTr);
+          const isNextReplaced = effNext !== nextTr;
+          const nextKey =
+            isNextReplaced && effNext.playbackUrl
+              ? `${effNext.source}:${effNext.id}:${effNext.playbackUrl.slice(-16)}`
+              : `${effNext.source}:${effNext.id}`;
           const targetLufs = effects.loudness_target_lufs ?? -14;
-          const cachedNextLufs = loudnessMemoryCache.get(nextKey);
-          if (typeof cachedNextLufs === 'number' && Number.isFinite(cachedNextLufs)) {
-            audioEngine.setDeckNormalization(
-              inactiveDeck,
-              nextKey,
-              calcGainLinearFromLufs(cachedNextLufs, targetLufs)
-            );
+          const cachedNextLufs =
+            loudnessMemoryCache.get(nextKey) ??
+            (!isNextReplaced ? loudnessMemoryCache.get(`${nextTr.source}:${nextTr.id}`) : undefined);
+          if (!effects.normalize_volume) {
+            audioEngine.setDeckNormalization(inactiveDeck, null);
+          } else if (typeof cachedNextLufs === 'number' && Number.isFinite(cachedNextLufs)) {
+            const tp =
+              loudnessTruePeakCache.get(nextKey) ??
+              (!isNextReplaced ? loudnessTruePeakCache.get(`${nextTr.source}:${nextTr.id}`) : undefined) ??
+              0;
+            audioEngine.setDeckNormalization(inactiveDeck, nextKey, calcGainLinearFromLufs(cachedNextLufs, targetLufs, tp));
           } else {
-            audioEngine.setDeckNormalization(inactiveDeck, nextKey, 1.0);
+            audioEngine.setDeckNormalization(inactiveDeck, nextKey, COLD_CACHE_PROVISIONAL_GAIN);
             api
-              .analyzeTrackLoudness(withEffectiveAudio(nextTr), targetLufs)
+              .analyzeTrackLoudness(effNext, targetLufs)
               .then((res) => {
                 loudnessMemoryCache.set(nextKey, res.integrated_lufs);
-                audioEngine.applyDeckNormalizationGain(inactiveDeck, nextKey, res.gain_linear, true);
+                if (res.true_peak > 0) loudnessTruePeakCache.set(nextKey, res.true_peak);
+                if (effects.normalize_volume) {
+                  audioEngine.applyDeckNormalizationGain(inactiveDeck, nextKey, res.gain_linear, true);
+                }
               })
               .catch(() => {});
           }

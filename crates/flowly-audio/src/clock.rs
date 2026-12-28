@@ -147,6 +147,13 @@ impl DeckClock {
     }
 
     #[inline]
+    pub fn record_source_and_played_frames(&self, source_frames: u64, played_frames: u64) {
+        self.played_frames.fetch_add(played_frames, Ordering::Relaxed);
+        self.source_frames_milli
+            .fetch_add(source_frames.saturating_mul(1000), Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn record_underrun(&self) {
         self.underrun_count.fetch_add(1, Ordering::Relaxed);
     }

@@ -360,7 +360,7 @@ pub fn prerender_transition_to_cache(
     }
 
     let cache_key = format!(
-        "{}:{}:{:.3}:{:.3}:{:.3}:{}:{}:{:?}",
+        "{}:{}:{:.3}:{:.3}:{:.3}:{}:{}:{:?}:{:.3}:{:.3}",
         plan.from_track_id,
         plan.to_track_id,
         plan.out_start_source_sec,
@@ -368,7 +368,9 @@ pub fn prerender_transition_to_cache(
         plan.duration_sec,
         plan.recipe.recipe_name,
         plan.recipe.loop_duration_beats,
-        plan.recipe.fx_style
+        plan.recipe.fx_style,
+        plan.outgoing_gain_linear,
+        plan.incoming_gain_linear
     );
 
     if let Some((cached_wav, cached_bytes)) = cache.get_wav_path(&cache_key) {

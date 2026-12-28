@@ -84,7 +84,7 @@ impl StreamingAnalyzerState {
         let ebur = EbuR128::new(
             ch as u32,
             sr,
-            Mode::I | Mode::LRA | Mode::SAMPLE_PEAK | Mode::HISTOGRAM,
+            Mode::I | Mode::LRA | Mode::TRUE_PEAK | Mode::HISTOGRAM,
         )
         .ok();
 
@@ -255,9 +255,11 @@ impl StreamingAnalyzerState {
         }
 
         let norm = (ONSET_FFT_SIZE as f32).max(1.0);
+        // Parseval + Hann energy factor (0.375): two-sided power = 2 * sum|X[b]|^2 / (0.375 * N^2)
+        let pars_norm = (0.375 * norm * norm).max(1.0);
         self.onset_frames.push(OnsetFrame {
             rms,
-            vocal_rms: (vocal_sq / norm).sqrt(),
+            vocal_rms: ((2.0 * vocal_sq) / pars_norm).sqrt(),
             flux,
             low_flux,
         });
@@ -532,7 +534,7 @@ fn compute_loudness(
 
     let mut max_peak = 0.0f64;
     for ch in 0..channels {
-        if let Ok(p) = meter.sample_peak(ch as u32) {
+        if let Ok(p) = meter.true_peak(ch as u32).or_else(|_| meter.sample_peak(ch as u32)) {
             if p.is_finite() && p > max_peak {
                 max_peak = p;
             }
@@ -560,6 +562,30 @@ fn compute_loudness(
             (None, None, peak_db, AnalysisReliability::Unavailable)
         }
     }
+}
+
+/// Measure integrated EBU R128 loudness (LUFS) and oversampled True Peak linear on interleaved stereo f32 PCM.
+pub fn measure_stereo_lufs_and_true_peak(stereo: &[f32], sample_rate: u32) -> (f64, f64) {
+    let Ok(mut meter) = EbuR128::new(2, sample_rate.max(8000), Mode::I | Mode::TRUE_PEAK) else {
+        return (-23.0, 0.0);
+    };
+    if meter.add_frames_f32(stereo).is_err() {
+        return (-23.0, 0.0);
+    }
+    let lufs = meter
+        .loudness_global()
+        .ok()
+        .filter(|v| v.is_finite() && *v > -70.0)
+        .unwrap_or(-23.0);
+    let mut max_tp = 0.0f64;
+    for ch in 0..2 {
+        if let Ok(tp) = meter.true_peak(ch) {
+            if tp.is_finite() && tp > max_tp {
+                max_tp = tp;
+            }
+        }
+    }
+    (lufs, max_tp)
 }
 
 fn resample_rms_bins(frames: &[OnsetFrame], bins: usize) -> Vec<f32> {
@@ -615,8 +641,8 @@ fn compute_waveforms_and_energy(
     let energy_curve = resample_rms_bins(frames, energy_bins);
 
     let avg_rms = frames.iter().map(|f| f.rms as f64).sum::<f64>() / frames.len() as f64;
-    // Map typical mastered RMS (0.01..0.30) to perceptual 0..1 energy
-    let average_energy = (avg_rms / 0.25).clamp(0.0, 1.0);
+    // Map typical mastered RMS (0.01..0.38) to perceptual 0..1 energy without pinning -8..-5 LUFS tracks to 1.0
+    let average_energy = (avg_rms / 0.36).clamp(0.0, 1.0);
 
     (
         overview,
@@ -643,7 +669,7 @@ fn compute_vocal_ratios(frames: &[OnsetFrame], frame_rate: f64) -> (f64, f64) {
         if total <= 1e-8 {
             return 0.0;
         }
-        (vocal / total * 1.8).clamp(0.0, 1.0)
+        (vocal / total * 1.45).clamp(0.0, 1.0)
     };
 
     (ratio(head_slice), ratio(tail_slice))

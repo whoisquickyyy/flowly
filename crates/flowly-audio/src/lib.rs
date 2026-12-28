@@ -147,7 +147,15 @@ mod tests {
         assert!(read > 0);
 
         dec.request_seek(0.75, true);
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        let wait_seek = std::time::Instant::now();
+        while wait_seek.elapsed() < std::time::Duration::from_millis(400) {
+            if clock.deck(DeckId::A).generation() >= 2
+                && clock.deck(DeckId::A).state() == EngineState::Playing
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(clock.deck(DeckId::A).generation() >= 2);
         assert_eq!(clock.deck(DeckId::A).state(), EngineState::Playing);
 
@@ -1136,7 +1144,7 @@ mod tests {
         let _ = prod_a.push_slice(&gen_sine(220.0, 0.3, sr as usize * 2));
         let _ = prod_b.push_slice(&gen_sine(660.0, 0.3, sr as usize * 2));
 
-        let pre_pcm = gen_sine(440.0, 0.4, sr as usize / 2); // 0.5s pre-rendered WAV PCM
+        let pre_pcm = std::sync::Arc::new(gen_sine(440.0, 0.4, sr as usize / 2)); // 0.5s pre-rendered WAV PCM
         let _tid = clock.begin_transition_schedule(DeckId::B);
         let _ = cmd_prod.try_push(output::MixerCommand::SchedulePrerenderTransition {
             from: DeckId::A,
@@ -1144,7 +1152,7 @@ mod tests {
             start_output_frame: clock.output_frames() + 4800, // 0.1s delay
             from_gen: clock.deck(DeckId::A).generation(),
             to_gen: clock.deck(DeckId::B).generation(),
-            pcm_stereo: pre_pcm,
+            pcm_stereo: std::sync::Arc::clone(&pre_pcm),
         });
 
         let mut tmp = Vec::new();
@@ -1179,18 +1187,259 @@ mod tests {
 
         // 4. Generation-safe cancel
         let _tid2 = clock.begin_transition_schedule(DeckId::A);
+        let cancel_pcm = std::sync::Arc::new(gen_sine(330.0, 0.3, sr as usize / 2));
         let _ = cmd_prod.try_push(output::MixerCommand::SchedulePrerenderTransition {
             from: DeckId::B,
             to: DeckId::A,
             start_output_frame: clock.output_frames() + 4800,
             from_gen: clock.deck(DeckId::B).generation(),
             to_gen: clock.deck(DeckId::A).generation(),
-            pcm_stereo: gen_sine(330.0, 0.3, sr as usize / 2),
+            pcm_stereo: std::sync::Arc::clone(&cancel_pcm),
         });
         clock.deck(DeckId::A).bump_generation(); // simulate seek/skip cancel
         for _ in 0..15 {
             harness.render_stereo_frames(480, &mut tmp);
         }
         assert_eq!(clock.transition_phase(), TransitionPhase::Cancelled);
+    }
+
+    fn estimate_freq_from_zero_crossings(mono: &[f32], sample_rate: u32) -> f64 {
+        let mut crossings = Vec::new();
+        for i in 1..mono.len() {
+            if mono[i - 1] <= 0.0 && mono[i] > 0.0 {
+                let frac = (-mono[i - 1]) / (mono[i] - mono[i - 1]).max(1e-9);
+                crossings.push((i - 1) as f64 + frac as f64);
+            }
+        }
+        if crossings.len() < 3 {
+            return 0.0;
+        }
+        let span = crossings.last().unwrap() - crossings.first().unwrap();
+        let cycles = (crossings.len() - 1) as f64;
+        (cycles * sample_rate as f64) / span.max(1e-9)
+    }
+
+    #[test]
+    fn beatsync_ramps_smoothly_back_to_unity_without_post_handoff_jump() {
+        use flowly_core::transition_planner::{
+            TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+            TransitionVolumeProfile,
+        };
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 8, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 8, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        let sine = |freq: f32, frames: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin() * 0.4;
+                v.push(s);
+                v.push(s);
+            }
+            v
+        };
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.set_active_deck(DeckId::A);
+        // Outgoing A silent so we isolate Deck B's exact pitch trajectory cleanly
+        let _ = prod_a.push_slice(&vec![0.0f32; sr as usize * 6 * 2]);
+        let _ = prod_b.push_slice(&sine(440.0, sr as usize * 7));
+
+        let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+            from: DeckId::A,
+            to: DeckId::B,
+            start_output_frame: 0,
+            duration_frames: (sr * 4) as u64, // 4.0s transition
+            from_gen: clock.deck(DeckId::A).generation(),
+            to_gen: clock.deck(DeckId::B).generation(),
+            fx_style: TransitionFxStyle::SmoothFade,
+            volume_profile: TransitionVolumeProfile::Smooth,
+            eq_mode: TransitionEqPlanMode::None,
+            filter_mode: TransitionFilterMode::None,
+            loop_mode: TransitionLoopMode::None,
+            loop_duration_beats: 0,
+            vocal_pocket_db: 0.0,
+            echo_tail_wet: 0.0,
+            reverb_wash_wet: 0.0,
+            from_bpm: Some(115.2),
+            target_tempo_ratio: 0.90, // slowed down 10% initially -> 396 Hz at 440 Hz carrier
+        });
+
+        let mut recorded_left = Vec::with_capacity(sr as usize * 5);
+        let mut tmp = Vec::new();
+        for _ in 0..((sr as usize * 5) / 480) {
+            harness.render_stereo_frames(480, &mut tmp);
+            for f in 0..480 {
+                recorded_left.push(tmp[f * 2]);
+            }
+        }
+        assert_eq!(clock.active_deck(), DeckId::B);
+
+        // t in [0.8s, 1.4s] -> rate should be ~0.90 (freq ~396 Hz)
+        let early_freq = estimate_freq_from_zero_crossings(
+            &recorded_left[(sr as usize * 8 / 10)..(sr as usize * 14 / 10)],
+            sr,
+        );
+        // t in [2.8s, 3.2s] (t_norm ~ 0.75) -> smoothstep glide ~ 0.95 -> freq ~ 418 Hz
+        let mid_freq = estimate_freq_from_zero_crossings(
+            &recorded_left[(sr as usize * 28 / 10)..(sr as usize * 32 / 10)],
+            sr,
+        );
+        // Post-handoff [4.1s, 4.7s] -> smoothly at 1.000 (440 Hz)
+        let post_freq = estimate_freq_from_zero_crossings(
+            &recorded_left[(sr as usize * 41 / 10)..(sr as usize * 47 / 10)],
+            sr,
+        );
+
+        assert!(
+            (early_freq - 396.0).abs() < 6.0,
+            "Expected early BeatSync freq ~396 Hz (0.90x), got {early_freq:.2} Hz"
+        );
+        assert!(
+            mid_freq > early_freq + 8.0 && mid_freq < post_freq - 8.0,
+            "Expected smooth TempoRampBack glide mid_freq (~418 Hz), got early={early_freq:.2}, mid={mid_freq:.2}, post={post_freq:.2}"
+        );
+        assert!(
+            (post_freq - 440.0).abs() < 4.0,
+            "Expected post-handoff freq at unity 440 Hz, got {post_freq:.2} Hz"
+        );
+
+        // Verify no click / phase jump across handoff boundary [3.95s..4.05s]
+        let boundary = &recorded_left[(sr as usize * 395 / 100)..(sr as usize * 405 / 100)];
+        let max_step = boundary.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(max_step < 0.08, "Abrupt step discontinuity at handoff boundary: max_step={max_step}");
+    }
+
+    #[test]
+    fn vinyl_brake_actually_slows_outgoing_pitch_smoothly() {
+        use flowly_core::transition_planner::{
+            TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
+            TransitionVolumeProfile,
+        };
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 6, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 6, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        let sine = |freq: f32, frames: usize| -> Vec<f32> {
+            let mut v = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin() * 0.4;
+                v.push(s);
+                v.push(s);
+            }
+            v
+        };
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.set_active_deck(DeckId::A);
+        let _ = prod_a.push_slice(&sine(440.0, sr as usize * 5));
+        let _ = prod_b.push_slice(&vec![0.0f32; sr as usize * 5 * 2]); // silent incoming
+
+        let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+            from: DeckId::A,
+            to: DeckId::B,
+            start_output_frame: 0,
+            duration_frames: (sr * 4) as u64,
+            from_gen: clock.deck(DeckId::A).generation(),
+            to_gen: clock.deck(DeckId::B).generation(),
+            fx_style: TransitionFxStyle::VinylBrake,
+            volume_profile: TransitionVolumeProfile::Smooth,
+            eq_mode: TransitionEqPlanMode::None,
+            filter_mode: TransitionFilterMode::None,
+            loop_mode: TransitionLoopMode::None,
+            loop_duration_beats: 0,
+            vocal_pocket_db: 0.0,
+            echo_tail_wet: 0.0,
+            reverb_wash_wet: 0.0,
+            from_bpm: Some(120.0),
+            target_tempo_ratio: 1.0,
+        });
+
+        let mut recorded_left = Vec::with_capacity(sr as usize * 4);
+        let mut tmp = Vec::new();
+        for _ in 0..((sr as usize * 4) / 480) {
+            harness.render_stereo_frames(480, &mut tmp);
+            for f in 0..480 {
+                recorded_left.push(tmp[f * 2]);
+            }
+        }
+
+        let pre_brake_freq = estimate_freq_from_zero_crossings(
+            &recorded_left[(sr as usize * 5 / 10)..(sr as usize * 15 / 10)],
+            sr,
+        );
+        let late_brake_freq = estimate_freq_from_zero_crossings(
+            &recorded_left[(sr as usize * 34 / 10)..(sr as usize * 385 / 100)],
+            sr,
+        );
+        assert!(
+            (pre_brake_freq - 440.0).abs() < 8.0,
+            "Expected pre-brake freq ~440 Hz, got {pre_brake_freq:.2}"
+        );
+        assert!(
+            late_brake_freq > 140.0 && late_brake_freq < 280.0,
+            "Expected VinylBrake to actually pitch-slow outgoing below 280 Hz in final beat, got {late_brake_freq:.2}"
+        );
+    }
+
+    #[test]
+    fn normalization_gain_slews_smoothly_mid_play_without_step_jump() {
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 5, 2);
+        let (_prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 2, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.set_active_deck(DeckId::A);
+        let _ = prod_a.push_slice(&vec![0.5f32; sr as usize * 4 * 2]); // DC test signal longer than playback window
+
+        // Initial gain before first PCM can snap immediately
+        let _ = cmd_prod.try_push(output::MixerCommand::SetDeckNormalization {
+            deck: DeckId::A,
+            gain_linear: 0.562,
+        });
+        let mut out = Vec::new();
+        harness.render_stereo_frames(480, &mut out);
+        assert!((out[0] - 0.281).abs() < 0.02, "Initial norm should apply cleanly before PCM, got {}", out[0]);
+        let last_before = out[479 * 2];
+
+        // Mid-play update must slew smoothly instead of jumping instantaneously from 0.281 to 0.500
+        let _ = cmd_prod.try_push(output::MixerCommand::SetDeckNormalization {
+            deck: DeckId::A,
+            gain_linear: 1.0,
+        });
+        let mut all_after = vec![last_before];
+        for _ in 0..((sr as usize * 3) / 480) {
+            harness.render_stereo_frames(480, &mut out);
+            for f in 0..480 {
+                all_after.push(out[f * 2]);
+            }
+        }
+        let max_sample_step = all_after.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+        assert!(
+            max_sample_step < 0.002,
+            "Instant gain snap detected mid-play! max_sample_step={max_sample_step}"
+        );
+        assert!(
+            (*all_after.last().unwrap() - 0.50).abs() < 0.02,
+            "Gain should converge cleanly to target, got {}",
+            all_after.last().unwrap()
+        );
     }
 }

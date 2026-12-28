@@ -662,6 +662,108 @@ impl AnalysisCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub async fn prerender_transition_with_gains_async(
+        self: &Arc<Self>,
+        from_track: &Track,
+        to_track: &Track,
+        preferred_crossfade_sec: f64,
+        from_position_sec: f64,
+        normalize_volume: bool,
+        target_lufs: f64,
+        override_out_gain: Option<f64>,
+        override_in_gain: Option<f64>,
+        track_cache: &TrackCache,
+        account_scope: &str,
+        quality: u8,
+        auth_epoch: u64,
+        queue_generation: u64,
+        timeline_mode: Option<&str>,
+    ) -> Option<PrerenderResultDto> {
+        let from_path =
+            Self::resolve_ready_audio_path(from_track, track_cache, account_scope, quality, auth_epoch)?;
+        let to_path =
+            Self::resolve_ready_audio_path(to_track, track_cache, account_scope, quality, auth_epoch)?;
+        let mut plan = self.plan_core_transition(
+            from_track,
+            to_track,
+            preferred_crossfade_sec,
+            from_position_sec,
+            target_lufs,
+            account_scope,
+            quality,
+            auth_epoch,
+            queue_generation,
+            timeline_mode,
+        );
+        if !normalize_volume {
+            plan.outgoing_gain_linear = 1.0;
+            plan.incoming_gain_linear = 1.0;
+        } else {
+            if let Some(g) = override_out_gain {
+                plan.outgoing_gain_linear = g;
+            }
+            if let Some(g) = override_in_gain {
+                plan.incoming_gain_linear = g;
+            }
+        }
+        let cache_key = format!(
+            "{}:{}:{:.3}:{:.3}:{:.3}:{}:{}:{:?}:{:.3}:{:.3}",
+            plan.from_track_id,
+            plan.to_track_id,
+            plan.out_start_source_sec,
+            plan.in_start_source_sec,
+            plan.duration_sec,
+            plan.recipe.recipe_name,
+            plan.recipe.loop_duration_beats,
+            plan.recipe.fx_style,
+            plan.outgoing_gain_linear,
+            plan.incoming_gain_linear
+        );
+        let was_cached = self.prerender_cache.get_wav_path(&cache_key).is_some();
+        let expected_gen = self.prerender_generation.load(Ordering::Acquire);
+        let cache = Arc::clone(&self.prerender_cache);
+        let gen_arc = Arc::clone(&self.prerender_generation);
+        let from_str = from_path.to_string_lossy().to_string();
+        let to_str = to_path.to_string_lossy().to_string();
+        let res = tokio::task::spawn_blocking(move || {
+            flowly_core::transition_planner::prerender_cache::prerender_transition_to_cache(
+                &cache,
+                &gen_arc,
+                &from_str,
+                &to_str,
+                &plan,
+                expected_gen,
+            )
+        })
+        .await
+        .ok()
+        .flatten()?;
+        if was_cached {
+            self.prerender_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.prerender_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        Some(PrerenderResultDto {
+            wav_path: res.wav_path,
+            cache_key: res.cache_key,
+            out_start_sec: res.out_start_sec,
+            in_resume_sec: res.in_resume_sec,
+            duration_sec: res.duration_sec,
+            render_time_ms: res.render_time_ms,
+            rtf: res.rtf,
+            cache_bytes: res.cache_bytes,
+            peak_dbfs: res.peak_dbfs,
+            max_step_delta: res.max_step_delta,
+            beat_loop_applied: res.beat_loop_applied,
+            drop_swap_applied: res.drop_swap_applied,
+            vocal_pocket_applied: res.vocal_pocket_applied,
+            echo_tail_applied: res.echo_tail_applied,
+            reverb_wash_applied: res.reverb_wash_applied,
+            cache_hit: was_cached,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub async fn prerender_transition_async(
         self: &Arc<Self>,
         from_track: &Track,
@@ -693,7 +795,7 @@ impl AnalysisCoordinator {
             timeline_mode,
         );
         let cache_key = format!(
-            "{}:{}:{:.3}:{:.3}:{:.3}:{}:{}:{:?}",
+            "{}:{}:{:.3}:{:.3}:{:.3}:{}:{}:{:?}:{:.3}:{:.3}",
             plan.from_track_id,
             plan.to_track_id,
             plan.out_start_source_sec,
@@ -701,7 +803,9 @@ impl AnalysisCoordinator {
             plan.duration_sec,
             plan.recipe.recipe_name,
             plan.recipe.loop_duration_beats,
-            plan.recipe.fx_style
+            plan.recipe.fx_style,
+            plan.outgoing_gain_linear,
+            plan.incoming_gain_linear
         );
         let was_cached = self.prerender_cache.get_wav_path(&cache_key).is_some();
         let expected_gen = self.prerender_generation.load(Ordering::Acquire);

@@ -86,6 +86,40 @@ fn parse_camelot(s: &str) -> Option<(u8, char)> {
     }
 }
 
+pub fn compute_canonical_normalization_gain(
+    integrated_lufs: f64,
+    true_peak_linear: Option<f64>,
+    target_lufs: f64,
+    overlap_headroom_db: f64,
+) -> (f64, f64, f64) {
+    if !integrated_lufs.is_finite() || integrated_lufs <= -70.0 {
+        return (0.0, 1.0, overlap_headroom_db);
+    }
+    let target = if target_lufs.is_finite() {
+        target_lufs.clamp(-24.0, -6.0)
+    } else {
+        -14.0
+    };
+    let mut gain_db = (target - integrated_lufs).clamp(-15.0, 6.0);
+    let mut headroom = overlap_headroom_db.max(0.0);
+    if let Some(tp_lin) = true_peak_linear {
+        if tp_lin.is_finite() && tp_lin > 1e-6 {
+            let peak_db = 20.0 * tp_lin.log10();
+            let max_safe_gain_db = (-1.0 - headroom) - peak_db;
+            if gain_db > max_safe_gain_db {
+                gain_db = max_safe_gain_db.clamp(-15.0, 6.0);
+                headroom = (-1.0 - (peak_db + gain_db)).max(0.5);
+            }
+        }
+    }
+    let linear = 10.0f64.powf(gain_db / 20.0).clamp(0.18, 2.0);
+    (
+        (gain_db * 100.0).round() / 100.0,
+        (linear * 1000.0).round() / 1000.0,
+        (headroom * 100.0).round() / 100.0,
+    )
+}
+
 fn compute_loudness_gain_linear(
     analysis: Option<&AudioAnalysisV2>,
     target_lufs: f64,
@@ -100,26 +134,13 @@ fn compute_loudness_gain_linear(
     let Some(lufs) = a.integrated_lufs else {
         return (1.0, overlap_headroom_db);
     };
-    if !lufs.is_finite() {
-        return (1.0, overlap_headroom_db);
-    }
-
-    let mut gain_db = (target_lufs - lufs).clamp(-9.0, 6.0);
-    let mut headroom = overlap_headroom_db;
-    if let Some(peak_db) = a.sample_peak_db {
-        if peak_db.is_finite() {
-            let max_safe_gain_db = (-1.0 - overlap_headroom_db) - peak_db;
-            if gain_db > max_safe_gain_db {
-                gain_db = max_safe_gain_db.clamp(-12.0, 6.0);
-                headroom = (-1.0 - (peak_db + gain_db)).max(0.5);
-            }
-        }
-    }
-    let linear = 10.0f64.powf(gain_db / 20.0).clamp(0.25, 2.0);
-    (
-        (linear * 1000.0).round() / 1000.0,
-        (headroom * 100.0).round() / 100.0,
-    )
+    let tp_lin = a
+        .sample_peak_db
+        .filter(|p| p.is_finite())
+        .map(|p_db| 10.0f64.powf(p_db / 20.0));
+    let (_db, linear, headroom) =
+        compute_canonical_normalization_gain(lufs, tp_lin, target_lufs, overlap_headroom_db);
+    (linear, headroom)
 }
 
 fn snap_to_beat_or_downbeat(target_sec: f64, analysis: Option<&AudioAnalysisV2>, max_dist: f64) -> f64 {
@@ -473,8 +494,8 @@ pub fn build_transition_plan(req: &TransitionPlanRequest) -> TransitionPlan {
         _ => None,
     };
 
-    let (out_gain, out_hr) = compute_loudness_gain_linear(from_a, target_lufs, 1.5);
-    let (in_gain, in_hr) = compute_loudness_gain_linear(to_a, target_lufs, 1.5);
+    let (out_gain, out_hr) = compute_loudness_gain_linear(from_a, target_lufs, 1.0);
+    let (in_gain, in_hr) = compute_loudness_gain_linear(to_a, target_lufs, 1.0);
     let headroom_db = out_hr.max(in_hr);
 
     let mut reasons: Vec<String> = Vec::new();

@@ -23,6 +23,7 @@ pub use models::{
     TransitionTimeStretchMode, TransitionVolumeProfile, TRANSITION_PLANNER_VERSION,
     TRANSITION_PLAN_SCHEMA_VERSION,
 };
+pub use planner::compute_canonical_normalization_gain;
 use planner::{build_transition_plan, compute_settings_fingerprint};
 
 const PLAN_CACHE_CAPACITY: usize = 200;
@@ -1359,5 +1360,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn canonical_loudness_protects_true_peak_and_consistency() {
+        let (db_loud, lin_loud, _) =
+            compute_canonical_normalization_gain(-5.0, Some(1.0), -14.0, 1.0);
+        assert!((db_loud - (-9.0)).abs() < 0.01);
+        assert!((lin_loud - 0.355).abs() < 0.01);
+
+        // Quiet track with near-0dBFS true peak must stay safely capped below -2.0 dBTP
+        let (db_quiet, lin_quiet, _) =
+            compute_canonical_normalization_gain(-20.0, Some(0.90), -14.0, 1.0);
+        assert!(db_quiet < 0.0, "High-peak quiet track must not boost into clipping: db={db_quiet}");
+        assert!(lin_quiet < 1.0);
     }
 }

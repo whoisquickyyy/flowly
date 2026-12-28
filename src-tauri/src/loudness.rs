@@ -58,10 +58,28 @@ pub enum AudioInput {
     },
 }
 
-pub fn compute_gain(integrated_lufs: f64, target_lufs: f64) -> (f64, f64) {
-    let gain_db = (target_lufs - integrated_lufs).clamp(-18.0, 12.0);
-    let gain_linear = 10f64.powf(gain_db / 20.0);
+pub fn compute_gain_with_peak(
+    integrated_lufs: f64,
+    true_peak_linear: f64,
+    target_lufs: f64,
+) -> (f64, f64) {
+    let tp = if true_peak_linear.is_finite() && true_peak_linear > 1e-6 {
+        Some(true_peak_linear)
+    } else {
+        None
+    };
+    let (gain_db, gain_linear, _) =
+        flowly_core::transition_planner::compute_canonical_normalization_gain(
+            integrated_lufs,
+            tp,
+            target_lufs,
+            1.0,
+        );
     (gain_db, gain_linear)
+}
+
+pub fn compute_gain(integrated_lufs: f64, target_lufs: f64) -> (f64, f64) {
+    compute_gain_with_peak(integrated_lufs, 0.0, target_lufs)
 }
 
 fn cache_key(source: SourceKind, track_id: &str) -> String {
@@ -71,6 +89,26 @@ fn cache_key(source: SourceKind, track_id: &str) -> String {
         SourceKind::Local => "local",
     };
     format!("{}:{}", src, track_id)
+}
+
+pub fn effective_loudness_cache_key(track: &Track) -> String {
+    let base = cache_key(track.source, &track.id);
+    if let Some(url) = track.playback_url.as_deref() {
+        let lower = url.to_ascii_lowercase();
+        if track.source == SourceKind::Local
+            || (!lower.is_empty()
+                && !lower.contains("yandex.net")
+                && !lower.contains("yandex.ru")
+                && !lower.contains("soundcloud.com")
+                && !lower.contains("sndcdn.com"))
+        {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            url.hash(&mut h);
+            return format!("{}:ver_{:08x}", base, (h.finish() & 0xffff_ffff) as u32);
+        }
+    }
+    base
 }
 
 fn now_unix_secs() -> u64 {
@@ -101,13 +139,17 @@ impl LoudnessCache {
         }
     }
 
-    pub async fn get(&self, source: SourceKind, track_id: &str) -> Option<LoudnessInfo> {
-        let key = cache_key(source, track_id);
+    pub async fn get_by_key(&self, key: &str) -> Option<LoudnessInfo> {
         let guard = self.entries.read().await;
-        guard.get(&key).map(|e| LoudnessInfo {
+        guard.get(key).map(|e| LoudnessInfo {
             integrated_lufs: e.integrated_lufs,
             true_peak: e.true_peak,
         })
+    }
+
+    pub async fn get(&self, source: SourceKind, track_id: &str) -> Option<LoudnessInfo> {
+        let key = cache_key(source, track_id);
+        self.get_by_key(&key).await
     }
 
     pub async fn all_lufs_map(&self) -> HashMap<String, f64> {
@@ -118,9 +160,9 @@ impl LoudnessCache {
             .collect()
     }
 
-    pub async fn put(&self, source: SourceKind, track_id: &str, info: &LoudnessInfo) {
-        let key = cache_key(source, track_id);
-        let (gain_db, _) = compute_gain(info.integrated_lufs, DEFAULT_TARGET_LUFS);
+    pub async fn put_by_key(&self, key: String, info: &LoudnessInfo) {
+        let (gain_db, _) =
+            compute_gain_with_peak(info.integrated_lufs, info.true_peak, DEFAULT_TARGET_LUFS);
         let entry = CachedLoudnessEntry {
             integrated_lufs: (info.integrated_lufs * 100.0).round() / 100.0,
             true_peak: (info.true_peak * 10000.0).round() / 10000.0,
@@ -155,6 +197,10 @@ impl LoudnessCache {
             }
         })
         .await;
+    }
+
+    pub async fn put(&self, source: SourceKind, track_id: &str, info: &LoudnessInfo) {
+        self.put_by_key(cache_key(source, track_id), info).await;
     }
 
     async fn lock_for(&self, key: &str) -> Arc<Mutex<()>> {
@@ -449,8 +495,10 @@ pub async fn analyze_and_cache_track(
     track_cache: &TrackCache,
     registry: &Arc<RwLock<ProviderRegistry>>,
 ) -> Result<LoudnessResult, String> {
-    if let Some(cached) = loudness_cache.get(track.source, &track.id).await {
-        let (gain_db, gain_linear) = compute_gain(cached.integrated_lufs, target_lufs);
+    let key = effective_loudness_cache_key(track);
+    if let Some(cached) = loudness_cache.get_by_key(&key).await {
+        let (gain_db, gain_linear) =
+            compute_gain_with_peak(cached.integrated_lufs, cached.true_peak, target_lufs);
         return Ok(LoudnessResult {
             track_id: track.id.clone(),
             source: track.source,
@@ -461,13 +509,36 @@ pub async fn analyze_and_cache_track(
         });
     }
 
-    let key = cache_key(track.source, &track.id);
+    // Fast metadata path: Yandex API EBU R128 hint when standard version (no UNCUT/UGC override)
+    if track.source == SourceKind::Yandex && key == cache_key(track.source, &track.id) {
+        if let Some((lufs, tp_lin)) =
+            crate::providers::yandex::YandexMusicProvider::cached_r128_hint(&track.id)
+        {
+            let info = LoudnessInfo {
+                integrated_lufs: lufs,
+                true_peak: tp_lin,
+            };
+            loudness_cache.put_by_key(key, &info).await;
+            let (gain_db, gain_linear) =
+                compute_gain_with_peak(info.integrated_lufs, info.true_peak, target_lufs);
+            return Ok(LoudnessResult {
+                track_id: track.id.clone(),
+                source: track.source,
+                integrated_lufs: info.integrated_lufs,
+                true_peak: info.true_peak,
+                gain_db,
+                gain_linear,
+            });
+        }
+    }
+
     let lock = loudness_cache.lock_for(&key).await;
     let _guard = lock.lock().await;
 
     // Повторная проверка после захвата лока (другой поток мог уже посчитать)
-    if let Some(cached) = loudness_cache.get(track.source, &track.id).await {
-        let (gain_db, gain_linear) = compute_gain(cached.integrated_lufs, target_lufs);
+    if let Some(cached) = loudness_cache.get_by_key(&key).await {
+        let (gain_db, gain_linear) =
+            compute_gain_with_peak(cached.integrated_lufs, cached.true_peak, target_lufs);
         return Ok(LoudnessResult {
             track_id: track.id.clone(),
             source: track.source,
@@ -599,8 +670,9 @@ pub async fn analyze_and_cache_track(
         }
     };
 
-    loudness_cache.put(track.source, &track.id, &info).await;
-    let (gain_db, gain_linear) = compute_gain(info.integrated_lufs, target_lufs);
+    loudness_cache.put_by_key(key, &info).await;
+    let (gain_db, gain_linear) =
+        compute_gain_with_peak(info.integrated_lufs, info.true_peak, target_lufs);
     Ok(LoudnessResult {
         track_id: track.id.clone(),
         source: track.source,
@@ -609,4 +681,50 @@ pub async fn analyze_and_cache_track(
         gain_db,
         gain_linear,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn canonical_loudness_protects_true_peak_and_isolates_uncut_keys() {
+        // Loud -5.0 LUFS track attenuates down to -14.0 LUFS (-9.0 dB)
+        let (db_loud, lin_loud) = compute_gain_with_peak(-5.0, 1.0, -14.0);
+        assert!((db_loud - (-9.0)).abs() < 0.01);
+        assert!((lin_loud - 0.355).abs() < 0.01);
+
+        // Quiet -20.0 LUFS track with 0.90 linear true peak (-0.9 dBTP) must be capped so true peak + gain <= -2.0 dBTP
+        let (db_quiet, lin_quiet) = compute_gain_with_peak(-20.0, 0.90, -14.0);
+        assert!(db_quiet < 0.0, "High-peak quiet track must not boost into clipping: db={db_quiet}");
+        assert!(lin_quiet < 1.0);
+
+        let (db_plain, _) = compute_gain(-8.0, -14.0);
+        assert!((db_plain - (-6.0)).abs() < 0.01);
+
+        let base_tr = Track {
+            id: "ym:123".into(),
+            title: "T".into(),
+            artist: "A".into(),
+            album: "Al".into(),
+            artwork: String::new(),
+            duration: 180,
+            source: SourceKind::Yandex,
+            genre: None,
+            release_year: None,
+            playback_url: Some("https://s1.storage.yandex.net/get-mp3/abc/123".into()),
+            external_url: String::new(),
+            audio_quality: None,
+            rating: None,
+            accent_color: "#fff".into(),
+            background_video_url: None,
+        };
+        let mut uncut_tr = base_tr.clone();
+        uncut_tr.playback_url = Some("https://cdn.ugc.example/uncut/123.flac".into());
+        assert_ne!(
+            effective_loudness_cache_key(&base_tr),
+            effective_loudness_cache_key(&uncut_tr),
+            "UNCUT/UGC replacement URL must never reuse original Yandex loudness key"
+        );
+    }
 }

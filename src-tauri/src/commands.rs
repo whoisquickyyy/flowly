@@ -3583,8 +3583,13 @@ pub async fn get_cached_track_loudness(
     target_lufs: Option<f64>,
 ) -> Result<Option<crate::loudness::LoudnessResult>, String> {
     let target = target_lufs.unwrap_or(state.effects.read().await.loudness_target_lufs);
-    if let Some(info) = state.loudness_cache.get(track.source, &track.id).await {
-        let (gain_db, gain_linear) = crate::loudness::compute_gain(info.integrated_lufs, target);
+    let key = crate::loudness::effective_loudness_cache_key(&track);
+    if let Some(info) = state.loudness_cache.get_by_key(&key).await {
+        let (gain_db, gain_linear) = crate::loudness::compute_gain_with_peak(
+            info.integrated_lufs,
+            info.true_peak,
+            target,
+        );
         return Ok(Some(crate::loudness::LoudnessResult {
             track_id: track.id,
             source: track.source,
@@ -3593,6 +3598,56 @@ pub async fn get_cached_track_loudness(
             gain_db,
             gain_linear,
         }));
+    }
+    // Check AnalysisV2 cache (shares EBU R128 + True Peak without duplicate work)
+    let (account_scope, quality) = {
+        let reg = state.registry.read().await;
+        match track.source {
+            SourceKind::Yandex => (reg.yandex.account_scope(), reg.yandex.quality()),
+            SourceKind::SoundCloud => ("sc".to_string(), 0),
+            SourceKind::Local => ("local".to_string(), 0),
+        }
+    };
+    if let Some(a) = state
+        .analysis_v2
+        .get_cached_for_track(&track, &account_scope, quality)
+    {
+        if let Some(lufs) = a.integrated_lufs {
+            let tp_lin = a
+                .sample_peak_db
+                .filter(|p| p.is_finite())
+                .map(|db| 10.0f64.powf(db / 20.0))
+                .unwrap_or(0.0);
+            let (gain_db, gain_linear) =
+                crate::loudness::compute_gain_with_peak(lufs, tp_lin, target);
+            return Ok(Some(crate::loudness::LoudnessResult {
+                track_id: track.id,
+                source: track.source,
+                integrated_lufs: lufs,
+                true_peak: tp_lin,
+                gain_db,
+                gain_linear,
+            }));
+        }
+    }
+    // Fast Yandex API metadata hint if no UNCUT/UGC override
+    if track.source == SourceKind::Yandex
+        && key.ends_with(&format!("yandex:{}", track.id))
+    {
+        if let Some((lufs, tp_lin)) =
+            crate::providers::yandex::YandexMusicProvider::cached_r128_hint(&track.id)
+        {
+            let (gain_db, gain_linear) =
+                crate::loudness::compute_gain_with_peak(lufs, tp_lin, target);
+            return Ok(Some(crate::loudness::LoudnessResult {
+                track_id: track.id,
+                source: track.source,
+                integrated_lufs: lufs,
+                true_peak: tp_lin,
+                gain_db,
+                gain_linear,
+            }));
+        }
     }
     Ok(None)
 }
@@ -3667,7 +3722,8 @@ pub async fn warm_up_next_tracks(
     let target_lufs = state.effects.read().await.loudness_target_lufs;
     for track in candidates {
         // Фоновый EBU R128 анализ для следующих 2-3 треков очереди
-        if state.loudness_cache.get(track.source, &track.id).await.is_none() {
+        let l_key = crate::loudness::effective_loudness_cache_key(&track);
+        if state.loudness_cache.get_by_key(&l_key).await.is_none() {
             let bg_track = track.clone();
             let bg_loudness = std::sync::Arc::clone(&state.loudness_cache);
             let bg_track_cache = state.track_cache.clone();
@@ -5348,7 +5404,6 @@ pub async fn prerender_hybrid_transition(
     from_position_sec: Option<f64>,
     timeline_mode: Option<String>,
 ) -> Result<Option<crate::analysis_v2::PrerenderResultDto>, String> {
-    let target_lufs = state.effects.read().await.loudness_target_lufs;
     let (account_scope, quality, auth_epoch, yandex_client, soundcloud_client) = {
         let reg = state.registry.read().await;
         (
@@ -5386,14 +5441,53 @@ pub async fn prerender_hybrid_transition(
         let p = state.player.read().await;
         (p.queue_generation, p.position_sec as f64)
     };
+    let (normalize_volume, target_lufs) = {
+        let eff = state.effects.read().await;
+        (eff.normalize_volume, eff.loudness_target_lufs)
+    };
+    async fn resolve_track_norm_gain(
+        tr: &Track,
+        cache: &crate::loudness::LoudnessCache,
+        normalize_volume: bool,
+        target_lufs: f64,
+    ) -> Option<f64> {
+        if !normalize_volume {
+            return Some(1.0);
+        }
+        let key = crate::loudness::effective_loudness_cache_key(tr);
+        if let Some(info) = cache.get_by_key(&key).await {
+            let (_, gl) = crate::loudness::compute_gain_with_peak(
+                info.integrated_lufs,
+                info.true_peak,
+                target_lufs,
+            );
+            return Some(gl);
+        }
+        if tr.source == SourceKind::Yandex && key.ends_with(&format!("yandex:{}", tr.id)) {
+            if let Some((lufs, tp)) =
+                crate::providers::yandex::YandexMusicProvider::cached_r128_hint(&tr.id)
+            {
+                let (_, gl) = crate::loudness::compute_gain_with_peak(lufs, tp, target_lufs);
+                return Some(gl);
+            }
+        }
+        None
+    }
+    let (override_out_gain, override_in_gain) = tokio::join!(
+        resolve_track_norm_gain(&from_track, &state.loudness_cache, normalize_volume, target_lufs),
+        resolve_track_norm_gain(&to_track, &state.loudness_cache, normalize_volume, target_lufs),
+    );
     let out = state
         .analysis_v2
-        .prerender_transition_async(
+        .prerender_transition_with_gains_async(
             &from_track,
             &to_track,
             preferred_crossfade_sec,
             from_position_sec.unwrap_or(cur_pos),
+            normalize_volume,
             target_lufs,
+            override_out_gain,
+            override_in_gain,
             &state.track_cache,
             &account_scope,
             quality,

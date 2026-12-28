@@ -87,6 +87,8 @@ pub struct NativeAudioEngine {
     norm_gain_a: f32,
     norm_gain_b: f32,
     master_eq: Option<MasterEqSettings>,
+    // Keep control-thread strong refs so RT callback never frees large Vec allocations
+    recent_prerender_handles: std::collections::VecDeque<std::sync::Arc<Vec<f32>>>,
 }
 
 impl NativeAudioEngine {
@@ -103,6 +105,7 @@ impl NativeAudioEngine {
             norm_gain_a: 1.0,
             norm_gain_b: 1.0,
             master_eq: None,
+            recent_prerender_handles: std::collections::VecDeque::with_capacity(4),
         }
     }
 
@@ -538,6 +541,12 @@ impl NativeAudioEngine {
         if pcm_stereo.len() < 4 {
             return Err(EngineError::Output("Empty prerender PCM".to_string()));
         }
+        let pcm_arc = std::sync::Arc::new(pcm_stereo);
+        while self.recent_prerender_handles.len() >= 2 {
+            self.recent_prerender_handles.pop_front();
+        }
+        self.recent_prerender_handles
+            .push_back(std::sync::Arc::clone(&pcm_arc));
         let delay_frames = (delay_sec.max(0.0) * target_sr as f64).round() as u64;
         let start_output_frame = self.clock.output_frames() + delay_frames;
         let from_gen = self.clock.deck(from).generation();
@@ -549,7 +558,7 @@ impl NativeAudioEngine {
             start_output_frame,
             from_gen,
             to_gen,
-            pcm_stereo,
+            pcm_stereo: pcm_arc,
         });
         Ok(start_output_frame)
     }

@@ -84,7 +84,7 @@ pub enum MixerCommand {
         start_output_frame: u64,
         from_gen: u64,
         to_gen: u64,
-        pcm_stereo: Vec<f32>,
+        pcm_stereo: std::sync::Arc<Vec<f32>>,
     },
 }
 
@@ -163,6 +163,152 @@ enum PendingTransition {
     },
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DeckVarispeedReader {
+    hist: [[f32; 2]; 4],
+    phase: f64,
+    active: bool,
+}
+
+impl DeckVarispeedReader {
+    fn new() -> Self {
+        Self {
+            hist: [[0.0; 2]; 4],
+            phase: 0.0,
+            active: false,
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.hist = [[0.0; 2]; 4];
+        self.phase = 0.0;
+        self.active = false;
+    }
+
+    #[inline]
+    fn catmull_rom(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+        let t2 = t * t;
+        let t3 = t2 * t;
+        0.5 * ((2.0 * y1)
+            + (-y0 + y2) * t
+            + (2.0 * y0 - 5.0 * y1 + 4.0 * y2 - y3) * t2
+            + (-y0 + 3.0 * y1 - 3.0 * y2 + y3) * t3)
+    }
+
+    #[inline]
+    fn pop_one_frame(
+        consumer: &mut PcmConsumer,
+        dc: &crate::clock::DeckClock,
+        source_consumed: &mut u64,
+        underrun_seen: &mut bool,
+    ) -> [f32; 2] {
+        let mut tmp = [0.0f32; 2];
+        let n = consumer.pop_slice(&mut tmp);
+        if n < 2 {
+            *underrun_seen = true;
+            [0.0, 0.0]
+        } else {
+            *source_consumed += 1;
+            let _ = dc;
+            tmp
+        }
+    }
+
+    fn read_stereo(
+        &mut self,
+        consumer: &mut PcmConsumer,
+        clock: &AudioClock,
+        deck: DeckId,
+        rates: Option<&[f64]>,
+        out_stereo: &mut [f32],
+    ) {
+        let dc = clock.deck(deck);
+        if dc.state() != EngineState::Playing {
+            out_stereo.fill(0.0);
+            return;
+        }
+        let frames = out_stereo.len() / 2;
+        if frames == 0 {
+            return;
+        }
+        let has_non_unity_rate = rates
+            .map(|r| r.iter().take(frames).any(|&x| (x - 1.0).abs() >= 1e-4))
+            .unwrap_or(false);
+        if !self.active && !has_non_unity_rate {
+            let is_eof = dc.is_eof();
+            let (read_samples, had_underrun) = pop_interleaved_or_silence(consumer, out_stereo);
+            let frames_read = (read_samples / 2) as u64;
+            if frames_read > 0 {
+                dc.record_source_and_played_frames(frames_read, frames_read);
+            }
+            if had_underrun && !is_eof && dc.state() == EngineState::Playing {
+                dc.record_underrun();
+            }
+            return;
+        }
+
+        let is_eof = dc.is_eof();
+        let mut source_consumed = 0u64;
+        let mut underrun_seen = false;
+        if !self.active {
+            self.active = true;
+            self.phase = 0.0;
+            let f1 = Self::pop_one_frame(consumer, &dc, &mut source_consumed, &mut underrun_seen);
+            let f2 = Self::pop_one_frame(consumer, &dc, &mut source_consumed, &mut underrun_seen);
+            let f3 = Self::pop_one_frame(consumer, &dc, &mut source_consumed, &mut underrun_seen);
+            self.hist = [f1, f1, f2, f3];
+        }
+
+        for f in 0..frames {
+            let t = self.phase as f32;
+            out_stereo[f * 2] = Self::catmull_rom(
+                self.hist[0][0],
+                self.hist[1][0],
+                self.hist[2][0],
+                self.hist[3][0],
+                t,
+            );
+            out_stereo[f * 2 + 1] = Self::catmull_rom(
+                self.hist[0][1],
+                self.hist[1][1],
+                self.hist[2][1],
+                self.hist[3][1],
+                t,
+            );
+
+            let req_rate = rates
+                .and_then(|r| r.get(f).copied())
+                .unwrap_or(1.0)
+                .clamp(0.20, 1.50);
+            let step = if (req_rate - 1.0).abs() >= 1e-4 {
+                req_rate
+            } else if self.phase > 0.002 {
+                // Settle residual fractional offset smoothly (-0.2% ~= -3.4 cents for <=10ms)
+                0.998
+            } else {
+                self.phase = 0.0;
+                1.0
+            };
+
+            self.phase += step;
+            while self.phase >= 1.0 {
+                self.phase -= 1.0;
+                self.hist[0] = self.hist[1];
+                self.hist[1] = self.hist[2];
+                self.hist[2] = self.hist[3];
+                self.hist[3] =
+                    Self::pop_one_frame(consumer, &dc, &mut source_consumed, &mut underrun_seen);
+            }
+        }
+
+        dc.record_source_and_played_frames(source_consumed, frames as u64);
+        if underrun_seen && !is_eof && dc.state() == EngineState::Playing {
+            dc.record_underrun();
+        }
+    }
+}
+
 struct DualDeckCallbackState {
     consumer_a: PcmConsumer,
     consumer_b: PcmConsumer,
@@ -174,39 +320,15 @@ struct DualDeckCallbackState {
     last_clear_a: u64,
     last_clear_b: u64,
     transition: PendingTransition,
-    prerender_pcm: Vec<f32>,
+    prerender_pcm: Option<std::sync::Arc<Vec<f32>>>,
     outgoing_tail_deck: Option<DeckId>,
-    brake_phase: f64,
-    brake_prev_l: f32,
-    brake_prev_r: f32,
-    brake_curr_l: f32,
-    brake_curr_r: f32,
+    varispeed_a: DeckVarispeedReader,
+    varispeed_b: DeckVarispeedReader,
+    rate_scratch_a: [f64; 4096],
+    rate_scratch_b: [f64; 4096],
     scratch_a: [f32; 8192],
     scratch_b: [f32; 8192],
     mix_scratch: [f32; 8192],
-}
-
-#[inline]
-fn read_deck_into(
-    consumer: &mut PcmConsumer,
-    clock: &AudioClock,
-    deck: DeckId,
-    out_stereo: &mut [f32],
-) {
-    let dc = clock.deck(deck);
-    if dc.state() != EngineState::Playing {
-        out_stereo.fill(0.0);
-        return;
-    }
-    let is_eof = dc.is_eof();
-    let (read_samples, had_underrun) = pop_interleaved_or_silence(consumer, out_stereo);
-    let frames_read = (read_samples / 2) as u64;
-    if frames_read > 0 {
-        dc.record_frames_consumed(frames_read);
-    }
-    if had_underrun && !is_eof && dc.state() == EngineState::Playing {
-        dc.record_underrun();
-    }
 }
 
 impl DualDeckCallbackState {
@@ -216,12 +338,19 @@ impl DualDeckCallbackState {
                 MixerCommand::SetActiveDeck { deck, generation } => {
                     if self.clock.deck(deck).generation() == generation {
                         self.transition = PendingTransition::None;
+                        self.prerender_pcm = None;
                         self.outgoing_tail_deck = None;
                         self.clock.set_crossfade_active(false);
                         self.clock.set_transition_phase(TransitionPhase::Cancelled);
                         self.clock.set_active_deck(deck);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
+                        self.dsp.lock_deck_normalization(false, false);
+                        self.dsp.lock_deck_normalization(true, false);
+                        self.varispeed_a.reset();
+                        self.varispeed_b.reset();
+                        self.clock.deck(DeckId::A).set_tempo_ratio(1.0);
+                        self.clock.deck(DeckId::B).set_tempo_ratio(1.0);
                     }
                 }
                 MixerCommand::ScheduleCrossfade {
@@ -330,15 +459,7 @@ impl DualDeckCallbackState {
                     };
                 }
                 MixerCommand::SetDeckNormalization { deck, gain_linear } => {
-                    let g = if gain_linear.is_finite() {
-                        gain_linear.clamp(0.1, 4.0)
-                    } else {
-                        1.0
-                    };
-                    match deck {
-                        DeckId::A => self.dsp.norm_gain_a = g,
-                        DeckId::B => self.dsp.norm_gain_b = g,
-                    }
+                    self.dsp.set_deck_normalization(deck == DeckId::B, gain_linear);
                 }
                 MixerCommand::SetMasterVolume(vol) => {
                     self.master_volume = if vol.is_finite() {
@@ -352,12 +473,18 @@ impl DualDeckCallbackState {
                 }
                 MixerCommand::CancelTransition => {
                     self.transition = PendingTransition::None;
-                    self.prerender_pcm.clear();
+                    self.prerender_pcm = None;
                     self.outgoing_tail_deck = None;
                     self.clock.set_crossfade_active(false);
                     self.clock.set_transition_phase(TransitionPhase::Cancelled);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
+                    self.dsp.lock_deck_normalization(false, false);
+                    self.dsp.lock_deck_normalization(true, false);
+                    self.varispeed_a.reset();
+                    self.varispeed_b.reset();
+                    self.clock.deck(DeckId::A).set_tempo_ratio(1.0);
+                    self.clock.deck(DeckId::B).set_tempo_ratio(1.0);
                 }
                 MixerCommand::SchedulePrerenderTransition {
                     from,
@@ -368,7 +495,7 @@ impl DualDeckCallbackState {
                     pcm_stereo,
                 } => {
                     let total_samples = pcm_stereo.len();
-                    self.prerender_pcm = pcm_stereo;
+                    self.prerender_pcm = Some(pcm_stereo);
                     self.transition = PendingTransition::Prerendered {
                         from,
                         to,
@@ -389,6 +516,8 @@ impl DualDeckCallbackState {
         if clear_a != self.last_clear_a {
             drain_consumer(&mut self.consumer_a);
             self.dsp.reset_deck_dsp(false);
+            self.dsp.reset_norm_played(false);
+            self.varispeed_a.reset();
             self.last_clear_a = clear_a;
             self.clock.deck(DeckId::A).ack_ring_clear(clear_a);
         }
@@ -396,30 +525,41 @@ impl DualDeckCallbackState {
         if clear_b != self.last_clear_b {
             drain_consumer(&mut self.consumer_b);
             self.dsp.reset_deck_dsp(true);
+            self.dsp.reset_norm_played(true);
+            self.varispeed_b.reset();
             self.last_clear_b = clear_b;
             self.clock.deck(DeckId::B).ack_ring_clear(clear_b);
         }
     }
 
     fn read_deck_stereo(&mut self, deck: DeckId, use_b_scratch: bool, len: usize) {
+        self.read_deck_stereo_with_rates(deck, use_b_scratch, len, None);
+    }
+
+    fn read_deck_stereo_with_rates(
+        &mut self,
+        deck: DeckId,
+        use_b_scratch: bool,
+        len: usize,
+        rates: Option<&[f64]>,
+    ) {
         let out = if use_b_scratch {
             &mut self.scratch_b[..len]
         } else {
             &mut self.scratch_a[..len]
         };
-        let consumer = match deck {
-            DeckId::A => &mut self.consumer_a,
-            DeckId::B => &mut self.consumer_b,
-        };
-        read_deck_into(consumer, &self.clock, deck, out);
-        let norm = match deck {
-            DeckId::A => self.dsp.norm_gain_a,
-            DeckId::B => self.dsp.norm_gain_b,
-        };
-        if (norm - 1.0).abs() > 1e-5 {
-            for s in out.iter_mut() {
-                *s *= norm;
+        match deck {
+            DeckId::A => {
+                self.varispeed_a
+                    .read_stereo(&mut self.consumer_a, &self.clock, deck, rates, out);
             }
+            DeckId::B => {
+                self.varispeed_b
+                    .read_stereo(&mut self.consumer_b, &self.clock, deck, rates, out);
+            }
+        }
+        if self.clock.deck(deck).state() == EngineState::Playing {
+            self.dsp.apply_deck_norm_slewed(deck == DeckId::B, out);
         }
     }
 
@@ -557,6 +697,8 @@ impl DualDeckCallbackState {
                         self.clock.set_transition_phase(TransitionPhase::Completed);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
+                        self.dsp.lock_deck_normalization(false, false);
+                        self.dsp.lock_deck_normalization(true, false);
                         self.transition = PendingTransition::None;
                     }
                     self.finish_master_chain(samples, sample_rate, batch_frames);
@@ -588,6 +730,12 @@ impl DualDeckCallbackState {
                     self.clock.set_transition_phase(TransitionPhase::Cancelled);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
+                    self.dsp.lock_deck_normalization(false, false);
+                    self.dsp.lock_deck_normalization(true, false);
+                    self.varispeed_a.reset();
+                    self.varispeed_b.reset();
+                    self.clock.deck(DeckId::A).set_tempo_ratio(1.0);
+                    self.clock.deck(DeckId::B).set_tempo_ratio(1.0);
                 } else {
                     if !started {
                         let actual_start = block_start_frame.max(start_output_frame);
@@ -677,6 +825,8 @@ impl DualDeckCallbackState {
                         self.clock.set_transition_phase(TransitionPhase::Completed);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
+                        self.dsp.lock_deck_normalization(false, false);
+                        self.dsp.lock_deck_normalization(true, false);
                         self.transition = PendingTransition::None;
                     }
                     self.finish_master_chain(samples, sample_rate, batch_frames);
@@ -717,6 +867,12 @@ impl DualDeckCallbackState {
                     self.clock.set_transition_phase(TransitionPhase::Cancelled);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
+                    self.dsp.lock_deck_normalization(false, false);
+                    self.dsp.lock_deck_normalization(true, false);
+                    self.varispeed_a.reset();
+                    self.varispeed_b.reset();
+                    self.clock.deck(DeckId::A).set_tempo_ratio(1.0);
+                    self.clock.deck(DeckId::B).set_tempo_ratio(1.0);
                 } else {
                     if !started {
                         let actual_start = block_start_frame.max(start_output_frame);
@@ -724,6 +880,8 @@ impl DualDeckCallbackState {
                         self.clock.deck(to).set_tempo_ratio(target_tempo_ratio);
                         self.clock.set_crossfade_active(true);
                         self.clock.set_transition_phase(TransitionPhase::Mixing);
+                        self.dsp.lock_deck_normalization(false, true);
+                        self.dsp.lock_deck_normalization(true, true);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
                         let out_is_b = from == DeckId::B;
@@ -740,11 +898,6 @@ impl DualDeckCallbackState {
                         if fx_style == TransitionFxStyle::TapeWhoosh {
                             self.dsp.trigger_recipe_whoosh();
                         }
-                        self.brake_phase = 1.0;
-                        self.brake_prev_l = 0.0;
-                        self.brake_prev_r = 0.0;
-                        self.brake_curr_l = 0.0;
-                        self.brake_curr_r = 0.0;
                         self.clock
                             .record_transition_timing(start_output_frame, actual_start);
                         self.transition = PendingTransition::RecipeCrossfade {
@@ -769,8 +922,103 @@ impl DualDeckCallbackState {
                         };
                     }
 
-                    self.read_deck_stereo(from, false, samples);
-                    self.read_deck_stereo(to, true, samples);
+                    let use_beatsync = (target_tempo_ratio - 1.0).abs() > 0.004;
+                    let use_vinyl_brake = fx_style == TransitionFxStyle::VinylBrake;
+                    let mut last_in_ratio = 1.0f64;
+                    for f in 0..batch_frames {
+                        let gf = block_start_frame + f as u64;
+                        let t_norm = if gf < start_output_frame {
+                            0.0f64
+                        } else {
+                            let elapsed = gf - start_output_frame;
+                            if elapsed >= duration_frames {
+                                1.0f64
+                            } else {
+                                elapsed as f64 / duration_frames as f64
+                            }
+                        };
+                        let in_ratio = if use_beatsync {
+                            if gf < start_output_frame {
+                                target_tempo_ratio
+                            } else {
+                                // Smoothstep TempoRampBack: hold BeatSync for t in [0..0.5], glide cleanly to 1.0 over [0.5..1.0]
+                                let u = ((t_norm - 0.50) / 0.50).clamp(0.0, 1.0);
+                                let glide = u * u * (3.0 - 2.0 * u);
+                                target_tempo_ratio + glide * (1.0 - target_tempo_ratio)
+                            }
+                        } else {
+                            1.0
+                        };
+                        last_in_ratio = in_ratio;
+                        self.rate_scratch_b[f] = in_ratio;
+                        self.rate_scratch_a[f] = if use_vinyl_brake && gf >= start_output_frame {
+                            let (_, _, _, _, _, _, _, out_rate) =
+                                DualDeckDsp::evaluate_recipe_control(
+                                    fx_style,
+                                    volume_profile,
+                                    eq_mode,
+                                    filter_mode,
+                                    vocal_pocket_db,
+                                    t_norm,
+                                );
+                            out_rate.clamp(0.42, 1.0)
+                        } else {
+                            1.0
+                        };
+                    }
+                    self.clock.deck(to).set_tempo_ratio(last_in_ratio);
+
+                    let out_rates_opt = if use_vinyl_brake {
+                        Some(&self.rate_scratch_a[..batch_frames] as &[f64])
+                    } else {
+                        None
+                    };
+                    let in_rates_opt = if use_beatsync {
+                        Some(&self.rate_scratch_b[..batch_frames] as &[f64])
+                    } else {
+                        None
+                    };
+                    // Split borrow cleanly by copying scratch indices after call
+                    match from {
+                        DeckId::A => self.varispeed_a.read_stereo(
+                            &mut self.consumer_a,
+                            &self.clock,
+                            DeckId::A,
+                            out_rates_opt,
+                            &mut self.scratch_a[..samples],
+                        ),
+                        DeckId::B => self.varispeed_b.read_stereo(
+                            &mut self.consumer_b,
+                            &self.clock,
+                            DeckId::B,
+                            out_rates_opt,
+                            &mut self.scratch_a[..samples],
+                        ),
+                    }
+                    if self.clock.deck(from).state() == EngineState::Playing {
+                        self.dsp
+                            .apply_deck_norm_slewed(from == DeckId::B, &mut self.scratch_a[..samples]);
+                    }
+                    match to {
+                        DeckId::A => self.varispeed_a.read_stereo(
+                            &mut self.consumer_a,
+                            &self.clock,
+                            DeckId::A,
+                            in_rates_opt,
+                            &mut self.scratch_b[..samples],
+                        ),
+                        DeckId::B => self.varispeed_b.read_stereo(
+                            &mut self.consumer_b,
+                            &self.clock,
+                            DeckId::B,
+                            in_rates_opt,
+                            &mut self.scratch_b[..samples],
+                        ),
+                    }
+                    if self.clock.deck(to).state() == EngineState::Playing {
+                        self.dsp
+                            .apply_deck_norm_slewed(to == DeckId::B, &mut self.scratch_b[..samples]);
+                    }
 
                     let out_is_b = from == DeckId::B;
                     self.dsp
@@ -819,7 +1067,7 @@ impl DualDeckCallbackState {
                             }
                         };
 
-                        let (c_out_g, c_in_g, out_bass_db, in_bass_db, pocket_db, flt_ty, flt_hz, out_rate) =
+                        let (c_out_g, c_in_g, out_bass_db, in_bass_db, pocket_db, flt_ty, flt_hz, _out_rate) =
                             DualDeckDsp::evaluate_recipe_control(
                                 fx_style,
                                 volume_profile,
@@ -856,26 +1104,8 @@ impl DualDeckCallbackState {
                         }
 
                         let idx = f * 2;
-                        let mut raw_out_l = self.scratch_a[idx];
-                        let mut raw_out_r = self.scratch_a[idx + 1];
-                        if fx_style == TransitionFxStyle::VinylBrake && out_rate < 0.999 {
-                            self.brake_phase += out_rate.clamp(0.42, 1.0);
-                            if self.brake_phase >= 1.0 {
-                                self.brake_phase -= 1.0;
-                                self.brake_prev_l = self.brake_curr_l;
-                                self.brake_prev_r = self.brake_curr_r;
-                                self.brake_curr_l = raw_out_l;
-                                self.brake_curr_r = raw_out_r;
-                            }
-                            let frac = self.brake_phase as f32;
-                            raw_out_l = self.brake_prev_l + (self.brake_curr_l - self.brake_prev_l) * frac;
-                            raw_out_r = self.brake_prev_r + (self.brake_curr_r - self.brake_prev_r) * frac;
-                        } else {
-                            self.brake_prev_l = raw_out_l;
-                            self.brake_prev_r = raw_out_r;
-                            self.brake_curr_l = raw_out_l;
-                            self.brake_curr_r = raw_out_r;
-                        }
+                        let raw_out_l = self.scratch_a[idx];
+                        let raw_out_r = self.scratch_a[idx + 1];
 
                         let (fl, fr) = self.dsp.deck_chain_mut(out_is_b).process_sample(raw_out_l, raw_out_r);
                         let (tl, tr) = self
@@ -901,6 +1131,9 @@ impl DualDeckCallbackState {
                         self.clock.deck(from).set_state(EngineState::Stopped);
                         self.clock.set_active_deck(to);
                         self.clock.deck(to).set_tempo_ratio(1.0);
+                        self.clock.deck(from).set_tempo_ratio(1.0);
+                        self.dsp.lock_deck_normalization(false, false);
+                        self.dsp.lock_deck_normalization(true, false);
                         self.clock.set_crossfade_active(false);
                         self.clock.set_transition_phase(TransitionPhase::Completed);
                         self.dsp.reset_deck_filters_preserve_tail(false);
@@ -946,17 +1179,25 @@ impl DualDeckCallbackState {
                     && self.clock.deck(to).generation() == to_gen;
                 if !valid_gens || total_samples < 2 {
                     self.transition = PendingTransition::None;
-                    self.prerender_pcm.clear();
+                    self.prerender_pcm = None;
                     self.outgoing_tail_deck = None;
                     self.clock.set_crossfade_active(false);
                     self.clock.set_transition_phase(TransitionPhase::Cancelled);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
+                    self.dsp.lock_deck_normalization(false, false);
+                    self.dsp.lock_deck_normalization(true, false);
+                    self.varispeed_a.reset();
+                    self.varispeed_b.reset();
+                    self.clock.deck(DeckId::A).set_tempo_ratio(1.0);
+                    self.clock.deck(DeckId::B).set_tempo_ratio(1.0);
                 } else {
                     if !started {
                         let actual_start = block_start_frame.max(start_output_frame);
                         self.clock.set_crossfade_active(true);
                         self.clock.set_transition_phase(TransitionPhase::Mixing);
+                        self.dsp.lock_deck_normalization(false, true);
+                        self.dsp.lock_deck_normalization(true, true);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
                         self.clock
@@ -980,8 +1221,10 @@ impl DualDeckCallbackState {
                     let avail = total_samples.saturating_sub(cursor);
                     let copy_samples = rem_samples.min(avail);
                     if copy_samples > 0 {
-                        self.mix_scratch[pre_samples..pre_samples + copy_samples]
-                            .copy_from_slice(&self.prerender_pcm[cursor..cursor + copy_samples]);
+                        if let Some(ref pre_pcm) = self.prerender_pcm {
+                            self.mix_scratch[pre_samples..pre_samples + copy_samples]
+                                .copy_from_slice(&pre_pcm[cursor..cursor + copy_samples]);
+                        }
                         cursor += copy_samples;
                     }
 
@@ -994,8 +1237,10 @@ impl DualDeckCallbackState {
                         self.clock.set_transition_phase(TransitionPhase::Completed);
                         self.dsp.reset_deck_dsp(false);
                         self.dsp.reset_deck_dsp(true);
+                        self.dsp.lock_deck_normalization(false, false);
+                        self.dsp.lock_deck_normalization(true, false);
                         self.transition = PendingTransition::None;
-                        self.prerender_pcm.clear();
+                        self.prerender_pcm = None;
                         if tail_samples > 0 {
                             self.read_deck_stereo(to, true, tail_samples);
                             let off = pre_samples + copy_samples;
@@ -1146,13 +1391,12 @@ pub fn open_dual_deck_stream(
         last_clear_a,
         last_clear_b,
         transition: PendingTransition::None,
-        prerender_pcm: Vec::new(),
+        prerender_pcm: None,
         outgoing_tail_deck: None,
-        brake_phase: 1.0,
-        brake_prev_l: 0.0,
-        brake_prev_r: 0.0,
-        brake_curr_l: 0.0,
-        brake_curr_r: 0.0,
+        varispeed_a: DeckVarispeedReader::new(),
+        varispeed_b: DeckVarispeedReader::new(),
+        rate_scratch_a: [1.0f64; 4096],
+        rate_scratch_b: [1.0f64; 4096],
         scratch_a: [0.0f32; 8192],
         scratch_b: [0.0f32; 8192],
         mix_scratch: [0.0f32; 8192],
@@ -1240,13 +1484,12 @@ impl OfflineMixerHarness {
                 last_clear_a,
                 last_clear_b,
                 transition: PendingTransition::None,
-                prerender_pcm: Vec::new(),
+                prerender_pcm: None,
                 outgoing_tail_deck: None,
-                brake_phase: 1.0,
-                brake_prev_l: 0.0,
-                brake_prev_r: 0.0,
-                brake_curr_l: 0.0,
-                brake_curr_r: 0.0,
+                varispeed_a: DeckVarispeedReader::new(),
+                varispeed_b: DeckVarispeedReader::new(),
+                rate_scratch_a: [1.0f64; 4096],
+                rate_scratch_b: [1.0f64; 4096],
                 scratch_a: [0.0f32; 8192],
                 scratch_b: [0.0f32; 8192],
                 mix_scratch: [0.0f32; 8192],

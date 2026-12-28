@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cache::AnalysisCache;
+pub use dsp::measure_stereo_lufs_and_true_peak;
 use dsp::StreamingAnalyzerState;
 pub use models::{
     AnalysisReliability, AudioAnalysisV2, TrackPhraseSegment, AUDIO_ANALYSIS_SCHEMA_VERSION,
