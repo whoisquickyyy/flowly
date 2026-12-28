@@ -811,8 +811,61 @@ struct PerformanceLabView: View {
                     .font(.caption)
                 }
             }
+
+            #if DEBUG
+            qaAutomationCard
+            #endif
         }
     }
+
+    #if DEBUG
+    private var qaAutomationCard: some View {
+        let qa = FlowlyQAHarness.shared
+        return card(title: "QA Automation (Debug)") {
+            metricRow("Статус", qa.statusMessage)
+            if qa.isRunning {
+                ProgressView(value: qa.progressFraction)
+                    .tint(AtmospherePalette.primaryAccent)
+            }
+            HStack(spacing: 8) {
+                Button("Smoke") {
+                    qa.runSuite(.smoke, playerStore: playerStore, audioEngine: audioEngine)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(qa.isRunning)
+
+                Button("Stress 100") {
+                    qa.runSuite(.playbackStress, playerStore: playerStore, audioEngine: audioEngine)
+                }
+                .buttonStyle(.bordered)
+                .disabled(qa.isRunning)
+
+                Button("AutoMix 30") {
+                    qa.runSuite(.autoMix30, playerStore: playerStore, audioEngine: audioEngine)
+                }
+                .buttonStyle(.bordered)
+                .disabled(qa.isRunning)
+
+                if qa.isRunning {
+                    Button("Stop") {
+                        qa.stop()
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.red)
+                }
+            }
+            .font(.caption2)
+
+            if !qa.violations.isEmpty {
+                ForEach(Array(qa.violations.prefix(5).enumerated()), id: \.offset) { _, v in
+                    Text("[\(v.severity.rawValue)] \(v.code): \(v.message)")
+                        .font(.caption2)
+                        .foregroundStyle(v.severity == .p0 ? .red : .orange)
+                }
+            }
+        }
+    }
+    #endif
 
     // MARK: - Session Recorder & Event Timeline
 

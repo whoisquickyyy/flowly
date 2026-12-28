@@ -31,6 +31,15 @@ struct ContentView: View {
             case .library: return "books.vertical.fill"
             }
         }
+
+        var qaId: String {
+            switch self {
+            case .home: return "home"
+            case .trends: return "trends"
+            case .search: return "search"
+            case .library: return "library"
+            }
+        }
     }
 
     enum ActiveSheet: String, Identifiable {
@@ -136,6 +145,24 @@ struct ContentView: View {
                 _ = await (trends, library)
             }
         }
+        #if DEBUG
+        .task(id: playerStore.isInitialRestoreReady) {
+            if playerStore.isInitialRestoreReady {
+                FlowlyQAHarness.shared.handleLaunchArgumentsIfNeeded(
+                    playerStore: playerStore,
+                    audioEngine: audioEngine,
+                    onSwitchTab: { tabId in
+                        if let tab = FlowlyTab.allCases.first(where: { $0.qaId == tabId }) {
+                            selectedTab = tab
+                        }
+                    },
+                    onToggleFullPlayer: { show in
+                        showFullPlayer = show
+                    }
+                )
+            }
+        }
+        #endif
     }
 
     @available(iOS 26.0, *)
@@ -313,6 +340,7 @@ private struct FlowlyTabBar: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(tab.title)
+                    .accessibilityIdentifier("tab_\(tab.qaId)")
                 }
             }
             .padding(4)
@@ -341,6 +369,7 @@ private struct FlowlyTabBar: View {
             .buttonStyle(.plain)
             .contentShape(Circle())
             .accessibilityLabel(ContentView.FlowlyTab.search.title)
+            .accessibilityIdentifier("tab_search")
         }
     }
 }

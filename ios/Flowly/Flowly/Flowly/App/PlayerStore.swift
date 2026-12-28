@@ -2028,9 +2028,11 @@ final class PlayerStore {
         }
         var activeTrack = track
         if Self.isPlaceholderTrack(activeTrack) {
+            let preResolveGen = trackLoadGeneration
             if let resolved = try? await Task.detached(priority: .userInitiated, operation: {
                 try core.fetchTracksByIds(trackIds: [activeTrack.id])
             }).value.first {
+                guard trackLoadGeneration == preResolveGen else { return }
                 activeTrack = resolved
                 self.likedTracksById[resolved.id] = resolved
                 if let qIdx = self.queue.firstIndex(where: { $0.id == resolved.id }) {
@@ -2040,6 +2042,7 @@ final class PlayerStore {
                     self.unshuffledQueue[uIdx] = resolved
                 }
             }
+            guard trackLoadGeneration == preResolveGen else { return }
         }
         if let curIdx = self.resolvedCurrentQueueIndex {
             hydrateUpcomingPlaceholders(aroundIndex: curIdx + 1)
@@ -2687,6 +2690,7 @@ final class PlayerStore {
             triggerSecondaryMetadata()
             saveState()
         } catch {
+            guard trackLoadGeneration == myGen else { return }
             triggerSecondaryMetadata()
             isLoadingTrack = false
             if !Task.isCancelled,

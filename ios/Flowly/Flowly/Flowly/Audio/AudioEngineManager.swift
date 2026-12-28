@@ -2790,10 +2790,23 @@ final class AudioEngineManager {
         }
         seek(to: resumeSec)
         if shouldResume {
-            let node = activeDeck == .a ? deckA : deckB
-            node.play()
-            isPlaying = true
-            startPositionTimer()
+            if let stream = (activeDeck == .a ? streamA : streamB) {
+                if !isBufferingSeek {
+                    stream.pausedPtr.pointee = 0
+                    isPlaying = true
+                    startPositionTimer()
+                    onPlaybackStateChanged?(true)
+                }
+            } else {
+                let node = activeDeck == .a ? deckA : deckB
+                node.play()
+                isPlaying = true
+                startPositionTimer()
+                onPlaybackStateChanged?(true)
+            }
+        } else {
+            isPlaying = false
+            onPlaybackStateChanged?(false)
         }
     }
 
@@ -2836,11 +2849,18 @@ final class AudioEngineManager {
         previewSavedWasPlaying = isPlaying
         isPreviewSessionActive = true
         if isPlaying {
+            if let stream = (activeDeck == .a ? streamA : streamB) {
+                stream.pausedPtr.pointee = 1
+            }
             (activeDeck == .a ? deckA : deckB).pause()
             if isCrossfading {
+                if let inStream = (activeDeck == .a ? streamB : streamA) {
+                    inStream.pausedPtr.pointee = 1
+                }
                 (activeDeck == .a ? deckB : deckA).pause()
             }
             isPlaying = false
+            stopPositionTimer()
         }
     }
 
@@ -3024,12 +3044,47 @@ final class AudioEngineManager {
         guard isPreviewSessionActive else { return }
         isPreviewSessionActive = false
         if restorePlayback && previewSavedWasPlaying {
-            (activeDeck == .a ? deckA : deckB).play()
+            if let stream = (activeDeck == .a ? streamA : streamB) {
+                stream.pausedPtr.pointee = 0
+            } else {
+                (activeDeck == .a ? deckA : deckB).play()
+            }
             if isCrossfading {
-                (activeDeck == .a ? deckB : deckA).play()
+                if let inStream = (activeDeck == .a ? streamB : streamA) {
+                    inStream.pausedPtr.pointee = 0
+                } else {
+                    (activeDeck == .a ? deckB : deckA).play()
+                }
             }
             isPlaying = true
+            startPositionTimer()
+        } else if !previewSavedWasPlaying && engine.isRunning {
+            engine.pause()
         }
         previewSavedWasPlaying = false
     }
+
+    #if DEBUG
+    struct QAAudioState: Sendable {
+        let engineRunning: Bool
+        let activeMixerVolume: Float
+        let activeEqBypassed: Bool
+        let activeEqLowPassHz: Float
+        let isAutoMixMixing: Bool
+    }
+
+    var qaAudioState: QAAudioState {
+        let mixer = activeDeck == .a ? mixerA : mixerB
+        let eq = activeDeck == .a ? deckEqA : deckEqB
+        let lpFreq = eq.bands.count > 1 ? eq.bands[1].frequency : 20_000
+        let lpBypass = eq.bands.count > 1 ? eq.bands[1].bypass : true
+        return QAAudioState(
+            engineRunning: engine.isRunning,
+            activeMixerVolume: mixer.outputVolume,
+            activeEqBypassed: eq.bypass || lpBypass,
+            activeEqLowPassHz: lpFreq,
+            isAutoMixMixing: isCrossfading
+        )
+    }
+    #endif
 }

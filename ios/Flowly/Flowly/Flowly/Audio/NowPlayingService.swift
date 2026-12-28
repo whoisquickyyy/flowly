@@ -811,5 +811,11 @@ final class NowPlayingService {
         UIGraphicsPopContext()
         return pixelBuffer
     }
+
+    #if DEBUG
+    var qaNowPlayingState: (trackId: String?, isPlaying: Bool) {
+        (stateCoordinator.activeTrackId.isEmpty ? nil : stateCoordinator.activeTrackId, stateCoordinator.lastIsPlaying)
+    }
+    #endif
 }
 #endif
