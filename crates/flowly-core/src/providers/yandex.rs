@@ -239,7 +239,39 @@ pub struct YandexMusicProvider {
     resolve_cache: std::sync::Mutex<std::collections::HashMap<String, CachedResolvedUrl>>,
 }
 
+fn yandex_r128_hints() -> &'static std::sync::Mutex<std::collections::HashMap<String, (f64, f64)>> {
+    static HINTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, (f64, f64)>>,
+    > = std::sync::OnceLock::new();
+    HINTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Extract EBU R128 loudness `(integrated_lufs, true_peak_linear)` from Yandex track JSON when present.
+pub fn extract_yandex_r128(t: &Value) -> Option<(f64, f64)> {
+    let r128 = t
+        .get("r128")
+        .filter(|v| v.is_object())
+        .or_else(|| t.pointer("/derivedData/r128").filter(|v| v.is_object()))?;
+    let i = r128.get("i")?.as_f64()?;
+    if !i.is_finite() || !(-70.0..=-0.5).contains(&i) {
+        return None;
+    }
+    let tp_db = r128
+        .get("tp")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.0);
+    let tp_lin = 10.0f64.powf(tp_db.clamp(-40.0, 6.0) / 20.0);
+    Some((i, tp_lin))
+}
+
 impl YandexMusicProvider {
+    pub fn cached_r128_hint(track_id: &str) -> Option<(f64, f64)> {
+        yandex_r128_hints()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(track_id).copied())
+    }
     pub fn new(proxy: ProxyConfig, token: Option<String>, account_name: Option<String>) -> Self {
         let client = build_client(&proxy).unwrap_or_else(|_| Client::new());
         Self {
@@ -770,8 +802,18 @@ impl YandexMusicProvider {
         let has_error = t["error"].as_str().is_some_and(|s| !s.is_empty()) || t["error"].is_object();
         let is_available = api_available != Some(false) && !has_error;
 
+        let track_id = format!("ym:{}", id);
+        if let Some((lufs, tp_lin)) = extract_yandex_r128(t) {
+            if let Ok(mut hints) = yandex_r128_hints().lock() {
+                if hints.len() >= 4096 {
+                    hints.clear();
+                }
+                hints.insert(track_id.clone(), (lufs, tp_lin));
+            }
+        }
+
         Some(Track {
-            id: format!("ym:{}", id),
+            id: track_id,
             title,
             artist,
             album,

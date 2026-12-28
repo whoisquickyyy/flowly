@@ -189,6 +189,12 @@
   - **3. VPN / Network Recovery (`NetworkRouteMonitor.swift`, `PlayerStore.swift`, `doh.rs`, `proxy.rs`, `yandex.rs`, `lib.rs`):** Added `NetworkRouteSignature` + `NetworkRouteTracker` in `NWPathMonitor` (detecting `utun*` VPN ON/OFF, Wi-Fi↔LTE, gateways, and offline recovery with 180 ms coalescing and `networkRecoveryGeneration`), cancelling hung non-active preload/analysis tasks without resetting queue/auth/position/`AudioEngine`; removed `yandex.write().await` blocking in `prepare_network_for_resume`; added `DohResolver.refresh_doh_client()`, `NETWORK_GENERATION` + `ConnectionReset` bounded retries in `proxy.rs`, and `shared_direct_client()` in retry closures. Rust tests **143/143 passed**, `NetworkRouteRecoveryTests` **4/4 passed**.
   - **Build & Deploy:** Consolidated `./scripts/dev-ios.sh -j 2 --force-rust` (`1m 44s`: Rust Core `43s`, Xcode `51s`, Install `7s`, Launch `1s`) succeeded and left Flowly running on `iPhone 812`.
 
+- **Phase 18G.1 — Desktop `v0.2.0` (`0f6368f`) Sync (Implemented & Deployed to `iPhone 812`):**
+  - **Analysis V2 (`schema v5`):** Updated `AUDIO_ANALYSIS_SCHEMA_VERSION = 5` (`models.rs`), Parseval + Hann (`0.375`) `vocal_rms` calibration, `TRUE_PEAK` EBU R128 loudness (`dsp.rs`), `avg_rms / 0.36`, `vocal / total * 1.45`, and lazy `v5 -> v4 -> v3 -> v2` cache fallback (`cache.rs`, `mod.rs`).
+  - **Canonical Normalization V2 & Scoped Keys:** Added `compute_canonical_normalization_gain` (`-14 LUFS`, `-2 dBTP` / `1.0 dB` overlap headroom, `[-15, +6] dB` / `[0.18, 2.0]`) in `planner.rs` and `extract_yandex_r128` hints in `yandex.rs`; aligned `PlayerStore.resolveCachedNormalizationGain` and `effectiveAnalysisKey` (UNCUT + quality scoping).
+  - **DSP & Real-time / Pre-render Parity:** Synced equal-power cosine/sine `eval_bass_swap_gains` (`b_out^2 + b_in^2 == 1.0`), updated `Fade`, `CleanWhip`, `EchoTail`, `TapeWhoosh`, `VinylBrake`, `tail_frames` for `ReverbWash` (`offline_render.rs`), `outgoing_gain_linear`/`incoming_gain_linear` in `prerender_cache.rs` key, and `AudioEngineManager.swift` real-time fallback parity.
+  - **Verification:** Rust tests **145/145 passed**, Swift tests (`AutoMixTransitionCoordinatorTests` **5/5**, `NowPlayingServiceTests` **8/8**, `NetworkRouteRecoveryTests` **4/4**); consolidated `./scripts/dev-ios.sh -j 2 --force-rust` (`1m 48s`) deployed and launched on `iPhone 812`.
+
 ## Backlog (Do Not Expand Scope)
 - Desktop & Android ports are handled separately on `main`.
 - Translation improvements and expanded word-sync deferred to a dedicated phase.

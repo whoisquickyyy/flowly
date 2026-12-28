@@ -375,7 +375,10 @@ final class PlayerStore {
 
     func effectiveAnalysisKey(for trackId: String, isClean: Bool? = nil) -> String {
         let clean = isClean ?? (resolvedPathCache[trackId]?.isClean ?? (currentTrack?.id == trackId && uncutStatus == .confirmedUncut))
-        return clean ? "\(trackId)#uncut_q\(audioQuality)" : trackId
+        if clean {
+            return "\(trackId)#uncut_q\(audioQuality)"
+        }
+        return audioQuality == 0 ? trackId : "\(trackId)#q\(audioQuality)"
     }
     private(set) var uncutStatus: UncutPlaybackStatus = .unknownOriginal
     var isCurrentCleanReplaced: Bool { uncutStatus == .confirmedUncut }
@@ -5779,15 +5782,17 @@ final class PlayerStore {
             return 1.0
         }
 
-        var gainDb = min(max(targetLufs - lufs, -10.0), 6.0)
+        var gainDb = min(max(targetLufs - lufs, -15.0), 6.0)
+        var headroomDb = 1.0
         if let peakDb = analysis.samplePeakDb, peakDb.isFinite {
-            let maxSafeGainDb = -1.0 - peakDb
+            let maxSafeGainDb = (-1.0 - headroomDb) - peakDb
             if gainDb > maxSafeGainDb {
-                gainDb = min(max(maxSafeGainDb, -12.0), 6.0)
+                gainDb = min(max(maxSafeGainDb, -15.0), 6.0)
+                headroomDb = max(-1.0 - (peakDb + gainDb), 0.5)
             }
         }
         let roundedDb = (gainDb * 10.0).rounded() / 10.0
-        let headroom = analysis.samplePeakDb.map { ((-($0 + roundedDb)) * 10.0).rounded() / 10.0 }
+        let headroom = analysis.samplePeakDb.map { ((-($0 + roundedDb)) * 10.0).rounded() / 10.0 } ?? headroomDb
         PerformanceCoordinator.shared.loudnessDiagnostics = LoudnessNormalizationDiagnosticsSnapshot(
             integratedLufs: lufs,
             targetLufs: targetLufs,
@@ -5796,7 +5801,7 @@ final class PlayerStore {
             normalizationState: "Applied",
             fallbackReason: nil
         )
-        return Float(min(max(pow(10.0, gainDb / 20.0), 0.25), 2.0))
+        return Float(min(max(pow(10.0, gainDb / 20.0), 0.18), 2.0))
     }
 
     func evaluateSmartQueueIfNeeded() {

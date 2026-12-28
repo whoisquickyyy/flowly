@@ -1786,8 +1786,8 @@ final class AudioEngineManager {
                                 outFactor = t < 0.72 ? 1.0 : max(0.0, (1.0 - t) / 0.28)
                                 inFactor = t > 0.25 ? 1.0 : min(1.0, t / 0.25)
                             case .fade:
-                                outFactor = max(0.0, 1.0 - t * 1.85)
-                                inFactor = max(0.0, (t - 0.45) / 0.55)
+                                outFactor = min(max(1.0 - t / 0.72, 0.0), 1.0)
+                                inFactor = min(max((t - 0.24) / 0.66, 0.0), 1.0)
                             case .smooth:
                                 outFactor = pow(max(0.0, cos(t * .pi / 2.0)), 1.15)
                                 inFactor = pow(max(0.0, sin(t * .pi / 2.0)), 1.15)
@@ -1836,21 +1836,17 @@ final class AudioEngineManager {
                             }
                         } else {
                             switch eqMode {
-                            case .centerBassSwap:
-                                let outBass = min(t * 2.2, 1.0)
-                                let inBass = max((t - 0.35) / 0.65, 0.0)
-                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
-                            case .earlyBassSwap:
-                                let outBass = min(t * 3.5, 1.0)
-                                let inBass = max((t - 0.12) / 0.50, 0.0)
-                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                incomingEq.bands[0].gain = Float(-24.0 * min(max(1.0 - inBass, 0.0), 1.0))
-                            case .lateBassSwap:
-                                let outBass = min(max((t - 0.35) / 0.5, 0.0), 1.0)
-                                let inBass = max((t - 0.58) / 0.42, 0.0)
-                                outgoingEq.bands[0].gain = Float(-24.0 * outBass)
-                                incomingEq.bands[0].gain = Float(-24.0 * (1.0 - inBass))
+                            case .centerBassSwap, .earlyBassSwap, .lateBassSwap:
+                                let (center, width): (Double, Double) = switch eqMode {
+                                case .centerBassSwap: (0.48, 0.34)
+                                case .earlyBassSwap: (0.30, 0.32)
+                                case .lateBassSwap: (0.62, 0.32)
+                                case .none: (0.48, 0.34)
+                                }
+                                let p = min(max((t - (center - width * 0.5)) / width, 0.0), 1.0)
+                                let ang = p * .pi / 2.0
+                                outgoingEq.bands[0].gain = Float(20.0 * log10(max(cos(ang), 0.06)))
+                                incomingEq.bands[0].gain = Float(20.0 * log10(max(sin(ang), 0.06)))
                             case .none:
                                 break
                             }

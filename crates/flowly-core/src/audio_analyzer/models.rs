@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const AUDIO_ANALYSIS_SCHEMA_VERSION: u32 = 4;
+pub const AUDIO_ANALYSIS_SCHEMA_VERSION: u32 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum AnalysisReliability {
