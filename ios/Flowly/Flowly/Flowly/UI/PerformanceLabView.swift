@@ -822,7 +822,7 @@ struct PerformanceLabView: View {
     private var qaAutomationCard: some View {
         let qa = FlowlyQAHarness.shared
         return card(title: "QA Automation (Debug)") {
-            metricRow("Статус", qa.statusMessage)
+            metricRow("Статус", qa.statusMessage, hint: nil)
             if qa.isRunning {
                 ProgressView(value: qa.progressFraction)
                     .tint(AtmospherePalette.primaryAccent)
