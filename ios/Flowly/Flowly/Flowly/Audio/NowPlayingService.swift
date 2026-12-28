@@ -197,10 +197,20 @@ final class NowPlayingService {
 
     var currentStateRevision: UInt64 { stateCoordinator.stateRevision }
 
+    private func runOnMainSync(_ work: @escaping @MainActor () -> Void) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { work() }
+        } else {
+            DispatchQueue.main.sync {
+                MainActor.assumeIsolated { work() }
+            }
+        }
+    }
+
     func configureHandlers(
-        onPlay: @escaping () -> Void,
-        onPause: @escaping () -> Void,
-        onTogglePlayPause: @escaping () -> Void,
+        onPlay: @escaping @MainActor () -> Void,
+        onPause: @escaping @MainActor () -> Void,
+        onTogglePlayPause: @escaping @MainActor () -> Void,
         onNext: @escaping () -> Void,
         onPrevious: @escaping () -> Void,
         onSeek: @escaping (TimeInterval) -> Void,
@@ -208,20 +218,20 @@ final class NowPlayingService {
     ) {
         commandCenter.playCommand.isEnabled = true
         commandCenter.playCommand.removeTarget(nil)
-        commandCenter.playCommand.addTarget { _ in
-            onPlay()
+        commandCenter.playCommand.addTarget { [weak self] _ in
+            self?.runOnMainSync { onPlay() }
             return .success
         }
         commandCenter.pauseCommand.isEnabled = true
         commandCenter.pauseCommand.removeTarget(nil)
-        commandCenter.pauseCommand.addTarget { _ in
-            onPause()
+        commandCenter.pauseCommand.addTarget { [weak self] _ in
+            self?.runOnMainSync { onPause() }
             return .success
         }
         commandCenter.togglePlayPauseCommand.isEnabled = true
         commandCenter.togglePlayPauseCommand.removeTarget(nil)
-        commandCenter.togglePlayPauseCommand.addTarget { _ in
-            onTogglePlayPause()
+        commandCenter.togglePlayPauseCommand.addTarget { [weak self] _ in
+            self?.runOnMainSync { onTogglePlayPause() }
             return .success
         }
         commandCenter.nextTrackCommand.isEnabled = true

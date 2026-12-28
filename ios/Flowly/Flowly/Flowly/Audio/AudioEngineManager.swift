@@ -2228,9 +2228,13 @@ final class AudioEngineManager {
     }
 
     func togglePlayPause() {
+        setPlaying(!isPlaying)
+    }
+
+    func setPlaying(_ shouldPlay: Bool) {
         if let stream = (activeDeck == .a ? streamA : streamB) {
             ensureGraphConfigured()
-            if isPlaying {
+            if !shouldPlay {
                 cancelScheduledTransition(reason: "Paused during transition")
                 stream.pausedPtr.pointee = 1
                 isPlaying = false
@@ -2239,7 +2243,7 @@ final class AudioEngineManager {
                 onPlaybackStateChanged?(false)
             } else {
                 do {
-                    try AVAudioSession.sharedInstance().setActive(true)
+                    try? AVAudioSession.sharedInstance().setActive(true)
                     if !engine.isRunning {
                         try engine.start()
                     }
@@ -2249,6 +2253,7 @@ final class AudioEngineManager {
                     startPositionTimer()
                     onPlaybackStateChanged?(true)
                 } catch {
+                    PerformanceCoordinator.shared.recordEvent(category: "Audio", message: "Stream resume failed: \(error.localizedDescription)")
                     isPlaying = false
                     onPlaybackStateChanged?(false)
                 }
@@ -2259,7 +2264,7 @@ final class AudioEngineManager {
         guard hasFile else { return }
         ensureGraphConfigured()
         let node = activeDeck == .a ? deckA : deckB
-        if isPlaying {
+        if !shouldPlay {
             cancelScheduledTransition(reason: "Paused during transition")
             node.pause()
             isPlaying = false
@@ -2268,7 +2273,7 @@ final class AudioEngineManager {
             onPlaybackStateChanged?(false)
         } else {
             do {
-                try AVAudioSession.sharedInstance().setActive(true)
+                try? AVAudioSession.sharedInstance().setActive(true)
                 if !engine.isRunning {
                     try engine.start()
                 }
@@ -2278,6 +2283,7 @@ final class AudioEngineManager {
                 startPositionTimer()
                 onPlaybackStateChanged?(true)
             } catch {
+                PerformanceCoordinator.shared.recordEvent(category: "Audio", message: "File resume failed: \(error.localizedDescription)")
                 isPlaying = false
                 onPlaybackStateChanged?(false)
             }

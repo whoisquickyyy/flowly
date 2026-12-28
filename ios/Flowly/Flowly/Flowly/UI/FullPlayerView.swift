@@ -167,17 +167,125 @@ struct FullPlayerView: View {
         }
     }
 
+    @ViewBuilder
+    private var artworkSwipeDeckView: some View {
+        PlayerArtworkSwipeDeck(
+            showLyrics: showLyrics,
+            isMotionVideoReady: isMotionVideoReady,
+            prevArtworkURL: playerStore.history.last?.artworkUrl,
+            nextArtworkURL: playerStore.nextUpcomingTrack?.artworkUrl,
+            onToggleChromeForVideo: {
+                Haptics.light()
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    hideChromeForVideo.toggle()
+                }
+            }
+        ) {
+            artworkCard
+        }
+    }
+
+    @ViewBuilder
+    private var topBarMoreMenu: some View {
+        Menu {
+            Section {
+                if let track = playerStore.currentTrack {
+                    Button {
+                        Task { await playerStore.startWave(seed: "track:\(track.id)") }
+                    } label: {
+                        Label("Волна по этому треку", systemImage: "waveform")
+                    }
+
+                    Button {
+                        Task {
+                            if playerStore.isDownloadedOffline(track.id) {
+                                playerStore.removeOfflineTrack(track.id)
+                            } else {
+                                _ = await playerStore.downloadTrackOffline(track)
+                            }
+                        }
+                    } label: {
+                        Label(
+                            playerStore.isDownloadedOffline(track.id) ? "Удалить из оффлайн" : "Скачать оффлайн",
+                            systemImage: playerStore.isDownloadedOffline(track.id) ? "checkmark.circle.fill" : "arrow.down.circle"
+                        )
+                    }
+                }
+
+                let artists = splitArtists(playerStore.currentTrack?.artist ?? "")
+                if artists.count > 1 {
+                    Menu {
+                        ForEach(artists, id: \.self) { artist in
+                            Button {
+                                selectedArtistToOpen = artist
+                                showArtistSheet = true
+                            } label: {
+                                Label(artist, systemImage: "person.fill")
+                            }
+                        }
+                    } label: {
+                        Label("Перейти к артисту", systemImage: "person.wave.2")
+                    }
+                } else {
+                    Button {
+                        selectedArtistToOpen = artists.first
+                        showArtistSheet = true
+                    } label: {
+                        Label("Перейти к артисту", systemImage: "person.wave.2")
+                    }
+                }
+
+                Button {
+                    showSongDNA = true
+                } label: {
+                    Label("Song DNA", systemImage: "waveform.path.ecg")
+                }
+            }
+
+            Section {
+                Button {
+                    showEQ = true
+                } label: {
+                    Label("Эквалайзер и DSP", systemImage: "slider.vertical.3")
+                }
+
+                Button {
+                    Haptics.light()
+                    playerStore.videoshotsEnabled.toggle()
+                } label: {
+                    Label(
+                        playerStore.videoshotsEnabled ? "Выключить видеообложки" : "Включить видеообложки",
+                        systemImage: playerStore.videoshotsEnabled ? "play.rectangle.fill" : "play.rectangle"
+                    )
+                }
+
+                Button {
+                    showSettings = true
+                } label: {
+                    Label("Настройки Flowly", systemImage: "gearshape")
+                }
+            }
+
+            Section {
+                Button(role: .destructive) {
+                    Task { await playerStore.dislikeAndSkipCurrent() }
+                } label: {
+                    Label("Не нравится (пропустить)", systemImage: "hand.thumbsdown")
+                }
+                .disabled(playerStore.isProcessingDislike)
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 15, weight: .semibold))
+                .foregroundStyle(AtmospherePalette.primaryText)
+                .frame(width: 36, height: 36)
+                .flowlyGlass(in: Circle(), interactive: true)
+        }
+    }
+
     var body: some View {
         PlayerDismissOffsetContainer(controller: dismissController, onDismissProgress: onDismissProgress) {
         VStack(spacing: 0) {
-            // Top Handle (always supports vertical dismiss)
-            Capsule()
-                .fill(.white.opacity(0.28))
-                .frame(width: 38, height: 4)
-                .padding(.top, 6)
-                .padding(.bottom, 2)
-                .opacity(hideChromeForVideo ? 0 : 1)
-
             // Top Bar
             HStack {
                 Button {
@@ -213,100 +321,7 @@ struct FullPlayerView: View {
                     }
                     .buttonStyle(.plain)
                 } else {
-                    Menu {
-                        Section {
-                            if let track = playerStore.currentTrack {
-                                Button {
-                                    Task { await playerStore.startWave(seed: "track:\(track.id)") }
-                                } label: {
-                                    Label("Волна по этому треку", systemImage: "waveform")
-                                }
-
-                                Button {
-                                    Task {
-                                        if playerStore.isDownloadedOffline(track.id) {
-                                            playerStore.removeOfflineTrack(track.id)
-                                        } else {
-                                            _ = await playerStore.downloadTrackOffline(track)
-                                        }
-                                    }
-                                } label: {
-                                    Label(
-                                        playerStore.isDownloadedOffline(track.id) ? "Удалить из оффлайн" : "Скачать оффлайн",
-                                        systemImage: playerStore.isDownloadedOffline(track.id) ? "checkmark.circle.fill" : "arrow.down.circle"
-                                    )
-                                }
-                            }
-
-                            let artists = splitArtists(playerStore.currentTrack?.artist ?? "")
-                            if artists.count > 1 {
-                                Menu {
-                                    ForEach(artists, id: \.self) { artist in
-                                        Button {
-                                            selectedArtistToOpen = artist
-                                            showArtistSheet = true
-                                        } label: {
-                                            Label(artist, systemImage: "person.fill")
-                                        }
-                                    }
-                                } label: {
-                                    Label("Перейти к артисту", systemImage: "person.wave.2")
-                                }
-                            } else {
-                                Button {
-                                    selectedArtistToOpen = artists.first
-                                    showArtistSheet = true
-                                } label: {
-                                    Label("Перейти к артисту", systemImage: "person.wave.2")
-                                }
-                            }
-
-                            Button {
-                                showSongDNA = true
-                            } label: {
-                                Label("Song DNA", systemImage: "waveform.path.ecg")
-                            }
-                        }
-
-                        Section {
-                            Button {
-                                showEQ = true
-                            } label: {
-                                Label("Эквалайзер и DSP", systemImage: "slider.vertical.3")
-                            }
-
-                            Button {
-                                Haptics.light()
-                                playerStore.videoshotsEnabled.toggle()
-                            } label: {
-                                Label(
-                                    playerStore.videoshotsEnabled ? "Выключить видеообложки" : "Включить видеообложки",
-                                    systemImage: playerStore.videoshotsEnabled ? "play.rectangle.fill" : "play.rectangle"
-                                )
-                            }
-
-                            Button {
-                                showSettings = true
-                            } label: {
-                                Label("Настройки Flowly", systemImage: "gearshape")
-                            }
-                        }
-
-                        Section {
-                            Button(role: .destructive) {
-                                Task { await playerStore.dislikeAndSkipCurrent() }
-                            } label: {
-                                Label("Не нравится (пропустить)", systemImage: "hand.thumbsdown")
-                            }
-                            .disabled(playerStore.isProcessingDislike)
-                        }
-                    } label: {
-                        Image(systemName: "ellipsis")
-                            .font(.system(size: 15, weight: .semibold))
-                            .foregroundStyle(AtmospherePalette.primaryText)
-                            .frame(width: 36, height: 36)
-                            .flowlyGlass(in: Circle(), interactive: true)
-                    }
+                    topBarMoreMenu
                 }
             }
             .padding(.horizontal, 20)
@@ -374,18 +389,7 @@ struct FullPlayerView: View {
                                 Spacer(minLength: 0)
 
                                 VStack(alignment: .leading, spacing: 0) {
-                                    PlayerArtworkSwipeDeck(
-                                        showLyrics: showLyrics,
-                                        isMotionVideoReady: isMotionVideoReady,
-                                        onToggleChromeForVideo: {
-                                            Haptics.light()
-                                            withAnimation(.easeInOut(duration: 0.22)) {
-                                                hideChromeForVideo.toggle()
-                                            }
-                                        }
-                                    ) {
-                                        artworkCard
-                                    }
+                                    artworkSwipeDeckView
 
                                     // Compact centered Audio Quality + confirmed UNCUT row directly under artwork (12 pt)
                                     HStack(spacing: 10) {
@@ -2367,9 +2371,16 @@ private struct PlayerVerticalScrollView<Content: View>: UIViewRepresentable {
                   let sv = scrollView else {
                 return true
             }
-            guard sv.contentOffset.y <= 1.0 else { return false }
+            // Never hijack scroll inertia stopping
+            guard !sv.isDecelerating else { return false }
             let vel = pan.velocity(in: sv)
-            return vel.y > 0 && vel.y > abs(vel.x) * 1.25
+            guard vel.y > 0 else { return false }
+            if sv.contentOffset.y <= 2.0 {
+                return vel.y > abs(vel.x) * 1.35
+            }
+            // From any scrolled position: only an intentional fast downward flick triggers dismiss;
+            // normal downward drags scroll the content up smoothly.
+            return vel.y > 950 && vel.y > abs(vel.x) * 1.6
         }
 
         @objc func handleDismissPan(_ pan: UIPanGestureRecognizer) {
@@ -2394,6 +2405,8 @@ private struct PlayerArtworkSwipeDeck<ArtworkContent: View>: View {
 
     let showLyrics: Bool
     let isMotionVideoReady: Bool
+    let prevArtworkURL: String?
+    let nextArtworkURL: String?
     let onToggleChromeForVideo: () -> Void
     @ViewBuilder let artworkContent: () -> ArtworkContent
 
@@ -2464,10 +2477,32 @@ private struct PlayerArtworkSwipeDeck<ArtworkContent: View>: View {
         }
     }
 
+    @ViewBuilder
+    private func neighborArtworkPreview(url: String, xOffset: CGFloat, dragProgress: CGFloat) -> some View {
+        CachedAsyncImage(url: URL(string: url), targetSize: CGSize(width: 340, height: 340)) {
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .fill(Color.white.opacity(0.08))
+        }
+        .aspectRatio(1, contentMode: .fit)
+        .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .padding(.horizontal, 28)
+        .offset(x: xOffset)
+        .scaleEffect(0.92 + 0.08 * dragProgress)
+        .opacity(0.35 + 0.65 * dragProgress)
+        .allowsHitTesting(false)
+    }
+
     var body: some View {
         let showingMotionVideo = playerStore.videoshotsEnabled && playerStore.currentVideoshotURL != nil && isMotionVideoReady
+        let dragProgress = min(abs(coverDragX) / 260.0, 1.0)
         ZStack {
             if !showingMotionVideo {
+                if coverDragX < -4, let nextUrl = nextArtworkURL {
+                    neighborArtworkPreview(url: nextUrl, xOffset: 340 + coverDragX, dragProgress: dragProgress)
+                } else if coverDragX > 4, let prevUrl = prevArtworkURL {
+                    neighborArtworkPreview(url: prevUrl, xOffset: -340 + coverDragX, dragProgress: dragProgress)
+                }
+
                 artworkContent()
                     .padding(.horizontal, 28)
                     .offset(x: coverDragX)

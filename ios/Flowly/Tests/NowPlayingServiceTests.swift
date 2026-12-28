@@ -24,7 +24,8 @@ struct NowPlayingServiceTests {
         testPauseSetsZeroPlaybackRateAndResumeRestoresActualRate()
         testStaleAsyncUpdateAfterPauseCannotOverwritePausedState()
         testRemotePlayPauseCommandsAreIdempotentAndToggleWorks()
-        print("NowPlayingServiceTests: 7/7 passed")
+        testFullPlayPauseResumeCycleWithTrackSwitchAndAutoMix()
+        print("NowPlayingServiceTests: 8/8 passed")
     }
 
     static func testTrackSwitchAtomicallyReplacesCompletedPreviousTrack() {
@@ -286,5 +287,88 @@ struct NowPlayingServiceTests {
             true,
             "togglePlayPauseCommand when paused must resume"
         )
+    }
+
+    static func testFullPlayPauseResumeCycleWithTrackSwitchAndAutoMix() {
+        var coord = NowPlayingStateCoordinator()
+        // 1. Start playing Track A
+        _ = coord.resetForTrackSwitch(
+            trackId: "A",
+            generation: 1,
+            title: "Track A",
+            artist: "Artist A",
+            album: "Album A",
+            duration: 180.0,
+            elapsed: 0.0,
+            isPlaying: true
+        )
+        assertEqual(coord.lastIsPlaying, true, "Track A should start playing")
+
+        // 2. Remote Pause -> must transition to paused with rate 0
+        let pauseTarget = NowPlayingStateCoordinator.targetPlayingState(for: .pause, currentlyPlaying: coord.lastIsPlaying)
+        assertEqual(pauseTarget, false, "Pause when playing must target false")
+        let pausedSnap = coord.applyPlaybackStateChange(
+            trackId: "A",
+            generation: 1,
+            title: "Track A",
+            artist: "Artist A",
+            album: "Album A",
+            duration: 180.0,
+            elapsed: 42.0,
+            isPlaying: false,
+            playbackRate: 1.0
+        )
+        assertEqual(pausedSnap?.isPlaying, false, "Paused")
+        assertEqual(pausedSnap?.playbackRate, 0.0, "Paused rate must be 0")
+
+        // 3. Repeated Pause must be no-op
+        assertEqual(
+            NowPlayingStateCoordinator.targetPlayingState(for: .pause, currentlyPlaying: coord.lastIsPlaying),
+            nil,
+            "Repeated pause must be no-op"
+        )
+
+        // 4. Remote Play -> MUST resume to playing with rate 1.0
+        let playTarget = NowPlayingStateCoordinator.targetPlayingState(for: .play, currentlyPlaying: coord.lastIsPlaying)
+        assertEqual(playTarget, true, "Play when paused must target true")
+        let resumedSnap = coord.applyPlaybackStateChange(
+            trackId: "A",
+            generation: 1,
+            title: "Track A",
+            artist: "Artist A",
+            album: "Album A",
+            duration: 180.0,
+            elapsed: 42.0,
+            isPlaying: true,
+            playbackRate: 1.0
+        )
+        assertEqual(resumedSnap?.isPlaying, true, "Resumed")
+        assertEqual(resumedSnap?.playbackRate, 1.0, "Resumed rate must be 1.0")
+
+        // 5. AutoMix handoff to Track B, then Pause, then Toggle resume
+        _ = coord.resetForTrackSwitch(
+            trackId: "B",
+            generation: 2,
+            title: "Track B",
+            artist: "Artist B",
+            album: "Album B",
+            duration: 210.0,
+            elapsed: 28.0,
+            isPlaying: true
+        )
+        let pausedB = coord.applyPlaybackStateChange(
+            trackId: "B",
+            generation: 2,
+            title: "Track B",
+            artist: "Artist B",
+            album: "Album B",
+            duration: 210.0,
+            elapsed: 35.0,
+            isPlaying: false,
+            playbackRate: 1.0
+        )
+        assertEqual(pausedB?.isPlaying, false, "AutoMix Track B paused")
+        let toggleTarget = NowPlayingStateCoordinator.targetPlayingState(for: .toggle, currentlyPlaying: coord.lastIsPlaying)
+        assertEqual(toggleTarget, true, "Toggle when paused must resume Track B")
     }
 }

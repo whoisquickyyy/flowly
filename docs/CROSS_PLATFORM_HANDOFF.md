@@ -96,4 +96,7 @@ Flowly uses a shared **Rust Core** (`crates/flowly-core/`) exposed to iOS via **
   - Transition sound quality after per-deck `EchoOut` & recipe rebalancing (`4ec8714`/`f4a52de`).
   - Baseline `flowly_perf_full 6.json` follow-up verification (`analysis_missing`, `prepWaitMs`, UI hitches, `buildIdentifier` = `Phase 18F.3 • rust:<sha>`).
   - Track Availability end-to-end verification in playlists/liked/albums/search/queue (`515d1ef`/`18d08cd`).
+- **Phase 18G.0 Rust Core Fixes (applicable to Desktop/Android):**
+  - `transition_planner/planner.rs`: `select_musical_exit_end` validates `raw_tail_skip` within `(4.0..=36.0)` seconds so early `tail_cue_sec` never triggers premature transitions while preserving `DjMix` middle-to-middle cues.
+  - `network/doh.rs`, `network/proxy.rs`, `providers/yandex.rs`, `lib.rs`: non-blocking `prepare_network_for_resume`, `DohResolver.refresh_doh_client()`, `NETWORK_GENERATION` + bounded `ConnectionReset` retries, and `shared_direct_client()` in retry closures.
 - **Next Milestone (after iPhone acceptance):** **Phase 18G** (multi-genre/BPM acceptance & final telemetry sign-off) and porting Rust Core integrations (`TransitionRecipe`, `DjMix`, `seek_and_prebuffer_progressive_cue`, `filter_available_tracks`) into Desktop (`src-tauri/`, `src/`) and Android.

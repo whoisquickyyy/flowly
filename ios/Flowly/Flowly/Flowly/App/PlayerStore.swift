@@ -2838,11 +2838,19 @@ final class PlayerStore {
             return
         }
         let action: RemotePlaybackAction = shouldPlay ? .play : .pause
-        guard NowPlayingStateCoordinator.targetPlayingState(for: action, currentlyPlaying: audioEngine.isPlaying) != nil else {
+        guard let target = NowPlayingStateCoordinator.targetPlayingState(for: action, currentlyPlaying: audioEngine.isPlaying) else {
             syncNowPlayingPlaybackState(isPlaying: audioEngine.isPlaying)
             return
         }
-        togglePlayPause()
+        audioEngine.setPlaying(target)
+        if playbackContext.isWave {
+            userManuallyPausedWave = !audioEngine.isPlaying
+            if userManuallyPausedWave {
+                pendingWavePlayIntent = false
+            }
+        }
+        saveState()
+        syncNowPlayingPlaybackState(isPlaying: audioEngine.isPlaying)
     }
 
     func syncNowPlayingPlaybackState(isPlaying: Bool) {
@@ -6412,13 +6420,13 @@ final class PlayerStore {
     private func configureRemoteCommands() {
         nowPlaying.configureHandlers(
             onPlay: { [weak self] in
-                Task { @MainActor in self?.setPlaybackActive(true) }
+                self?.setPlaybackActive(true)
             },
             onPause: { [weak self] in
-                Task { @MainActor in self?.setPlaybackActive(false) }
+                self?.setPlaybackActive(false)
             },
             onTogglePlayPause: { [weak self] in
-                Task { @MainActor in self?.togglePlayPause() }
+                self?.togglePlayPause()
             },
             onNext: { [weak self] in
                 Task { @MainActor in await self?.playNext(finished: false) }
