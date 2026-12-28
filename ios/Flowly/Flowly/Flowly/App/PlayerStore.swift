@@ -767,6 +767,9 @@ final class PlayerStore {
                 await self?.playNext(finished: true, useCrossfade: false)
             }
         }
+        audioEngine.onPlaybackStateChanged = { [weak self] playing in
+            self?.syncNowPlayingPlaybackState(isPlaying: playing)
+        }
         audioEngine.onReleaseProgressiveStream = { [weak self] streamId in
             let coreRef = self?.core
             Task.detached(priority: .utility) {
@@ -2820,6 +2823,46 @@ final class PlayerStore {
         }
     }
 
+    func setPlaybackActive(_ shouldPlay: Bool) {
+        if currentTrack == nil {
+            if shouldPlay, isAuthorized, !isLoadingWave {
+                Task { await startWave(seed: selectedWaveSeed) }
+            }
+            return
+        }
+        if !audioEngine.hasLoadedAudio, let track = currentTrack {
+            if shouldPlay {
+                let resumeSec = audioEngine.currentTimeSec > 1 ? audioEngine.currentTimeSec : 0
+                Task { await playTrack(track, startAtOverride: resumeSec) }
+            }
+            return
+        }
+        let action: RemotePlaybackAction = shouldPlay ? .play : .pause
+        guard NowPlayingStateCoordinator.targetPlayingState(for: action, currentlyPlaying: audioEngine.isPlaying) != nil else {
+            syncNowPlayingPlaybackState(isPlaying: audioEngine.isPlaying)
+            return
+        }
+        togglePlayPause()
+    }
+
+    func syncNowPlayingPlaybackState(isPlaying: Bool) {
+        guard let track = currentTrack else { return }
+        let liveElapsed = audioEngine.liveCurrentTimeSec()
+        let dur = audioEngine.durationSec > 0 ? audioEngine.durationSec : Double(track.durationSec)
+        nowPlaying.updatePlaybackState(
+            trackId: track.id,
+            generation: artworkGeneration,
+            title: track.title,
+            artist: track.artist,
+            album: track.album,
+            duration: dur,
+            elapsed: liveElapsed,
+            isPlaying: isPlaying,
+            playbackRate: audioEngine.basePlaybackRate,
+            isLiked: isLiked(track.id)
+        )
+    }
+
     func togglePlayPause() {
         if currentTrack == nil {
             if isAuthorized && !isLoadingWave {
@@ -2840,21 +2883,7 @@ final class PlayerStore {
             }
         }
         saveState()
-        if let track = currentTrack {
-            nowPlaying.update(
-                trackId: track.id,
-                generation: artworkGeneration,
-                title: track.title,
-                artist: track.artist,
-                album: track.album,
-                duration: audioEngine.durationSec,
-                elapsed: audioEngine.currentTimeSec,
-                isPlaying: audioEngine.isPlaying,
-                playbackRate: audioEngine.basePlaybackRate,
-                artwork: currentArtwork,
-                isLiked: isLiked(track.id)
-            )
-        }
+        syncNowPlayingPlaybackState(isPlaying: audioEngine.isPlaying)
     }
 
     func handleScenePhaseDidEnterBackground() {
@@ -6383,9 +6412,12 @@ final class PlayerStore {
     private func configureRemoteCommands() {
         nowPlaying.configureHandlers(
             onPlay: { [weak self] in
-                Task { @MainActor in self?.togglePlayPause() }
+                Task { @MainActor in self?.setPlaybackActive(true) }
             },
             onPause: { [weak self] in
+                Task { @MainActor in self?.setPlaybackActive(false) }
+            },
+            onTogglePlayPause: { [weak self] in
                 Task { @MainActor in self?.togglePlayPause() }
             },
             onNext: { [weak self] in

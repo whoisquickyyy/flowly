@@ -21,7 +21,10 @@ struct NowPlayingServiceTests {
         testStaleAsyncArtworkOrSeekUpdateIsRejected()
         testAutoMixHandoffPublishesExactInStartSourceSecAndPlaybackRate()
         testClampsElapsedAndRejectsNaNValues()
-        print("NowPlayingServiceTests: 4/4 passed")
+        testPauseSetsZeroPlaybackRateAndResumeRestoresActualRate()
+        testStaleAsyncUpdateAfterPauseCannotOverwritePausedState()
+        testRemotePlayPauseCommandsAreIdempotentAndToggleWorks()
+        print("NowPlayingServiceTests: 7/7 passed")
     }
 
     static func testTrackSwitchAtomicallyReplacesCompletedPreviousTrack() {
@@ -162,5 +165,126 @@ struct NowPlayingServiceTests {
         )
         assertEqual(snap.duration, 0.0, "NaN duration must sanitize to 0")
         assertEqual(snap.elapsed, 0.0, "Elapsed must clamp to [0, duration]")
+    }
+
+    static func testPauseSetsZeroPlaybackRateAndResumeRestoresActualRate() {
+        var coord = NowPlayingStateCoordinator()
+        _ = coord.resetForTrackSwitch(
+            trackId: "T1",
+            generation: 1,
+            title: "Track 1",
+            artist: "Artist 1",
+            album: "Album 1",
+            duration: 200.0,
+            elapsed: 0.0,
+            isPlaying: true,
+            playbackRate: 1.15
+        )
+        let paused = coord.applyPlaybackStateChange(
+            trackId: "T1",
+            generation: 1,
+            title: "Track 1",
+            artist: "Artist 1",
+            album: "Album 1",
+            duration: 200.0,
+            elapsed: 45.2,
+            isPlaying: false,
+            playbackRate: 1.15
+        )
+        assertTrue(paused != nil, "Pause state change must succeed")
+        assertEqual(paused?.isPlaying, false, "Paused snapshot must have isPlaying = false")
+        assertEqual(paused?.playbackRate, 0.0, "Paused snapshot must have playbackRate = 0.0")
+        assertEqual(paused?.elapsed, 45.2, "Paused snapshot must preserve exact elapsed")
+
+        let resumed = coord.applyPlaybackStateChange(
+            trackId: "T1",
+            generation: 1,
+            title: "Track 1",
+            artist: "Artist 1",
+            album: "Album 1",
+            duration: 200.0,
+            elapsed: 45.2,
+            isPlaying: true,
+            playbackRate: 1.15
+        )
+        assertEqual(resumed?.isPlaying, true, "Resumed snapshot must have isPlaying = true")
+        assertEqual(resumed?.playbackRate, Double(Float(1.15)), "Resumed snapshot must restore actual playbackRate")
+    }
+
+    static func testStaleAsyncUpdateAfterPauseCannotOverwritePausedState() {
+        var coord = NowPlayingStateCoordinator()
+        _ = coord.resetForTrackSwitch(
+            trackId: "T1",
+            generation: 1,
+            title: "Track 1",
+            artist: "Artist 1",
+            album: "Album 1",
+            duration: 200.0,
+            elapsed: 10.0,
+            isPlaying: true
+        )
+        let revBeforePause = coord.stateRevision
+        _ = coord.applyPlaybackStateChange(
+            trackId: "T1",
+            generation: 1,
+            title: "Track 1",
+            artist: "Artist 1",
+            album: "Album 1",
+            duration: 200.0,
+            elapsed: 12.0,
+            isPlaying: false,
+            playbackRate: 1.0
+        )
+
+        // Stale async update captured before pause (isPlaying: true, old stateRevision) must be rejected
+        let stale = coord.applyUpdate(
+            trackId: "T1",
+            generation: 1,
+            expectedStateRevision: revBeforePause,
+            title: "Track 1",
+            artist: "Artist 1",
+            album: "Album 1",
+            duration: 200.0,
+            elapsed: 10.0,
+            isPlaying: true,
+            playbackRate: 1.0,
+            hasNewArtwork: true,
+            clearArtwork: false
+        )
+        assertTrue(stale == nil, "Stale async update from before pause MUST be rejected")
+        assertEqual(coord.lastIsPlaying, false, "Coordinator must remain paused")
+    }
+
+    static func testRemotePlayPauseCommandsAreIdempotentAndToggleWorks() {
+        assertEqual(
+            NowPlayingStateCoordinator.targetPlayingState(for: .play, currentlyPlaying: true),
+            nil,
+            "playCommand when already playing must be a no-op"
+        )
+        assertEqual(
+            NowPlayingStateCoordinator.targetPlayingState(for: .play, currentlyPlaying: false),
+            true,
+            "playCommand when paused must resume"
+        )
+        assertEqual(
+            NowPlayingStateCoordinator.targetPlayingState(for: .pause, currentlyPlaying: false),
+            nil,
+            "pauseCommand when already paused must be a no-op"
+        )
+        assertEqual(
+            NowPlayingStateCoordinator.targetPlayingState(for: .pause, currentlyPlaying: true),
+            false,
+            "pauseCommand when playing must pause"
+        )
+        assertEqual(
+            NowPlayingStateCoordinator.targetPlayingState(for: .toggle, currentlyPlaying: true),
+            false,
+            "togglePlayPauseCommand when playing must pause"
+        )
+        assertEqual(
+            NowPlayingStateCoordinator.targetPlayingState(for: .toggle, currentlyPlaying: false),
+            true,
+            "togglePlayPauseCommand when paused must resume"
+        )
     }
 }

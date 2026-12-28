@@ -304,6 +304,7 @@ final class AudioEngineManager {
     private(set) var currentOutputDeviceName: String = "iPhone"
 
     var onTrackFinished: (() -> Void)?
+    var onPlaybackStateChanged: ((Bool) -> Void)?
     var onApproachingEnd: (() -> Void)?
     var onPrepareAutoMixTransition: (() -> Void)?
     var onTransitionCompleted: (() -> Void)?
@@ -2235,6 +2236,7 @@ final class AudioEngineManager {
                 isPlaying = false
                 wasPlayingBeforeInterruption = false
                 stopPositionTimer()
+                onPlaybackStateChanged?(false)
             } else {
                 do {
                     try AVAudioSession.sharedInstance().setActive(true)
@@ -2245,8 +2247,10 @@ final class AudioEngineManager {
                     isPlaying = true
                     wasPlayingBeforeInterruption = false
                     startPositionTimer()
+                    onPlaybackStateChanged?(true)
                 } catch {
                     isPlaying = false
+                    onPlaybackStateChanged?(false)
                 }
             }
             return
@@ -2261,6 +2265,7 @@ final class AudioEngineManager {
             isPlaying = false
             wasPlayingBeforeInterruption = false
             stopPositionTimer()
+            onPlaybackStateChanged?(false)
         } else {
             do {
                 try AVAudioSession.sharedInstance().setActive(true)
@@ -2271,8 +2276,10 @@ final class AudioEngineManager {
                 isPlaying = true
                 wasPlayingBeforeInterruption = false
                 startPositionTimer()
+                onPlaybackStateChanged?(true)
             } catch {
                 isPlaying = false
+                onPlaybackStateChanged?(false)
             }
         }
     }
@@ -2682,10 +2689,14 @@ final class AudioEngineManager {
                     )
                     if self.isPlaying {
                         self.cancelScheduledTransition(reason: "Audio interruption")
+                        if let stream = (self.activeDeck == .a ? self.streamA : self.streamB) {
+                            stream.pausedPtr.pointee = 1
+                        }
                         let node = self.activeDeck == .a ? self.deckA : self.deckB
                         node.pause()
                         self.isPlaying = false
                         self.stopPositionTimer()
+                        self.onPlaybackStateChanged?(false)
                     }
                 } else if type == .ended {
                     let shouldResume = (info[AVAudioSessionInterruptionOptionKey] as? UInt)
@@ -2713,11 +2724,15 @@ final class AudioEngineManager {
                    reason == .oldDeviceUnavailable,
                    self.isPlaying {
                     self.cancelScheduledTransition(reason: "Audio route removed")
+                    if let stream = (self.activeDeck == .a ? self.streamA : self.streamB) {
+                        stream.pausedPtr.pointee = 1
+                    }
                     let node = self.activeDeck == .a ? self.deckA : self.deckB
                     node.pause()
                     self.isPlaying = false
                     self.wasPlayingBeforeInterruption = false
                     self.stopPositionTimer()
+                    self.onPlaybackStateChanged?(false)
                 }
             }
         }

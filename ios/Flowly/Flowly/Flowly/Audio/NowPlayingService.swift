@@ -23,11 +23,30 @@ struct NowPlayingSnapshot: Equatable {
     let clearArtwork: Bool
 }
 
+enum RemotePlaybackAction {
+    case play
+    case pause
+    case toggle
+}
+
 /// Pure, deterministic state coordinator for System Now Playing.
 /// Guarantees atomic track-switch resets and rejects stale async updates from older tracks/generations.
 struct NowPlayingStateCoordinator {
     private(set) var activeTrackId: String = ""
     private(set) var activeGeneration: UInt64 = 0
+    private(set) var stateRevision: UInt64 = 0
+    private(set) var lastIsPlaying: Bool = false
+
+    static func targetPlayingState(for action: RemotePlaybackAction, currentlyPlaying: Bool) -> Bool? {
+        switch action {
+        case .play:
+            return currentlyPlaying ? nil : true
+        case .pause:
+            return currentlyPlaying ? false : nil
+        case .toggle:
+            return !currentlyPlaying
+        }
+    }
 
     static func sanitizeDuration(_ raw: TimeInterval) -> TimeInterval {
         raw.isFinite && raw > 0 ? raw : 0.0
@@ -52,6 +71,8 @@ struct NowPlayingStateCoordinator {
     ) -> NowPlayingSnapshot {
         activeTrackId = trackId
         activeGeneration = generation
+        stateRevision &+= 1
+        lastIsPlaying = isPlaying
         let safeDuration = Self.sanitizeDuration(duration)
         let safeElapsed = Self.sanitizeElapsed(elapsed, duration: safeDuration)
         let safeRate = isPlaying ? (playbackRate.isFinite && playbackRate > 0 ? Double(playbackRate) : 1.0) : 0.0
@@ -70,9 +91,50 @@ struct NowPlayingStateCoordinator {
         )
     }
 
+    mutating func applyPlaybackStateChange(
+        trackId: String,
+        generation: UInt64,
+        title: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval,
+        elapsed: TimeInterval,
+        isPlaying: Bool,
+        playbackRate: Float = 1.0
+    ) -> NowPlayingSnapshot? {
+        guard !trackId.isEmpty else { return nil }
+        if !activeTrackId.isEmpty || activeGeneration > 0 {
+            guard trackId == activeTrackId, generation >= activeGeneration else {
+                return nil
+            }
+        } else {
+            activeTrackId = trackId
+        }
+        activeGeneration = max(activeGeneration, generation)
+        stateRevision &+= 1
+        lastIsPlaying = isPlaying
+        let safeDuration = Self.sanitizeDuration(duration)
+        let safeElapsed = Self.sanitizeElapsed(elapsed, duration: safeDuration)
+        let safeRate = isPlaying ? (playbackRate.isFinite && playbackRate > 0 ? Double(playbackRate) : 1.0) : 0.0
+        return NowPlayingSnapshot(
+            trackId: trackId,
+            generation: activeGeneration,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: safeDuration,
+            elapsed: safeElapsed,
+            playbackRate: safeRate,
+            isPlaying: isPlaying,
+            hasNewArtwork: false,
+            clearArtwork: false
+        )
+    }
+
     mutating func applyUpdate(
         trackId: String,
         generation: UInt64,
+        expectedStateRevision: UInt64? = nil,
         title: String,
         artist: String,
         album: String,
@@ -84,6 +146,9 @@ struct NowPlayingStateCoordinator {
         clearArtwork: Bool
     ) -> NowPlayingSnapshot? {
         guard !trackId.isEmpty else { return nil }
+        if let expectedStateRevision, expectedStateRevision != stateRevision {
+            return nil
+        }
         if !activeTrackId.isEmpty || activeGeneration > 0 {
             guard trackId == activeTrackId, generation >= activeGeneration else {
                 return nil
@@ -92,6 +157,7 @@ struct NowPlayingStateCoordinator {
             activeTrackId = trackId
         }
         activeGeneration = max(activeGeneration, generation)
+        lastIsPlaying = isPlaying
         let safeDuration = Self.sanitizeDuration(duration)
         let safeElapsed = Self.sanitizeElapsed(elapsed, duration: safeDuration)
         let safeRate = isPlaying ? (playbackRate.isFinite && playbackRate > 0 ? Double(playbackRate) : 1.0) : 0.0
@@ -129,34 +195,48 @@ final class NowPlayingService {
         return dir
     }()
 
+    var currentStateRevision: UInt64 { stateCoordinator.stateRevision }
+
     func configureHandlers(
         onPlay: @escaping () -> Void,
         onPause: @escaping () -> Void,
+        onTogglePlayPause: @escaping () -> Void,
         onNext: @escaping () -> Void,
         onPrevious: @escaping () -> Void,
         onSeek: @escaping (TimeInterval) -> Void,
         onLike: @escaping () -> Void
     ) {
+        commandCenter.playCommand.isEnabled = true
         commandCenter.playCommand.removeTarget(nil)
         commandCenter.playCommand.addTarget { _ in
             onPlay()
             return .success
         }
+        commandCenter.pauseCommand.isEnabled = true
         commandCenter.pauseCommand.removeTarget(nil)
         commandCenter.pauseCommand.addTarget { _ in
             onPause()
             return .success
         }
+        commandCenter.togglePlayPauseCommand.isEnabled = true
+        commandCenter.togglePlayPauseCommand.removeTarget(nil)
+        commandCenter.togglePlayPauseCommand.addTarget { _ in
+            onTogglePlayPause()
+            return .success
+        }
+        commandCenter.nextTrackCommand.isEnabled = true
         commandCenter.nextTrackCommand.removeTarget(nil)
         commandCenter.nextTrackCommand.addTarget { _ in
             onNext()
             return .success
         }
+        commandCenter.previousTrackCommand.isEnabled = true
         commandCenter.previousTrackCommand.removeTarget(nil)
         commandCenter.previousTrackCommand.addTarget { _ in
             onPrevious()
             return .success
         }
+        commandCenter.changePlaybackPositionCommand.isEnabled = true
         commandCenter.changePlaybackPositionCommand.removeTarget(nil)
         commandCenter.changePlaybackPositionCommand.addTarget { event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
@@ -217,6 +297,7 @@ final class NowPlayingService {
 
         if trackId.isEmpty {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            MPNowPlayingInfoCenter.default().playbackState = .stopped
             return
         }
 
@@ -231,11 +312,56 @@ final class NowPlayingService {
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue
         ]
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = snapshot.isPlaying ? .playing : .paused
+    }
+
+    func updatePlaybackState(
+        trackId: String,
+        generation: UInt64,
+        title: String,
+        artist: String,
+        album: String,
+        duration: TimeInterval,
+        elapsed: TimeInterval,
+        isPlaying: Bool,
+        playbackRate: Float = 1.0,
+        isLiked: Bool? = nil
+    ) {
+        guard let snapshot = stateCoordinator.applyPlaybackStateChange(
+            trackId: trackId,
+            generation: generation,
+            title: title,
+            artist: artist,
+            album: album,
+            duration: duration,
+            elapsed: elapsed,
+            isPlaying: isPlaying,
+            playbackRate: playbackRate
+        ) else {
+            return
+        }
+
+        if let isLiked {
+            updateLikeStatus(isLiked)
+        }
+
+        var info = MPNowPlayingInfoCenter.default().nowPlayingInfo ?? [:]
+        info[MPMediaItemPropertyTitle] = snapshot.title
+        info[MPMediaItemPropertyArtist] = snapshot.artist
+        info[MPMediaItemPropertyAlbumTitle] = snapshot.album
+        info[MPMediaItemPropertyPlaybackDuration] = snapshot.duration
+        info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = snapshot.elapsed
+        info[MPNowPlayingInfoPropertyPlaybackRate] = snapshot.playbackRate
+        info[MPNowPlayingInfoPropertyDefaultPlaybackRate] = 1.0
+        info[MPNowPlayingInfoPropertyMediaType] = MPNowPlayingInfoMediaType.audio.rawValue
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = snapshot.isPlaying ? .playing : .paused
     }
 
     func update(
         trackId: String? = nil,
         generation: UInt64? = nil,
+        expectedStateRevision: UInt64? = nil,
         title: String,
         artist: String,
         album: String,
@@ -252,6 +378,7 @@ final class NowPlayingService {
         guard let snapshot = stateCoordinator.applyUpdate(
             trackId: resolvedTrackId,
             generation: resolvedGen,
+            expectedStateRevision: expectedStateRevision,
             title: title,
             artist: artist,
             album: album,
@@ -297,6 +424,7 @@ final class NowPlayingService {
         }
 
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        MPNowPlayingInfoCenter.default().playbackState = snapshot.isPlaying ? .playing : .paused
     }
 
     /// iOS 26+ / 27+ Lock Screen full-screen animated artwork (videoshot or 3:4 full-screen cover clip).
