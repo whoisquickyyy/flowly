@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { LogicalSize } from '@tauri-apps/api/dpi';
   import { listen } from '@tauri-apps/api/event';
@@ -243,20 +243,33 @@
     }
   }
 
+  const MAX_PRELOADED_ARTWORKS = 24;
+  const MAX_PREFETCHED_PALETTES = 48;
   const preloadedArtworks = new Set<string>();
   const prefetchedPalettes = new Map<string, CoverPalette>();
   function preloadArtworkUrl(art?: string | null) {
     if (!art || preloadedArtworks.has(art) || typeof window === 'undefined' || !window.Image) return;
+    if (typeof document !== 'undefined' && document.hidden && visualTransition.toTrack?.artwork !== art) return;
     preloadedArtworks.add(art);
-    if (preloadedArtworks.size > 64) preloadedArtworks.clear();
+    while (preloadedArtworks.size > MAX_PRELOADED_ARTWORKS) {
+      const oldest = preloadedArtworks.values().next().value;
+      if (oldest !== undefined) preloadedArtworks.delete(oldest);
+      else break;
+    }
     const img = new window.Image();
+    img.decoding = 'async';
     img.src = art;
   }
   function prefetchTrackPalette(tr?: Track | null) {
     if (!tr?.artwork || prefetchedPalettes.has(tr.id)) return;
     const fallback = tr.accentColor ?? '#ff3b5c';
     void extractCoverPalette(tr.artwork, fallback, audioProxyPort).then((res) => {
-      if (prefetchedPalettes.size > 64) prefetchedPalettes.clear();
+      if (prefetchedPalettes.has(tr.id)) prefetchedPalettes.delete(tr.id);
+      while (prefetchedPalettes.size >= MAX_PREFETCHED_PALETTES) {
+        const oldest = prefetchedPalettes.keys().next().value;
+        if (oldest !== undefined) prefetchedPalettes.delete(oldest);
+        else break;
+      }
       prefetchedPalettes.set(tr.id, res);
     });
   }
@@ -731,10 +744,17 @@
       });
   }
 
+  let wakeNativeClockPoll: (() => void) | null = null;
+
   $effect(() => {
     if (audioEngineBackend !== 'native' || !api.isTauri()) return;
     let rafId = 0;
+    let pollTimer: ReturnType<typeof setTimeout> | null = null;
+    let secTimer: ReturnType<typeof setInterval> | null = null;
+    let pollSeq = 0;
     let stopped = false;
+    let lastDiagRemainingSec = 999;
+    let lastDiagTransitionActive = false;
 
     const syncFromRustClock = async () => {
       if (stopped || audioEngineBackend !== 'native' || advanceInFlight) return;
@@ -769,6 +789,7 @@
         diag.transitionPhase === 'Scheduled' ||
         diag.transitionPhase === 'Mixing' ||
         Boolean(diag.crossfadeActive);
+      lastDiagTransitionActive = inNativeTransition;
       if (!inNativeTransition && diag.activeDeck) {
         nativeActiveDeck = diag.activeDeck;
       }
@@ -865,6 +886,7 @@
       const nextTr = resolveUpcomingTrackForPlan();
       const dur = diag.durationSec > 1 ? diag.durationSec : (curTr?.duration ?? 0);
       const posSec = nativeClockAnchorPosSec;
+      lastDiagRemainingSec = dur > 1 ? Math.max(0, dur - posSec) : 999;
       const xf = effectiveCrossfadeSec() + (mixConfig.preset === 'auto' ? 2.5 : 0);
       const hasPlan = Boolean(pendingHybridPlan && pendingHybridPlan.fromTrackId === trackId);
       const safeStart = hasPlan && pendingHybridPlan
@@ -1065,32 +1087,8 @@
       }
     };
 
-    const tickRaf = () => {
-      if (stopped || audioEngineBackend !== 'native') {
-        rafId = 0;
-        return;
-      }
-      if (typeof document !== 'undefined' && document.hidden) {
-        rafId = 0;
-        return;
-      }
+    const updateNativePositionSec = () => {
       if (player.is_playing && nativeClockPlaying && nativeClockTrackId === (player.current_track?.id ?? '')) {
-        if (visualTransition.active && visualTransition.phase === 'Mixing' && nativeTransDurationSec > 0.1) {
-          const transElapsed = Math.max(0, (performance.now() - nativeTransAnchorPerfMs) / 1000);
-          const nextP = Math.max(
-            visualTransition.progress,
-            Math.min(1, nativeTransAnchorProgress + transElapsed / nativeTransDurationSec),
-          );
-          if (Math.abs(nextP - visualTransition.progress) >= 0.004 || (visualTransition.progress < 0.5 && nextP >= 0.5)) {
-            visualTransition.progress = nextP;
-          }
-          if (!nativeMidpointClockApplied && nextP >= 0.5) {
-            nativeMidpointClockApplied = true;
-            const cueFallback = Math.max(0, pendingHybridPlan?.inStartSourceSec ?? 0);
-            nativeClockAnchorPosSec = cueFallback + nextP * nativeTransDurationSec;
-            nativeClockAnchorPerfMs = performance.now();
-          }
-        }
         const elapsed = Math.max(0, (performance.now() - nativeClockAnchorPerfMs) / 1000);
         const dur =
           visualTransition.active &&
@@ -1106,33 +1104,146 @@
           player.position_sec = sec;
         }
       }
-      rafId = requestAnimationFrame(tickRaf);
     };
 
-    const onVisibilityChange = () => {
-      if (typeof document !== 'undefined' && !document.hidden && !stopped && audioEngineBackend === 'native') {
-        void syncFromRustClock();
-        if (!rafId) rafId = requestAnimationFrame(tickRaf);
+    const tickRaf = () => {
+      if (stopped || audioEngineBackend !== 'native') {
+        rafId = 0;
+        return;
+      }
+      if (typeof document !== 'undefined' && document.hidden) {
+        rafId = 0;
+        return;
+      }
+      if (visualTransition.active && visualTransition.phase === 'Mixing' && nativeTransDurationSec > 0.1 && player.is_playing && nativeClockPlaying) {
+        const transElapsed = Math.max(0, (performance.now() - nativeTransAnchorPerfMs) / 1000);
+        const nextP = Math.max(
+          visualTransition.progress,
+          Math.min(1, nativeTransAnchorProgress + transElapsed / nativeTransDurationSec),
+        );
+        if (Math.abs(nextP - visualTransition.progress) >= 0.004 || (visualTransition.progress < 0.5 && nextP >= 0.5)) {
+          visualTransition.progress = nextP;
+        }
+        if (!nativeMidpointClockApplied && nextP >= 0.5) {
+          nativeMidpointClockApplied = true;
+          const cueFallback = Math.max(0, pendingHybridPlan?.inStartSourceSec ?? 0);
+          nativeClockAnchorPosSec = cueFallback + nextP * nativeTransDurationSec;
+          nativeClockAnchorPerfMs = performance.now();
+        }
+        updateNativePositionSec();
+        rafId = requestAnimationFrame(tickRaf);
+      } else {
+        rafId = 0;
       }
     };
+
+    const syncLocalTickers = () => {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      const playing = Boolean(player.is_playing);
+      const transActive = Boolean(visualTransition.active && visualTransition.phase === 'Mixing');
+      if (!hidden && transActive && playing) {
+        if (!rafId) rafId = requestAnimationFrame(tickRaf);
+      } else if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (!hidden && playing && !transActive) {
+        if (!secTimer) {
+          secTimer = setInterval(updateNativePositionSec, 250);
+        }
+      } else if (secTimer) {
+        clearInterval(secTimer);
+        secTimer = null;
+      }
+    };
+
+    const computeNextPollMs = (): number | null => {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      const isTransitioning = lastDiagTransitionActive || Boolean(visualTransition.active);
+      if (!player.is_playing && !isTransitioning) {
+        return hidden ? null : 1500;
+      }
+      if (isTransitioning || lastDiagRemainingSec <= 25) {
+        return 250;
+      }
+      return hidden ? 900 : 600;
+    };
+
+    const schedulePoll = (immediate = false) => {
+      const seq = ++pollSeq;
+      if (pollTimer !== null) {
+        clearTimeout(pollTimer);
+        pollTimer = null;
+      }
+      if (stopped) return;
+      if (immediate) {
+        void syncFromRustClock().finally(() => {
+          if (stopped || seq !== pollSeq) return;
+          syncLocalTickers();
+          const nextMs = computeNextPollMs();
+          if (nextMs !== null) {
+            pollTimer = setTimeout(() => {
+              if (!stopped && seq === pollSeq) schedulePoll(true);
+            }, nextMs);
+          }
+        });
+        return;
+      }
+      const nextMs = computeNextPollMs();
+      if (nextMs !== null) {
+        pollTimer = setTimeout(() => {
+          if (!stopped && seq === pollSeq) schedulePoll(true);
+        }, nextMs);
+      }
+    };
+
+    wakeNativeClockPoll = () => {
+      syncLocalTickers();
+      schedulePoll(true);
+    };
+
+    const syncHiddenClass = () => {
+      if (typeof document !== 'undefined') {
+        document.documentElement.classList.toggle('flowly-hidden', document.hidden);
+      }
+    };
+    const onVisibilityChange = () => {
+      syncHiddenClass();
+      syncLocalTickers();
+      if (typeof document !== 'undefined' && !document.hidden && !stopped && audioEngineBackend === 'native') {
+        schedulePoll(true);
+      }
+    };
+    syncHiddenClass();
     if (typeof document !== 'undefined') {
       document.addEventListener('visibilitychange', onVisibilityChange);
     }
 
-    void syncFromRustClock();
-    const timer = setInterval(() => {
-      void syncFromRustClock();
-    }, 300);
-    rafId = requestAnimationFrame(tickRaf);
+    untrack(() => {
+      syncLocalTickers();
+      schedulePoll(true);
+    });
 
     return () => {
       stopped = true;
-      clearInterval(timer);
+      wakeNativeClockPoll = null;
+      if (pollTimer !== null) clearTimeout(pollTimer);
+      if (secTimer !== null) clearInterval(secTimer);
       if (rafId) cancelAnimationFrame(rafId);
       if (typeof document !== 'undefined') {
         document.removeEventListener('visibilitychange', onVisibilityChange);
       }
     };
+  });
+
+  $effect(() => {
+    void player.is_playing;
+    void visualTransition.active;
+    void visualTransition.phase;
+    void player.current_track?.id;
+    untrack(() => {
+      wakeNativeClockPoll?.();
+    });
   });
 
   $effect(() => {
@@ -1527,6 +1638,7 @@
   let likedTracks = $state<Track[]>([]);
   let recentTracks = $state<Track[]>([]);
   let localTracks = $state<Track[]>([]);
+  const searchLocalLibrary = $derived([...likedTracks, ...recentTracks, ...localTracks]);
   let settingsInitialTab = $state<'services' | 'appearance' | 'sound' | 'network' | 'integrations' | 'account' | 'general' | 'about'>('services');
 
   let lastPresenceTrackId = '';
@@ -5780,48 +5892,44 @@
         />
       {/if}
 
-      {#if !jamRoom.connected && (!ramSaverEnabled || (!activeArtist && activeTab === 'library'))}
-        <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'library'}>
-          <LibraryView
-            currentTrackId={player.current_track?.id ?? null}
-            {localPlaylists}
-            {likedIds}
-            {enabledSources}
-            {authStatuses}
-            onPlayTrack={handlePlayTrack}
-            onAddToPlaylist={handleAddToPlaylist}
-            onToggleLike={handleToggleLike}
-            onOpenArtist={handleOpenArtist}
-            onOpenAlbum={handleOpenAlbum}
-            onOpenTrack={handleOpenTrack}
-            onOpenAuth={() => {
-              settingsInitialTab = 'services';
-              goTab('settings');
-            }}
-          />
-</div>
+      {#if !jamRoom.connected && !activeArtist && activeTab === 'library'}
+        <LibraryView
+          currentTrackId={player.current_track?.id ?? null}
+          {localPlaylists}
+          {likedIds}
+          {enabledSources}
+          {authStatuses}
+          onPlayTrack={handlePlayTrack}
+          onAddToPlaylist={handleAddToPlaylist}
+          onToggleLike={handleToggleLike}
+          onOpenArtist={handleOpenArtist}
+          onOpenAlbum={handleOpenAlbum}
+          onOpenTrack={handleOpenTrack}
+          onOpenAuth={() => {
+            settingsInitialTab = 'services';
+            goTab('settings');
+          }}
+        />
       {/if}
 
-      {#if !jamRoom.connected && (!ramSaverEnabled || (!activeArtist && activeTab === 'search'))}
-        <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'search'}>
-          <SearchView
-            initialQuery={quickSearch}
-            active={!activeArtist && activeTab === 'search'}
-            {enabledSources}
-            {authStatuses}
-            {likedIds}
-            localLibrary={[...likedTracks, ...recentTracks, ...localTracks]}
-            onPlayTrack={handlePlayTrack}
-            onToggleLike={handleToggleLike}
-            onOpenArtist={handleOpenArtist}
-            onOpenAlbum={handleOpenAlbum}
-            onOpenTrack={handleOpenTrack}
-            onOpenAuth={() => {
-              settingsInitialTab = 'services';
-              goTab('settings');
-            }}
-          />
-</div>
+      {#if !jamRoom.connected && !activeArtist && activeTab === 'search'}
+        <SearchView
+          initialQuery={quickSearch}
+          active={!activeArtist && activeTab === 'search'}
+          {enabledSources}
+          {authStatuses}
+          {likedIds}
+          localLibrary={searchLocalLibrary}
+          onPlayTrack={handlePlayTrack}
+          onToggleLike={handleToggleLike}
+          onOpenArtist={handleOpenArtist}
+          onOpenAlbum={handleOpenAlbum}
+          onOpenTrack={handleOpenTrack}
+          onOpenAuth={() => {
+            settingsInitialTab = 'services';
+            goTab('settings');
+          }}
+        />
       {/if}
 
       {#if !activeArtist && activeTab === 'details'}
@@ -6039,21 +6147,17 @@
         {/await}
       {/if}
 
-      <!-- Тренды: держится смонтированным после первой загрузки (tab-keep),
-           иначе вкладка заново скелет + все блоки на каждом переключении -->
-      {#if !jamRoom.connected && (!ramSaverEnabled || activeTab === 'trends')}
+      {#if !jamRoom.connected && !activeArtist && activeTab === 'trends'}
         {#await import('./lib/components/TrendsView.svelte') then { default: TrendsView }}
-          <div class="tab-keep" class:tab-hidden={Boolean(activeArtist) || activeTab !== 'trends'}>
-            <TrendsView
-              currentTrackId={player.current_track?.id ?? null}
-              {likedIds}
-              onPlayTrack={handlePlayTrack}
-              onOpenArtist={handleOpenArtist}
-              onOpenAlbum={handleOpenAlbum}
-              onToggleLike={handleToggleLike}
-              onStartStation={(seed) => void handleStartWave(null, [seed])}
-            />
-</div>
+          <TrendsView
+            currentTrackId={player.current_track?.id ?? null}
+            {likedIds}
+            onPlayTrack={handlePlayTrack}
+            onOpenArtist={handleOpenArtist}
+            onOpenAlbum={handleOpenAlbum}
+            onToggleLike={handleToggleLike}
+            onStartStation={(seed) => void handleStartWave(null, [seed])}
+          />
         {/await}
       {/if}
     </main>
@@ -6733,7 +6837,7 @@
       radial-gradient(circle 320px at 34% 68%, color-mix(in srgb, var(--ambient-4) 46%, transparent) 0%, transparent 70%),
       radial-gradient(circle 280px at 76% 72%, color-mix(in srgb, var(--ambient-5) 42%, transparent) 0%, transparent 72%),
       radial-gradient(circle 300px at 28% 32%, color-mix(in srgb, var(--ambient-1) 44%, transparent) 0%, transparent 70%);
-    filter: blur(44px) saturate(1.95) brightness(1.22);
+    filter: blur(24px) saturate(1.9) brightness(1.2);
     opacity: 0.6;
     mix-blend-mode: screen;
   }
@@ -6746,15 +6850,12 @@
   @keyframes ambient-drift-a {
     0% {
       transform: translate3d(-1.5%, -1%, 0) scale(0.98) rotate(-2deg);
-      filter: blur(28px) saturate(1.7) brightness(1.15);
     }
     50% {
       transform: translate3d(2%, 1.5%, 0) scale(1.08) rotate(2.5deg);
-      filter: blur(34px) saturate(2.0) brightness(1.28);
     }
     100% {
       transform: translate3d(-0.5%, 2%, 0) scale(1.03) rotate(-1deg);
-      filter: blur(30px) saturate(1.8) brightness(1.2);
     }
   }
 
@@ -7989,5 +8090,11 @@
   .update-now-btn:disabled {
     opacity: 0.6;
     cursor: not-allowed;
+  }
+
+  :global(html.flowly-hidden) *,
+  :global(html.flowly-hidden) *::before,
+  :global(html.flowly-hidden) *::after {
+    animation-play-state: paused !important;
   }
 </style>

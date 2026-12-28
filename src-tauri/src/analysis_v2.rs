@@ -1320,7 +1320,7 @@ impl AnalysisCoordinator {
                     self.set_job_state(&track.id, AnalysisJobState::Ready);
                     return Some(to_legacy_snapshot(&cached));
                 }
-                // Lazy-migrated v2/v3 cache: usable for playback/normalization, NOT full v4
+                // Lazy-migrated v2/v3/v4 cache: usable for playback/normalization, NOT full v5
                 legacy_snapshot_for_fallback = Some(to_legacy_snapshot(&cached));
             }
         }

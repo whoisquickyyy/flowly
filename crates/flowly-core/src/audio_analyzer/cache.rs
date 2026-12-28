@@ -13,6 +13,7 @@ const DISK_CACHE_MAX_BYTES: u64 = 32 * 1024 * 1024; // 32 MB
 
 pub struct AnalysisCache {
     dir: PathBuf,
+    legacy_v4_dir: PathBuf,
     legacy_v3_dir: PathBuf,
     legacy_v2_dir: PathBuf,
     ram: Mutex<RamLru>,
@@ -71,11 +72,13 @@ impl RamLru {
 impl AnalysisCache {
     pub fn new(cache_root: &Path) -> Self {
         let dir = cache_root.join(format!("audio_analysis_v{}", AUDIO_ANALYSIS_SCHEMA_VERSION));
+        let legacy_v4_dir = cache_root.join("audio_analysis_v4");
         let legacy_v3_dir = cache_root.join("audio_analysis_v3");
         let legacy_v2_dir = cache_root.join("audio_analysis_v2");
         let _ = std::fs::create_dir_all(&dir);
         Self {
             dir,
+            legacy_v4_dir,
             legacy_v3_dir,
             legacy_v2_dir,
             ram: Mutex::new(RamLru::new()),
@@ -113,7 +116,7 @@ impl AnalysisCache {
         let parsed = match parsed {
             Some(p) => p,
             None => {
-                // Lazy migration: fallback to v3 then v2 cache so playback & priority preload are never blocked
+                // Lazy migration: fallback to v4 -> v3 -> v2 cache so playback & priority preload are never blocked
                 let load_legacy = |legacy_dir: &Path, expected_ver: u32| -> Option<AudioAnalysisV2> {
                     let legacy_path = Self::file_path_in(legacy_dir, track_id);
                     let bytes = std::fs::read(&legacy_path).ok()?;
@@ -123,7 +126,8 @@ impl AnalysisCache {
                     }
                     Some(item)
                 };
-                load_legacy(&self.legacy_v3_dir, 3)
+                load_legacy(&self.legacy_v4_dir, 4)
+                    .or_else(|| load_legacy(&self.legacy_v3_dir, 3))
                     .or_else(|| load_legacy(&self.legacy_v2_dir, 2))?
             }
         };

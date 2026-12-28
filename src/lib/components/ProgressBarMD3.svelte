@@ -94,14 +94,16 @@
     let last = performance.now();
 
     const tick = (now: number) => {
-      if (!document.hidden) {
-        const dt = (now - last) / 1000;
-        phase = (phase + dt * 5.2) % (Math.PI * 2);
+      if (document.hidden) {
+        raf = 0;
+        return;
       }
-      last = now;
-      if (!document.hidden) {
-        raf = requestAnimationFrame(tick);
+      const dtMs = now - last;
+      if (dtMs >= 32) {
+        phase = (phase + (dtMs / 1000) * 5.2) % (Math.PI * 2);
+        last = now;
       }
+      raf = requestAnimationFrame(tick);
     };
 
     const onVis = () => {

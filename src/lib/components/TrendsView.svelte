@@ -1,3 +1,10 @@
+<script module lang="ts">
+  import type { LandingBlock as ModuleLandingBlock, LandingSkeleton as ModuleLandingSkeleton } from '../types';
+  const TRENDS_TTL_MS = 180_000;
+  let cachedTrendsSkeleton: { ts: number; data: ModuleLandingSkeleton | null } | null = null;
+  const blockCache = new Map<string, Promise<ModuleLandingBlock | null>>();
+</script>
+
 <script lang="ts">
   // Вкладка «Тренды» («Для вас и Тренды» Яндекса): серверные блоки лендинга.
   // Скелет задаёт порядок и вкладки, каждый блок грузится отдельно по source.uri.
@@ -37,15 +44,13 @@
     return 'Из трендов';
   }
 
-  let skeleton = $state<LandingSkeleton | null>(null);
-  let loading = $state(true);
+  let skeleton = $state<LandingSkeleton | null>(cachedTrendsSkeleton?.data ?? null);
+  let loading = $state(!(cachedTrendsSkeleton?.data));
   let error = $state('');
-  let selectedTab = $state(0);
+  let selectedTab = $state(cachedTrendsSkeleton?.data?.selected ?? 0);
   let loadingTarget = $state<string | null>(null);
   // Выбранная внутренняя вкладка блока («В стиле»): id блока → индекс
   let blockTab = $state<Record<string, number>>({});
-  // Кэш промисов блоков: ключ kind|uri, чтобы {#await} не перезапрашивал на каждом рендере
-  const blockCache = new Map<string, Promise<LandingBlock | null>>();
 
   function getBlock(def: LandingBlockDef): Promise<LandingBlock | null> {
     const key = `${def.kind}|${def.uri}`;
@@ -61,12 +66,24 @@
   }
 
   function loadTrends(force = false) {
-    if (force) blockCache.clear();
+    if (force) {
+      blockCache.clear();
+      cachedTrendsSkeleton = null;
+    } else if (cachedTrendsSkeleton && Date.now() - cachedTrendsSkeleton.ts < TRENDS_TTL_MS) {
+      skeleton = cachedTrendsSkeleton.data;
+      selectedTab = cachedTrendsSkeleton.data?.selected ?? 0;
+      loading = false;
+      return;
+    } else if (cachedTrendsSkeleton) {
+      blockCache.clear();
+      cachedTrendsSkeleton = null;
+    }
     loading = true;
     error = '';
     api
       .trendsSkeleton()
       .then((sk) => {
+        cachedTrendsSkeleton = { ts: Date.now(), data: sk };
         skeleton = sk;
         selectedTab = sk?.selected ?? 0;
         loading = false;

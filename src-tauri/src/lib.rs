@@ -173,9 +173,19 @@ fn show_and_focus_main(app: &tauri::AppHandle, reason: &str) {
     }
 }
 
+fn is_qa_instance() -> bool {
+    cfg!(debug_assertions)
+        && (std::env::var_os("FLOWLY_QA_INSTANCE").is_some()
+            || std::env::args().any(|a| a == "--qa-instance"))
+}
+
 fn instance_port_path(data_dir: &Path) -> PathBuf {
     if cfg!(debug_assertions) {
-        data_dir.join("instance_dev.port")
+        if is_qa_instance() {
+            data_dir.join("instance_qa.port")
+        } else {
+            data_dir.join("instance_dev.port")
+        }
     } else {
         data_dir.join("instance.port")
     }
@@ -224,7 +234,15 @@ fn spawn_instance_listener(app: tauri::AppHandle, data_dir: &Path) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(all(target_os = "windows", debug_assertions))]
-    if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
+    if is_qa_instance() {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+            let qa_wv = PathBuf::from(local_app_data)
+                .join("com.flowly.music")
+                .join("EBWebView-qa");
+            let _ = std::fs::create_dir_all(&qa_wv);
+            std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", qa_wv);
+        }
+    } else if std::env::var_os("WEBVIEW2_USER_DATA_FOLDER").is_none() {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
             let dev_wv = PathBuf::from(local_app_data)
                 .join("com.flowly.music")

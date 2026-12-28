@@ -692,7 +692,7 @@ mod tests {
         feed_chunks(&s, &pcm, 16384);
         let r = s.finish().expect("structured analysis");
 
-        assert_eq!(r.schema_version, 4);
+        assert_eq!(r.schema_version, AUDIO_ANALYSIS_SCHEMA_VERSION);
         assert!(r.phrases.len() >= 4, "expected >= 4 phrases, got {}", r.phrases.len());
         assert!(
             r.phrases.iter().any(|p| p.label == "intro"),
@@ -715,6 +715,76 @@ mod tests {
             // Honest cap: without Neural Stems, heuristic vocal_confidence must never claim 1.0 certainty
             assert!(p.vocal_confidence <= 0.75, "vocal_confidence too high without stems: {}", p.vocal_confidence);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn schema_v5_lazy_cache_migration_loads_v4_with_reanalysis_required() {
+        let dir = temp_cache_dir("lazy_migration_v5");
+        let v4_dir = dir.join("audio_analysis_v4");
+        std::fs::create_dir_all(&v4_dir).unwrap();
+
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        hasher.update(b"track:v4_saturated_vocal");
+        let hex: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+
+        // Simulate pre-405acb1 v4 JSON with saturated vocal_density / head_vocal / tail_vocal == 1.0
+        let v4_json = r#"{
+            "schema_version": 4,
+            "track_id": "track:v4_saturated_vocal",
+            "duration_sec": 180.0,
+            "sample_rate_hz": 44100,
+            "channels": 2,
+            "bpm": 124.0,
+            "bpm_confidence": 0.9,
+            "bpm_reliability": "Reliable",
+            "tempo_stability": 0.95,
+            "head_tempo_stability": 0.94,
+            "tail_tempo_stability": 0.94,
+            "half_double_ambiguous": false,
+            "beat_grid_sec": [0.5, 0.98],
+            "downbeats_sec": [0.5],
+            "first_downbeat_sec": 0.5,
+            "beat_grid_confidence": 0.85,
+            "downbeat_confidence": 0.8,
+            "beat_grid_reliability": "Reliable",
+            "key_name": "A minor",
+            "camelot_key": "8A",
+            "key_confidence": 0.8,
+            "key_reliability": "Reliable",
+            "integrated_lufs": -9.0,
+            "loudness_range_lu": 6.0,
+            "sample_peak_db": -0.5,
+            "loudness_reliability": "Reliable",
+            "waveform_overview": [0.5, 0.6],
+            "waveform_detail": [0.5, 0.6],
+            "head_peaks": [0.4],
+            "tail_peaks": [0.3],
+            "energy_curve": [0.4, 0.8, 0.3],
+            "average_energy": 0.65,
+            "head_vocal": 1.0,
+            "tail_vocal": 1.0,
+            "phrases": [
+                { "start_sec": 0.0, "end_sec": 12.0, "energy": 0.35, "label": "intro", "vocal_density": 1.0, "vocal_confidence": 0.6, "confidence": 0.8, "repetition_score": 0.0 }
+            ],
+            "head_cue_sec": 0.5,
+            "tail_cue_sec": 168.0,
+            "cue_reliability": "Reliable",
+            "limitations": []
+        }"#;
+        std::fs::write(v4_dir.join(format!("{}.json", hex)), v4_json.as_bytes()).unwrap();
+
+        let engine = AudioAnalyzerEngine::new(&dir);
+        let loaded = engine
+            .get_cached("track:v4_saturated_vocal")
+            .expect("v4 cache should migrate lazily as fallback");
+        assert_eq!(loaded.track_id, "track:v4_saturated_vocal");
+        assert!(
+            AUDIO_ANALYSIS_SCHEMA_VERSION >= 5 && loaded.schema_version < AUDIO_ANALYSIS_SCHEMA_VERSION,
+            "pre-405acb1 v4 cache must remain usable lazily while triggering v5 re-analysis (schema={})",
+            AUDIO_ANALYSIS_SCHEMA_VERSION
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -526,20 +526,24 @@ void main() {
 
   const VERT = `attribute vec2 aPos; void main() { gl_Position = vec4(aPos, 0.0, 1.0); }`;
 
+  let wakeVibeTimer: (() => void) | null = null;
   $effect(() => {
     // Палитра из обложки: каналы плавно переезжают на новые цвета
     const c = hexToRgb(color);
     state.colors.update(c ? paletteFromRgb(c) : DEFAULT_PALETTE);
+    wakeVibeTimer?.();
   });
   $effect(() => {
     playingFlag = playing;
     if (playing) state.play();
     else state.idle();
     shownAt = performance.now();
+    wakeVibeTimer?.();
   });
   $effect(() => {
     if (likePulse > 0) {
       state.like();
+      wakeVibeTimer?.();
     }
   });
 
@@ -596,9 +600,10 @@ void main() {
       react: gl.getUniformLocation(prog, 'uReact'),
     };
 
+    const RENDER_SCALE = 0.35;
     const resize = () => {
-      canvasEl.width = window.innerWidth;
-      canvasEl.height = window.innerHeight;
+      canvasEl.width = Math.max(320, Math.round(window.innerWidth * RENDER_SCALE));
+      canvasEl.height = Math.max(200, Math.round(window.innerHeight * RENDER_SCALE));
       gl.viewport(0, 0, canvasEl.width, canvasEl.height);
     };
     resize();
@@ -607,7 +612,13 @@ void main() {
     const frameMs = 1000 / 25;
     let lastTick = performance.now();
     let nextTick = lastTick;
+    const colorBuf = new Float32Array(12);
+    let cachedArtEl: Element | null = null;
+    let cachedArtRect: { left: number; top: number; width: number; height: number } | null = null;
+    let rectProbeCounter = 0;
+
     const tick = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
       const now = performance.now();
       const dt = Math.min(200, now - lastTick);
       lastTick = now;
@@ -615,30 +626,40 @@ void main() {
       if (nextTick < now) nextTick = now + frameMs;
 
       // Страница оригинала шлёт уровни звука, только пока трек играет
-      state.freq = bands(audioEngine.getFrequencyData(), audioEngine.sampleRateHz);
+      state.freq = playingFlag ? bands(audioEngine.getFrequencyData(), audioEngine.sampleRateHz) : [0, 0, 0];
       state.clock += dt;
       state.fireTimers();
       state.update(dt);
 
-      // На паузе пятно доходит до покоя и замирает: кадры больше не считаются
-      if (!playingFlag && now - shownAt >= 1000 && state.resting()) return;
+      // На паузе пятно доходит до покоя и замирает: останавливаем интервал до следующего события
+      if (!playingFlag && now - shownAt >= 1000 && state.resting()) {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+        return;
+      }
 
       const fade = Math.min(1, (now - shownAt) / 1000);
       gl.uniform1f(u.time, state.time);
       gl.uniform1f(u.opacity, 0.68 * cubicBezier(0.42, 0.0, 0.58, 1.0, fade));
       gl.uniform1f(u.circles, 3);
       // Центр пятна — за обложкой «Сейчас играет»; fallback — центр экрана
-      // Якорь — обложка текущего макета: обычная сцена или ТВ-режим (кинозал)
-      const artEl =
-        document.querySelector('.artwork-img') ?? document.querySelector('.tv-cover');
-      const art = artEl?.getBoundingClientRect();
+      if (!cachedArtEl || !cachedArtEl.isConnected || rectProbeCounter % 15 === 0) {
+        cachedArtEl =
+          document.querySelector('.artwork-img') ?? document.querySelector('.tv-cover');
+        const r = cachedArtEl?.getBoundingClientRect();
+        cachedArtRect = r && r.width > 0 ? { left: r.left, top: r.top, width: r.width, height: r.height } : null;
+      }
+      rectProbeCounter += 1;
+      const art = cachedArtRect;
       let cx: number;
       let cy: number;
       let coverHalf: number;
       if (art && art.width > 0) {
-        cx = art.left + art.width / 2;
-        cy = canvasEl.height - (art.top + art.height / 2);
-        coverHalf = Math.hypot(art.width, art.height) / 2;
+        cx = (art.left + art.width / 2) * RENDER_SCALE;
+        cy = canvasEl.height - (art.top + art.height / 2) * RENDER_SCALE;
+        coverHalf = (Math.hypot(art.width, art.height) / 2) * RENDER_SCALE;
       } else {
         cx = canvasEl.width / 2;
         cy = canvasEl.height / 2;
@@ -648,17 +669,42 @@ void main() {
       gl.uniform2f(u.center, cx, cy);
       gl.uniform1f(u.unit, unit);
       gl.uniform1f(u.radius, (coverHalf * COVER_FIT) / unit);
-      gl.uniform3fv(u.colors, new Float32Array(state.colors.value()));
+      const cols = state.colors.value();
+      for (let i = 0; i < colorBuf.length && i < cols.length; i++) colorBuf[i] = cols[i];
+      gl.uniform3fv(u.colors, colorBuf);
       gl.uniform3f(u.audio, state.audio[0], state.audio[1], state.audio[2]);
       gl.uniform3f(u.react, state.react[0].cur, state.react[1].cur, state.react[2].cur);
       gl.clearColor(0, 0, 0, 0);
       gl.clear(gl.COLOR_BUFFER_BIT);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
     };
-    const timer = setInterval(tick, frameMs);
+    let timer: ReturnType<typeof setInterval> | null = null;
+    const syncTimer = () => {
+      const hidden = typeof document !== 'undefined' && document.hidden;
+      if (hidden) {
+        if (timer !== null) {
+          clearInterval(timer);
+          timer = null;
+        }
+      } else if (timer === null) {
+        lastTick = performance.now();
+        cachedArtEl = null;
+        rectProbeCounter = 0;
+        timer = setInterval(tick, frameMs);
+      }
+    };
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', syncTimer);
+    }
+    wakeVibeTimer = syncTimer;
+    syncTimer();
 
     return () => {
-      clearInterval(timer);
+      wakeVibeTimer = null;
+      if (timer !== null) clearInterval(timer);
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', syncTimer);
+      }
       window.removeEventListener('resize', resize);
     };
   });

@@ -421,7 +421,7 @@
           <div class="fav-artists-grid">
             {#each libraryArtists as art (art.name)}
               <button type="button" class="fav-artist-card" onclick={() => onOpenArtist?.(art.name)}>
-                <img src={art.artwork} alt={art.name} loading="lazy" />
+                <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
                 <span>{art.name}</span>
               </button>
             {/each}
@@ -527,7 +527,7 @@
         <div class="fav-artists-grid">
           {#each foundArtists as art (art.name)}
             <button type="button" class="fav-artist-card" onclick={() => onOpenArtist?.(art.name)}>
-              <img src={art.artwork} alt={art.name} loading="lazy" />
+              <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
               <span>{art.name}</span>
             </button>
           {/each}
@@ -544,7 +544,7 @@
               class="search-album-card"
               onclick={() => onOpenAlbum?.(alb.artist, alb.title)}
             >
-              <img src={alb.artwork} alt={alb.title} loading="lazy" />
+              <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
               <div class="sa-title">{alb.title}</div>
               <div class="sa-sub">{alb.artist}{alb.year ? ` · ${alb.year}` : ''}</div>
             </button>
@@ -572,7 +572,7 @@
               }
             }}
           >
-            <img src={track.artwork} alt={track.title} loading="lazy" />
+            <img src={track.artwork} alt={track.title} loading="lazy" decoding="async" />
             <div class="s-bento-grad"></div>
             <div class="s-bento-top">
               <SourceBadge source={track.source} showLabel={false} />

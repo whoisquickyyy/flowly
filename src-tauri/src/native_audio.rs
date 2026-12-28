@@ -13,6 +13,22 @@ use symphonia::core::io::MediaSource;
 
 const HTTP_CHUNK_BYTES: usize = 256 * 1024;
 
+static SHARED_HTTP_CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    if let Some(c) = SHARED_HTTP_CLIENT.get() {
+        return Ok(c);
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .pool_max_idle_per_host(4)
+        .build()
+        .map_err(|e| format!("reqwest client error: {e}"))?;
+    let _ = SHARED_HTTP_CLIENT.set(client);
+    Ok(SHARED_HTTP_CLIENT.get().expect("initialized shared http client"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioEngineBackend {
@@ -124,11 +140,7 @@ pub struct HttpRangeMediaSource {
 
 impl HttpRangeMediaSource {
     pub async fn open_async(url: String, rt: tokio::runtime::Handle) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| format!("reqwest client error: {e}"))?;
+        let client = shared_http_client()?.clone();
 
         let resp = client
             .get(&url)
@@ -383,6 +395,8 @@ pub struct NativeAudioController {
     last_error: Option<String>,
     source_kind: String,
     last_health_check: Option<std::time::Instant>,
+    last_rss_check: Option<std::time::Instant>,
+    cached_rss_mb: f64,
     executed_recipe: String,
     executed_fx_style: String,
     executed_loop_mode: String,
@@ -402,6 +416,8 @@ impl NativeAudioController {
             last_error: None,
             source_kind: "none".to_string(),
             last_health_check: None,
+            last_rss_check: None,
+            cached_rss_mb: 0.0,
             executed_recipe: "none".to_string(),
             executed_fx_style: "none".to_string(),
             executed_loop_mode: "None".to_string(),
@@ -768,7 +784,15 @@ impl NativeAudioController {
     }
 
     pub fn diagnostics(&mut self) -> NativeAudioDiagnostics {
-        let rss_mb = current_process_rss_mb();
+        let should_refresh_rss = self
+            .last_rss_check
+            .map(|t| t.elapsed() >= Duration::from_secs(3))
+            .unwrap_or(true);
+        if should_refresh_rss {
+            self.cached_rss_mb = current_process_rss_mb();
+            self.last_rss_check = Some(std::time::Instant::now());
+        }
+        let rss_mb = self.cached_rss_mb;
         if let Some(eng) = self.engine.as_mut() {
             let should_check = self
                 .last_health_check

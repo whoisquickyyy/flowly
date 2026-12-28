@@ -410,7 +410,16 @@
 
     let rafId = 0;
     let lastDraw = 0;
+    const probeCanvas = document.createElement('canvas');
+    probeCanvas.width = 16;
+    probeCanvas.height = 9;
+    const probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
+    const luma = (d: Uint8ClampedArray) => (d[0] + d[1] + d[2]) / 3;
     const tick = (ts: number) => {
+      if (document.hidden) {
+        rafId = 0;
+        return;
+      }
       rafId = requestAnimationFrame(tick);
       if (ts - lastDraw < 75 || video.readyState < 2) return;
       lastDraw = ts;
@@ -425,28 +434,30 @@
         ctx.drawImage(video, sx, 0, sw, vh, 0, 0, canvas.width, canvas.height);
 
         // Проверяем крайние 6% самого кадра на вшитые чёрные полосы (pillarbox)
-        const probeW = 4;
-        const probeCtx = ctx;
-        const tmp = document.createElement('canvas');
-        tmp.width = 16;
-        tmp.height = 9;
-        const tctx = tmp.getContext('2d');
-        if (tctx) {
-          tctx.drawImage(video, 0, 0, 16, 9);
-          const leftPx = tctx.getImageData(0, 4, 1, 1).data;
-          const rightPx = tctx.getImageData(15, 4, 1, 1).data;
-          const centerPx = tctx.getImageData(8, 4, 1, 1).data;
-          const luma = (d: Uint8ClampedArray) => (d[0] + d[1] + d[2]) / 3;
+        if (probeCtx) {
+          probeCtx.drawImage(video, 0, 0, 16, 9);
+          const leftPx = probeCtx.getImageData(0, 4, 1, 1).data;
+          const rightPx = probeCtx.getImageData(15, 4, 1, 1).data;
+          const centerPx = probeCtx.getImageData(8, 4, 1, 1).data;
           cinemaPillarbox = luma(leftPx) < 12 && luma(rightPx) < 12 && luma(centerPx) > 16;
-          void probeW;
-          void probeCtx;
         }
       } catch {
         // fallback if canvas readback fails
       }
     };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    const onVis = () => {
+      if (!document.hidden && !rafId) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    if (!document.hidden) {
+      rafId = requestAnimationFrame(tick);
+    }
+    return () => {
+      cancelAnimationFrame(rafId);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   });
 
   const MOOD_LABELS: Record<string, string> = {
@@ -2319,7 +2330,7 @@
         {/if}
       </div>
       <div class="track-stack">
-        {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext) as item (item.id)}
+        {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext.slice(0, 60)) as item (item.id)}
           <div
             class="stack-item"
             class:dragging={dragQueueId === item.id}
@@ -2344,7 +2355,7 @@
               onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
               aria-label={`Воспроизвести ${item.title}`}
             >
-              <img src={item.artwork} alt={item.title} draggable="false" />
+              <img src={item.artwork} alt={item.title} loading="lazy" decoding="async" draggable="false" />
             </button>
             <div class="s-meta">
               <button

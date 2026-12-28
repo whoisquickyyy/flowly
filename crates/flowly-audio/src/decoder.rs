@@ -181,6 +181,7 @@ pub fn spawn_source_decoder(
             } else {
                 EngineState::Ready
             };
+            let mut eof_error_logged = false;
 
             while !stop_clone.load(Ordering::Acquire) {
                 let base_dst_rate = target_rate_clone.load(Ordering::Acquire);
@@ -227,6 +228,7 @@ pub fn spawn_source_decoder(
                         });
                     match seek_res {
                         Ok(seeked) => {
+                            eof_error_logged = false;
                             decoder.reset();
                             resampler.reset();
                             let actual_sec = time_base
@@ -265,12 +267,15 @@ pub fn spawn_source_decoder(
                     if dc.state() == EngineState::Buffering {
                         dc.set_state(buffering_target_state);
                     }
-                    thread::sleep(Duration::from_millis(2));
+                    thread::sleep(Duration::from_millis(8));
                     continue;
                 }
 
                 let packet = match format.next_packet() {
-                    Ok(p) => p,
+                    Ok(p) => {
+                        eof_error_logged = false;
+                        p
+                    }
                     Err(SymphoniaError::ResetRequired) => {
                         decoder.reset();
                         resampler.reset();
@@ -284,17 +289,20 @@ pub fn spawn_source_decoder(
                         if dc.state() == EngineState::Buffering {
                             dc.set_state(buffering_target_state);
                         }
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(30));
                         continue;
                     }
                     Err(err) => {
-                        eprintln!("[flowly-audio] decoder packet error on {deck:?}: {err}");
+                        if !eof_error_logged {
+                            eof_error_logged = true;
+                            eprintln!("[flowly-audio] decoder packet error on {deck:?}: {err}");
+                        }
                         let dc = clock.deck(deck);
                         dc.set_eof(true);
                         if dc.state() == EngineState::Buffering {
                             dc.set_state(buffering_target_state);
                         }
-                        thread::sleep(Duration::from_millis(10));
+                        thread::sleep(Duration::from_millis(30));
                         continue;
                     }
                 };
@@ -351,7 +359,7 @@ pub fn spawn_source_decoder(
                         }
 
                         if offset < resampled_buf.len() {
-                            thread::sleep(Duration::from_millis(2));
+                            thread::sleep(Duration::from_millis(6));
                         }
                     }
                 }

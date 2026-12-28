@@ -1,3 +1,17 @@
+<script module lang="ts">
+  import type { Track as ModuleTrack } from '../types';
+  const sectionCache = new Map<string, { ts: number; tracks: ModuleTrack[] }>();
+  const SECTION_CACHE_MAX = 8;
+  function setSectionCache(key: string, tracks: ModuleTrack[]) {
+    if (sectionCache.has(key)) sectionCache.delete(key);
+    else if (sectionCache.size >= SECTION_CACHE_MAX) {
+      const oldest = sectionCache.keys().next().value;
+      if (oldest !== undefined) sectionCache.delete(oldest);
+    }
+    sectionCache.set(key, { ts: Date.now(), tracks });
+  }
+</script>
+
 <script lang="ts">
   import { Play, Plus, ExternalLink, Heart, Search, FolderPlus, RefreshCw, X, LayoutGrid, List, Shuffle } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
@@ -57,7 +71,6 @@
   let viewMode = $state<'grid' | 'list'>('grid');
   let visibleLimit = $state(90);
   let loadToken = 0;
-  const sectionCache = new Map<string, { ts: number; tracks: Track[] }>();
 
   // Pop-анимация сердечка: только на клик (justLikedId живёт 260 мс),
   // чтобы лайкнутые плитки не анимировались при открытии вкладки
@@ -123,12 +136,21 @@
   });
 
   const renderedTracks = $derived(displayedTracks.slice(0, visibleLimit));
+  const renderedAlbums = $derived(groupedAlbums.slice(0, visibleLimit));
+  const renderedArtists = $derived(groupedArtists.slice(0, visibleLimit));
+  const currentTotalCount = $derived(
+    section === 'albums' && !selectedAlbum
+      ? groupedAlbums.length
+      : section === 'artists'
+        ? groupedArtists.length
+        : displayedTracks.length,
+  );
 
   function observeLoadMore(node: HTMLElement) {
     let rafId = 0;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && displayedTracks.length > visibleLimit) {
+        if (entries.some((e) => e.isIntersecting) && currentTotalCount > visibleLimit) {
           visibleLimit += 120;
           rafId = requestAnimationFrame(() => {
             observer.unobserve(node);
@@ -255,7 +277,7 @@
       const res = await api.getLibrarySection(section, effectiveFilter);
       if (token !== loadToken) return;
       const filtered = res.filter((t) => enabledSources.includes(t.source));
-      sectionCache.set(cacheKey, { ts: Date.now(), tracks: filtered });
+      setSectionCache(cacheKey, filtered);
       tracks = filtered;
     } finally {
       if (token === loadToken) loading = false;
@@ -471,9 +493,9 @@
   {:else if section === 'albums' && !selectedAlbum}
     {#if viewMode === 'grid'}
       <div class="cards-grid">
-        {#each groupedAlbums as alb (alb.title)}
+        {#each renderedAlbums as alb (alb.title)}
           <button type="button" class="lib-card" onclick={() => (selectedAlbum = alb.title)}>
-            <img src={alb.artwork} alt={alb.title} loading="lazy" />
+            <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
             <div class="lc-title">{alb.title}</div>
             <div class="lc-sub">{alb.artist} · {alb.tracks.length} трек.</div>
           </button>
@@ -481,7 +503,7 @@
       </div>
     {:else}
       <div class="tracks-table">
-        {#each groupedAlbums as alb, idx (alb.title)}
+        {#each renderedAlbums as alb, idx (alb.title)}
           <div
             class="track-row"
             role="button"
@@ -496,7 +518,7 @@
           >
             <span class="idx">{idx + 1}</span>
             <span class="play-row-btn">
-              <img src={alb.artwork} alt={alb.title} />
+              <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
             </span>
             <div class="main-col">
               <span class="title-btn">{alb.title}</span>
@@ -511,9 +533,9 @@
   {:else if section === 'artists'}
     {#if viewMode === 'grid'}
       <div class="cards-grid">
-        {#each groupedArtists as art (art.name)}
+        {#each renderedArtists as art (art.name)}
           <button type="button" class="lib-card artist-card" onclick={() => onOpenArtist?.(art.name)}>
-            <img src={art.artwork} alt={art.name} loading="lazy" />
+            <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
             <div class="lc-title">{art.name}</div>
             <div class="lc-sub">{art.tracks.length} трек.</div>
           </button>
@@ -521,7 +543,7 @@
       </div>
     {:else}
       <div class="tracks-table">
-        {#each groupedArtists as art, idx (art.name)}
+        {#each renderedArtists as art, idx (art.name)}
           <div
             class="track-row"
             role="button"
@@ -536,7 +558,7 @@
           >
             <span class="idx">{idx + 1}</span>
             <span class="play-row-btn">
-              <img src={art.artwork} alt={art.name} style="border-radius: 50%;" />
+              <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" style="border-radius: 50%;" />
             </span>
             <div class="main-col">
               <span class="title-btn">{art.name}</span>
@@ -578,7 +600,7 @@
             }}
           >
             <div class="bento-cover">
-              <img src={track.artwork} alt={track.title} loading="lazy" />
+              <img src={track.artwork} alt={track.title} loading="lazy" decoding="async" />
               <div class="bento-grad"></div>
               <div class="bento-hover-top">
                 <SourceBadge source={track.source} showLabel={false} />
@@ -644,7 +666,7 @@
             }}
             aria-label="Слушать"
           >
-            <img src={track.artwork} alt={track.title} />
+            <img src={track.artwork} alt={track.title} loading="lazy" decoding="async" />
             <span class="play-hover"><Play size={14} fill="currentColor" /></span>
           </button>
 
@@ -743,10 +765,10 @@
     </div>
     {/if}
 
-    {#if displayedTracks.length > visibleLimit}
+    {#if currentTotalCount > visibleLimit}
       <div class="load-more-wrap" use:observeLoadMore>
         <button type="button" class="load-more-btn" onclick={() => (visibleLimit += 120)}>
-          Показать ещё ({displayedTracks.length - visibleLimit} осталось)
+          Показать ещё ({currentTotalCount - visibleLimit} осталось)
         </button>
       </div>
     {/if}
