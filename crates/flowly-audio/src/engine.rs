@@ -227,6 +227,7 @@ impl NativeAudioEngine {
         dc.reset_underruns();
         dc.set_intended_playing(start_playing);
         let gen = dc.bump_generation();
+        self.clock.bump_seek_seq();
 
         let (info, decoder) = spawn_source_decoder(
             deck,
@@ -394,6 +395,7 @@ impl NativeAudioEngine {
         dc.set_state(EngineState::Buffering);
         dc.reset_position(target_frames);
         dc.bump_seek_seq();
+        self.clock.bump_seek_seq();
         decoder.request_seek(clamped, was_playing);
         self.wait_until_deck_not_buffering(deck, 450);
         Ok(())
@@ -725,7 +727,7 @@ impl NativeAudioEngine {
                 .unwrap_or(0.0),
             generation: dc.generation(),
             underrun_count: dc.underruns(),
-            eof: dc.is_eof(),
+            eof: dc.is_playback_eof(),
         }
     }
 
@@ -751,7 +753,7 @@ impl NativeAudioEngine {
             underrun_count: self.clock.underruns(),
             callback_count: self.clock.callbacks(),
             generation: active_snap.generation,
-            seek_seq: self.clock.deck(display_deck).seek_seq(),
+            seek_seq: self.clock.seek_seq(),
             crossfade_active,
             transition_id,
             transition_phase,

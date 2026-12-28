@@ -648,26 +648,21 @@
     updateError = '';
     try {
       const { relaunch } = await import('@tauri-apps/plugin-process');
-      const upd = await api.checkOtaUpdate(betaUpdatesEnabled);
-      if (upd) {
-        try {
-          localStorage.setItem(
-            'flowly_pending_changelog',
-            JSON.stringify({
-              version: upd.version,
-              notes: upd.body?.trim() ?? '',
-              date: upd.date ?? null,
-            })
-          );
-        } catch {
-          // ignore
-        }
-        const installed = await api.installOtaUpdate(betaUpdatesEnabled);
-        if (installed) {
-          await relaunch();
-        } else {
-          updateStatus = 'latest';
-        }
+      try {
+        localStorage.setItem(
+          'flowly_pending_changelog',
+          JSON.stringify({
+            version: updateVersion,
+            notes: updateNotes.trim(),
+            date: null,
+          })
+        );
+      } catch {
+        // ignore
+      }
+      const installed = await api.installOtaUpdate(betaUpdatesEnabled);
+      if (installed) {
+        await relaunch();
       } else {
         updateStatus = 'latest';
       }

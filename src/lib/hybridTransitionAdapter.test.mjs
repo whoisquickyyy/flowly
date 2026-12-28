@@ -7,6 +7,8 @@ import {
   consumeExecutingTransition,
   cancelPendingTransition,
   mapHybridPlanToExecution,
+  resolveSafeHybridStartSec,
+  shouldAcceptNativeClockSample,
 } from './hybridTransitionAdapter.ts';
 
 function makePlan(overrides = {}) {
@@ -99,4 +101,49 @@ test('pause preserves pendingPlan while skip/mode_change clears slots', () => {
   slots = cancelPendingTransition(slots, 'skip');
   assert.equal(slots.pendingPlan, null);
   assert.equal(slots.executingPlan, null);
+});
+
+test('shouldAcceptNativeClockSample prevents cross-deck seekSeq freeze while blocking stale pre-seek ticks', () => {
+  assert.equal(
+    shouldAcceptNativeClockSample({
+      seekInFlightCount: 0,
+      confirmedSeekSeq: 15,
+      activeDeckChanged: false,
+      diagSeekSeq: 13,
+    }),
+    false,
+    'stale tick on same deck with lower seekSeq must be rejected',
+  );
+  assert.equal(
+    shouldAcceptNativeClockSample({
+      seekInFlightCount: 0,
+      confirmedSeekSeq: 15,
+      activeDeckChanged: true,
+      diagSeekSeq: 13,
+    }),
+    true,
+    'Completed/load deck handoff must accept incoming deck seekSeq even if previous deck had more seeks',
+  );
+  assert.equal(
+    shouldAcceptNativeClockSample({
+      seekInFlightCount: 1,
+      confirmedSeekSeq: 15,
+      activeDeckChanged: true,
+      diagSeekSeq: 16,
+    }),
+    false,
+    'in-flight seek must still guard clock anchor',
+  );
+});
+
+test('resolveSafeHybridStartSec schedules Classic/SmoothFade/EnergyMatch cleanly before EOF', () => {
+  // Normal play at 30s on 123.75s track with outStartSourceSec=117 (6.75s before end)
+  const normal = resolveSafeHybridStartSec(117, 30, 123.75, 8.5);
+  assert.equal(normal.plannedStartSec, 117);
+  assert.equal(normal.isLatePlan, false);
+
+  // Seek just past outStart (118s) falls back to late plan
+  const late = resolveSafeHybridStartSec(117, 118, 123.75, 8.5);
+  assert.equal(late.isLatePlan, true);
+  assert.ok(late.plannedStartSec >= 118.15);
 });

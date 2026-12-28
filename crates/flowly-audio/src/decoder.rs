@@ -163,6 +163,7 @@ pub fn spawn_source_decoder(
     {
         let dc = clock.deck(deck);
         dc.set_eof(false);
+        dc.set_playback_eof(false);
         dc.set_state(EngineState::Buffering);
     }
 
@@ -197,6 +198,7 @@ pub fn spawn_source_decoder(
                     let dc = clock.deck(deck);
                     dc.set_state(EngineState::Buffering);
                     dc.set_eof(false);
+                    dc.set_playback_eof(false);
                     let clear_seq = dc.request_ring_clear();
                     buffering_target_state = if resume_playing {
                         EngineState::Playing

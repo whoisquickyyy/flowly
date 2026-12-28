@@ -10,13 +10,45 @@ permissions:
   contents: write
 
 jobs:
-  publish-tauri:
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(contains(github.ref_name, '-beta') && '[{"platform":"windows-latest","args":"--bundles nsis"}]' || '[{"platform":"windows-latest","args":""},{"platform":"macos-latest","args":"--target universal-apple-darwin"}]') }}
+  publish-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
 
-    runs-on: ${{ matrix.platform }}
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build and publish Windows Tauri release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          args: ${{ contains(github.ref_name, '-beta') && '--bundles nsis' || '' }}
+          tagName: ${{ contains(github.ref_name, '-beta') && 'beta' || 'v__VERSION__' }}
+          releaseName: ${{ contains(github.ref_name, '-beta') && 'Flowly Beta (v__VERSION__)' || 'Flowly v__VERSION__' }}
+          generateReleaseNotes: true
+          releaseDraft: false
+          prerelease: ${{ contains(github.ref_name, '-beta') }}
+
+  publish-macos:
+    needs: publish-windows
+    if: ${{ !contains(github.ref_name, '-beta') }}
+    continue-on-error: true
+    runs-on: macos-14
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -30,7 +62,6 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Add macOS universal targets
-        if: matrix.platform == 'macos-latest'
         run: |
           rustup target add aarch64-apple-darwin
           rustup target add x86_64-apple-darwin
@@ -43,15 +74,15 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
-      - name: Build and publish Tauri release
+      - name: Build and attach macOS Tauri release
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
         with:
-          args: ${{ matrix.args }}
-          tagName: ${{ contains(github.ref_name, '-beta') && 'beta' || 'v__VERSION__' }}
-          releaseName: ${{ contains(github.ref_name, '-beta') && 'Flowly Beta (v__VERSION__)' || 'Flowly v__VERSION__' }}
+          args: --target universal-apple-darwin
+          tagName: v__VERSION__
+          releaseName: Flowly v__VERSION__
           generateReleaseNotes: true
           releaseDraft: false
-          prerelease: ${{ contains(github.ref_name, '-beta') }}
+          prerelease: false

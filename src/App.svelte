@@ -96,6 +96,7 @@
     mapHybridPlanToExecution,
     resolveSafeHybridStartSec,
     setPendingHybridPlan,
+    shouldAcceptNativeClockSample,
   } from './lib/hybridTransitionAdapter';
   import { withFxPlanTiming } from './lib/transitionFxPlan';
   import type {
@@ -220,6 +221,7 @@
   let nativeEofAdvanceTrackId = '';
   let nativeLoadSeq = 0;
   let nativeClockTrackId = '';
+  let nativeClockDeck: 'A' | 'B' = 'A';
   let nativeClockAnchorPosSec = 0;
   let nativeClockAnchorPerfMs = 0;
   let nativeClockPlaying = false;
@@ -841,9 +843,18 @@
           resetVisualTransition();
         }
       }
-      if (nativeSeekInFlightCount === 0 && diag.seekSeq >= nativeConfirmedSeekSeq) {
+      const clockDeckChanged = Boolean(diag.activeDeck && diag.activeDeck !== nativeClockDeck);
+      if (
+        shouldAcceptNativeClockSample({
+          seekInFlightCount: nativeSeekInFlightCount,
+          confirmedSeekSeq: nativeConfirmedSeekSeq,
+          activeDeckChanged: clockDeckChanged,
+          diagSeekSeq: diag.seekSeq,
+        })
+      ) {
         nativeConfirmedSeekSeq = diag.seekSeq;
         nativeClockTrackId = trackId;
+        if (diag.activeDeck) nativeClockDeck = diag.activeDeck;
         const useIncomingDeckClock =
           diag.transitionPhase === 'Mixing' &&
           Boolean(visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5) &&
@@ -1327,6 +1338,7 @@
           const resumeSec = Number(player.position_sec ?? 0);
           const seq = nativeLoadSeq;
           nativeClockTrackId = tr.id;
+          nativeClockDeck = 'A';
           nativeClockAnchorPosSec = resumeSec;
           nativeClockAnchorPerfMs = performance.now();
           nativeSeekInFlightCount += 1;
@@ -1335,7 +1347,7 @@
           await api
             .nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing)
             .then((d) => {
-              if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+              if (d) nativeConfirmedSeekSeq = d.seekSeq;
             })
             .catch(() => {
               loadOk = false;
@@ -1696,32 +1708,26 @@
       const { relaunch } = await import('@tauri-apps/plugin-process');
       const { listen } = await import('@tauri-apps/api/event');
       const beta = api.isBetaUpdatesEnabled(sbProfile?.is_beta);
-      const upd = await api.checkOtaUpdate(beta);
-      if (upd) {
-        try {
-          localStorage.setItem(
-            'flowly_pending_changelog',
-            JSON.stringify({
-              version: upd.version,
-              notes: upd.body?.trim() ?? '',
-              date: upd.date ?? null,
-            })
-          );
-        } catch {
-          // ignore
-        }
-        updateDownloadPct = 0;
-        unlistenProgress = await listen<number>('ota-progress', (ev) => {
-          updateDownloadPct = ev.payload;
-        });
-        const installed = await api.installOtaUpdate(beta);
-        if (installed) {
-          updateDownloadPct = 100;
-          await relaunch();
-        } else {
-          installingOta = false;
-          showUpdateModal = false;
-        }
+      try {
+        localStorage.setItem(
+          'flowly_pending_changelog',
+          JSON.stringify({
+            version: availableUpdateVersion,
+            notes: availableUpdateNotes.trim(),
+            date: availableUpdateDate ?? null,
+          })
+        );
+      } catch {
+        // ignore
+      }
+      updateDownloadPct = 0;
+      unlistenProgress = await listen<number>('ota-progress', (ev) => {
+        updateDownloadPct = ev.payload;
+      });
+      const installed = await api.installOtaUpdate(beta);
+      if (installed) {
+        updateDownloadPct = 100;
+        await relaunch();
       } else {
         installingOta = false;
         showUpdateModal = false;
@@ -3294,6 +3300,7 @@
             const cueSec = hp && Number.isFinite(hp.inStartSourceSec) ? Math.max(0, hp.inStartSourceSec) : 0;
             nativeEofAdvanceTrackId = '';
             nativeClockTrackId = trackId;
+            nativeClockDeck = nextDeck;
             nativeClockAnchorPosSec =
               preservedIncomingPos !== null
                 ? Math.max(cueSec, preservedIncomingPos)
@@ -3443,6 +3450,7 @@
           resumeSeekArmed = false;
           nativeEofAdvanceTrackId = '';
           nativeClockTrackId = trackId;
+          nativeClockDeck = 'A';
           nativeClockAnchorPosSec = resumeAt > 3 ? resumeAt : 0;
           nativeClockAnchorPerfMs = performance.now();
           nativeClockPlaying = player.is_playing;
@@ -3453,7 +3461,7 @@
           void api
             .nativeAudioLoadAndPlay(url, player.volume, player.is_playing)
             .then((d) => {
-              if (d) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+              if (d) nativeConfirmedSeekSeq = d.seekSeq;
               if (seq !== nativeLoadSeq || audioEngineBackend !== 'native') return;
               syncNativeEffects(effects);
               syncDeckLoudness('A', player.current_track);

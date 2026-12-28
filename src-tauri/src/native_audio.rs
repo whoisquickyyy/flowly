@@ -634,11 +634,12 @@ impl NativeAudioController {
         let to = from.other();
         let ready = eng.wait_deck_ready(to, 600);
         if !ready {
-            eprintln!(
-                "[native-audio] schedule_recipe_transition: deck {:?} not ready after 600ms (state={:?})",
-                to,
+            let msg = format!(
+                "[native-audio] schedule_recipe_transition: deck {to:?} not ready after 600ms (state={:?})",
                 eng.clock().deck(to).state()
             );
+            eprintln!("{msg}");
+            trace_file_log(&msg);
         }
         if duration_sec <= 0.1 {
             let res = eng
@@ -648,7 +649,11 @@ impl NativeAudioController {
             self.executed_fx_style = "Gapless".to_string();
             self.executed_loop_mode = "None".to_string();
             self.beat_sync_ratio = 1.0;
-            eprintln!("[native-audio] schedule_gapless from={from:?} to={to:?} delay={delay_sec:.2}s");
+            let msg = format!(
+                "[native-audio] schedule_gapless from={from:?} to={to:?} delay={delay_sec:.2}s"
+            );
+            eprintln!("{msg}");
+            trace_file_log(&msg);
             return Ok(res);
         }
         let res = eng
@@ -661,7 +666,16 @@ impl NativeAudioController {
                 from_bpm,
                 target_tempo_ratio,
             )
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| {
+                let err_str = e.to_string();
+                let msg = format!(
+                    "[native-audio] schedule_recipe_transition ERROR from={from:?} to={to:?} recipe={}: {err_str}",
+                    recipe.recipe_name
+                );
+                eprintln!("{msg}");
+                trace_file_log(&msg);
+                err_str
+            })?;
         self.executed_recipe = recipe.recipe_name.clone();
         self.executed_fx_style = format!("{:?}", recipe.fx_style);
         self.executed_loop_mode = format!("{:?}", recipe.loop_mode);

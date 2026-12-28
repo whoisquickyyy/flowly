@@ -304,3 +304,13 @@ export function cancelPendingTransition(
   }
   return createInitialHybridPlanSlotState();
 }
+
+export function shouldAcceptNativeClockSample(params: {
+  seekInFlightCount: number;
+  confirmedSeekSeq: number;
+  activeDeckChanged: boolean;
+  diagSeekSeq: number;
+}): boolean {
+  if (params.seekInFlightCount !== 0) return false;
+  return params.activeDeckChanged || params.diagSeekSeq >= params.confirmedSeekSeq;
+}

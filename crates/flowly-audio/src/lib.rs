@@ -1442,4 +1442,62 @@ mod tests {
             all_after.last().unwrap()
         );
     }
+
+    #[test]
+    fn engine_wide_seek_seq_is_monotonic_across_deck_a_and_deck_b() {
+        let mut eng = NativeAudioEngine::new();
+        eng.clock().deck(DeckId::B).set_state(EngineState::Ready);
+        eng.clock().deck(DeckId::A).set_state(EngineState::Playing);
+        for _ in 0..5 {
+            eng.clock().deck(DeckId::B).bump_seek_seq();
+            eng.clock().bump_seek_seq();
+        }
+        let seq_b = eng.clock().seek_seq();
+        assert!(seq_b >= 5);
+
+        eng.set_active_deck(DeckId::A);
+        let snap_a = eng.snapshot();
+        assert!(
+            snap_a.seek_seq >= seq_b,
+            "Switching active deck back to A must not regress seek_seq ({} < {})",
+            snap_a.seek_seq,
+            seq_b
+        );
+    }
+
+    #[test]
+    fn playback_eof_waits_for_ring_drain_after_decoder_eof() {
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 4, 2);
+        let (_prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 2, 2);
+        let (_cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.set_active_deck(DeckId::A);
+        // Push 0.5s of audio, then mark decoder EOF while 0.5s remains buffered.
+        let _ = prod_a.push_slice(&vec![0.25f32; (sr as usize / 2) * 2]);
+        clock.deck(DeckId::A).set_eof(true);
+
+        let mut out = Vec::new();
+        harness.render_stereo_frames(4800, &mut out); // 0.1s consumed; 0.4s still in ring
+        assert!(
+            !clock.deck(DeckId::A).is_playback_eof(),
+            "playback EOF must stay false while samples remain in ring buffer"
+        );
+        assert_eq!(clock.underruns(), 0);
+
+        // Drain past the remaining 0.4s
+        for _ in 0..8 {
+            harness.render_stereo_frames(4800, &mut out);
+        }
+        assert!(
+            clock.deck(DeckId::A).is_playback_eof(),
+            "playback EOF must become true once ring buffer drains after decoder EOF"
+        );
+        assert_eq!(clock.underruns(), 0);
+    }
 }

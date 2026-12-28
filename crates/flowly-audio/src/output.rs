@@ -242,8 +242,15 @@ impl DeckVarispeedReader {
             if frames_read > 0 {
                 dc.record_source_and_played_frames(frames_read, frames_read);
             }
-            if had_underrun && !is_eof && dc.state() == EngineState::Playing {
-                dc.record_underrun();
+            if is_eof {
+                if had_underrun && dc.state() == EngineState::Playing {
+                    dc.set_playback_eof(true);
+                }
+            } else {
+                dc.set_playback_eof(false);
+                if had_underrun && dc.state() == EngineState::Playing {
+                    dc.record_underrun();
+                }
             }
             return;
         }
@@ -303,8 +310,15 @@ impl DeckVarispeedReader {
         }
 
         dc.record_source_and_played_frames(source_consumed, frames as u64);
-        if underrun_seen && !is_eof && dc.state() == EngineState::Playing {
-            dc.record_underrun();
+        if is_eof {
+            if underrun_seen && dc.state() == EngineState::Playing {
+                dc.set_playback_eof(true);
+            }
+        } else {
+            dc.set_playback_eof(false);
+            if underrun_seen && dc.state() == EngineState::Playing {
+                dc.record_underrun();
+            }
         }
     }
 }

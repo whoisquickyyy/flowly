@@ -32,6 +32,13 @@ if (nextCargo === cargo && !cargo.includes(`version = "${version}"`)) {
   process.exit(1);
 }
 
+const cargoLockPath = resolve(root, 'src-tauri/Cargo.lock');
+let cargoLock = readFileSync(cargoLockPath, 'utf8');
+const nextLock = cargoLock.replace(
+  /(\[\[package\]\]\r?\nname = "aura-music"\r?\nversion = )"[^"]+"/,
+  `$1"${version}"`
+);
+
 if (dryRun) {
   console.log(`[dry-run] Would bump version to ${version} and push tag v${version}`);
   process.exit(0);
@@ -40,9 +47,13 @@ if (dryRun) {
 writeFileSync(pkgPath, JSON.stringify(pkg, null, 2) + '\n', 'utf8');
 writeFileSync(tauriConfPath, JSON.stringify(tauriConf, null, 2) + '\n', 'utf8');
 writeFileSync(cargoPath, nextCargo, 'utf8');
+if (nextLock !== cargoLock) {
+  writeFileSync(cargoLockPath, nextLock, 'utf8');
+}
 
+const branch = execSync('git rev-parse --abbrev-ref HEAD', { encoding: 'utf8' }).trim() || 'main';
 const run = (cmd) => execSync(cmd, { stdio: 'inherit' });
-run('git add package.json src-tauri/Cargo.toml src-tauri/tauri.conf.json');
+run('git add package.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json');
 run(`git commit -m "chore: release v${version}"`);
 run(`git tag -a v${version} -m "Release v${version}"`);
-run('git push origin main --follow-tags');
+run(`git push origin ${branch} --follow-tags`);

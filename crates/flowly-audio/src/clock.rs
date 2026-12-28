@@ -49,6 +49,7 @@ pub struct DeckClock {
     clear_ring_seq: AtomicU64,
     clear_ack_seq: AtomicU64,
     eof_flag: AtomicBool,
+    playback_eof_flag: AtomicBool,
     intended_playing: AtomicBool,
     underrun_count: AtomicU64,
     buffer_fill_bits: AtomicU32,
@@ -67,6 +68,7 @@ impl DeckClock {
             clear_ring_seq: AtomicU64::new(0),
             clear_ack_seq: AtomicU64::new(0),
             eof_flag: AtomicBool::new(false),
+            playback_eof_flag: AtomicBool::new(false),
             intended_playing: AtomicBool::new(false),
             underrun_count: AtomicU64::new(0),
             buffer_fill_bits: AtomicU32::new(0.0f32.to_bits()),
@@ -179,6 +181,14 @@ impl DeckClock {
         self.eof_flag.load(Ordering::Acquire)
     }
 
+    pub fn set_playback_eof(&self, eof: bool) {
+        self.playback_eof_flag.store(eof, Ordering::Release);
+    }
+
+    pub fn is_playback_eof(&self) -> bool {
+        self.playback_eof_flag.load(Ordering::Acquire)
+    }
+
     pub fn set_intended_playing(&self, playing: bool) {
         self.intended_playing.store(playing, Ordering::Release);
     }
@@ -248,6 +258,7 @@ struct AudioClockInner {
     transition_phase: AtomicU8,
     transition_id: AtomicU64,
     next_transition_seq: AtomicU64,
+    seek_seq: AtomicU64,
     transition_to_deck: AtomicU8,
     last_transition_planned_frame: AtomicU64,
     last_transition_actual_frame: AtomicU64,
@@ -277,6 +288,7 @@ impl AudioClock {
                 transition_phase: AtomicU8::new(TransitionPhase::Idle as u8),
                 transition_id: AtomicU64::new(0),
                 next_transition_seq: AtomicU64::new(0),
+                seek_seq: AtomicU64::new(0),
                 transition_to_deck: AtomicU8::new(DeckId::B as u8),
                 last_transition_planned_frame: AtomicU64::new(0),
                 last_transition_actual_frame: AtomicU64::new(0),
@@ -341,6 +353,14 @@ impl AudioClock {
 
     pub fn is_crossfade_active(&self) -> bool {
         self.inner.crossfade_active.load(Ordering::Acquire)
+    }
+
+    pub fn bump_seek_seq(&self) -> u64 {
+        self.inner.seek_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn seek_seq(&self) -> u64 {
+        self.inner.seek_seq.load(Ordering::Acquire)
     }
 
     pub fn next_transition_id(&self) -> u64 {

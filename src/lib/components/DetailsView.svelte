@@ -740,16 +740,19 @@
     };
   });
 
+  let queueVisibleLimit = $state(60);
+
   $effect(() => {
     void track?.id;
     showSamples = false;
     showMoreMenu = false;
+    queueVisibleLimit = 60;
   });
 
-  // AI-проверка: текущий трек + панель «Далее» (для меток AI)
+  // AI-проверка: текущий трек + видимая часть «Далее» (для меток AI)
   $effect(() => {
     if (!behavior.aiLabels) return;
-    ensureAiTracks([...upNext.map((t) => t.id), track?.id, ...queue.slice(0, 40).map((t) => t.id)]);
+    ensureAiTracks([...upNext.slice(0, queueVisibleLimit).map((t) => t.id), track?.id, ...queue.slice(0, 40).map((t) => t.id)]);
   });
 
   async function toggleSamplesPopover() {
@@ -1083,15 +1086,15 @@
       const ordered = shuffleOrder
         .map((id) => byId.get(id))
         .filter((t): t is Track => Boolean(t));
-      if (ordered.length > 0) return ordered.slice(0, 15);
+      if (ordered.length > 0) return ordered;
     }
-    if (!track) return allowed.slice(0, 15);
+    if (!track) return allowed;
     const idx = allowed.findIndex((t) => t.id === track.id);
-    if (idx === -1) return allowed.slice(0, 15);
+    if (idx === -1) return allowed;
     if (waveActive || repeat !== 'all') {
-      return allowed.slice(idx + 1, idx + 16);
+      return allowed.slice(idx + 1);
     }
-    return [...allowed.slice(idx + 1), ...allowed.slice(0, idx)].slice(0, 15);
+    return [...allowed.slice(idx + 1), ...allowed.slice(0, idx)];
   });
 
   const camelotTransition = $derived.by(() => {
@@ -2330,7 +2333,7 @@
         {/if}
       </div>
       <div class="track-stack">
-        {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext.slice(0, 60)) as item (item.id)}
+        {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext.slice(0, queueVisibleLimit)) as item (item.id)}
           <div
             class="stack-item"
             class:dragging={dragQueueId === item.id}
@@ -2401,6 +2404,15 @@
             {/if}
           </div>
         {/each}
+        {#if layoutStyle !== 'modern-analog' && upNext.length > queueVisibleLimit}
+          <button
+            type="button"
+            class="queue-more-btn"
+            onclick={() => (queueVisibleLimit += 60)}
+          >
+            Показать ещё (+{Math.min(60, upNext.length - queueVisibleLimit)} из {upNext.length - queueVisibleLimit})
+          </button>
+        {/if}
       </div>
 
       {#if track && primaryArtistName}
@@ -2785,6 +2797,25 @@
     flex-direction: column;
     gap: 5px;
     overflow-y: auto;
+  }
+
+  .queue-more-btn {
+    margin-top: 4px;
+    padding: 7px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: center;
+    transition: background-color 0.14s ease, color 0.14s ease;
+  }
+
+  .queue-more-btn:hover {
+    background: var(--glass-pill-hover);
+    color: var(--text-primary);
   }
 
   .stack-item {

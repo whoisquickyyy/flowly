@@ -1,4 +1,24 @@
-# Список обновлений и фиксов Flowly
+# Flowly Desktop — Release Notes
+
+## v0.2.0
+
+### Русский
+- **Native Rust Audio Engine**: перенос основного аудиодвижка на нативный Rust (CPAL + Symphonia + `rubato`) с бесшовной работой в трее, 10-полосным эквалайзером и сохранением WebAudio как резервного режима.
+- **AutoMix 2.0 & DSP**: добавлены режимы `Classic`, `Intelligent` и `DJ Mix`, `TransitionRecipe` с непрерывным `BeatSync` / `TempoRampBack` и `VinylBrake`, синхронизированный визуальный переход (обложка, палитра, прогресс) и расширенная диагностика.
+- **Normalization V2 & AnalysisV2 v5**: сквозное выравнивание по EBU R128 (`-14 LUFS`) с защитой `true peak`, откалиброванный анализ плотности вокала (lazy-миграция v4 → v5 без блокировки старта) и строгая изоляция UNCUT/UGC-версий.
+- **Производительность и ОЗУ**: адаптивный опрос часов/IPC, ленивое монтирование тяжёлых вкладок с кэшированием данных, пагинация списков и очереди, оптимизация WebGL/CSS GPU-слоёв и лёгкий режим ожидания в трее.
+- **Обновления (OTA) и стабильность**: исправлена логика CI-сборки, убрана двойная проверка обновлений перед установкой, добавлены таймауты и понятные сообщения об ошибках OTA.
+
+### English
+- **Native Rust Audio Engine**: native Rust playback pipeline (CPAL + Symphonia + `rubato`) with tray continuity, 10-band EQ, and preserved WebAudio fallback.
+- **AutoMix 2.0 & DSP**: `Classic`, `Intelligent`, and `DJ Mix` modes, `TransitionRecipe` with continuous `BeatSync` / `TempoRampBack` and `VinylBrake`, synchronized visual crossfades, and transition diagnostics.
+- **Normalization V2 & AnalysisV2 v5**: unified EBU R128 (`-14 LUFS`) normalization with true-peak ceiling protection, calibrated vocal density analysis (non-blocking lazy v4 → v5 migration), and strict UNCUT/UGC isolation.
+- **Performance & Memory**: adaptive IPC/clock polling, lazy heavy-tab mounting with in-memory section caches, queue/library pagination, GPU/blur compositor optimizations, and low-footprint tray state.
+- **Updater & CI**: hardened GitHub Actions release pipeline, removed redundant pre-install OTA check, and added explicit network timeouts and clear OTA error reporting.
+
+---
+
+# Список обновлений и фиксов Flowly (v0.1.x)
 
 ## Новые возможности
 - **Клипы с YouTube (`yt-dlp`)**:

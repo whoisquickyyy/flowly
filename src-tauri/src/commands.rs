@@ -3878,12 +3878,7 @@ pub async fn set_lyrics_offset(
     Ok(())
 }
 
-#[tauri::command]
-pub async fn analyze_track_v2(
-    state: State<'_, AppState>,
-    mut track: Track,
-    priority: Option<crate::analysis_v2::AnalysisPriority>,
-) -> Result<Option<crate::analysis_v2::LegacyAnalysisSnapshot>, String> {
+async fn fill_missing_playback_url(state: &AppState, track: &mut Track) {
     if track.playback_url.is_none() {
         let player = state.player.read().await;
         if let Some(ref cur) = player.current_track {
@@ -3892,7 +3887,11 @@ pub async fn analyze_track_v2(
             }
         }
         if track.playback_url.is_none() {
-            if let Some(qtr) = player.queue.iter().find(|t| t.id == track.id && t.playback_url.is_some()) {
+            if let Some(qtr) = player
+                .queue
+                .iter()
+                .find(|t| t.id == track.id && t.playback_url.is_some())
+            {
                 track.playback_url = qtr.playback_url.clone();
             }
         }
@@ -3903,6 +3902,15 @@ pub async fn analyze_track_v2(
             track.playback_url = Some(url);
         }
     }
+}
+
+#[tauri::command]
+pub async fn analyze_track_v2(
+    state: State<'_, AppState>,
+    mut track: Track,
+    priority: Option<crate::analysis_v2::AnalysisPriority>,
+) -> Result<Option<crate::analysis_v2::LegacyAnalysisSnapshot>, String> {
+    fill_missing_playback_url(&state, &mut track).await;
     let (account_scope, quality, auth_epoch) = if track.source == SourceKind::Yandex {
         let reg = state.registry.read().await;
         (
@@ -3980,20 +3988,10 @@ pub async fn plan_hybrid_transition(
             reg.yandex.auth_epoch(),
         )
     };
+    fill_missing_playback_url(&state, &mut from_track).await;
+    fill_missing_playback_url(&state, &mut to_track).await;
     let (queue_gen, cur_pos) = {
         let p = state.player.read().await;
-        if from_track.playback_url.is_none() {
-            if let Some(ref cur) = p.current_track {
-                if cur.id == from_track.id && cur.playback_url.is_some() {
-                    from_track.playback_url = cur.playback_url.clone();
-                }
-            }
-        }
-        if to_track.playback_url.is_none() {
-            if let Some(qtr) = p.queue.iter().find(|t| t.id == to_track.id && t.playback_url.is_some()) {
-                to_track.playback_url = qtr.playback_url.clone();
-            }
-        }
         (p.queue_generation, p.position_sec as f64)
     };
     Ok(state.analysis_v2.plan_hybrid(
@@ -5103,17 +5101,38 @@ pub struct OtaUpdateInfo {
     pub date: Option<String>,
 }
 
+fn format_ota_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return format!("Таймаут подключения к GitHub Updates (проверьте интернет или VPN): {err}");
+    }
+    if lower.contains("signature") || lower.contains("minisign") || lower.contains("pubkey") {
+        return format!("Ошибка проверки цифровой подписи обновления: {err}");
+    }
+    if lower.contains("dns")
+        || lower.contains("connect")
+        || lower.contains("network")
+        || lower.contains("tls")
+        || lower.contains("hyper")
+        || lower.contains("reqwest")
+    {
+        return format!("Не удалось связаться с сервером обновлений GitHub (попробуйте сменить сеть или VPN): {err}");
+    }
+    err.to_string()
+}
+
 fn build_ota_updater(
     app: &tauri::AppHandle,
     beta: bool,
+    timeout: std::time::Duration,
 ) -> Result<tauri_plugin_updater::Updater, String> {
     use tauri_plugin_updater::UpdaterExt;
-    let mut builder = app.updater_builder();
+    let mut builder = app.updater_builder().timeout(timeout);
     if beta {
         let url = url::Url::parse(BETA_OTA_ENDPOINT).map_err(|e| e.to_string())?;
         builder = builder.endpoints(vec![url]).map_err(|e| e.to_string())?;
     }
-    builder.build().map_err(|e| e.to_string())
+    builder.build().map_err(|e| format_ota_error(&e.to_string()))
 }
 
 #[tauri::command]
@@ -5121,8 +5140,11 @@ pub async fn check_ota_update(
     app: tauri::AppHandle,
     beta: bool,
 ) -> Result<Option<OtaUpdateInfo>, String> {
-    let updater = build_ota_updater(&app, beta)?;
-    let update = updater.check().await.map_err(|e| e.to_string())?;
+    let updater = build_ota_updater(&app, beta, std::time::Duration::from_secs(15))?;
+    let update = updater
+        .check()
+        .await
+        .map_err(|e| format_ota_error(&e.to_string()))?;
     Ok(update.map(|u| OtaUpdateInfo {
         version: u.version,
         body: u.body,
@@ -5133,8 +5155,12 @@ pub async fn check_ota_update(
 #[tauri::command]
 pub async fn install_ota_update(app: tauri::AppHandle, beta: bool) -> Result<bool, String> {
     use tauri::Emitter;
-    let updater = build_ota_updater(&app, beta)?;
-    let Some(update) = updater.check().await.map_err(|e| e.to_string())? else {
+    let updater = build_ota_updater(&app, beta, std::time::Duration::from_secs(180))?;
+    let Some(update) = updater
+        .check()
+        .await
+        .map_err(|e| format_ota_error(&e.to_string()))?
+    else {
         return Ok(false);
     };
     let mut downloaded: usize = 0;
@@ -5151,7 +5177,7 @@ pub async fn install_ota_update(app: tauri::AppHandle, beta: bool) -> Result<boo
             || {},
         )
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| format_ota_error(&e.to_string()))?;
     Ok(true)
 }
 
@@ -5249,13 +5275,15 @@ pub async fn native_audio_schedule_transition(
 #[tauri::command]
 pub async fn native_audio_schedule_recipe_transition(
     state: State<'_, AppState>,
-    from_track: Track,
-    to_track: Track,
+    mut from_track: Track,
+    mut to_track: Track,
     preferred_crossfade_sec: f64,
     from_position_sec: Option<f64>,
     timeline_mode: Option<String>,
     delay_sec: f64,
 ) -> Result<u64, String> {
+    fill_missing_playback_url(&state, &mut from_track).await;
+    fill_missing_playback_url(&state, &mut to_track).await;
     let target_lufs = state.effects.read().await.loudness_target_lufs;
     let (account_scope, quality, auth_epoch) = {
         let reg = state.registry.read().await;
@@ -5398,12 +5426,14 @@ async fn ensure_cached_audio_for_prerender(
 #[tauri::command]
 pub async fn prerender_hybrid_transition(
     state: State<'_, AppState>,
-    from_track: Track,
-    to_track: Track,
+    mut from_track: Track,
+    mut to_track: Track,
     preferred_crossfade_sec: f64,
     from_position_sec: Option<f64>,
     timeline_mode: Option<String>,
 ) -> Result<Option<crate::analysis_v2::PrerenderResultDto>, String> {
+    fill_missing_playback_url(&state, &mut from_track).await;
+    fill_missing_playback_url(&state, &mut to_track).await;
     let (account_scope, quality, auth_epoch, yandex_client, soundcloud_client) = {
         let reg = state.registry.read().await;
         (
@@ -5534,14 +5564,16 @@ pub async fn clear_hybrid_prerender_cache(state: State<'_, AppState>) -> Result<
 #[tauri::command]
 pub async fn inspect_transition_quality_lab(
     state: State<'_, AppState>,
-    from_track: Track,
-    to_track: Track,
+    mut from_track: Track,
+    mut to_track: Track,
     preferred_crossfade_sec: f64,
     from_position_sec: Option<f64>,
     timeline_mode: Option<String>,
     force_recipe: Option<String>,
     export_wav: Option<bool>,
 ) -> Result<Option<crate::analysis_v2::TransitionQualityLabDto>, String> {
+    fill_missing_playback_url(&state, &mut from_track).await;
+    fill_missing_playback_url(&state, &mut to_track).await;
     let target_lufs = state.effects.read().await.loudness_target_lufs;
     let (account_scope, quality, auth_epoch, yandex_client, soundcloud_client) = {
         let reg = state.registry.read().await;
