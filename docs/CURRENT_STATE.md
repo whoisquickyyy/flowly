@@ -2,7 +2,8 @@
 
 Updated: 2026-12-28
 
-## Active Checkpoints (branch `main`)
+## Active Checkpoints (branch `main` — `v0.2.0`)
+- **`v0.2.0`**: Stable Desktop Release with Native Rust Audio (`crates/flowly-audio`), AutoMix 2.0 (`Classic`, `Intelligent`, `DJ Mix`), BeatSync, BassSwap, BeatLoop, DSP FX, EBU R128 Loudness Normalization V2, synchronized visual transitions, WebView2/tray resource optimization, updated Mix Settings UI (`SettingsView.svelte` & `EqualizerPanel.svelte`, collapsible `Для разработчиков` at end of `Дополнительно`), and repaired CI/OTA (`release.yml` + signed EXE/MSI + `latest.json`).
 - **`c763f86`**: Desktop `v0.1.21` release (Wave & Stability).
 - **`26f96c1`**: Removed 8s/10s total `reqwest` timeout in `proxy_server.rs` and preserved `AudioCacheV2` stream writes on client disconnect.
 - **`0079efc`**: Hybrid AutoMix lifecycle (`pendingPlan` vs immutable `executingPlan`, post-handoff `B->C` scheduling, bounded background proxy cache).

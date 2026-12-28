@@ -759,7 +759,7 @@
     { title: 'Обновления и помощь', path: 'О программе', tab: 'about', kw: 'версия обновления ota логи справка telegram' },
     { title: 'Поддержать Flowly и VIP', path: 'О программе', tab: 'about', kw: 'поддержать донат бусти boosty donationalerts vip подписка' },
     { title: 'Зал славы и баг-репорт', path: 'О программе', tab: 'about', kw: 'зал славы тестеры благодарности баг репорт ошибка логи диагностика' },
-    { title: tr('Для разработчиков', 'Developer tools'), path: tr('Внизу настроек', 'Bottom of Settings'), tab: 'advanced', sub: 'network', devTools: true, kw: 'для разработчиков developer debug hud audio engine planner hybrid pre-render audio quality lab smart mix analysisv2 логи logs wave' },
+    { title: tr('Для разработчиков', 'Developer tools'), path: tr('Дополнительно', 'Advanced'), tab: 'advanced', devTools: true, kw: 'для разработчиков developer debug hud audio engine planner hybrid pre-render audio quality lab smart mix analysisv2 логи logs wave' },
   ];
 
   // TODO: вставьте свои прямые ссылки на Boosty и DonationAlerts
@@ -829,6 +829,8 @@
   });
 
   function jumpToSetting(item: (typeof SETTINGS_SEARCH_INDEX)[number]) {
+    settingsTab = item.tab;
+    if (item.sub) advancedTab = item.sub;
     if (item.devTools) {
       devToolsOpen = true;
       settingsQuery = '';
@@ -837,8 +839,6 @@
       });
       return;
     }
-    settingsTab = item.tab;
-    if (item.sub) advancedTab = item.sub;
     settingsQuery = '';
   }
 
@@ -3551,8 +3551,9 @@
   </div>
   {/if}
 
+  {#if settingsTab === 'advanced'}
   <!-- Для разработчиков (по умолчанию закрыт, скрытый DOM не монтируется) -->
-  <div id="settings-dev-tools" class="service-card sc-card dev-tools-card">
+  <div id="settings-dev-tools" class="service-card sc-card">
     <button
       type="button"
       class="sc-card-head dev-tools-toggle"
@@ -3561,16 +3562,18 @@
     >
       <div class="about-card-head">
         <span class="sc-icon-box"><Bug size={15} /></span>
-        <div>
+        <div class="sc-row-info">
           <div class="net-title">{tr('Для разработчиков', 'Developer tools')}</div>
-          <div class="sc-sub-desc">{tr('Диагностика аудио, Debug HUD, Audio Engine, Planner, Hybrid Pre-render, Quality Lab и логи', 'Audio diagnostics, Debug HUD, Audio Engine, Planner, Hybrid Pre-render, Quality Lab & logs')}</div>
+          <div class="sc-sub-desc">{tr('Диагностика и экспериментальные функции', 'Diagnostics and experimental features')}</div>
         </div>
       </div>
-      <ChevronDown size={16} class={devToolsOpen ? 'dev-chevron open' : 'dev-chevron'} />
+      <span class="dev-chevron-box" class:open={devToolsOpen} aria-hidden="true">
+        <ChevronDown size={15} />
+      </span>
     </button>
 
     {#if devToolsOpen}
-      <div class="dev-tools-body">
+      <div class="sc-card-body dev-tools-body">
         <div class="card-top">
           <div class="card-title">
             <Bug size={15} />
@@ -3991,6 +3994,7 @@
       </div>
     {/if}
   </div>
+  {/if}
   </div>
 </section>
 
@@ -5702,37 +5706,50 @@
     color: var(--text-muted);
   }
 
-  .dev-tools-card {
-    margin-top: 8px;
-  }
-
   .dev-tools-toggle {
     width: 100%;
-    background: none;
+    background: transparent;
     border: none;
-    padding: 0;
+    border-radius: 16px;
     color: inherit;
+    font: inherit;
     text-align: left;
     cursor: pointer;
+    transition: background-color 140ms ease;
+  }
+
+  .dev-tools-toggle:hover {
+    background: rgba(255, 255, 255, 0.025);
+  }
+
+  .dev-tools-toggle[aria-expanded='true'] {
+    border-radius: 16px 16px 0 0;
+  }
+
+  .dev-chevron-box {
+    display: inline-flex;
     align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    transition: transform 180ms ease, color 140ms ease;
+  }
+
+  .dev-tools-toggle:hover .dev-chevron-box {
+    color: var(--text-primary);
+  }
+
+  .dev-chevron-box.open {
+    transform: rotate(180deg);
   }
 
   .dev-tools-body {
-    margin-top: 12px;
-    padding-top: 12px;
-    border-top: 1px solid rgba(255, 255, 255, 0.06);
+    padding: 14px 16px 16px;
     display: flex;
     flex-direction: column;
     gap: 10px;
-  }
-
-  :global(.dev-chevron) {
-    color: var(--text-muted);
-    transition: transform 0.18s ease;
-    flex-shrink: 0;
-  }
-
-  :global(.dev-chevron.open) {
-    transform: rotate(180deg);
   }
 </style>
