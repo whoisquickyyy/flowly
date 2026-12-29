@@ -442,48 +442,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aura-music"
-version = "0.2.0"
-dependencies = [
- "active-win-pos-rs",
- "async-trait",
- "base64 0.22.1",
- "discord-rich-presence",
- "ebur128",
- "ed25519-dalek",
- "flowly-audio",
- "flowly-core",
- "futures-util",
- "hmac",
- "igd-next",
- "keyring",
- "lofty",
- "mashiro-together-crypto",
- "mashiro-together-server",
- "md-5",
- "rand 0.8.8",
- "raw-window-handle",
- "reqwest 0.12.28",
- "rfd",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "souvlaki",
- "symphonia",
- "tauri",
- "tauri-build",
- "tauri-plugin-opener",
- "tauri-plugin-process",
- "tauri-plugin-updater",
- "thiserror 2.0.21",
- "tokio",
- "tokio-tungstenite",
- "url",
- "webview2-com",
- "windows 0.62.2",
-]
-
-[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1934,6 +1892,48 @@ dependencies = [
  "crc32fast",
  "miniz_oxide 0.9.1",
  "zlib-rs",
+]
+
+[[package]]
+name = "flowly"
+version = "0.2.0"
+dependencies = [
+ "active-win-pos-rs",
+ "async-trait",
+ "base64 0.22.1",
+ "discord-rich-presence",
+ "ebur128",
+ "ed25519-dalek",
+ "flowly-audio",
+ "flowly-core",
+ "futures-util",
+ "hmac",
+ "igd-next",
+ "keyring",
+ "lofty",
+ "mashiro-together-crypto",
+ "mashiro-together-server",
+ "md-5",
+ "rand 0.8.8",
+ "raw-window-handle",
+ "reqwest 0.12.28",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "souvlaki",
+ "symphonia",
+ "tauri",
+ "tauri-build",
+ "tauri-plugin-opener",
+ "tauri-plugin-process",
+ "tauri-plugin-updater",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-tungstenite",
+ "url",
+ "webview2-com",
+ "windows 0.62.2",
 ]
 
 [[package]]

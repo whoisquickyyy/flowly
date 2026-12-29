@@ -260,7 +260,9 @@ pub fn run() {
             let data_dir = app
                 .path()
                 .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("aura-music"));
+                .unwrap_or_else(|_| std::env::temp_dir().join("flowly"));
+            #[cfg(target_os = "windows")]
+            commands::migrate_legacy_autostart_exe();
             if try_activate_existing_instance(&data_dir) {
                 app.handle().exit(0);
                 return Ok(());

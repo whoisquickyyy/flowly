@@ -1,12 +1,12 @@
 [package]
-name = "aura-music"
+name = "flowly"
 version = "0.2.0"
 description = "Modern Analog — Multi-Streaming Music Player"
 authors = ["Aura Team"]
 edition = "2021"
 
 [lib]
-name = "aura_music_lib"
+name = "flowly_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]

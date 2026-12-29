@@ -37,7 +37,7 @@ if (Test-Path $indexFile) {
     Write-Host "MusicIndex: $cnt track(s)"
 }
 
-$procs = Get-Process aura-music -ErrorAction SilentlyContinue
+$procs = Get-Process flowly -ErrorAction SilentlyContinue
 if ($procs) {
     foreach ($p in $procs) {
         $ramMb = [math]::Round($p.WorkingSet64 / 1MB, 1)

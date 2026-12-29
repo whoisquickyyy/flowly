@@ -16,10 +16,10 @@ $viteErr = Join-Path $LogsDir "vite-dev.err.log"
 $devUrl = "http://localhost:1420/"
 $appOut = Join-Path $LogsDir "desktop-dev.out.log"
 $appErr = Join-Path $LogsDir "desktop-dev.err.log"
-$ExePath = Join-Path $Root "src-tauri\target\debug\aura-music.exe"
+$ExePath = Join-Path $Root "src-tauri\target\debug\flowly.exe"
 
 function Get-DevAppProcesses {
-    Get-Process aura-music -ErrorAction SilentlyContinue | Where-Object {
+    Get-Process flowly -ErrorAction SilentlyContinue | Where-Object {
         $_.Path -and ($_.Path -ieq $ExePath)
     }
 }
@@ -62,7 +62,7 @@ function Stop-DevEnvironment {
             }
         }
     }
-    Write-Host "==> Stopped Flowly Desktop dev environment (dev aura-music + port 1420)" -ForegroundColor Yellow
+    Write-Host "==> Stopped Flowly Desktop dev environment (dev flowly + port 1420)" -ForegroundColor Yellow
 }
 
 if ($Action -eq "stop") {
@@ -73,7 +73,7 @@ if ($Action -eq "stop") {
 if ($Action -eq "status") {
     $viteUp = Test-ViteReady
     $devProcs = @(Get-DevAppProcesses)
-    $allProcs = @(Get-Process aura-music -ErrorAction SilentlyContinue)
+    $allProcs = @(Get-Process flowly -ErrorAction SilentlyContinue)
     $fresh = Test-BinaryFreshness
     Write-Host ("Vite (1420): {0}" -f ($(if ($viteUp) { "READY" } else { "DOWN" })))
     if ($fresh.Exists) {
@@ -88,7 +88,7 @@ if ($Action -eq "status") {
     }
     $otherCount = $allProcs.Count - $devProcs.Count
     if ($otherCount -gt 0) {
-        Write-Host ("Other aura-music instances (untouched): {0}" -f $otherCount)
+        Write-Host ("Other flowly instances (untouched): {0}" -f $otherCount)
     }
     exit 0
 }

@@ -4666,15 +4666,67 @@ fn resolve_installed_autostart_exe() -> Option<std::path::PathBuf> {
     }
     let mut candidates = Vec::new();
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(std::path::PathBuf::from(&local).join("Flowly").join("flowly.exe"));
         candidates.push(std::path::PathBuf::from(local).join("Flowly").join("aura-music.exe"));
     }
     if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(std::path::PathBuf::from(&pf).join("Flowly").join("flowly.exe"));
         candidates.push(std::path::PathBuf::from(pf).join("Flowly").join("aura-music.exe"));
     }
     if let Ok(pf86) = std::env::var("ProgramFiles(x86)") {
+        candidates.push(std::path::PathBuf::from(&pf86).join("Flowly").join("flowly.exe"));
         candidates.push(std::path::PathBuf::from(pf86).join("Flowly").join("aura-music.exe"));
     }
     candidates.into_iter().find(|p| p.is_file())
+}
+
+#[cfg(target_os = "windows")]
+pub fn migrate_legacy_autostart_exe() {
+    if cfg!(debug_assertions) {
+        return;
+    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(out) = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Flowly",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return;
+    };
+    if !out.status.success() {
+        return;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if is_dev_target_exe(&stdout) || !stdout.to_ascii_lowercase().contains("aura-music.exe") {
+        return;
+    }
+    let Some(exe) = resolve_installed_autostart_exe() else {
+        return;
+    };
+    if exe.file_name().and_then(|n| n.to_str()).map(|s| s.eq_ignore_ascii_case("flowly.exe")) != Some(true) {
+        return;
+    }
+    let val = format!("\"{}\"", exe.to_string_lossy());
+    let _ = Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Flowly",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &val,
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output();
 }
 
 #[tauri::command]

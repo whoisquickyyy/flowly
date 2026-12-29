@@ -35,7 +35,7 @@ if (nextCargo === cargo && !cargo.includes(`version = "${version}"`)) {
 const cargoLockPath = resolve(root, 'src-tauri/Cargo.lock');
 let cargoLock = readFileSync(cargoLockPath, 'utf8');
 const nextLock = cargoLock.replace(
-  /(\[\[package\]\]\r?\nname = "aura-music"\r?\nversion = )"[^"]+"/,
+  /(\[\[package\]\]\r?\nname = "(?:flowly|aura-music)"\r?\nversion = )"[^"]+"/,
   `$1"${version}"`
 );
 
