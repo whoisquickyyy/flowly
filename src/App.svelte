@@ -264,7 +264,7 @@
   }
   function prefetchTrackPalette(tr?: Track | null) {
     if (!tr?.artwork || prefetchedPalettes.has(tr.id)) return;
-    const fallback = tr.accentColor ?? '#ff3b5c';
+    const fallback = tr.accentColor ?? '#ffb1a3';
     void extractCoverPalette(tr.artwork, fallback, audioProxyPort).then((res) => {
       if (prefetchedPalettes.has(tr.id)) prefetchedPalettes.delete(tr.id);
       while (prefetchedPalettes.size >= MAX_PREFETCHED_PALETTES) {
@@ -1440,6 +1440,7 @@
     return activeDeck === 'A' ? audioA : audioB;
   }
   let showToolsMenu = $state(false);
+  let showTbVolume = $state(false);
   let focusMode = $state(false);
   let showCommandPalette = $state(false);
   let sleepTimerSec = $state<number | null>(null);
@@ -2284,7 +2285,7 @@
       ? customBgAccent
       : behavior.adaptiveCoverAccent && coverAccent
         ? coverAccent
-        : effectivePalette.primary || player.current_track?.accentColor || '#ff3b5c'
+        : effectivePalette.primary || player.current_track?.accentColor || '#ffb1a3'
   );
   const accentColor = $derived(normalizeAccentHex(rawAccentColor));
   const onAccentColor = $derived(getOnAccentColor(accentColor));
@@ -2294,6 +2295,10 @@
     sources.some((s) => enabledSources.includes(s.source) && s.auth.connected),
   );
   const localPlaylists = $derived(playlists.filter((p) => p.isLocal));
+  const showCompactTbPlayer = $derived(
+    (activeTab !== 'details' || !!activeArtist || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist)) &&
+      !!player.current_track
+  );
 
   let cloudHydrating = false;
   let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2947,7 +2952,7 @@
   });
   $effect(() => {
     const tr = player.current_track;
-    const fallback = tr?.accentColor ?? '#ff3b5c';
+    const fallback = tr?.accentColor ?? '#ffb1a3';
     if (!tr?.artwork) {
       palette = {
         primary: fallback,
@@ -5527,31 +5532,116 @@
 
   <!-- Верхняя панель -->
   <header class="topbar" class:jam-lock={jamRoom.connected} class:mini-hidden={miniMode} data-tauri-drag-region>
-    <div class="brand" data-tauri-drag-region>
-      <FlowlyLogo size={20} />
-      <span class="brand-name">Flowly</span>
-      {#if wrappedEventActive && !jamRoom.connected}
-        <button
-          type="button"
-          class="wrapped-pill"
-          onclick={() => void openGlobalWrapped()}
-          title="Пересмотреть твои Итоги года"
-        >
-          <Sparkles size={11} />
-          <span>Итоги {new Date().getFullYear()}</span>
-        </button>
+    <div class="topbar-left" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <FlowlyLogo size={20} />
+        <span class="brand-name">Flowly</span>
+        {#if wrappedEventActive && !jamRoom.connected}
+          <button
+            type="button"
+            class="wrapped-pill"
+            onclick={() => void openGlobalWrapped()}
+            title="Пересмотреть твои Итоги года"
+          >
+            <Sparkles size={11} />
+            <span>Итоги {new Date().getFullYear()}</span>
+          </button>
+        {/if}
+        {#if availableUpdateVersion}
+          <button
+            type="button"
+            class="ota-pill"
+            onclick={() => (showUpdateModal = true)}
+            title="Посмотреть список изменений и установить обновление"
+          >
+            {installingOta ? 'Обновление...' : `Обновить до v${availableUpdateVersion}`}
+          </button>
+        {/if}
+      </div>
+
+      {#if showCompactTbPlayer && player.current_track}
+        {@const tbTrack = visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 ? visualTransition.toTrack : player.current_track}
+        {@const tbDur = tbTrack.duration || 1}
+        {@const tbPct = Math.max(0, Math.min(100, (player.position_sec / tbDur) * 100))}
+        <div class="tb-mini-player" role="region" aria-label="Компактный плеер">
+          <button
+            type="button"
+            class="tb-mini-track"
+            onclick={() => {
+              activeArtist = null;
+              goTab('details');
+            }}
+            title="Перейти на экран «Сейчас играет»"
+          >
+            {#if tbTrack.artwork}
+              <img class="tb-mini-art" src={tbTrack.artwork} alt={tbTrack.title} />
+            {:else}
+              <span class="tb-mini-art tb-mini-art-empty"><Disc3 size={14} /></span>
+            {/if}
+            <span class="tb-mini-title">{tbTrack.title}</span>
+          </button>
+
+          <div class="tb-mini-controls">
+            <button type="button" class="tb-c-btn" onclick={handlePrev} aria-label="Предыдущий трек" title="Назад">
+              <SkipBack size={13} fill="currentColor" />
+            </button>
+            <button type="button" class="tb-play-btn" onclick={handleToggle} aria-label={player.is_playing ? 'Пауза' : 'Воспроизвести'}>
+              {#if player.is_playing}
+                <Pause size={12} fill="currentColor" />
+              {:else}
+                <Play size={12} fill="currentColor" />
+              {/if}
+            </button>
+            <button type="button" class="tb-c-btn" onclick={() => handleNext(true)} aria-label="Следующий трек" title="Вперёд">
+              <SkipForward size={13} fill="currentColor" />
+            </button>
+            <div class="tb-vol-wrap">
+              <button
+                type="button"
+                class="tb-c-btn"
+                class:active={showTbVolume}
+                onclick={() => (showTbVolume = !showTbVolume)}
+                aria-label="Громкость"
+                title="Громкость ({player.volume}%)"
+              >
+                {#if player.volume === 0}
+                  <VolumeX size={13} />
+                {:else}
+                  <Volume2 size={13} />
+                {/if}
+              </button>
+              {#if showTbVolume}
+                <div class="tb-vol-popover">
+                  <RadixSlider
+                    value={player.volume}
+                    min={0}
+                    max={100}
+                    step={1}
+                    ariaLabel="Громкость"
+                    onValueChange={handleVolumeVal}
+                  />
+                  <span class="tb-vol-pct">{player.volume}%</span>
+                </div>
+              {/if}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="tb-mini-progress"
+            aria-label="Прогресс воспроизведения"
+            title="Нажмите для перемотки"
+            onclick={(e) => {
+              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              handleSeekVal(Math.round(ratio * tbDur));
+            }}
+          >
+            <span class="tb-mini-progress-fill" style={`width: ${tbPct}%`}></span>
+          </button>
+        </div>
       {/if}
-      {#if availableUpdateVersion}
-        <button
-          type="button"
-          class="ota-pill"
-          onclick={() => (showUpdateModal = true)}
-          title="Посмотреть список изменений и установить обновление"
-        >
-          {installingOta ? 'Обновление...' : `Обновить до v${availableUpdateVersion}`}
-        </button>
-      {/if}
-</div>
+    </div>
 
     {#if !jamRoom.connected}
       <form
@@ -5585,7 +5675,8 @@
       </form>
     {/if}
 
-    <div class="win-controls">
+    <div class="topbar-right">
+      <div class="win-controls">
       <button
         type="button"
         class="win-btn"
@@ -5708,7 +5799,8 @@
       <button class="win-btn close" onclick={() => api.isTauri() && getCurrentWindow().close()} aria-label="Закрыть">
         <X size={14} />
       </button>
-</div>
+    </div>
+    </div>
   </header>
 
   <!-- Тело: узкий icon-rail слева + основная область -->
@@ -5860,7 +5952,7 @@
       </button>
     </nav>
 
-    <main class="main-area" class:has-floating-bar={activeTab !== 'details' || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist)} bind:this={mainAreaEl}>
+    <main class="main-area" bind:this={mainAreaEl}>
       {#if sources.length > 0 && !anyEnabledServiceConnected && activeTab !== 'settings'}
         <div class="global-unauth-banner">
           <div class="global-unauth-copy">
@@ -6006,6 +6098,10 @@
           onGoSettings={() => goTab('settings')}
           {audioProxyPort}
           onDuckMainAudio={(duck) => setMusicDucking(duck, 0.15)}
+          {sleepTimerSec}
+          {sleepOnTrackEnd}
+          onSetSleepTimer={setSleepTimer}
+          {ramSaverEnabled}
         />
       {:else if !activeArtist && activeTab === 'playlists'}
         <PlaylistsView
@@ -6347,157 +6443,6 @@
 </div>
 </div>
   </RadixDialog>
-
-  <!-- Парящий мини-плеер (скрыт на главном экране Details, чтобы не дублировать контролы) -->
-  {#if activeTab !== 'details' || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist)}
-    <footer class="player-bar">
-      <div class="pb-top">
-        <button type="button" class="np-left" onclick={() => (activeTab = 'details')}>
-          {#if player.current_track}
-            {@const barTrack = visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 ? visualTransition.toTrack : player.current_track}
-            {@const barTextOpacity = visualTransition.active && visualTransition.toTrack
-              ? (visualTransition.progress < 0.36 ? 1 : visualTransition.progress < 0.5 ? Math.max(0, 1 - (visualTransition.progress - 0.36) / 0.14) : visualTransition.progress < 0.64 ? Math.max(0, (visualTransition.progress - 0.5) / 0.14) : 1)
-              : 1}
-            <div style="position: relative; width: 40px; height: 40px; flex-shrink: 0;">
-              <img
-                src={player.current_track.artwork}
-                alt={player.current_track.title}
-                style={visualTransition.active && visualTransition.toTrack?.artwork
-                  ? `position: absolute; inset: 0; opacity: ${Math.max(0, 1 - visualTransition.progress)}; will-change: opacity;`
-                  : ''}
-              />
-              {#if visualTransition.active && visualTransition.toTrack?.artwork}
-                <img
-                  src={visualTransition.toTrack.artwork}
-                  alt={visualTransition.toTrack.title}
-                  style={`position: absolute; inset: 0; opacity: ${Math.max(0, Math.min(1, visualTransition.progress))}; will-change: opacity;`}
-                />
-              {/if}
-            </div>
-            <div class="np-text" style={`opacity: ${barTextOpacity}; will-change: opacity;`}>
-              <div class="np-title"><MarqueeText text={barTrack.title} paused={ramSaverEnabled} /></div>
-              <div class="np-sub">
-                <span>{barTrack.artist}</span>
-                {#if enabledSources.length > 1 || barTrack.source === 'local'}
-                  <SourceBadge source={barTrack.source} showLabel={false} />
-                {/if}
-                {#if behavior.censorBadge && censorReplacedNow}
-                  <MicroBadge
-                    tone="emerald"
-                    size="sm"
-                    dot
-                    title="Оригинал заменён на версию без цензуры из FckCensorData"
-                  >
-                    Без цензуры
-                  </MicroBadge>
-                {:else if behavior.censorBadge && censorAvailableNow}
-                  <MicroBadge
-                    size="sm"
-                    muted
-                    title="Играет версия с цензурой. Без цензуры доступна в базе FckCensorData — включи обход в настройках"
-                  >
-                    С цензурой
-                  </MicroBadge>
-                {/if}
-                <AiBadge show={behavior.aiLabels && isAiTrack(player.current_track.id)} />
-</div>
-</div>
-          {:else}
-            <div class="np-empty">Не выбрано</div>
-          {/if}
-        </button>
-
-        <div class="np-core">
-          {#if player.current_track}
-            {@const isLiked = likedIds.has(player.current_track.id)}
-            <button
-              type="button"
-              class="c-btn"
-              class:liked-btn={isLiked}
-              onclick={() => player.current_track && handleToggleLike(player.current_track)}
-              aria-label="Нравится"
-              title="Нравится"
-            >
-              <Heart size={15} fill={isLiked ? 'currentColor' : 'none'} />
-            </button>
-          {/if}
-          <button
-            type="button"
-            class="c-btn"
-            class:active={playbackModeInfo.active}
-            onclick={cyclePlaybackMode}
-            title="Режим: {playbackModeInfo.label}"
-            aria-label="Режим воспроизведения"
-          >
-            {#if player.order_mode === 'smartMix'}
-              <Sparkles size={14} />
-            {:else if player.shuffle || player.order_mode === 'shuffle'}
-              <Shuffle size={14} />
-            {:else if player.repeat === 'one'}
-              <Repeat1 size={14} />
-            {:else}
-              <Repeat size={14} />
-            {/if}
-          </button>
-          <button type="button" class="c-btn" onclick={handlePrev} aria-label="Previous">
-            <SkipBack size={16} />
-          </button>
-          <button type="button" class="play-btn" onclick={handleToggle} aria-label="Play / Pause">
-            {#if player.is_playing}
-              <Pause size={15} fill="currentColor" />
-            {:else}
-              <Play size={15} fill="currentColor" />
-            {/if}
-          </button>
-          <button type="button" class="c-btn" onclick={() => handleNext(true)} aria-label="Next">
-            <SkipForward size={16} />
-          </button>
-</div>
-
-        <div class="np-right">
-          <button
-            type="button"
-            class="c-btn"
-            onclick={() => goTab('equalizer')}
-            title="Эквалайзер"
-            aria-label="Эквалайзер"
-          >
-            <Sliders size={14} />
-          </button>
-          <div class="vol-wrap">
-            {#if player.volume === 0}
-              <VolumeX size={15} />
-            {:else}
-              <Volume2 size={15} />
-            {/if}
-            <RadixSlider
-              value={player.volume}
-              min={0}
-              max={100}
-              step={1}
-              ariaLabel="Громкость"
-              onValueChange={handleVolumeVal}
-            />
-            <span class="vol-pct">{player.volume}%</span>
-</div>
-</div>
-</div>
-
-      <div class="seek-row">
-        <span>{formatTime(Math.min(Math.floor(player.position_sec), (visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100))}</span>
-        <RadixSlider
-          value={Math.min(Math.floor(player.position_sec), (visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100)}
-          min={0}
-          max={(visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100}
-          step={1}
-          disabled={!player.current_track}
-          ariaLabel="Позиция трека"
-          onValueChange={handleSeekVal}
-        />
-        <span>{formatTime(visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0))}</span>
-</div>
-    </footer>
-  {/if}
       </div>
 
   <CommandPalette
@@ -6887,19 +6832,25 @@
 
   .bg-vibe-img {
     position: absolute;
-    inset: -24px;
-    width: calc(100% + 48px);
-    height: calc(100% + 48px);
+    inset: -40px;
+    width: calc(100% + 80px);
+    height: calc(100% + 80px);
     object-fit: cover;
-    filter: blur(18px) saturate(1.18) brightness(0.58);
-    opacity: 0.64;
-    transform: scale(1.04);
+    filter: blur(42px) saturate(1.28) brightness(0.58);
+    opacity: 0.74;
+    transform: scale(1.08);
+    transition: opacity 0.65s ease;
   }
 
   .bg-vibe-scrim {
     position: absolute;
     inset: 0;
-    background: radial-gradient(circle at 50% 44%, rgba(7, 8, 13, 0.24) 0%, rgba(7, 8, 13, 0.58) 72%, rgba(7, 8, 13, 0.78) 100%);
+    background: radial-gradient(
+      ellipse 85% 80% at 50% 42%,
+      rgba(13, 11, 12, 0.16) 0%,
+      rgba(13, 11, 12, 0.48) 65%,
+      rgba(13, 11, 12, 0.72) 100%
+    );
   }
 
   @media (prefers-reduced-motion: reduce) {
@@ -6956,37 +6907,44 @@
     position: relative;
     z-index: 20;
     flex-shrink: 0;
-    height: clamp(50px, 5.4vh, 60px);
-    padding: 0 16px 0 18px;
+    height: clamp(50px, 5.4vh, 56px);
+    padding: 0 14px 0 18px;
     border-bottom: 1px solid var(--border-subtle);
-    background: rgba(11, 11, 14, 0.88);
+    background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
     display: grid;
-    grid-template-columns: clamp(190px, 18vw, 270px) 1fr clamp(190px, 18vw, 270px);
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
   }
 
   /* В Jam-комнате поиск скрыт — окно контролов прижимается к правому краю */
   .topbar.jam-lock {
-    grid-template-columns: clamp(190px, 18vw, 270px) 1fr;
+    grid-template-columns: 1fr auto;
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 10px;
-    font-size: clamp(14.5px, 1.1vw, 17px);
+    gap: 9px;
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(14px, 1.05vw, 15.5px);
     font-weight: 700;
     letter-spacing: -0.02em;
     color: var(--text-primary);
+    flex-shrink: 0;
   }
 
   .brand-name {
-    background: linear-gradient(135deg, #ffffff 30%, color-mix(in srgb, var(--accent) 65%, #ffffff));
-    -webkit-background-clip: text;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
+    color: var(--text-primary);
   }
 
   .wrapped-pill {
@@ -7133,7 +7091,7 @@
   .top-search {
     justify-self: center;
     width: 100%;
-    max-width: clamp(360px, 32vw, 520px);
+    max-width: clamp(380px, 30vw, 540px);
     display: flex;
     align-items: center;
     gap: 9px;
@@ -7405,11 +7363,17 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .win-controls {
+  .topbar-right {
     justify-self: end;
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 10px;
+  }
+
+  .win-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .win-btn {
@@ -7445,28 +7409,28 @@
   .icon-rail {
     position: relative;
     z-index: 20;
-    width: clamp(60px, 4.5vw, 68px);
+    width: 72px;
     flex-shrink: 0;
-    border-right: 1px solid var(--glass-border);
-    background: var(--glass-bg-strong);
+    border-right: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
     -webkit-backdrop-filter: var(--glass-blur);
     backdrop-filter: var(--glass-blur);
-    padding: 10px 9px;
+    padding: 12px 10px;
     display: flex;
     flex-direction: column;
     align-items: stretch;
     gap: 5px;
-    transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1);
+    transition: width 0.24s var(--silk-ease, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
   .icon-rail.expanded {
-    width: clamp(196px, 14.5vw, 226px);
+    width: 188px;
   }
 
   .rail-divider {
     height: 1px;
-    margin: 4px 6px;
-    background: rgba(255, 255, 255, 0.07);
+    margin: 5px 6px;
+    background: var(--border-subtle);
     flex-shrink: 0;
   }
 
@@ -7512,20 +7476,22 @@
   }
 
   .rail-btn.active {
-    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.04));
+    background: color-mix(in srgb, var(--accent) 13%, rgba(255, 245, 242, 0.02));
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+    border-radius: 12px;
     color: var(--accent-text, var(--accent));
   }
 
   .rail-btn.active::before {
     content: '';
     position: absolute;
-    left: -9px;
-    top: 9px;
-    bottom: 9px;
+    left: -10px;
+    top: 8px;
+    bottom: 8px;
     width: 3px;
     border-radius: 0 4px 4px 0;
     background: var(--accent);
-    box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 70%, transparent);
+    box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 65%, transparent);
   }
 
   .rail-toggle {
@@ -7668,165 +7634,150 @@
     padding: 20px 28px;
   }
 
-  .main-area.has-floating-bar {
-    padding-bottom: 108px;
-  }
-
-  .player-bar {
-    position: fixed;
-    left: calc(50% + 28px);
-    bottom: 16px;
-    transform: translateX(-50%);
-    z-index: 40;
-    width: min(clamp(820px, 64vw, 1080px), calc(100vw - 104px));
-    padding: 11px 18px 9px;
-    border-radius: 18px;
-    border: 1px solid var(--glass-border);
-    background: var(--glass-bg-strong);
-    -webkit-backdrop-filter: var(--glass-blur-heavy);
-    backdrop-filter: var(--glass-blur-heavy);
-    box-shadow:
-      0 18px 48px rgba(0, 0, 0, 0.58),
-      var(--glass-highlight);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-
-  .pb-top {
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;
-    align-items: center;
-    gap: 14px;
-  }
-
-  .np-left {
+  .tb-mini-player {
+    position: relative;
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
+    height: 34px;
+    padding: 0 8px 2px 5px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 245, 242, 0.045);
+    overflow: visible;
+    max-width: clamp(200px, 22vw, 300px);
+  }
+
+  .tb-mini-track {
+    display: flex;
+    align-items: center;
+    gap: 8px;
     min-width: 0;
-    cursor: pointer;
+    flex: 1;
     border: none;
     background: transparent;
-    text-align: left;
-    color: inherit;
+    color: var(--text-primary);
     padding: 0;
+    cursor: pointer;
+    text-align: left;
   }
 
-  .np-left img {
-    width: 40px;
-    height: 40px;
-    border-radius: 6px;
+  .tb-mini-art {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
     object-fit: cover;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    background: rgba(255, 245, 242, 0.06);
   }
 
-  .np-text {
-    min-width: 0;
-  }
-
-  .np-title {
+  .tb-mini-title {
     font-size: 12px;
     font-weight: 600;
+    color: var(--text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    max-width: 150px;
   }
 
-  .np-sub {
+  .tb-mini-controls {
     display: flex;
     align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--text-secondary);
+    gap: 3px;
+    flex-shrink: 0;
   }
 
-  .np-empty {
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .np-core {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-  }
-
-  .c-btn {
+  .tb-c-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
     border: none;
     background: transparent;
     color: var(--text-secondary);
-    cursor: pointer;
     display: grid;
     place-items: center;
-    padding: 4px;
-    transition: color 130ms ease, transform 120ms ease;
+    cursor: pointer;
   }
 
-  .c-btn:hover,
-  .c-btn.active {
-    color: var(--accent-text, var(--accent));
+  .tb-c-btn:hover,
+  .tb-c-btn.active {
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--text-primary);
   }
 
-  .c-btn.liked-btn {
-    color: var(--accent-text, var(--accent));
-  }
-
-  .play-btn {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
+  .tb-play-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 999px;
     border: none;
-    background: var(--text-primary);
-    color: var(--bg-graphite);
+    background: var(--accent);
+    color: var(--on-accent, #151214);
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: transform 120ms ease;
   }
 
-  .play-btn:hover {
-    transform: scale(1.06);
+  .tb-play-btn:hover {
+    filter: brightness(1.08);
   }
 
-  .seek-row {
-    width: 100%;
+  .tb-vol-wrap {
+    position: relative;
+  }
+
+  .tb-vol-popover {
+    position: absolute;
+    top: calc(100% + 10px);
+    right: 0;
+    z-index: 60;
     display: flex;
     align-items: center;
-    gap: 10px;
-    font-size: 10px;
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 12px;
+    border: 1px solid var(--border-strong);
+    background: var(--glass-bg-strong);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    backdrop-filter: var(--glass-blur-heavy);
+    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    width: 148px;
   }
 
-  .seek-row :global(.rx-slider-root) {
+  .tb-vol-popover :global(.rx-slider-root) {
     flex: 1;
   }
 
-  .np-right {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-
-  .vol-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text-secondary);
-  }
-
-  .vol-pct {
-    font-size: 10.5px;
+  .tb-vol-pct {
+    font-size: 11px;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
-    min-width: 28px;
+    min-width: 26px;
     text-align: right;
   }
 
-  .vol-wrap :global(.rx-slider-root) {
-    width: 78px;
+  .tb-mini-progress {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 0;
+    height: 3px;
+    border: none;
+    padding: 0;
+    background: rgba(255, 245, 242, 0.12);
+    border-radius: 999px;
+    overflow: hidden;
+    cursor: pointer;
+  }
+
+  .tb-mini-progress-fill {
+    display: block;
+    height: 100%;
+    background: var(--accent);
+    border-radius: 999px;
+    transition: width 150ms linear;
   }
 
   .about-close {

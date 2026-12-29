@@ -1168,7 +1168,8 @@
     typeof localStorage !== 'undefined' ? Number(localStorage.getItem('flowly_ui_scale') || '1') || 1 : 1,
   );
   const UI_FONTS = [
-    { id: 'inter', label: 'Inter (по умолчанию)', css: "'Inter', 'Segoe UI', system-ui, sans-serif" },
+    { id: 'silk', label: 'Expressway / Manrope (Silk)', css: "'Expressway', 'Manrope', 'Segoe UI', system-ui, sans-serif" },
+    { id: 'inter', label: 'Inter', css: "'Inter', 'Segoe UI', system-ui, sans-serif" },
     { id: 'manrope', label: 'Manrope', css: "'Manrope', 'Segoe UI', system-ui, sans-serif" },
     { id: 'ibm', label: 'IBM Plex Sans', css: "'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif" },
     { id: 'roboto', label: 'Roboto', css: "'Roboto', 'Segoe UI', system-ui, sans-serif" },

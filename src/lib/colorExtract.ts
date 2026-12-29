@@ -207,11 +207,13 @@ function relativeLuminance(r: number, g: number, b: number): number {
 
 /** Нормализует акцент: не даёт ему быть слишком тёмным или выбеленным */
 export function normalizeAccentHex(hex: string): string {
+  if (hex.trim().toLowerCase() === '#ffb1a3') return '#ffb1a3';
   const rgb = parseHexRgb(hex);
   if (!rgb) return hex;
   const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
-  const clampedL = Math.max(0.44, Math.min(0.66, l));
-  const clampedS = s > 0.08 ? Math.max(0.32, s) : s;
+  if (s <= 0.14) return '#ffb1a3';
+  const clampedL = Math.max(0.44, Math.min(0.76, l));
+  const clampedS = Math.max(0.32, s);
   const [r, g, b] = hslToRgb(h, clampedS, clampedL);
   return rgbToHex(r, g, b);
 }

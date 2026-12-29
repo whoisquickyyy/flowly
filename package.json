@@ -12,6 +12,8 @@
     "release": "node scripts/release.mjs"
   },
   "dependencies": {
+    "@fontsource/manrope": "^6.0.0",
+    "@fontsource/unbounded": "^6.0.1",
     "@iconify-json/solar": "^1.2.17",
     "@iconify/svelte": "^5.2.4",
     "@tauri-apps/api": "^2.12.5",

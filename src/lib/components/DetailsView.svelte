@@ -38,6 +38,7 @@
     ListPlus,
     GripVertical,
     Film,
+    ListMusic,
   } from 'lucide-svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import SourceBadge from './SourceBadge.svelte';
@@ -50,6 +51,8 @@
   import { getOverride, hasOverride, setOverride, clearOverride } from '../censorOverrides';
   import LyricsPanel from './LyricsPanel.svelte';
   import ProgressBarMD3 from './ProgressBarMD3.svelte';
+  import WaveformProgressBar from './WaveformProgressBar.svelte';
+  import SilkWaveDial, { type QuickVibeMode } from './SilkWaveDial.svelte';
   import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
   import { formatGenre } from '../genres';
@@ -142,6 +145,10 @@
     onPlayNext?: (track: Track) => void;
     onReorderQueue?: (nextUpNext: Track[]) => void;
     onRemoveFromQueue?: (trackId: string) => void;
+    sleepTimerSec?: number | null;
+    sleepOnTrackEnd?: boolean;
+    onSetSleepTimer?: (minutes: number | 'track-end' | null) => void;
+    ramSaverEnabled?: boolean;
   }
 
   let {
@@ -209,6 +216,10 @@
     onPlayNext,
     onReorderQueue,
     onRemoveFromQueue,
+    sleepTimerSec = null,
+    sleepOnTrackEnd = false,
+    onSetSleepTimer = () => {},
+    ramSaverEnabled = false,
   }: Props = $props();
 
   // ── Клип (YouTube через yt-dlp + локальный прокси) ─────────────────────────
@@ -650,7 +661,30 @@
   let prevVolume = $state(80);
   let waveBusy = $state(false);
   let showWaveSettings = $state(false);
+  let quickVibeMode = $state<QuickVibeMode>('chill');
+  type RightPanelMode = 'default' | 'queue' | 'lyrics' | 'sound' | 'timer' | 'artist';
+  let rightPanelMode = $state<RightPanelMode>('default');
   let showSpeedPitchPop = $state(false);
+
+  const QUICK_VIBE_SEEDS: Record<QuickVibeMode, string> = {
+    focus: 'activity:work',
+    chill: 'mood:calm',
+    energetic: 'mood:energetic',
+  };
+
+  function handleQuickVibeSelect(next: QuickVibeMode, launch = true) {
+    quickVibeMode = next;
+    if (launch) {
+      waveBusy = true;
+      void onStartWave(waveConfig.sourceFilter ?? null, [QUICK_VIBE_SEEDS[next]]).finally(() => {
+        waveBusy = false;
+      });
+    }
+  }
+
+  function toggleRightMode(target: RightPanelMode) {
+    rightPanelMode = rightPanelMode === target ? 'default' : target;
+  }
   let showMoreMenu = $state(false);
   let showLyrics = $state(false);
   // Свой звук без цензуры (override) для текущего трека
@@ -1582,189 +1616,132 @@
       </div>
     {/if}
     {#if !jamActive}
-      <!-- Левая колонка: Моя волна и Медиатека (скрывается в Jam-комнате и плавно уезжает в Фокус-режиме) -->
-      <aside class="side-panel side-left" aria-hidden={focusMode}>
-        {#if !waveActive}
-          <div class="wave-stub">
-            <div class="wave-stub-icon">
-              <Radio size={20} />
-            </div>
-            <div class="wave-stub-title">{waveCardTitle}</div>
-
-            {#if enabledSources.length > 1}
-              <div class="wave-sources">
-                {#if enabledSources.includes('yandex')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'yandex'}
-                    onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'yandex' })}
-                  >
-                    ЯМ
-                  </button>
-                {/if}
-                {#if enabledSources.includes('soundcloud')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'soundcloud'}
-                    onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'soundcloud' })}
-                  >
-                    SC
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class:active={waveConfig.sourceFilter === null}
-                  onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: null })}
-                >
-                  Микс
-                </button>
-              </div>
+      <!-- Левая колонка: Моя волна (на общем динамическом фоне) и Медиатека / Расширенные настройки -->
+      <aside class="side-panel side-left silk-left" aria-hidden={focusMode}>
+        <div class="silk-wave-header">
+          <div class="silk-wave-title-wrap">
+            {#if waveActive}
+              <span class="wave-live-dot"></span>
             {/if}
-
-            <button type="button" class="wave-tune-toggle" onclick={() => (showWaveTuning = !showWaveTuning)}>
-              <ChevronDown size={12} class={showWaveTuning ? 'open' : ''} />
-              <span>Настроить волну{waveTuneCount > 0 ? ` (${waveTuneCount})` : ''}</span>
+            <span class="silk-wave-title">{waveCardTitle}</span>
+          </div>
+          <div class="wave-head-acts">
+            {#if waveActive}
+              <button
+                type="button"
+                class="wave-gear"
+                onclick={onResetWave}
+                title="Сбросить волну"
+                aria-label="Сбросить волну"
+              >
+                <RotateCcw size={12} />
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="wave-gear"
+              class:on={showWaveSettings}
+              onclick={() => (showWaveSettings = !showWaveSettings)}
+              title="Настройки волны"
+              aria-label="Настройки волны"
+            >
+              <SlidersHorizontal size={12} />
             </button>
-            {#if showWaveTuning}
-              {@render waveSettings()}
-            {/if}
+          </div>
+        </div>
 
-            <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={() => launchWave()}>
-              <Sparkles size={14} />
-              <span>{waveBusy ? 'Подбираем треки...' : 'Включить волну'}</span>
+        <SilkWaveDial
+          mode={quickVibeMode}
+          {waveActive}
+          {isPlaying}
+          busy={waveBusy}
+          ramSaver={ramSaverEnabled}
+          onSelectMode={handleQuickVibeSelect}
+          onToggleWave={() => void launchWave()}
+        />
+
+        {#if enabledSources.length > 1}
+          <div class="silk-source-row">
+            {#if enabledSources.includes('yandex')}
+              <button
+                type="button"
+                class="silk-src-pill"
+                class:active={waveConfig.sourceFilter === 'yandex'}
+                onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'yandex' })}
+              >
+                <span class="silk-src-dot ym"></span>
+                <span>Яндекс Музыка</span>
+              </button>
+            {/if}
+            {#if enabledSources.includes('soundcloud')}
+              <button
+                type="button"
+                class="silk-src-pill"
+                class:active={waveConfig.sourceFilter === 'soundcloud'}
+                onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'soundcloud' })}
+              >
+                <span class="silk-src-dot sc"></span>
+                <span>SC</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="silk-src-pill"
+              class:active={waveConfig.sourceFilter === null}
+              onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: null })}
+            >
+              <span>Микс</span>
             </button>
           </div>
         {:else}
-          <div class="wave-stub active-wave">
-            <div class="wave-card-top">
-              <span class="wave-live-pill">
-                <span class="wave-live-dot"></span>
-                {waveCardTitle}
-              </span>
-              <div class="wave-head-acts">
-                <button
-                  type="button"
-                  class="wave-gear"
-                  onclick={onResetWave}
-                  title="Сбросить волну"
-                  aria-label="Сбросить волну"
-                >
-                  <RotateCcw size={12} />
-                </button>
-                <button
-                  type="button"
-                  class="wave-gear"
-                  class:on={showWaveSettings}
-                  onclick={() => (showWaveSettings = !showWaveSettings)}
-                  title="Настройки волны"
-                  aria-label="Настройки волны"
-                >
-                  <SlidersHorizontal size={12} />
-                </button>
-              </div>
-            </div>
-            {#if enabledSources.length > 1}
-              <div class="wave-sources">
-                {#if enabledSources.includes('yandex')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'yandex'}
-                    onclick={() => {
-                      onWaveConfigChange({ ...waveConfig, sourceFilter: 'yandex' });
-                      void launchWave('yandex');
-                    }}
-                  >
-                    ЯМ
-                  </button>
-                {/if}
-                {#if enabledSources.includes('soundcloud')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'soundcloud'}
-                    onclick={() => {
-                      onWaveConfigChange({ ...waveConfig, sourceFilter: 'soundcloud' });
-                      void launchWave('soundcloud');
-                    }}
-                  >
-                    SC
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class:active={waveConfig.sourceFilter === null}
-                  onclick={() => {
-                    onWaveConfigChange({ ...waveConfig, sourceFilter: null });
-                    void launchWave(null);
-                  }}
-                >
-                  Микс
-                </button>
-              </div>
-            {/if}
-            <div class="wave-stub-icon" class:spinning={isPlaying}>
-              <Radio size={22} />
-            </div>
-            <div class="wave-stub-title">Волна активна</div>
-            <p class="wave-stub-desc">
-              {effectiveWaveSource === 'soundcloud'
-                ? 'SoundWave: похожие треки, жанры и фидбэк без повторов.'
-                : effectiveWaveSource === 'yandex'
-                  ? 'Бесконечный поток музыки под ваш вкус и настроение.'
-                  : 'Бесконечный поток подбирается автоматически без повторов.'}
-            </p>
-
-            {#if showWaveSettings}
-              {@render waveSettings()}
-            {/if}
-
-            <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={() => launchWave()}>
-              <Sparkles size={14} />
-              <span>{waveBusy ? 'Подбираем...' : 'Применить и обновить'}</span>
-            </button>
+          <div class="silk-source-single">
+            <span class="silk-src-dot ym"></span>
+            <span>{effectiveWaveSource === 'soundcloud' ? 'SoundCloud' : 'Яндекс Музыка'}</span>
           </div>
         {/if}
 
-        <div class="lib-quick-card">
-          <div class="lib-quick-head">
-            <div class="lib-quick-title">
-              <Library size={14} />
-              <span>Медиатека</span>
-            </div>
-            <span class="lib-quick-count">{collectionTracks.length} тр.</span>
-          </div>
-          <div class="lib-quick-sub">
-            {#if collectionTracks.length > 0}
-              Любимые ({likedTracks.length}) · Плейлисты ({totalPlaylistsCount ?? localPlaylists.length})
-            {:else}
-              Лайкните треки или добавьте плейлисты
-            {/if}
-          </div>
-          <button
-            type="button"
-            class="lib-rand-btn"
-            disabled={collectionTracks.length === 0}
-            onclick={playRandomFromCollection}
-            title="Включить случайный трек из вашей коллекции"
-          >
-            <Shuffle size={14} />
-            <span>Случайный трек</span>
+        {#if !showWaveSettings}
+          <button type="button" class="silk-wave-cta" disabled={waveBusy} onclick={() => launchWave()}>
+            <Play size={13} fill="currentColor" />
+            <span>{waveBusy ? 'Подбираем...' : waveActive ? 'Обновить волну' : 'Включить волну'}</span>
           </button>
-        </div>
 
-        <div class="lib-quick-card">
-          <div class="lib-quick-head">
-            <div class="lib-quick-title">
-              <Sparkles size={14} />
-              <span>Быстрый вайб</span>
+          <div class="silk-lib-section">
+            <div class="silk-lib-head">
+              <span>Медиатека</span>
+              <span class="silk-lib-arrow">→</span>
             </div>
-            <span class="lib-quick-count">{queue.length} в очереди</span>
+            <div class="silk-lib-list">
+              <div class="silk-lib-row">
+                <span class="silk-lib-row-l"><Heart size={14} /><span>Любимые</span></span>
+                <span class="silk-lib-count">{likedTracks.length}</span>
+              </div>
+              <div class="silk-lib-row">
+                <span class="silk-lib-row-l"><ListMusic size={14} /><span>Плейлисты</span></span>
+                <span class="silk-lib-count">{totalPlaylistsCount ?? localPlaylists.length}</span>
+              </div>
+              <button
+                type="button"
+                class="silk-lib-row clickable"
+                disabled={collectionTracks.length === 0}
+                onclick={playRandomFromCollection}
+                title="Включить случайный трек из вашей коллекции"
+              >
+                <span class="silk-lib-row-l"><Shuffle size={14} /><span>Случайный трек</span></span>
+              </button>
+            </div>
           </div>
-          <div class="quick-vibe-row">
-            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['mood:energetic'])}>Бодрое</button>
-            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['mood:calm'])}>Чилл</button>
-            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['activity:work'])}>Фокус</button>
+        {:else}
+          <div class="silk-wave-settings-panel">
+            <div class="silk-wave-settings-scroll">
+              {@render waveSettings()}
+            </div>
+            <button type="button" class="silk-wave-cta" disabled={waveBusy} onclick={() => launchWave()}>
+              <Play size={13} fill="currentColor" />
+              <span>{waveBusy ? 'Подбираем...' : 'Включить волну'}</span>
+            </button>
           </div>
-        </div>
+        {/if}
       </aside>
     {/if}
 
@@ -1778,19 +1755,9 @@
             onclick={toggleGreetingMode}
             title="Нажмите, чтобы переключить приветствие / статус"
           >
-            <span class="np-greeting-ico" class:live={isPlaying}>
-              {#if centerBanner.kind === 'sun'}
-                <Sun size={15} />
-              {:else if centerBanner.kind === 'moon'}
-                <Moon size={15} />
-              {:else}
-                <Sparkles size={15} />
-              {/if}
-            </span>
             <span>{centerBanner.lead}{#if centerBanner.name}<span class="np-greeting-name">{centerBanner.name}</span>{/if}{centerBanner.suffix}</span>
           </button>
         {/key}
-        <div class="np-caption">{sourceLabel}</div>
         {#key track.id}
           <h1
             class="np-heading"
@@ -1840,15 +1807,21 @@
               />
             {/if}
             {#key track.id}
-              <img
-                class="artwork-img"
-                class:media-out={clipMode === 'clip' && !!clipInfo?.streamUrl}
-                src={track.artwork}
-                alt={track.title}
-                style={transitionActive && transitionIncomingTrack?.artwork
-                  ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); will-change: opacity, transform;`
-                  : ''}
-              />
+              {#if track.artwork}
+                <img
+                  class="artwork-img"
+                  class:media-out={clipMode === 'clip' && !!clipInfo?.streamUrl}
+                  src={track.artwork}
+                  alt={track.title}
+                  style={transitionActive && transitionIncomingTrack?.artwork
+                    ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); will-change: opacity, transform;`
+                    : ''}
+                />
+              {:else}
+                <div class="artwork-img artwork-placeholder">
+                  <Music2 size={56} />
+                </div>
+              {/if}
             {/key}
             {#if transitionActive && transitionIncomingTrack?.artwork}
               <img
@@ -1946,6 +1919,9 @@
         {/key}
 
         <div class="meta-line">
+          {#if (displayTrack ?? track).explicit || censorAvailable}
+            <span class="explicit-badge" title="Explicit">E</span>
+          {/if}
           {#if track.album}
             <button
               type="button"
@@ -1960,17 +1936,15 @@
             <span>·</span>
             <span>{track.releaseYear}</span>
           {/if}
-          {#if track.genre}
-            <span>·</span>
-            <span>{formatGenre(track.genre)}</span>
-          {/if}
+          <span>·</span>
+          <SourceBadge source={(displayTrack ?? track).source} showLabel={true} />
           {#if track.rating !== null}
             <span>·</span>
             <span class="rating"><Star size={11} fill="currentColor" /> {track.rating.toFixed(1)}</span>
           {/if}
         </div>
 
-        <!-- Прогресс трека (MD3 Expressive) + компактные действия: Лайк | Прогресс | Громкость | Текст | Три точки -->
+        <!-- Waveform progress bar Silk + компактные действия -->
         <div class="wave-pill-row">
           <button
             type="button"
@@ -1993,7 +1967,8 @@
             <ThumbsDown size={13} />
           </button>
 
-          <ProgressBarMD3
+          <WaveformProgressBar
+            trackId={track.id}
             {positionSec}
             durationSec={displayDurationSec}
             {isPlaying}
@@ -2204,35 +2179,25 @@
           </div>
         </div>
 
-        {#if showDebugHud && mix?.enabled && hybridDiag}
-          {@const remToMix =
-            hybridDiag.plannedTriggerSec !== null && !hybridDiag.mixingActive
-              ? Math.max(0, Math.round(hybridDiag.plannedTriggerSec - positionSec))
-              : null}
-          <div class="automix-diag-strip">
-            {#if hybridDiag.mixingActive}
-              <span class="am-badge mixing">MIXING {mixingProgressPct}%</span>
-            {:else if remToMix !== null}
-              <span class="am-badge">MIX −{remToMix}s</span>
-            {/if}
-            <span class="am-meta">{hybridDiag.strategy}{hybridDiag.activeEffect ? ` · ${hybridDiag.activeEffect}` : ''}</span>
-            <span class="am-meta">{hybridDiag.requestedPlanner}→{hybridDiag.executedPlanner}</span>
-            <span class="am-meta">A:{hybridDiag.analysisReadinessA} B:{hybridDiag.analysisReadinessB}</span>
-            {#if hybridDiag.timingErrorMs !== null}
-              <span class="am-meta">err {hybridDiag.timingErrorMs}ms</span>
-            {/if}
-            {#if hybridDiag.fallbackReason}
-              <span class="am-fallback" title={hybridDiag.fallbackReason}>{hybridDiag.fallbackReason}</span>
-            {/if}
-          </div>
-        {/if}
-
-        <!-- Центральное управление: идеально отцентрировано по обложке -->
+        <!-- Центральное управление: Повтор | Назад | Play/Pause | Вперёд | Перемешать -->
         <div class="transport">
-          <div class="transport-side left"></div>
           <div class="transport-core">
+            <button
+              type="button"
+              class="t-btn"
+              class:active={repeat !== 'off'}
+              onclick={onCycleRepeat}
+              title="Повтор"
+              aria-label="Повтор"
+            >
+              {#if repeat === 'one'}
+                <Repeat1 size={17} />
+              {:else}
+                <Repeat size={17} />
+              {/if}
+            </button>
             <button type="button" class="t-btn" onclick={onPrev} aria-label="Предыдущий трек">
-              <SkipBack size={18} />
+              <SkipBack size={19} fill="currentColor" />
             </button>
             <button
               type="button"
@@ -2241,32 +2206,26 @@
               aria-label={isPlaying ? 'Пауза' : 'Воспроизвести'}
             >
               {#if isPlaying}
-                <Pause size={20} fill="currentColor" />
+                <Pause size={22} fill="currentColor" />
               {:else}
-                <Play size={20} fill="currentColor" />
+                <Play size={22} fill="currentColor" />
               {/if}
             </button>
             <button type="button" class="t-btn" onclick={onNext} aria-label="Следующий трек">
-              <SkipForward size={18} />
+              <SkipForward size={19} fill="currentColor" />
             </button>
-          </div>
-          <div class="transport-side right">
             <button
               type="button"
               class="t-btn"
-              class:active={playbackModeInfo.active}
+              class:active={playbackModeInfo.active || shuffle}
               onclick={onCyclePlaybackMode}
               title="Режим воспроизведения: {playbackModeInfo.label} (нажмите для смены)"
               aria-label="Режим воспроизведения"
             >
               {#if orderMode === 'smartMix'}
-                <Sparkles size={15} />
-              {:else if shuffle || orderMode === 'shuffle'}
-                <Shuffle size={15} />
-              {:else if repeat === 'one'}
-                <Repeat1 size={15} />
+                <Sparkles size={17} />
               {:else}
-                <Repeat size={15} />
+                <Shuffle size={17} />
               {/if}
             </button>
           </div>
@@ -2275,9 +2234,9 @@
         <div class="stage-volume">
           <button type="button" class="vol-mute" onclick={toggleMute} aria-label="Mute">
             {#if volume === 0}
-              <VolumeX size={14} />
+              <VolumeX size={15} />
             {:else}
-              <Volume2 size={14} />
+              <Volume2 size={15} />
             {/if}
           </button>
           <input
@@ -2316,106 +2275,279 @@
       {/if}
     </div>
 
-    <!-- Правая колонка: Далее + Настройки звука -->
-    <aside class="side-panel side-right" class:analog-right={layoutStyle === 'modern-analog'} aria-hidden={focusMode}>
+    <!-- Правая колонка: Далее + Быстрые действия Silk -->
+    <aside class="side-panel side-right silk-right" class:analog-right={layoutStyle === 'modern-analog'} aria-hidden={focusMode}>
       <div class="panel-head">
         <span>{waveActive ? 'Далее в волне' : 'Далее'}</span>
-        {#if camelotTransition}
-          <MicroBadge
-            tone={camelotTransition.tone}
-            size="sm"
-            dot
-            tabular
-            title={camelotTransition.title}
-          >
-            {camelotTransition.from} → {camelotTransition.to}
-          </MicroBadge>
-        {/if}
-      </div>
-      <div class="track-stack">
-        {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext.slice(0, queueVisibleLimit)) as item (item.id)}
-          <div
-            class="stack-item"
-            class:dragging={dragQueueId === item.id}
-            class:drag-over={dragOverQueueId === item.id && dragQueueId !== null && dragQueueId !== item.id}
-            data-qid={item.id}
-            role="listitem"
-          >
-            {#if onReorderQueue && !waveActive}
-              <button
-                type="button"
-                class="stack-grip"
-                title="Потяните, чтобы изменить порядок"
-                aria-label="Перетащить трек"
-                onpointerdown={(e) => startQueuePointerDrag(e, item.id)}
-              >
-                <GripVertical size={12} />
-              </button>
-            {/if}
+        <div class="panel-head-right">
+          {#if camelotTransition}
+            <MicroBadge
+              tone={camelotTransition.tone}
+              size="sm"
+              dot
+              tabular
+              title={camelotTransition.title}
+            >
+              {camelotTransition.from} → {camelotTransition.to}
+            </MicroBadge>
+          {/if}
+          {#if upNext.length > 0}
             <button
               type="button"
-              class="stack-cover-btn"
-              onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
-              aria-label={`Воспроизвести ${item.title}`}
+              class="silk-queue-link"
+              class:active={rightPanelMode === 'queue'}
+              onclick={() => toggleRightMode('queue')}
+              title={rightPanelMode === 'queue' ? 'Свернуть очередь' : 'Открыть полную очередь'}
             >
-              <img src={item.artwork} alt={item.title} loading="lazy" decoding="async" draggable="false" />
+              {rightPanelMode === 'queue' ? 'Свернуть' : `Очередь (${upNext.length})`}
             </button>
-            <div class="s-meta">
-              <button
-                type="button"
-                class="s-title-btn"
-                onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
+          {/if}
+        </div>
+      </div>
+
+      <!-- Компактная карточка «Далее» с центрированным веером перекрывающихся обложек -->
+      {#if upNext.length > 0}
+        {@const nextTr = upNext[0]}
+        {@const stackCovers = upNext.slice(0, 3)}
+        <div class="silk-next-hero">
+          <button
+            type="button"
+            class="silk-cover-stack"
+            onclick={() => onPlayTrack(nextTr, undefined, 'Из очереди')}
+            title={`Включить: ${nextTr.title}`}
+            aria-label={`Включить следующий трек ${nextTr.title}`}
+          >
+            {#each stackCovers as cov, idx (cov.id)}
+              {#if cov.artwork}
+                <img
+                  class="silk-stack-img pos-{idx}"
+                  src={cov.artwork}
+                  alt={cov.title}
+                  loading="lazy"
+                />
+              {:else}
+                <span class="silk-stack-img silk-stack-empty pos-{idx}"><Music2 size={16} /></span>
+              {/if}
+            {/each}
+          </button>
+          <div class="silk-next-meta">
+            <button
+              type="button"
+              class="s-title-btn"
+              onclick={() => onPlayTrack(nextTr, undefined, 'Из очереди')}
+            >
+              {nextTr.title}
+            </button>
+            <button
+              type="button"
+              class="s-link"
+              onclick={() => onOpenArtist(nextTr.artist)}
+            >
+              {nextTr.artist}
+            </button>
+          </div>
+        </div>
+      {:else}
+        <div class="silk-next-empty">Очередь пуста — включите «Мою волну» или трек из библиотеки</div>
+      {/if}
+
+      <!-- Быстрые действия: Текст, Звук, Таймер, Артист -->
+      <div class="silk-quick-actions" role="group" aria-label="Быстрые действия">
+        <button
+          type="button"
+          class="silk-qa-btn"
+          class:active={rightPanelMode === 'lyrics'}
+          onclick={() => toggleRightMode('lyrics')}
+          title="Текст песни"
+        >
+          <Quote size={14} />
+          <span>Текст</span>
+        </button>
+        <button
+          type="button"
+          class="silk-qa-btn"
+          class:active={rightPanelMode === 'sound'}
+          onclick={() => toggleRightMode('sound')}
+          title="Звук, EQ и AutoMix"
+        >
+          <Sliders size={14} />
+          <span>Звук</span>
+        </button>
+        <button
+          type="button"
+          class="silk-qa-btn"
+          class:active={rightPanelMode === 'timer' || sleepTimerSec !== null || sleepOnTrackEnd}
+          onclick={() => toggleRightMode('timer')}
+          title="Таймер сна"
+        >
+          <Moon size={14} />
+          <span>
+            {#if sleepTimerSec !== null}
+              {Math.ceil(sleepTimerSec / 60)}м
+            {:else if sleepOnTrackEnd}
+              1 тр.
+            {:else}
+              Таймер
+            {/if}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="silk-qa-btn"
+          class:active={rightPanelMode === 'artist'}
+          disabled={!track || !primaryArtistName}
+          onclick={() => toggleRightMode('artist')}
+          title="Об исполнителе"
+        >
+          <User size={14} />
+          <span>Артист</span>
+        </button>
+      </div>
+
+      <!-- Раскрывающийся блок внутри правой колонки -->
+      {#if rightPanelMode === 'queue'}
+        <div class="silk-right-drawer">
+          <div class="track-stack">
+            {#each upNext.slice(0, queueVisibleLimit) as item (item.id)}
+              <div
+                class="stack-item"
+                class:dragging={dragQueueId === item.id}
+                class:drag-over={dragOverQueueId === item.id && dragQueueId !== null && dragQueueId !== item.id}
+                data-qid={item.id}
+                role="listitem"
               >
-                {item.title}
-              </button>
-              <div class="s-artist">
-                <button
-                  type="button"
-                  class="s-link"
-                  onclick={() => onOpenArtist(item.artist)}
-                >
-                  {item.artist}
-                </button>
-                {#if item.album && onOpenAlbum}
-                  <span class="s-sep">·</span>
+                {#if onReorderQueue && !waveActive}
                   <button
                     type="button"
-                    class="s-link"
-                    onclick={() => onOpenAlbum(item.artist, item.album!)}
-                    title={`Открыть альбом «${item.album}»`}
+                    class="stack-grip"
+                    title="Потяните, чтобы изменить порядок"
+                    aria-label="Перетащить трек"
+                    onpointerdown={(e) => startQueuePointerDrag(e, item.id)}
                   >
-                    {item.album}
+                    <GripVertical size={12} />
                   </button>
                 {/if}
-                <AiBadge show={behavior.aiLabels && isAiTrack(item.id)} />
+                <button
+                  type="button"
+                  class="stack-cover-btn"
+                  onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
+                  aria-label={`Воспроизвести ${item.title}`}
+                >
+                  <img src={item.artwork} alt={item.title} loading="lazy" decoding="async" draggable="false" />
+                </button>
+                <div class="s-meta">
+                  <button
+                    type="button"
+                    class="s-title-btn"
+                    onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
+                  >
+                    {item.title}
+                  </button>
+                  <div class="s-artist">
+                    <button
+                      type="button"
+                      class="s-link"
+                      onclick={() => onOpenArtist(item.artist)}
+                    >
+                      {item.artist}
+                    </button>
+                    {#if item.album && onOpenAlbum}
+                      <span class="s-sep">·</span>
+                      <button
+                        type="button"
+                        class="s-link"
+                        onclick={() => onOpenAlbum(item.artist, item.album!)}
+                        title={`Открыть альбом «${item.album}»`}
+                      >
+                        {item.album}
+                      </button>
+                    {/if}
+                    <AiBadge show={behavior.aiLabels && isAiTrack(item.id)} />
+                  </div>
+                </div>
+                <span class="s-dur">{formatDuration(item.duration)}</span>
+                {#if onRemoveFromQueue && !waveActive}
+                  <button
+                    type="button"
+                    class="stack-del-btn"
+                    onclick={() => onRemoveFromQueue(item.id)}
+                    title="Убрать из очереди"
+                    aria-label="Убрать из очереди"
+                  >
+                    <X size={12} />
+                  </button>
+                {/if}
               </div>
-            </div>
-            <span class="s-dur">{formatDuration(item.duration)}</span>
-            {#if onRemoveFromQueue && !waveActive}
+            {/each}
+            {#if upNext.length > queueVisibleLimit}
               <button
                 type="button"
-                class="stack-del-btn"
-                onclick={() => onRemoveFromQueue(item.id)}
-                title="Убрать из очереди"
-                aria-label="Убрать из очереди"
+                class="queue-more-btn"
+                onclick={() => (queueVisibleLimit += 60)}
               >
-                <X size={12} />
+                Показать ещё (+{Math.min(60, upNext.length - queueVisibleLimit)} из {upNext.length - queueVisibleLimit})
               </button>
             {/if}
           </div>
-        {/each}
-        {#if layoutStyle !== 'modern-analog' && upNext.length > queueVisibleLimit}
-          <button
-            type="button"
-            class="queue-more-btn"
-            onclick={() => (queueVisibleLimit += 60)}
-          >
-            Показать ещё (+{Math.min(60, upNext.length - queueVisibleLimit)} из {upNext.length - queueVisibleLimit})
+          {#if recentTracks.length > 0}
+            <div class="silk-history-head">Недавно играли</div>
+            <div class="track-stack">
+              {#each recentTracks.slice(0, 6) as hist (hist.id)}
+                <div class="stack-item">
+                  <button
+                    type="button"
+                    class="stack-cover-btn"
+                    onclick={() => onPlayTrack(hist, undefined, 'Из истории')}
+                    aria-label={`Воспроизвести ${hist.title}`}
+                  >
+                    <img src={hist.artwork} alt={hist.title} loading="lazy" decoding="async" />
+                  </button>
+                  <div class="s-meta">
+                    <button type="button" class="s-title-btn" onclick={() => onPlayTrack(hist, undefined, 'Из истории')}>
+                      {hist.title}
+                    </button>
+                    <div class="s-artist">
+                      <button type="button" class="s-link" onclick={() => onOpenArtist(hist.artist)}>
+                        {hist.artist}
+                      </button>
+                    </div>
+                  </div>
+                  <span class="s-dur">{formatDuration(hist.duration)}</span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else if rightPanelMode === 'lyrics' && track}
+        <div class="silk-right-drawer silk-lyrics-drawer">
+          <LyricsPanel {track} {positionSec} {isPlaying} {onSeek} />
+        </div>
+      {:else if rightPanelMode === 'timer'}
+        <div class="silk-right-drawer silk-timer-box">
+          <div class="silk-timer-head">
+            <span class="silk-timer-title"><Moon size={13} /><span>Таймер сна</span></span>
+            <div class="silk-timer-head-r">
+              {#if sleepTimerSec !== null}
+                <span class="silk-timer-rem">{Math.floor(sleepTimerSec / 60)}:{String(sleepTimerSec % 60).padStart(2, '0')}</span>
+              {:else if sleepOnTrackEnd}
+                <span class="silk-timer-rem">После трека</span>
+              {/if}
+              <button type="button" class="silk-timer-close" onclick={() => toggleRightMode('timer')} aria-label="Закрыть таймер">
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+          <div class="silk-timer-pills">
+            <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec <= 15 * 60 && sleepTimerSec > 0} onclick={() => onSetSleepTimer(15)}>15 мин</button>
+            <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec > 15 * 60 && sleepTimerSec <= 30 * 60} onclick={() => onSetSleepTimer(30)}>30 мин</button>
+            <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec > 30 * 60} onclick={() => onSetSleepTimer(60)}>1 час</button>
+          </div>
+          <button type="button" class="silk-timer-end-row" class:active={sleepOnTrackEnd} onclick={() => onSetSleepTimer(sleepOnTrackEnd ? null : 'track-end')}>
+            <span>До конца трека</span>
+            <span>→</span>
           </button>
-        {/if}
-      </div>
-
-      {#if track && primaryArtistName}
+        </div>
+      {:else if rightPanelMode === 'artist' && track && primaryArtistName}
         <div class="artist-info-box">
           <div class="artist-info-head">
             <span>Об исполнителе</span>
@@ -2501,108 +2633,108 @@
             </div>
           {/if}
         </div>
-      {/if}
-
-      <div class="dsp-box">
-        <div class="dsp-head">
-          <span>Настройки звука</span>
-          <button type="button" class="dsp-open-btn" onclick={onOpenEqTab}>
-            Эквалайзер →
-          </button>
-        </div>
-        <div class="dsp-grid">
-          <button type="button" class="dsp-tile" class:on={effects.eq_enabled} onclick={onToggleEq}>
-            <span class="dsp-tile-ico"><Sliders size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">EQ</span>
-              <span class="dsp-tile-val">{effects.eq_enabled ? effects.preset : 'Выкл'}</span>
-            </span>
-          </button>
-          <button type="button" class="dsp-tile" class:on={effects.normalize_volume} onclick={onToggleNormalize}>
-            <span class="dsp-tile-ico"><Volume2 size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">Баланс</span>
-              <span class="dsp-tile-val">{effects.normalize_volume ? 'Вкл' : 'Выкл'}</span>
-            </span>
-          </button>
-          <button type="button" class="dsp-tile" class:on={effects.spatial_audio} onclick={onToggleSpatial}>
-            <span class="dsp-tile-ico"><Sparkles size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">3D-сцена</span>
-              <span class="dsp-tile-val">{effects.spatial_audio ? 'Вкл' : 'Выкл'}</span>
-            </span>
-          </button>
-          <button type="button" class="dsp-tile" class:on={mix.enabled} onclick={onToggleMix}>
-            <span class="dsp-tile-ico"><Shuffle size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">Mix</span>
-              <span class="dsp-tile-val">
-                {mix.enabled ? (djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]) : 'Выкл'}
-              </span>
-            </span>
-          </button>
-          <button
-            type="button"
-            class="dsp-tile dsp-tile-wide"
-            class:on={vibeMode !== 'off' || showSpeedPitchPop}
-            onclick={() => (showSpeedPitchPop = !showSpeedPitchPop)}
-          >
-            <span class="dsp-tile-ico"><Gauge size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">Темп / Vibe</span>
-              <span class="dsp-tile-val">
-                {#if vibeMode === 'off'}
-                  Обычный
-                {:else if vibeMode === 'auto'}
-                  Авто → {vibeEffective === 'slowed' ? 'Slowed' : 'Nightcore'} {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
-                {:else if vibeMode === 'slowed'}
-                  Slowed + Reverb · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
-                {:else}
-                  Nightcore · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
-                {/if}
-              </span>
-            </span>
-          </button>
-        </div>
-        {#if showSpeedPitchPop}
-          {@const semi = vibeEffective === 'off' ? 0 : Math.round(12 * Math.log2(vibeRate) * 10) / 10}
-          <div class="dsp-vibe-pop">
-            <div class="dsp-vibe-seg">
-              {#each [
-                { id: 'off', lbl: 'Обычный' },
-                { id: 'slowed', lbl: 'Slowed' },
-                { id: 'nightcore', lbl: 'Nightcore' },
-                { id: 'auto', lbl: 'Авто' },
-              ] as opt (opt.id)}
-                <button
-                  type="button"
-                  class="dsp-vibe-opt"
-                  class:active={vibeMode === opt.id}
-                  onclick={() => onVibeChange(opt.id as VibePreset)}
-                >
-                  {opt.lbl}
-                </button>
-              {/each}
-            </div>
-
-            {#if vibeEffective !== 'off'}
-              {@const isSlow = vibeEffective === 'slowed'}
-              <div class="dsp-vibe-slider-head">
-                <span>{isSlow ? 'Slowed + Reverb' : 'Nightcore (скорость ↔ тон)'}</span>
-                <b>{vibeRate.toFixed(2).replace(/\.?0+$/, '')}X · {semi > 0 ? `+${semi}` : semi} ст</b>
-              </div>
-              <RadixSlider
-                value={vibeRate}
-                min={isSlow ? 0.72 : 1.06}
-                max={isSlow ? 0.95 : 1.38}
-                step={0.01}
-                ariaLabel="Сила эффекта"
-                onValueChange={(v) => onVibeChange(vibeMode, v)}
-              />
-            {/if}
+      {:else if rightPanelMode === 'sound'}
+        <div class="dsp-box">
+          <div class="dsp-head">
+            <span>Настройки звука</span>
+            <button type="button" class="dsp-open-btn" onclick={onOpenEqTab}>
+              Эквалайзер →
+            </button>
           </div>
-        {/if}
-      </div>
+          <div class="dsp-grid">
+            <button type="button" class="dsp-tile" class:on={effects.eq_enabled} onclick={onToggleEq}>
+              <span class="dsp-tile-ico"><Sliders size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">EQ</span>
+                <span class="dsp-tile-val">{effects.eq_enabled ? effects.preset : 'Выкл'}</span>
+              </span>
+            </button>
+            <button type="button" class="dsp-tile" class:on={effects.normalize_volume} onclick={onToggleNormalize}>
+              <span class="dsp-tile-ico"><Volume2 size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">Баланс</span>
+                <span class="dsp-tile-val">{effects.normalize_volume ? 'Вкл' : 'Выкл'}</span>
+              </span>
+            </button>
+            <button type="button" class="dsp-tile" class:on={effects.spatial_audio} onclick={onToggleSpatial}>
+              <span class="dsp-tile-ico"><Sparkles size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">3D-сцена</span>
+                <span class="dsp-tile-val">{effects.spatial_audio ? 'Вкл' : 'Выкл'}</span>
+              </span>
+            </button>
+            <button type="button" class="dsp-tile" class:on={mix.enabled} onclick={onToggleMix}>
+              <span class="dsp-tile-ico"><Shuffle size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">Mix</span>
+                <span class="dsp-tile-val">
+                  {mix.enabled ? (djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]) : 'Выкл'}
+                </span>
+              </span>
+            </button>
+            <button
+              type="button"
+              class="dsp-tile dsp-tile-wide"
+              class:on={vibeMode !== 'off' || showSpeedPitchPop}
+              onclick={() => (showSpeedPitchPop = !showSpeedPitchPop)}
+            >
+              <span class="dsp-tile-ico"><Gauge size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">Темп / Vibe</span>
+                <span class="dsp-tile-val">
+                  {#if vibeMode === 'off'}
+                    Обычный
+                  {:else if vibeMode === 'auto'}
+                    Авто → {vibeEffective === 'slowed' ? 'Slowed' : 'Nightcore'} {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                  {:else if vibeMode === 'slowed'}
+                    Slowed + Reverb · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                  {:else}
+                    Nightcore · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                  {/if}
+                </span>
+              </span>
+            </button>
+          </div>
+          {#if showSpeedPitchPop}
+            {@const semi = vibeEffective === 'off' ? 0 : Math.round(12 * Math.log2(vibeRate) * 10) / 10}
+            <div class="dsp-vibe-pop">
+              <div class="dsp-vibe-seg">
+                {#each [
+                  { id: 'off', lbl: 'Обычный' },
+                  { id: 'slowed', lbl: 'Slowed' },
+                  { id: 'nightcore', lbl: 'Nightcore' },
+                  { id: 'auto', lbl: 'Авто' },
+                ] as opt (opt.id)}
+                  <button
+                    type="button"
+                    class="dsp-vibe-opt"
+                    class:active={vibeMode === opt.id}
+                    onclick={() => onVibeChange(opt.id as VibePreset)}
+                  >
+                    {opt.lbl}
+                  </button>
+                {/each}
+              </div>
+
+              {#if vibeEffective !== 'off'}
+                {@const isSlow = vibeEffective === 'slowed'}
+                <div class="dsp-vibe-slider-head">
+                  <span>{isSlow ? 'Slowed + Reverb' : 'Nightcore (скорость ↔ тон)'}</span>
+                  <b>{vibeRate.toFixed(2).replace(/\.?0+$/, '')}X · {semi > 0 ? `+${semi}` : semi} ст</b>
+                </div>
+                <RadixSlider
+                  value={vibeRate}
+                  min={isSlow ? 0.72 : 1.06}
+                  max={isSlow ? 0.95 : 1.38}
+                  step={0.01}
+                  ariaLabel="Сила эффекта"
+                  onValueChange={(v) => onVibeChange(vibeMode, v)}
+                />
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
     </aside>
   </section>
 
@@ -2671,9 +2803,9 @@
     min-height: 0;
     overflow: hidden;
     display: grid;
-    grid-template-columns: 248px 1fr 258px;
-    gap: 18px;
-    padding: 14px 20px 10px;
+    grid-template-columns: clamp(238px, 18.5vw, 326px) 1fr clamp(248px, 19.5vw, 344px);
+    gap: clamp(16px, 2vw, 36px);
+    padding: clamp(12px, 1.8vh, 22px) clamp(18px, 2.4vw, 36px) clamp(10px, 1.4vh, 18px);
     align-items: stretch;
     transition:
       grid-template-columns 380ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -3399,25 +3531,21 @@
   .np-greeting {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 4px 10px;
+    gap: 4px;
+    padding: 2px 6px;
     border: none;
-    border-radius: 999px;
     background: transparent;
-    font-size: clamp(20px, 2.1vw, 27px);
-    font-weight: 600;
-    color: rgba(255, 255, 255, 0.92);
-    letter-spacing: -0.02em;
-    margin-bottom: 18px;
+    font-size: clamp(14px, 1.1vw, 20px);
+    font-weight: 500;
+    color: var(--text-secondary);
+    letter-spacing: -0.01em;
+    margin-bottom: clamp(2px, 0.5vh, 6px);
     cursor: pointer;
-    text-shadow: 0 3px 20px rgba(0, 0, 0, 0.85), 0 1px 4px rgba(0, 0, 0, 0.9);
-    animation: greetIn 0.35s ease;
-    transition: transform 0.15s ease, opacity 0.15s ease;
+    transition: opacity 0.15s ease;
   }
 
   .np-greeting:hover {
-    opacity: 0.95;
-    transform: translateY(-1px);
+    opacity: 0.9;
   }
 
   .np-greeting-ico {
@@ -3469,14 +3597,21 @@
   }
 
   .np-heading {
-    font-size: clamp(24px, 2.8vw, 34px);
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(28px, 3.1vw, 54px);
     font-weight: 700;
     letter-spacing: -0.025em;
     text-align: center;
-    max-width: 520px;
+    max-width: min(680px, 100%);
     line-height: 1.12;
-    margin-bottom: 6px;
-    text-shadow: 0 2px 18px rgba(0, 0, 0, 0.88), 0 1px 4px rgba(0, 0, 0, 0.92);
+    margin-bottom: clamp(8px, 1.4vh, 18px);
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    color: var(--text-primary);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
     animation: trackTextIn 220ms cubic-bezier(0.25, 1, 0.5, 1) both;
   }
 
@@ -3508,8 +3643,8 @@
 
   .artwork-wrap {
     position: relative;
-    width: 260px;
-    height: 260px;
+    width: clamp(220px, 34vh, 370px);
+    height: clamp(220px, 34vh, 370px);
     display: grid;
     place-items: center;
     transition:
@@ -3619,10 +3754,9 @@
   .artist-link {
     border: none;
     background: transparent;
-    font-size: 14px;
+    font-size: clamp(15px, 1.25vw, 23px);
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.92);
-    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.88), 0 1px 3px rgba(0, 0, 0, 0.92);
+    color: var(--text-primary);
     cursor: pointer;
     padding: 0;
     transition: color 0.14s ease;
@@ -4096,9 +4230,9 @@
   .wave-pill-row {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     width: 100%;
-    max-width: 500px;
+    max-width: clamp(440px, 36vw, 640px);
   }
 
   .circle-act {
@@ -4127,11 +4261,10 @@
   }
 
   .transport {
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;
+    display: flex;
     align-items: center;
+    justify-content: center;
     width: 100%;
-    max-width: 440px;
     gap: 12px;
   }
 
@@ -4139,7 +4272,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 14px;
+    gap: clamp(14px, 1.4vw, 22px);
   }
 
   .transport-side {
@@ -4177,8 +4310,7 @@
 
   .t-btn.active {
     color: var(--accent-text, var(--accent));
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
-    box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 28%, transparent);
+    background: transparent;
   }
 
   .more-popover {
@@ -4198,8 +4330,8 @@
   }
 
   .t-play {
-    width: 48px;
-    height: 48px;
+    width: clamp(46px, 3.1vw, 58px);
+    height: clamp(46px, 3.1vw, 58px);
     border-radius: 50%;
     border: none;
     background: #fff;
@@ -4221,12 +4353,11 @@
   .stage-volume {
     display: flex;
     align-items: center;
-    gap: 9px;
-    width: 214px;
-    padding: 5px 12px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    gap: 8px;
+    width: 176px;
+    padding: 2px 0;
+    background: transparent;
+    border: none;
   }
 
   .vol-mute {
@@ -5044,5 +5175,537 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* ── Silk Redesign Additions ─────────────────────────────── */
+  .silk-left {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    gap: 12px;
+    justify-content: flex-start;
+  }
+
+  .silk-wave-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 2px 2px 0;
+  }
+
+  .silk-wave-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .silk-wave-title {
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(15px, 1.2vw, 22px);
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-wave-settings-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    flex: 1;
+    min-height: 0;
+    padding: 4px 0 0;
+    background: transparent;
+    border: none;
+  }
+
+  .silk-wave-settings-scroll {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-right: 2px;
+  }
+
+  .silk-source-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .silk-src-pill,
+  .silk-source-single {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .silk-src-pill {
+    cursor: pointer;
+  }
+
+  .silk-src-pill.active {
+    color: var(--text-primary);
+    background: rgba(255, 245, 242, 0.06);
+  }
+
+  .silk-src-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #f5c542;
+    flex-shrink: 0;
+  }
+
+  .silk-src-dot.sc {
+    background: #ff7733;
+  }
+
+  .silk-wave-cta {
+    width: 100%;
+    height: 38px;
+    border-radius: 999px;
+    border: none;
+    background: var(--accent, #ffb1a3);
+    color: #161112;
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+    box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 26%, transparent);
+    transition: transform 0.14s ease, filter 0.14s ease;
+  }
+
+  .silk-wave-cta:hover:not(:disabled) {
+    filter: brightness(1.06);
+    transform: translateY(-1px);
+  }
+
+  .silk-wave-cta:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .silk-lib-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
+  .silk-lib-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(15px, 1.15vw, 21px);
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .silk-lib-arrow {
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+
+  .silk-lib-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .silk-lib-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 2px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: clamp(13px, 0.9vw, 16.5px);
+    font-weight: 500;
+    text-align: left;
+  }
+
+  .silk-lib-row.clickable {
+    cursor: pointer;
+    border-radius: 8px;
+  }
+
+  .silk-lib-row.clickable:hover:not(:disabled) {
+    color: var(--text-primary);
+  }
+
+  .silk-lib-row-l {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .silk-lib-count {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .explicit-badge {
+    display: inline-grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    background: rgba(255, 240, 236, 0.14);
+    border: 1px solid rgba(255, 240, 236, 0.22);
+    color: var(--text-primary);
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+
+  .artwork-placeholder {
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--accent) 18%, var(--bg-elevated)), var(--bg-surface));
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .panel-head-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .silk-queue-link {
+    border: none;
+    background: transparent;
+    color: var(--accent-text, var(--accent));
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  .silk-queue-link:hover,
+  .silk-queue-link.active {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+
+  .wave-pill-row .circle-act {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    width: 28px;
+    height: 28px;
+    color: var(--text-secondary);
+  }
+
+  .wave-pill-row .circle-act:hover {
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--text-primary);
+  }
+
+  .wave-pill-row .circle-act.liked,
+  .wave-pill-row .circle-act.on {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-next-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0 6px;
+  }
+
+  .silk-cover-stack {
+    position: relative;
+    width: clamp(190px, 16vw, 290px);
+    height: clamp(114px, 10vw, 182px);
+    flex-shrink: 0;
+    border: none;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .silk-stack-img {
+    position: absolute;
+    top: 4px;
+    left: 50%;
+    width: clamp(106px, 9.2vw, 172px);
+    height: clamp(106px, 9.2vw, 172px);
+    border-radius: 16px;
+    object-fit: cover;
+    border: 1px solid rgba(255, 240, 236, 0.16);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+    transition: transform 0.22s var(--silk-ease, ease);
+  }
+
+  .silk-stack-img.pos-0 {
+    z-index: 3;
+    transform: translateX(-50%);
+  }
+
+  .silk-stack-img.pos-1 {
+    z-index: 2;
+    width: clamp(88px, 7.6vw, 144px);
+    height: clamp(88px, 7.6vw, 144px);
+    top: clamp(12px, 1vw, 18px);
+    transform: translateX(calc(-50% - clamp(34px, 3vw, 56px))) rotate(-8deg);
+    opacity: 0.78;
+  }
+
+  .silk-stack-img.pos-2 {
+    z-index: 1;
+    width: clamp(88px, 7.6vw, 144px);
+    height: clamp(88px, 7.6vw, 144px);
+    top: clamp(12px, 1vw, 18px);
+    transform: translateX(calc(-50% + clamp(34px, 3vw, 56px))) rotate(8deg);
+    opacity: 0.78;
+  }
+
+  .silk-cover-stack:hover .silk-stack-img.pos-0 {
+    transform: translateX(-50%) translateY(-2px);
+  }
+
+  .silk-stack-empty {
+    display: grid;
+    place-items: center;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+  }
+
+  .silk-next-meta {
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 2px;
+  }
+
+  .silk-next-meta .s-title-btn {
+    text-align: center;
+    font-size: clamp(14.5px, 1.05vw, 19px);
+    font-weight: 700;
+  }
+
+  .silk-next-meta .s-link {
+    font-size: clamp(12.5px, 0.85vw, 15px);
+  }
+
+  .meta-line :global(.micro-badge),
+  .meta-line :global(.src-badge),
+  .meta-line :global(.source-badge) {
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    color: var(--text-secondary) !important;
+    font-size: inherit !important;
+    font-weight: 500 !important;
+  }
+
+  .silk-next-empty {
+    padding: 12px;
+    border-radius: 14px;
+    background: rgba(255, 245, 242, 0.03);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .silk-quick-actions {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 2px;
+    padding: 4px;
+    border-radius: 16px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 245, 242, 0.045);
+  }
+
+  .silk-qa-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 8px 4px;
+    border-radius: 12px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .silk-qa-btn:hover:not(:disabled) {
+    background: rgba(255, 245, 242, 0.07);
+    color: var(--text-primary);
+  }
+
+  .silk-qa-btn.active {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-qa-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .silk-right-drawer {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .silk-lyrics-drawer {
+    padding: 10px;
+    border-radius: 16px;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .silk-timer-box {
+    flex: 0 0 auto;
+    padding: 12px 14px;
+    border-radius: 16px;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--border-subtle);
+    gap: 10px;
+  }
+
+  .silk-timer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .silk-timer-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .silk-timer-head-r {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .silk-timer-close {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+
+  .silk-timer-close:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .silk-timer-rem {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent-text, var(--accent));
+    font-variant-numeric: tabular-nums;
+  }
+
+  .silk-timer-pills {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+
+  .silk-timer-pills .seg-btn {
+    padding: 7px 6px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 245, 242, 0.05);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .silk-timer-pills .seg-btn.active {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-timer-end-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 245, 242, 0.03);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .silk-timer-end-row.active {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-history-head {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    margin-top: 6px;
   }
 </style>
