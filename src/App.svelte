@@ -58,6 +58,7 @@
   } from 'lucide-svelte';
 
   import DetailsView from './lib/components/DetailsView.svelte';
+  import SilkFloatingDock, { type DockTab } from './lib/components/SilkFloatingDock.svelte';
   import LibraryView from './lib/components/LibraryView.svelte';
   import SearchView from './lib/components/SearchView.svelte';
   import PlaylistsView from './lib/components/PlaylistsView.svelte';
@@ -5803,156 +5804,9 @@
     </div>
   </header>
 
-  <!-- Тело: узкий icon-rail слева + основная область -->
+  <!-- Тело: основная область + плавающий Silk Dock -->
   <div class="body-frame" class:mini-hidden={miniMode}>
-    <nav class="icon-rail" class:expanded={railExpanded} aria-label="Основная навигация">
-      <button
-        type="button"
-        class="rail-btn rail-toggle"
-        onclick={toggleRail}
-        data-tip={railExpanded ? 'Свернуть меню' : 'Развернуть меню'}
-        aria-label={railExpanded ? 'Свернуть меню' : 'Развернуть меню'}
-      >
-        <span class="rail-icon">
-          {#if railExpanded}
-            <PanelLeftClose size={17} />
-          {:else}
-            <PanelLeftOpen size={17} />
-          {/if}
-        </span>
-        <span class="rail-label">Свернуть</span>
-      </button>
-
-      <div class="rail-divider"></div>
-
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'details'}
-        onclick={() => goTab('details')}
-        data-tip="Сейчас играет"
-      >
-        <span class="rail-icon"><Disc3 size={18} /></span>
-        <span class="rail-label">Сейчас играет</span>
-      </button>
-      {#if !jamRoom.connected}
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'trends'}
-          onclick={() => goTab('trends')}
-          data-tip="Тренды и новинки"
-        >
-          <span class="rail-icon"><Flame size={18} /></span>
-          <span class="rail-label">Тренды</span>
-        </button>
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'snippets'}
-          onclick={() => goTab('snippets')}
-          data-tip="Сниппеты · превью"
-        >
-          <span class="rail-icon"><Zap size={18} /></span>
-          <span class="rail-label">Сниппеты</span>
-        </button>
-      {/if}
-      {#if !jamRoom.connected}
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'library'}
-          onclick={() => goTab('library')}
-          data-tip="Библиотека"
-        >
-          <span class="rail-icon"><Library size={18} /></span>
-          <span class="rail-label">Библиотека</span>
-        </button>
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'playlists'}
-          onclick={() => goTab('playlists')}
-          data-tip="Плейлисты"
-        >
-          <span class="rail-icon"><ListMusic size={18} /></span>
-          <span class="rail-label">Плейлисты</span>
-        </button>
-
-      {/if}
-
-      <div class="rail-divider"></div>
-
-      {#if !jamRoom.connected}
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'recap'}
-          onclick={() => goTab('recap')}
-          data-tip="Итоги прослушивания"
-        >
-          <span class="rail-icon"><BarChart3 size={18} /></span>
-          <span class="rail-label">Итоги</span>
-        </button>
-      {/if}
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'room'}
-        onclick={() => goTab('room')}
-        data-tip="Общая комната (Jam)"
-      >
-        <span class="rail-icon">
-          <Radio size={18} />
-          {#if jamRoom.connected}
-            <span class="rail-dot"></span>
-          {/if}
-        </span>
-        <span class="rail-label">Jam-комната</span>
-      </button>
-
-
-      <div class="rail-spacer"></div>
-      <div class="rail-divider"></div>
-
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'settings' && settingsInitialTab === 'account'}
-        onclick={() => {
-          settingsInitialTab = 'account';
-          goTab('settings');
-        }}
-        data-tip={sbProfile ? `${sbProfile.username}#${sbProfile.tag}` : 'Профиль Flowly'}
-      >
-        <span class="rail-icon">
-          {#if sbProfile?.avatar_url}
-            <img class="rail-avatar" src={sbProfile.avatar_url} alt={sbProfile.username} />
-          {:else if sbProfile}
-            <span class="rail-initial">{sbProfile.username.slice(0, 1).toUpperCase()}</span>
-          {:else}
-            <User size={18} />
-          {/if}
-        </span>
-        <span class="rail-label">{sbProfile ? sbProfile.username : 'Профиль'}</span>
-      </button>
-
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'settings' && settingsInitialTab !== 'account'}
-        onclick={() => {
-          if (settingsInitialTab === 'account') settingsInitialTab = 'services';
-          goTab('settings');
-        }}
-        data-tip="Настройки и сервисы"
-      >
-        <span class="rail-icon"><Settings size={18} /></span>
-        <span class="rail-label">Настройки</span>
-      </button>
-    </nav>
-
-    <main class="main-area" bind:this={mainAreaEl}>
+    <main class="main-area" class:dock-pad={activeTab !== 'details' || !!activeArtist} bind:this={mainAreaEl}>
       {#if sources.length > 0 && !anyEnabledServiceConnected && activeTab !== 'settings'}
         <div class="global-unauth-banner">
           <div class="global-unauth-copy">
@@ -6102,6 +5956,8 @@
           {sleepOnTrackEnd}
           onSetSleepTimer={setSleepTimer}
           {ramSaverEnabled}
+          onOpenLibrary={() => goTab('library')}
+          onOpenPlaylists={() => goTab('playlists')}
         />
       {:else if !activeArtist && activeTab === 'playlists'}
         <PlaylistsView
@@ -6444,6 +6300,26 @@
 </div>
   </RadixDialog>
       </div>
+
+  <SilkFloatingDock
+    {activeTab}
+    {activeArtist}
+    {settingsInitialTab}
+    jamConnected={jamRoom.connected}
+    profile={sbProfile}
+    hidden={miniMode || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist && activeTab === 'details')}
+    onSelectTab={(tab: DockTab) => {
+      if (tab === 'account') {
+        settingsInitialTab = 'account';
+        goTab('settings');
+      } else if (tab === 'settings') {
+        if (settingsInitialTab === 'account') settingsInitialTab = 'services';
+        goTab('settings');
+      } else {
+        goTab(tab);
+      }
+    }}
+  />
 
   <CommandPalette
     open={showCommandPalette}
@@ -7406,179 +7282,15 @@
     display: flex;
   }
 
-  .icon-rail {
-    position: relative;
-    z-index: 20;
-    width: 72px;
-    flex-shrink: 0;
-    border-right: 1px solid var(--border-subtle);
-    background: color-mix(in srgb, var(--bg-surface) 74%, transparent);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    padding: 12px 10px;
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 5px;
-    transition: width 0.24s var(--silk-ease, cubic-bezier(0.22, 1, 0.36, 1));
-  }
-
-  .icon-rail.expanded {
-    width: 188px;
-  }
-
-  .rail-divider {
-    height: 1px;
-    margin: 5px 6px;
-    background: var(--border-subtle);
-    flex-shrink: 0;
-  }
-
-  .rail-btn {
-    position: relative;
-    width: 100%;
-    height: clamp(38px, 3vw, 42px);
-    border-radius: 10px;
-    border: none;
-    outline: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0;
-    padding: 0;
-    cursor: pointer;
-    transition: background 0.14s ease, color 0.14s ease, transform 0.12s ease;
-  }
-
-  .icon-rail.expanded .rail-btn {
-    justify-content: flex-start;
-    gap: 11px;
-    padding: 0 11px;
-  }
-
-  .rail-btn:focus {
-    outline: none;
-  }
-
-  .rail-btn:focus-visible {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
-  }
-
-  .rail-btn:hover {
-    background: rgba(255, 255, 255, 0.07);
-    color: var(--text-primary);
-  }
-
-  .rail-btn:active {
-    transform: scale(0.97);
-  }
-
-  .rail-btn.active {
-    background: color-mix(in srgb, var(--accent) 13%, rgba(255, 245, 242, 0.02));
-    border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
-    border-radius: 12px;
-    color: var(--accent-text, var(--accent));
-  }
-
-  .rail-btn.active::before {
-    content: '';
-    position: absolute;
-    left: -10px;
-    top: 8px;
-    bottom: 8px;
-    width: 3px;
-    border-radius: 0 4px 4px 0;
-    background: var(--accent);
-    box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 65%, transparent);
-  }
-
-  .rail-toggle {
-    color: var(--text-muted);
-    height: 32px;
-  }
-
-  .rail-icon {
-    position: relative;
-    width: 20px;
-    height: 20px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-
-  .rail-label {
-    display: none;
-    font-size: clamp(12.5px, 0.92vw, 13.5px);
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .icon-rail.expanded .rail-label {
-    display: block;
-  }
-
-  .icon-rail:not(.expanded) .rail-btn[data-tip]:hover::after {
-    content: attr(data-tip);
-    position: absolute;
-    left: calc(100% + 10px);
-    top: 50%;
-    transform: translateY(-50%);
-    padding: 5px 10px;
-    border-radius: 8px;
-    background: rgba(18, 18, 24, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    font-weight: 600;
-    white-space: nowrap;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-    pointer-events: none;
-    z-index: 60;
-  }
-
-  .rail-dot {
-    position: absolute;
-    top: -2px;
-    right: -3px;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #10b981;
-    box-shadow: 0 0 8px #10b981;
-  }
-
-  .rail-avatar {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    object-fit: cover;
-  }
-
-  .rail-initial {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: #0b0b0e;
-    font-size: 11px;
-    font-weight: 800;
-    display: grid;
-    place-items: center;
-  }
-
-  .rail-spacer {
-    flex: 1;
-  }
-
   .main-area {
     flex: 1;
     min-width: 0;
     min-height: 0;
     overflow-y: auto;
+  }
+
+  .main-area.dock-pad {
+    padding-bottom: 92px;
   }
 
   .global-unauth-banner {

@@ -6,7 +6,11 @@
     isPlaying: boolean;
     onSeek: (sec: number) => void;
     mixMarkerSec?: number | null;
+    mixDurationSec?: number | null;
     mixActive?: boolean;
+    mixProgressPct?: number;
+    mixEffect?: string | null;
+    mixNextTrack?: { title: string; artist: string } | null;
     peaks?: number[] | null;
   }
 
@@ -17,7 +21,11 @@
     isPlaying,
     onSeek,
     mixMarkerSec = null,
+    mixDurationSec = null,
     mixActive = false,
+    mixProgressPct = 0,
+    mixEffect = null,
+    mixNextTrack = null,
     peaks = null,
   }: Props = $props();
 
@@ -67,11 +75,25 @@
     dragging && durationSec > 0 ? Math.round((dragPct / 100) * durationSec) : positionSec
   );
 
-  const mixMarkerPct = $derived.by(() => {
+  const mixZone = $derived.by(() => {
     if (mixMarkerSec === null || !Number.isFinite(mixMarkerSec) || durationSec <= 0) return null;
     if (mixMarkerSec <= 0 || mixMarkerSec >= durationSec) return null;
-    return Math.max(0, Math.min(100, (mixMarkerSec / durationSec) * 100));
+    const dur = mixDurationSec && Number.isFinite(mixDurationSec) && mixDurationSec > 0 ? mixDurationSec : 6;
+    const startPct = Math.max(0, Math.min(99, (mixMarkerSec / durationSec) * 100));
+    const endSec = Math.min(durationSec, mixMarkerSec + dur);
+    const endPct = Math.max(startPct + 1.5, Math.min(100, (endSec / durationSec) * 100));
+    return {
+      startPct,
+      widthPct: endPct - startPct,
+      endPct,
+      startSec: mixMarkerSec,
+      durSec: Math.round(dur),
+    };
   });
+
+  const isHoveringMix = $derived(
+    hoverPct !== null && mixZone !== null && hoverPct >= mixZone.startPct && hoverPct <= mixZone.endPct
+  );
 
   function formatTime(sec: number): string {
     const s = Math.max(0, Math.floor(sec));
@@ -140,7 +162,34 @@
     onpointerleave={() => (hoverPct = null)}
     onkeydown={handleKeyDown}
   >
-    {#if hoverPct !== null && durationSec > 0}
+    {#if mixZone !== null}
+      <div
+        class="silk-mix-bracket"
+        class:active={mixActive}
+        style={`left: ${mixZone.startPct}%; width: ${mixZone.widthPct}%;`}
+        aria-hidden="true"
+      >
+        <span class="silk-mix-line">
+          {#if mixActive}
+            <span class="silk-mix-fill" style={`width: ${Math.max(0, Math.min(100, mixProgressPct))}%`}></span>
+          {/if}
+        </span>
+        <span class="silk-mix-lbl">Mix</span>
+      </div>
+    {/if}
+
+    {#if isHoveringMix && mixZone !== null}
+      <div class="silk-mix-tooltip" style={`left: ${mixZone.startPct + mixZone.widthPct / 2}%`}>
+        <div class="smt-head">
+          <span class="smt-dot" class:active={mixActive}></span>
+          <span>{mixEffect || 'AutoMix'}</span>
+        </div>
+        <div class="smt-meta">{formatTime(mixZone.startSec)} · {mixZone.durSec}с</div>
+        {#if mixNextTrack}
+          <div class="smt-next">→ {mixNextTrack.title}</div>
+        {/if}
+      </div>
+    {:else if hoverPct !== null && durationSec > 0}
       <div class="silk-hover-tip" style={`left: ${hoverPct}%`}>
         {formatTime((hoverPct / 100) * durationSec)}
       </div>
@@ -165,15 +214,6 @@
       style={`left: ${displayPct}%`}
       aria-hidden="true"
     ></span>
-
-    {#if mixMarkerPct !== null}
-      <span
-        class="silk-mix-marker"
-        class:active={mixActive}
-        style={`left: ${mixMarkerPct}%`}
-        title={`AutoMix · ${formatTime(mixMarkerSec ?? 0)}`}
-      ></span>
-    {/if}
   </div>
 
   <span class="silk-time right">{formatTime(durationSec)}</span>
@@ -277,19 +317,101 @@
     white-space: nowrap;
   }
 
-  .silk-mix-marker {
+  .silk-mix-bracket {
     position: absolute;
-    top: 2px;
-    bottom: 2px;
-    width: 2px;
-    border-radius: 2px;
-    background: rgba(255, 245, 242, 0.72);
-    transform: translateX(-50%);
+    bottom: -4px;
+    height: 7px;
     pointer-events: none;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
   }
 
-  .silk-mix-marker.active {
+  .silk-mix-line {
+    position: relative;
+    width: 100%;
+    height: 5px;
+    border-left: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
+    border-right: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
+    border-bottom: 1.5px solid color-mix(in srgb, var(--accent) 60%, transparent);
+    border-radius: 0 0 3px 3px;
+    overflow: hidden;
+    transition: border-color 0.25s ease;
+  }
+
+  .silk-mix-bracket.active .silk-mix-line {
+    border-left-color: var(--accent);
+    border-right-color: var(--accent);
+    border-bottom-color: var(--accent);
+  }
+
+  .silk-mix-fill {
+    display: block;
+    height: 100%;
+    background: color-mix(in srgb, var(--accent) 42%, transparent);
+    transition: width 120ms linear;
+  }
+
+  .silk-mix-lbl {
+    margin-top: 1px;
+    font-size: 9px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: color-mix(in srgb, var(--accent-text, var(--accent)) 82%, transparent);
+    line-height: 1;
+  }
+
+  .silk-mix-tooltip {
+    position: absolute;
+    bottom: calc(100% + 8px);
+    transform: translateX(-50%);
+    z-index: 20;
+    padding: 6px 10px;
+    border-radius: 10px;
+    background: var(--glass-bg-strong);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--border-strong);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.5);
+    pointer-events: none;
+    white-space: nowrap;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .smt-head {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .smt-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
     background: var(--accent);
+  }
+
+  .smt-dot.active {
     box-shadow: 0 0 8px var(--accent);
+  }
+
+  .smt-meta {
+    font-size: 10px;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .smt-next {
+    font-size: 10px;
+    color: var(--accent-text, var(--accent));
+    max-width: 180px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 </style>

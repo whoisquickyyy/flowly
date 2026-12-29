@@ -53,6 +53,7 @@
   import ProgressBarMD3 from './ProgressBarMD3.svelte';
   import WaveformProgressBar from './WaveformProgressBar.svelte';
   import SilkWaveDial, { type QuickVibeMode } from './SilkWaveDial.svelte';
+  import SilkContextMenu from './SilkContextMenu.svelte';
   import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
   import { formatGenre } from '../genres';
@@ -149,6 +150,8 @@
     sleepOnTrackEnd?: boolean;
     onSetSleepTimer?: (minutes: number | 'track-end' | null) => void;
     ramSaverEnabled?: boolean;
+    onOpenLibrary?: () => void;
+    onOpenPlaylists?: () => void;
   }
 
   let {
@@ -220,6 +223,8 @@
     sleepOnTrackEnd = false,
     onSetSleepTimer = () => {},
     ramSaverEnabled = false,
+    onOpenLibrary = () => {},
+    onOpenPlaylists = () => {},
   }: Props = $props();
 
   // ── Клип (YouTube через yt-dlp + локальный прокси) ─────────────────────────
@@ -685,7 +690,10 @@
   function toggleRightMode(target: RightPanelMode) {
     rightPanelMode = rightPanelMode === target ? 'default' : target;
   }
+
+  const trackDna = $derived(track ? getTrackAudioFeatures(track) : null);
   let showMoreMenu = $state(false);
+  let moreBtnEl = $state<HTMLButtonElement | null>(null);
   let showLyrics = $state(false);
   // Свой звук без цензуры (override) для текущего трека
   let showCensorOverride = $state(false);
@@ -1712,14 +1720,24 @@
               <span class="silk-lib-arrow">→</span>
             </div>
             <div class="silk-lib-list">
-              <div class="silk-lib-row">
+              <button
+                type="button"
+                class="silk-lib-row clickable"
+                onclick={() => onOpenLibrary()}
+                title="Открыть любимые треки"
+              >
                 <span class="silk-lib-row-l"><Heart size={14} /><span>Любимые</span></span>
                 <span class="silk-lib-count">{likedTracks.length}</span>
-              </div>
-              <div class="silk-lib-row">
+              </button>
+              <button
+                type="button"
+                class="silk-lib-row clickable"
+                onclick={() => onOpenPlaylists()}
+                title="Открыть плейлисты"
+              >
                 <span class="silk-lib-row-l"><ListMusic size={14} /><span>Плейлисты</span></span>
                 <span class="silk-lib-count">{totalPlaylistsCount ?? localPlaylists.length}</span>
-              </div>
+              </button>
               <button
                 type="button"
                 class="silk-lib-row clickable"
@@ -1792,7 +1810,6 @@
         <div
           class="artwork-wrap"
           class:playing={isPlaying}
-          class:lyrics-art={showLyrics && clipMode !== 'clip'}
           class:clip-art={clipMode === 'clip' && !!clipInfo?.streamUrl}
           class:cinema-hidden={clipMode === 'cinema' && !!clipInfo?.streamUrl}
         >
@@ -1974,15 +1991,19 @@
             {isPlaying}
             {onSeek}
             mixMarkerSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
+            mixDurationSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.mixingDurationSec ?? mix?.durationSec ?? 6) : null}
             mixActive={Boolean(showAutomixIndicator && hybridDiag?.mixingActive)}
+            mixProgressPct={mixingProgressPct}
+            mixEffect={hybridDiag?.activeEffect || hybridDiag?.strategy || null}
+            mixNextTrack={upNext[0] ? { title: upNext[0].title, artist: upNext[0].artist } : null}
           />
 
           <button
             type="button"
             class="circle-act"
-            class:on={showLyrics}
-            onclick={() => (showLyrics = !showLyrics)}
-            title={showLyrics ? 'Показать обложку' : 'Текст песни (Apple Music стиль)'}
+            class:on={rightPanelMode === 'lyrics'}
+            onclick={() => toggleRightMode('lyrics')}
+            title={rightPanelMode === 'lyrics' ? 'Закрыть текст песни' : 'Текст песни'}
             aria-label="Текст песни"
           >
             <Quote size={14} />
@@ -1993,6 +2014,7 @@
               type="button"
               class="circle-act"
               class:on={showMoreMenu || showSamples}
+              bind:this={moreBtnEl}
               onclick={() => {
                 if (showSamples) {
                   showSamples = false;
@@ -2049,131 +2071,62 @@
               </div>
             {/if}
 
-            {#if showMoreMenu}
+            <SilkContextMenu
+              open={showMoreMenu}
+              {track}
+              anchorEl={moreBtnEl}
+              {localPlaylists}
+              {copied}
+              {shareCardStatus}
+              hasCensorOverride={hasOverride(track.id)}
+              onClose={() => (showMoreMenu = false)}
+              {onPlayNext}
+              onShareCard={() => void handleShareCard()}
+              onOpenSamples={toggleSamplesPopover}
+              onCopyLink={copyTrackLink}
+              onOpenExternal={() => api.openExternalUrl(track.externalUrl)}
+              onToggleCensorOverride={() => {
+                showMoreMenu = false;
+                showCensorOverride = !showCensorOverride;
+                overrideInput = getOverride(track.id)?.source ?? '';
+              }}
+              {onAddToPlaylist}
+            />
+
+            {#if showCensorOverride}
               <div class="more-popover">
-                {#if onPlayNext}
-                  <button
-                    type="button"
-                    class="pl-pop-item"
-                    onclick={() => {
-                      onPlayNext(track);
-                      showMoreMenu = false;
-                    }}
-                  >
-                    <ListPlus size={13} />
-                    <span>Играть следующим</span>
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class="pl-pop-item"
-                  onclick={() => {
-                    void handleShareCard();
-                  }}
-                >
-                  <ImageIcon size={13} />
-                  <span>{shareCardStatus || 'Карточка трека (PNG)'}</span>
-                </button>
-                <button
-                  type="button"
-                  class="pl-pop-item"
-                  onclick={toggleSamplesPopover}
-                >
-                  <GitBranch size={13} />
-                  <span>Сэмплы (WhoSampled)</span>
-                </button>
-                <button
-                  type="button"
-                  class="pl-pop-item"
-                  onclick={() => {
-                    copyTrackLink();
-                    showMoreMenu = false;
-                  }}
-                >
-                  {#if copied}
-                    <Check size={13} />
-                    <span>Ссылка скопирована</span>
-                  {:else}
-                    <Share2 size={13} />
-                    <span>Поделиться ссылкой</span>
-                  {/if}
-                </button>
-                <button
-                  type="button"
-                  class="pl-pop-item"
-                  onclick={() => {
-                    api.openExternalUrl(track.externalUrl);
-                    showMoreMenu = false;
-                  }}
-                >
-                  <ExternalLink size={13} />
-                  <span>Открыть в источнике</span>
-                </button>
-                {#if track.source === 'yandex'}
-                  <button
-                    type="button"
-                    class="pl-pop-item"
-                    class:on={showCensorOverride}
-                    onclick={() => {
-                      showCensorOverride = !showCensorOverride;
-                      overrideInput = getOverride(track.id)?.source ?? '';
-                    }}
-                  >
-                    <Music2 size={13} />
-                    <span>{hasOverride(track.id) ? 'Изменить свой звук' : 'Звук без цензуры…'}</span>
-                  </button>
-                  {#if showCensorOverride}
-                    <div class="censor-override-box">
-                      <input
-                        type="text"
-                        bind:value={overrideInput}
-                        placeholder="URL или путь к файлу (mp3/flac)"
-                        spellcheck="false"
-                      />
-                      <div class="override-actions">
-                        <button
-                          type="button"
-                          onclick={() => {
-                            setOverride(track.id, overrideInput, 'Свой звук');
-                            showCensorOverride = false;
-                          }}
-                        >
-                          Сохранить
-                        </button>
-                        <button
-                          type="button"
-                          onclick={() => {
-                            clearOverride(track.id);
-                            overrideInput = '';
-                            showCensorOverride = false;
-                          }}
-                        >
-                          Убрать замену
-                        </button>
-                      </div>
-                      <p class="override-hint">
-                        Свой звук играет вместо цензурной версии и имеет приоритет над базой. Применится при следующем воспроизведении трека.
-                      </p>
-                    </div>
-                  {/if}
-                {/if}
-                {#if localPlaylists.length > 0}
-                  <div class="more-sep"></div>
-                  <div class="pl-pop-title">В плейлист</div>
-                  {#each localPlaylists as pl (pl.id)}
+                <div class="censor-override-box">
+                  <input
+                    type="text"
+                    bind:value={overrideInput}
+                    placeholder="URL или путь к файлу (mp3/flac)"
+                    spellcheck="false"
+                  />
+                  <div class="override-actions">
                     <button
                       type="button"
-                      class="pl-pop-item"
                       onclick={() => {
-                        onAddToPlaylist(pl.id, track);
-                        showMoreMenu = false;
+                        setOverride(track.id, overrideInput, 'Свой звук');
+                        showCensorOverride = false;
                       }}
                     >
-                      <Plus size={13} />
-                      <span>{pl.title}</span>
+                      Сохранить
                     </button>
-                  {/each}
-                {/if}
+                    <button
+                      type="button"
+                      onclick={() => {
+                        clearOverride(track.id);
+                        overrideInput = '';
+                        showCensorOverride = false;
+                      }}
+                    >
+                      Убрать замену
+                    </button>
+                  </div>
+                  <p class="override-hint">
+                    Свой звук играет вместо цензурной версии и имеет приоритет над базой. Применится при следующем воспроизведении трека.
+                  </p>
+                </div>
               </div>
             {/if}
           </div>
@@ -2249,17 +2202,6 @@
           />
           <span class="vol-pct">{volume}%</span>
         </div>
-
-        {#if showLyrics}
-          <div class="inline-lyrics-slot">
-            <LyricsPanel
-              {track}
-              {positionSec}
-              {isPlaying}
-              {onSeek}
-            />
-          </div>
-        {/if}
 
         {#if currentAuth && !currentAuth.connected}
           <button type="button" class="connect-hint" onclick={onGoSettings}>
@@ -2734,6 +2676,43 @@
             </div>
           {/if}
         </div>
+      {:else}
+        <!-- Now Playing Overview: редакционный Song DNA и информация о предстоящем AutoMix -->
+        <div class="silk-overview-editorial">
+          {#if track && trackDna}
+            <div class="silk-dna-editorial" aria-label="Song DNA">
+              <div class="dna-col">
+                <span class="dna-val">{Math.round(trackDna.bpm)}</span>
+                <span class="dna-key">BPM</span>
+              </div>
+              <div class="dna-sep" aria-hidden="true"></div>
+              <div class="dna-col">
+                <span class="dna-val">{trackDna.keyName}</span>
+                <span class="dna-key">{trackDna.camelot}</span>
+              </div>
+              {#if track.audioQuality}
+                <div class="dna-sep" aria-hidden="true"></div>
+                <div class="dna-col">
+                  <span class="dna-val">{track.audioQuality.replace(/\s*kbps/i, '')}</span>
+                  <span class="dna-key">Качество</span>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if mix?.enabled && hybridDiag && (hybridDiag.activeEffect || hybridDiag.strategy)}
+            <div class="silk-automix-editorial">
+              <div class="am-ed-head">
+                <span class="am-ed-title">AutoMix</span>
+                <span class="am-ed-mode">{djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]}</span>
+              </div>
+              <div class="am-ed-body">
+                <span class="am-ed-effect">{hybridDiag.activeEffect || hybridDiag.strategy}</span>
+                <span class="am-ed-dur">{Math.round(hybridDiag.mixingDurationSec ?? mix.durationSec)}с</span>
+              </div>
+            </div>
+          {/if}
+        </div>
       {/if}
     </aside>
   </section>
@@ -2803,9 +2782,9 @@
     min-height: 0;
     overflow: hidden;
     display: grid;
-    grid-template-columns: clamp(238px, 18.5vw, 326px) 1fr clamp(248px, 19.5vw, 344px);
-    gap: clamp(16px, 2vw, 36px);
-    padding: clamp(12px, 1.8vh, 22px) clamp(18px, 2.4vw, 36px) clamp(10px, 1.4vh, 18px);
+    grid-template-columns: clamp(238px, 18.5vw, 316px) 1fr clamp(248px, 19.5vw, 326px);
+    gap: clamp(18px, 2.2vw, 40px);
+    padding: clamp(12px, 1.6vh, 20px) clamp(24px, 3vw, 48px) 84px;
     align-items: stretch;
     transition:
       grid-template-columns 380ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -3598,20 +3577,21 @@
 
   .np-heading {
     font-family: var(--font-display, var(--ui-font));
-    font-size: clamp(28px, 3.1vw, 54px);
+    font-size: clamp(22px, 2.5vw, 42px);
     font-weight: 700;
     letter-spacing: -0.025em;
     text-align: center;
-    max-width: min(680px, 100%);
-    line-height: 1.12;
-    margin-bottom: clamp(8px, 1.4vh, 18px);
+    max-width: min(640px, 100%);
+    line-height: 1.14;
+    margin-top: 0;
+    margin-bottom: clamp(8px, 1.2vh, 14px);
     overflow-wrap: anywhere;
     display: -webkit-box;
     -webkit-line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
     color: var(--text-primary);
-    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.35);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
     animation: trackTextIn 220ms cubic-bezier(0.25, 1, 0.5, 1) both;
   }
 
@@ -3643,8 +3623,8 @@
 
   .artwork-wrap {
     position: relative;
-    width: clamp(220px, 34vh, 370px);
-    height: clamp(220px, 34vh, 370px);
+    width: clamp(232px, 35vh, 386px);
+    height: clamp(232px, 35vh, 386px);
     display: grid;
     place-items: center;
     transition:
@@ -3655,24 +3635,23 @@
   }
 
   .artwork-wrap.lyrics-art {
-    width: 196px;
-    height: 196px;
+    width: clamp(190px, 26vh, 250px);
+    height: clamp(190px, 26vh, 250px);
   }
 
   .artwork-glow {
     position: absolute;
-    inset: -14px;
+    inset: -10px;
     border-radius: 24px;
-    background: radial-gradient(circle, color-mix(in srgb, var(--accent) 34%, transparent), transparent 70%);
-    filter: blur(22px);
-    opacity: 0.65;
+    background: radial-gradient(circle, color-mix(in srgb, var(--accent) 20%, transparent), transparent 72%);
+    filter: blur(18px);
+    opacity: 0.38;
     pointer-events: none;
     transition: opacity 0.4s ease, transform 0.4s ease;
   }
 
   .artwork-wrap.playing .artwork-glow {
-    opacity: 1;
-    animation: art-glow-pulse 2.8s ease-in-out infinite alternate;
+    opacity: 0.52;
   }
 
   @keyframes art-glow-pulse {
@@ -5292,7 +5271,7 @@
     gap: 7px;
     cursor: pointer;
     flex-shrink: 0;
-    box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 26%, transparent);
+    box-shadow: none;
     transition: transform 0.14s ease, filter 0.14s ease;
   }
 
@@ -5310,7 +5289,9 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
-    margin-top: 4px;
+    margin-top: auto;
+    padding-top: 14px;
+    border-top: 1px solid var(--border-subtle);
   }
 
   .silk-lib-head {
@@ -5593,12 +5574,10 @@
   }
 
   .silk-lyrics-drawer {
-    padding: 10px;
-    border-radius: 16px;
-    background: var(--glass-bg);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    border: 1px solid var(--border-subtle);
+    padding: 4px 0;
+    border-radius: 0;
+    background: transparent;
+    border: none;
   }
 
   .silk-timer-box {
@@ -5707,5 +5686,104 @@
     letter-spacing: 0.06em;
     color: var(--text-muted);
     margin-top: 6px;
+  }
+
+  .silk-overview-editorial {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin-top: 6px;
+  }
+
+  .silk-dna-editorial {
+    display: flex;
+    align-items: stretch;
+    justify-content: space-between;
+    padding: 10px 4px;
+    border-top: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .dna-col {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    padding: 0 6px;
+  }
+
+  .dna-val {
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(14px, 1.05vw, 18px);
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .dna-key {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+  }
+
+  .dna-sep {
+    width: 1px;
+    background: var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .silk-automix-editorial {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 2px 4px;
+  }
+
+  .am-ed-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--text-muted);
+  }
+
+  .am-ed-mode {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .am-ed-body {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .am-ed-effect {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .am-ed-dur {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
   }
 </style>
