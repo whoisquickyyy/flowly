@@ -275,6 +275,8 @@
       transitionIncomingTrack?.artwork,
       upNext[0]?.artwork,
       upNext[1]?.artwork,
+      upNext[2]?.artwork,
+      upNext[3]?.artwork,
     ].filter((u): u is string => Boolean(u));
     if (urls.length === 0 || typeof Image === 'undefined') return;
     for (const u of urls) {
@@ -282,6 +284,83 @@
       preImg.src = u;
       void preImg.decode?.().catch(() => {});
     }
+  });
+
+  interface StackCardItem {
+    track: Track;
+    role: 'pos-0' | 'pos-1' | 'pos-2' | 'exit-fwd' | 'exit-rev';
+    entering?: boolean;
+  }
+
+  let stackCards = $state<StackCardItem[]>([]);
+  let stackDir = $state<'fwd' | 'rev'>('fwd');
+  let prevStackSig = '';
+  let prevStackIds: string[] = [];
+  let stackPruneTimer: ReturnType<typeof setTimeout> | null = null;
+
+  $effect(() => {
+    const curThree = upNext.slice(0, 3);
+    const sig = curThree.map((t) => t.id).join('|');
+    if (sig === prevStackSig) {
+      // Keep track references fresh without re-triggering card flow animation
+      if (stackCards.length > 0 && curThree.length > 0) {
+        const byId = new Map(curThree.map((t, i) => [t.id, { t, i }]));
+        stackCards = stackCards.map((item) => {
+          const hit = byId.get(item.track.id);
+          return hit ? { ...item, track: hit.t } : item;
+        });
+      }
+      return;
+    }
+
+    const newIds = curThree.map((t) => t.id);
+    const isReverse =
+      prevStackIds.length > 0 &&
+      newIds.length > 1 &&
+      prevStackIds[0] === newIds[1];
+    const dir: 'fwd' | 'rev' = isReverse ? 'rev' : 'fwd';
+    stackDir = dir;
+
+    if (stackPruneTimer) {
+      clearTimeout(stackPruneTimer);
+      stackPruneTimer = null;
+    }
+
+    const shouldAnimate =
+      !ramSaverEnabled &&
+      prevStackIds.length > 0 &&
+      curThree.length > 0 &&
+      !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+    const nextItems: StackCardItem[] = curThree.map((t, idx) => ({
+      track: t,
+      role: (`pos-${idx}` as 'pos-0' | 'pos-1' | 'pos-2'),
+      entering: shouldAnimate && !prevStackIds.includes(t.id),
+    }));
+
+    if (shouldAnimate) {
+      const exitingCandidate =
+        dir === 'fwd'
+          ? stackCards.find((c) => c.role === 'pos-0' && !newIds.includes(c.track.id))
+          : stackCards.find((c) => c.role === 'pos-2' && !newIds.includes(c.track.id));
+      if (exitingCandidate) {
+        nextItems.push({
+          track: exitingCandidate.track,
+          role: dir === 'fwd' ? 'exit-fwd' : 'exit-rev',
+          entering: false,
+        });
+      }
+      stackPruneTimer = setTimeout(() => {
+        stackPruneTimer = null;
+        stackCards = stackCards
+          .filter((c) => c.role === 'pos-0' || c.role === 'pos-1' || c.role === 'pos-2')
+          .map((c) => (c.entering ? { ...c, entering: false } : c));
+      }, 430);
+    }
+
+    stackCards = nextItems;
+    prevStackSig = sig;
+    prevStackIds = newIds;
   });
 
   $effect(() => {
@@ -2379,7 +2458,6 @@
       <!-- Компактная карточка «Далее» с центрированным веером перекрывающихся обложек -->
       {#if upNext.length > 0}
         {@const nextTr = upNext[0]}
-        {@const stackCovers = upNext.slice(0, 3)}
         <div class="silk-next-hero">
           <button
             type="button"
@@ -2388,33 +2466,37 @@
             title={`Включить: ${nextTr.title}`}
             aria-label={`Включить следующий трек ${nextTr.title}`}
           >
-            {#each stackCovers as cov, idx (cov.id)}
-              {#if cov.artwork}
+            {#each stackCards as card (card.track.id)}
+              {#if card.track.artwork}
                 <img
-                  class="silk-stack-img pos-{idx}"
-                  src={cov.artwork}
-                  alt={cov.title}
-                  loading="lazy"
+                  class="silk-stack-img {card.role}"
+                  class:entering-back={card.entering && card.role === 'pos-2'}
+                  class:entering-front={card.entering && card.role === 'pos-0'}
+                  src={card.track.artwork}
+                  alt={card.track.title}
+                  decoding="async"
                 />
               {:else}
-                <span class="silk-stack-img silk-stack-empty pos-{idx}"><Music2 size={16} /></span>
+                <span class="silk-stack-img silk-stack-empty {card.role}"><Music2 size={16} /></span>
               {/if}
             {/each}
           </button>
-          <div class="silk-next-meta">
-            <button
-              type="button"
-              class="s-title-btn"
-              onclick={() => onPlayTrack(nextTr, undefined, 'Из очереди')}
-            >
-              {formatTrackTitle(nextTr)}
-            </button>
-            <ArtistLinks
-              artist={nextTr.artist}
-              {onOpenArtist}
-              className="s-link"
-            />
-          </div>
+          {#key nextTr.id}
+            <div class="silk-next-meta" class:dir-rev={stackDir === 'rev'}>
+              <button
+                type="button"
+                class="s-title-btn"
+                onclick={() => onPlayTrack(nextTr, undefined, 'Из очереди')}
+              >
+                {formatTrackTitle(nextTr)}
+              </button>
+              <ArtistLinks
+                artist={nextTr.artist}
+                {onOpenArtist}
+                className="s-link"
+              />
+            </div>
+          {/key}
         </div>
       {:else}
         <div class="silk-next-empty">Очередь пуста — включите «Мою волну» или трек из библиотеки</div>
@@ -5632,36 +5714,99 @@
     height: clamp(106px, 9.2vw, 172px);
     border-radius: 16px;
     object-fit: cover;
+    background: var(--bg-surface, #151214);
     border: 1px solid rgba(255, 240, 236, 0.16);
     box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
-    transition: transform 0.22s var(--silk-ease, ease);
+    will-change: transform, opacity;
+    transition:
+      transform 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
   .silk-stack-img.pos-0 {
     z-index: 3;
-    transform: translateX(-50%);
+    transform: translateX(-50%) scale(1) rotate(0deg);
+    opacity: 1;
   }
 
   .silk-stack-img.pos-1 {
     z-index: 2;
-    width: clamp(88px, 7.6vw, 144px);
-    height: clamp(88px, 7.6vw, 144px);
-    top: clamp(12px, 1vw, 18px);
-    transform: translateX(calc(-50% - clamp(34px, 3vw, 56px))) rotate(-8deg);
+    transform: translateX(calc(-50% - clamp(34px, 3vw, 56px))) translateY(6px) scale(0.84) rotate(-8deg);
     opacity: 0.78;
   }
 
   .silk-stack-img.pos-2 {
     z-index: 1;
-    width: clamp(88px, 7.6vw, 144px);
-    height: clamp(88px, 7.6vw, 144px);
-    top: clamp(12px, 1vw, 18px);
-    transform: translateX(calc(-50% + clamp(34px, 3vw, 56px))) rotate(8deg);
+    transform: translateX(calc(-50% + clamp(34px, 3vw, 56px))) translateY(6px) scale(0.84) rotate(8deg);
     opacity: 0.78;
   }
 
+  .silk-stack-img.exit-fwd {
+    z-index: 4;
+    pointer-events: none;
+    animation: silkCardExitFwd 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) forwards;
+  }
+
+  .silk-stack-img.exit-rev {
+    z-index: 0;
+    pointer-events: none;
+    animation: silkCardExitRev 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) forwards;
+  }
+
+  .silk-stack-img.entering-back {
+    animation: silkCardEnterBack 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  .silk-stack-img.entering-front {
+    animation: silkCardEnterFront 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  @keyframes silkCardExitFwd {
+    from {
+      opacity: 1;
+      transform: translateX(-50%) scale(1) rotate(0deg);
+    }
+    to {
+      opacity: 0;
+      transform: translateX(calc(-50% - clamp(64px, 5vw, 96px))) scale(0.82) rotate(-11deg);
+    }
+  }
+
+  @keyframes silkCardExitRev {
+    from {
+      opacity: 0.78;
+      transform: translateX(calc(-50% + clamp(34px, 3vw, 56px))) translateY(6px) scale(0.84) rotate(8deg);
+    }
+    to {
+      opacity: 0;
+      transform: translateX(calc(-50% + clamp(58px, 4.5vw, 86px))) translateY(10px) scale(0.76) rotate(12deg);
+    }
+  }
+
+  @keyframes silkCardEnterBack {
+    from {
+      opacity: 0;
+      transform: translateX(calc(-50% + clamp(52px, 4vw, 76px))) translateY(10px) scale(0.76) rotate(11deg);
+    }
+    to {
+      opacity: 0.78;
+      transform: translateX(calc(-50% + clamp(34px, 3vw, 56px))) translateY(6px) scale(0.84) rotate(8deg);
+    }
+  }
+
+  @keyframes silkCardEnterFront {
+    from {
+      opacity: 0;
+      transform: translateX(calc(-50% - clamp(52px, 4vw, 76px))) scale(0.86) rotate(-9deg);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(-50%) scale(1) rotate(0deg);
+    }
+  }
+
   .silk-cover-stack:hover .silk-stack-img.pos-0 {
-    transform: translateX(-50%) translateY(-2px);
+    transform: translateX(-50%) translateY(-2px) scale(1) rotate(0deg);
   }
 
   .silk-stack-empty {
@@ -5679,6 +5824,41 @@
     align-items: center;
     text-align: center;
     gap: 2px;
+    animation: silkMetaSlideFwd 400ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  .silk-next-meta.dir-rev {
+    animation-name: silkMetaSlideRev;
+  }
+
+  @keyframes silkMetaSlideFwd {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes silkMetaSlideRev {
+    from {
+      opacity: 0;
+      transform: translateY(-8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .silk-stack-img,
+    .silk-next-meta {
+      animation: none !important;
+      transition: none !important;
+    }
   }
 
   .silk-next-meta .s-title-btn {
