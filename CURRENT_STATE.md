@@ -27,6 +27,11 @@
   - Isolated SMTC `update_smtc_state` from 1s `position_sec` ticks (`untrack`), cached `getBoundingClientRect()` on `WaveformProgressBar`/`ProgressBarMD3`/`SilkWaveDial`, moved `ProgressBarMD3` wave animation to GPU `translate`, gated `KineticTypography` rAF on `!document.hidden && S.playing`, removed heavy fullscreen `filter: blur(...)` on animated layers, fixed `AudioCacheV2.inflight` (`Weak`), capped `ai.rs` `track_cache` and `wordLyricsCache`, merged double `analysis_v2.schedule_or_get`, and made `seek_to`/`set_volume` lightweight (`u32`/`()`).
   - Removed dead components `MarqueeText.svelte` and `SnippetsView.svelte`.
 
+- **Phase 2.1 Silk Library (`LibraryView.svelte`)**:
+  - Updated top filter/tabs bar (`Все треки`, `Альбомы`, `Исполнители`, `Плейлисты`, `Любимые`, `Недавние`, `Локальные файлы`) with Silk accent-tinted active pills, `Умный поиск`, `Микс`, `Порядок`, grid/list toggle, and refresh matching `Library-Top.png`.
+  - Refined 2×2 Hero Bento tile (`Unbounded` display title + smooth bottom scrim) and square grid tiles; upgraded Albums, Artists (circular photos), and Playlists cards with hover play pills and drill-down, plus search/sort support across all tabs.
+  - Added `content-visibility: auto` on grid tiles/cards/rows and incremental `ensureAiTracks` slice checking for large collections.
+
 ## Checks
 - `npm run check`: 0 errors
 - `node --test src/lib/*.test.mjs`: 17/17 passed
