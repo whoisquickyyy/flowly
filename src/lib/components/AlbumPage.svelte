@@ -13,6 +13,14 @@
   import * as api from '../api';
   import type { Playlist, Track } from '../types';
 
+  export interface RelatedRelease {
+    id: string;
+    title: string;
+    artwork?: string | null;
+    year?: number | null;
+    releaseType?: string | null;
+  }
+
   interface Props {
     title: string;
     artist: string;
@@ -22,6 +30,7 @@
     genre?: string | null;
     externalUrl?: string | null;
     tracks: Track[];
+    otherReleases?: RelatedRelease[];
     loading?: boolean;
     currentTrackId: string | null;
     isPlaying?: boolean;
@@ -37,6 +46,7 @@
     ) => void;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
+    onOpenOtherRelease?: (rel: RelatedRelease) => void;
     onPlayNext?: (track: Track) => void;
     onAddToPlaylist?: (playlistId: string, track: Track) => void;
   }
@@ -50,6 +60,7 @@
     genre = null,
     externalUrl = null,
     tracks,
+    otherReleases = [],
     loading = false,
     currentTrackId,
     isPlaying = true,
@@ -60,6 +71,7 @@
     onPlayTrack,
     onToggleLike,
     onOpenArtist,
+    onOpenOtherRelease,
     onPlayNext,
     onAddToPlaylist,
   }: Props = $props();
@@ -197,203 +209,304 @@
 >
   <div class="album-atmo" aria-hidden="true"></div>
 
-  <div class="album-top-nav">
-    <button type="button" class="album-back-btn" onclick={onBack}>
-      <ArrowLeft size={15} />
-      <span>Назад</span>
-    </button>
-  </div>
-
-  <header class="album-hero">
-    <div class="album-cover-wrap">
-      {#if artwork}
-        <img class="album-cover" src={artwork} alt={title} decoding="async" />
-      {:else}
-        <div class="album-cover album-cover-empty"><Disc3 size={48} /></div>
-      {/if}
+  <div class="album-shell">
+    <div class="album-top-nav">
+      <button type="button" class="album-back-btn" onclick={onBack}>
+        <ArrowLeft size={15} />
+        <span>Назад</span>
+      </button>
     </div>
 
-    <div class="album-hero-info">
-      <div class="album-eyebrow">{formatReleaseLabel(releaseType)}</div>
-      <h1 class="album-title">{title}</h1>
-
-      <div class="album-meta-row">
-        {#if resolvedArtist}
-          <span class="album-artist-wrap">
-            <ArtistLinks artist={resolvedArtist} {onOpenArtist} className="album-artist-link" />
-          </span>
-        {/if}
-        {#if resolvedYear}
-          <span class="meta-dot">·</span>
-          <span>{resolvedYear}</span>
-        {/if}
-        {#if resolvedGenre}
-          <span class="meta-dot">·</span>
-          <span>{resolvedGenre}</span>
-        {/if}
-        {#if tracks.length > 0}
-          <span class="meta-dot">·</span>
-          <span>{pluralTracks(tracks.length)}</span>
-          <span class="meta-dot">·</span>
-          <span>{formatTotalDuration(totalDurationSec)}</span>
+    <header class="album-hero">
+      <div class="album-cover-wrap">
+        {#if artwork}
+          <img class="album-cover" src={artwork} alt={title} decoding="async" />
+        {:else}
+          <div class="album-cover album-cover-empty"><Disc3 size={48} /></div>
         {/if}
       </div>
 
-      <div class="album-actions">
-        <button
-          type="button"
-          class="btn-album-play"
-          disabled={tracks.length === 0}
-          onclick={() => {
-            if (tracks[0]) onPlayTrack(tracks[0], tracks, 'Из альбома', 'original');
-          }}
-        >
-          <Play size={15} fill="currentColor" />
-          <span>Слушать</span>
-        </button>
+      <div class="album-hero-info">
+        <div class="album-eyebrow">{formatReleaseLabel(releaseType)}</div>
+        <h1 class="album-title">{title}</h1>
 
-        <button
-          type="button"
-          class="btn-album-glass"
-          disabled={tracks.length === 0}
-          onclick={() => {
-            if (tracks[0]) onPlayTrack(tracks[0], tracks, 'Из альбома', 'shuffle');
-          }}
-        >
-          <Shuffle size={14} />
-          <span>Перемешать</span>
-        </button>
+        <div class="album-meta-row">
+          {#if resolvedArtist}
+            <span class="album-artist-wrap">
+              <ArtistLinks artist={resolvedArtist} {onOpenArtist} className="album-artist-link" />
+            </span>
+          {/if}
+          {#if resolvedYear}
+            <span class="meta-dot">·</span>
+            <span>{resolvedYear}</span>
+          {/if}
+          {#if resolvedGenre}
+            <span class="meta-dot">·</span>
+            <span>{resolvedGenre}</span>
+          {/if}
+          {#if tracks.length > 0}
+            <span class="meta-dot">·</span>
+            <span>{pluralTracks(tracks.length)}</span>
+            <span class="meta-dot">·</span>
+            <span>{formatTotalDuration(totalDurationSec)}</span>
+          {/if}
+        </div>
 
-        {#if onToggleLike && tracks.length > 0}
+        <div class="album-actions">
+          <button
+            type="button"
+            class="btn-album-play"
+            disabled={tracks.length === 0}
+            onclick={() => {
+              if (tracks[0]) onPlayTrack(tracks[0], tracks, 'Из альбома', 'original');
+            }}
+          >
+            <Play size={15} fill="currentColor" />
+            <span>Слушать</span>
+          </button>
+
           <button
             type="button"
             class="btn-album-glass"
-            class:active={allTracksLiked}
-            onclick={toggleAlbumCollection}
-            title={allTracksLiked ? 'Убрать альбом из любимых' : 'Добавить все треки в любимые'}
+            disabled={tracks.length === 0}
+            onclick={() => {
+              if (tracks[0]) onPlayTrack(tracks[0], tracks, 'Из альбома', 'shuffle');
+            }}
           >
-            <Heart size={14} fill={allTracksLiked ? 'currentColor' : 'none'} />
-            <span>{allTracksLiked ? 'В коллекции' : 'В коллекцию'}</span>
+            <Shuffle size={14} />
+            <span>Перемешать</span>
           </button>
-        {/if}
 
-        {#if externalUrl}
-          <button
-            type="button"
-            class="btn-album-icon"
-            onclick={() => externalUrl && api.openExternalUrl(externalUrl)}
-            title="Открыть в источнике"
-            aria-label="Открыть в источнике"
-          >
-            <ExternalLink size={15} />
-          </button>
-        {/if}
-
-        {#if tracks[0]}
-          <button
-            type="button"
-            class="btn-album-icon"
-            onclick={(e) => openTrackMenu(tracks[0], e.currentTarget as HTMLElement)}
-            title="Ещё"
-            aria-label="Действия с альбомом"
-          >
-            <MoreHorizontal size={16} />
-          </button>
-        {/if}
-      </div>
-    </div>
-  </header>
-
-  <div class="album-tracks-wrap">
-    {#if loading}
-      <div class="album-state">Загружаем треклист...</div>
-    {:else if tracks.length === 0}
-      <div class="album-state">Треки релиза не найдены.</div>
-    {:else}
-      {#each discGroups as [discNum, discTracks] (discNum)}
-        {#if isMultiDisc}
-          <div class="disc-header">
-            <Disc3 size={14} />
-            <span>Диск {discNum}</span>
-          </div>
-        {/if}
-        <div class="album-tracklist">
-          {#each discTracks as tr, i (tr.id)}
-            {@const active = currentTrackId === tr.id}
-            {@const liked = likedIds.has(tr.id)}
-            {@const parts = splitTrackTitle(tr)}
-            <div
-              class="album-track-row"
-              class:active
-              role="button"
-              tabindex="0"
-              onclick={() => onPlayTrack(tr, tracks, 'Из альбома')}
-              onkeydown={(e) => {
-                if (e.key === 'Enter' || e.key === ' ') {
-                  e.preventDefault();
-                  onPlayTrack(tr, tracks, 'Из альбома');
-                }
-              }}
+          {#if onToggleLike && tracks.length > 0}
+            <button
+              type="button"
+              class="btn-album-glass"
+              class:active={allTracksLiked}
+              onclick={toggleAlbumCollection}
+              title={allTracksLiked ? 'Убрать альбом из любимых' : 'Добавить все треки в любимые'}
             >
-              <div class="at-num">
-                {#if active}
-                  <div class="at-eq" class:paused={!isPlaying} aria-hidden="true">
-                    <i></i><i></i><i></i>
-                  </div>
-                {:else}
-                  <span>{i + 1}</span>
-                {/if}
-              </div>
+              <Heart size={14} fill={allTracksLiked ? 'currentColor' : 'none'} />
+              <span>{allTracksLiked ? 'В коллекции' : 'В коллекцию'}</span>
+            </button>
+          {/if}
 
-              <div class="at-main">
-                <div class="at-title-line">
-                  <span class="at-title">{parts.title}</span>
-                  {#if parts.version}
-                    <span class="at-version">({parts.version})</span>
-                  {/if}
-                  {#if tr.explicit}
-                    <span class="at-explicit" title="Explicit">E</span>
-                  {/if}
+          {#if externalUrl}
+            <button
+              type="button"
+              class="btn-album-icon"
+              onclick={() => externalUrl && api.openExternalUrl(externalUrl)}
+              title="Открыть в источнике"
+              aria-label="Открыть в источнике"
+            >
+              <ExternalLink size={15} />
+            </button>
+          {/if}
+
+          {#if tracks[0]}
+            <button
+              type="button"
+              class="btn-album-icon"
+              onclick={(e) => openTrackMenu(tracks[0], e.currentTarget as HTMLElement)}
+              title="Ещё"
+              aria-label="Действия с альбомом"
+            >
+              <MoreHorizontal size={16} />
+            </button>
+          {/if}
+        </div>
+      </div>
+    </header>
+
+    <div class="album-body-grid" class:with-aside={otherReleases.length > 0 || tracks.length > 0}>
+      <div class="album-main-col">
+        <div class="album-tracks-wrap">
+          {#if loading}
+            <div class="album-state">Загружаем треклист...</div>
+          {:else if tracks.length === 0}
+            <div class="album-state">Треки релиза не найдены.</div>
+          {:else}
+            {#each discGroups as [discNum, discTracks] (discNum)}
+              {#if isMultiDisc}
+                <div class="disc-header">
+                  <Disc3 size={14} />
+                  <span>Диск {discNum}</span>
                 </div>
-                <div class="at-sub">
-                  <ArtistLinks artist={tr.artist} {onOpenArtist} className="at-artist-link" />
-                </div>
-              </div>
-
-              <div class="at-dur">{formatDuration(tr.duration)}</div>
-
-              <div class="at-actions">
-                {#if onToggleLike}
-                  <button
-                    type="button"
-                    class="at-icon-btn"
-                    class:liked
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      onToggleLike(tr);
+              {/if}
+              <div class="album-tracklist">
+                {#each discTracks as tr, i (tr.id)}
+                  {@const active = currentTrackId === tr.id}
+                  {@const liked = likedIds.has(tr.id)}
+                  {@const parts = splitTrackTitle(tr)}
+                  <div
+                    class="album-track-row"
+                    class:active
+                    role="button"
+                    tabindex="0"
+                    onclick={() => onPlayTrack(tr, tracks, 'Из альбома')}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onPlayTrack(tr, tracks, 'Из альбома');
+                      }
                     }}
-                    aria-label="Нравится"
                   >
-                    <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
-                  </button>
-                {/if}
+                    <div class="at-num">
+                      {#if active}
+                        <div class="at-eq" class:paused={!isPlaying} aria-hidden="true">
+                          <i></i><i></i><i></i>
+                        </div>
+                      {:else}
+                        <span>{i + 1}</span>
+                      {/if}
+                    </div>
+
+                    <div class="at-main">
+                      <div class="at-title-line">
+                        <span class="at-title">{parts.title}</span>
+                        {#if parts.version}
+                          <span class="at-version">({parts.version})</span>
+                        {/if}
+                        {#if tr.explicit}
+                          <span class="at-explicit" title="Explicit">E</span>
+                        {/if}
+                      </div>
+                      <div class="at-sub">
+                        <ArtistLinks artist={tr.artist} {onOpenArtist} className="at-artist-link" />
+                      </div>
+                    </div>
+
+                    <div class="at-dur">{formatDuration(tr.duration)}</div>
+
+                    <div class="at-actions">
+                      {#if onToggleLike}
+                        <button
+                          type="button"
+                          class="at-icon-btn"
+                          class:liked
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            onToggleLike(tr);
+                          }}
+                          aria-label="Нравится"
+                        >
+                          <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="at-icon-btn"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          openTrackMenu(tr, e.currentTarget as HTMLElement);
+                        }}
+                        aria-label="Ещё"
+                      >
+                        <MoreHorizontal size={15} />
+                      </button>
+                    </div>
+                  </div>
+                {/each}
+              </div>
+            {/each}
+          {/if}
+        </div>
+
+        {#if otherReleases.length > 0}
+          <section class="album-more-section">
+            <h2 class="album-section-heading">Другие релизы исполнителя</h2>
+            <div class="album-more-grid">
+              {#each otherReleases.slice(0, 6) as rel (rel.id)}
                 <button
                   type="button"
-                  class="at-icon-btn"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    openTrackMenu(tr, e.currentTarget as HTMLElement);
-                  }}
-                  aria-label="Ещё"
+                  class="more-rel-card"
+                  onclick={() => onOpenOtherRelease?.(rel)}
                 >
-                  <MoreHorizontal size={15} />
+                  <div class="more-rel-cover">
+                    {#if rel.artwork}
+                      <img src={rel.artwork} alt={rel.title} loading="lazy" decoding="async" />
+                    {:else}
+                      <span class="more-rel-empty"><Disc3 size={22} /></span>
+                    {/if}
+                  </div>
+                  <div class="more-rel-title">{rel.title}</div>
+                  <div class="more-rel-sub">
+                    {formatReleaseLabel(rel.releaseType)}
+                    {#if rel.year} · {rel.year}{/if}
+                  </div>
                 </button>
+              {/each}
+            </div>
+          </section>
+        {/if}
+      </div>
+
+      {#if tracks.length > 0 || otherReleases.length > 0}
+        <aside class="album-aside">
+          <div class="album-info-block">
+            <div class="aside-heading">О релизе</div>
+            <dl class="album-facts">
+              <div class="fact-row">
+                <dt>Исполнитель</dt>
+                <dd><ArtistLinks artist={resolvedArtist} {onOpenArtist} className="aside-artist-link" /></dd>
+              </div>
+              <div class="fact-row">
+                <dt>Тип</dt>
+                <dd>{formatReleaseLabel(releaseType)}</dd>
+              </div>
+              {#if resolvedYear}
+                <div class="fact-row">
+                  <dt>Год</dt>
+                  <dd>{resolvedYear}</dd>
+                </div>
+              {/if}
+              {#if resolvedGenre}
+                <div class="fact-row">
+                  <dt>Жанр</dt>
+                  <dd>{resolvedGenre}</dd>
+                </div>
+              {/if}
+              {#if tracks.length > 0}
+                <div class="fact-row">
+                  <dt>Треков</dt>
+                  <dd>{tracks.length}{#if isMultiDisc} ({discGroups.length} диска){/if}</dd>
+                </div>
+                <div class="fact-row">
+                  <dt>Длительность</dt>
+                  <dd>{formatTotalDuration(totalDurationSec)}</dd>
+                </div>
+              {/if}
+            </dl>
+          </div>
+
+          {#if otherReleases.length > 0}
+            <div class="album-aside-releases">
+              <div class="aside-heading">Ещё у артиста</div>
+              <div class="aside-rel-list">
+                {#each otherReleases.slice(0, 4) as rel (rel.id)}
+                  <button
+                    type="button"
+                    class="aside-rel-item"
+                    onclick={() => onOpenOtherRelease?.(rel)}
+                  >
+                    {#if rel.artwork}
+                      <img src={rel.artwork} alt={rel.title} loading="lazy" decoding="async" />
+                    {:else}
+                      <span class="aside-rel-empty"><Disc3 size={16} /></span>
+                    {/if}
+                    <div class="aside-rel-meta">
+                      <span class="aside-rel-title">{rel.title}</span>
+                      <span class="aside-rel-sub">
+                        {formatReleaseLabel(rel.releaseType)}{#if rel.year} · {rel.year}{/if}
+                      </span>
+                    </div>
+                  </button>
+                {/each}
               </div>
             </div>
-          {/each}
-        </div>
-      {/each}
-    {/if}
+          {/if}
+        </aside>
+      {/if}
+    </div>
   </div>
 </section>
 
@@ -415,12 +528,252 @@
 <style>
   .silk-album-page {
     position: relative;
+    padding: 20px 32px 84px;
+    min-height: 100%;
+    overflow-x: hidden;
+  }
+
+  .album-shell {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    max-width: 1220px;
+    margin: 0 auto;
     display: flex;
     flex-direction: column;
     gap: 24px;
-    padding: 20px 32px 104px;
-    min-height: 100%;
-    overflow-x: hidden;
+  }
+
+  .album-body-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 28px;
+    align-items: start;
+  }
+
+  .album-main-col {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 28px;
+  }
+
+  .album-aside {
+    display: flex;
+    flex-direction: column;
+    gap: 20px;
+    padding: 18px 20px;
+    border-radius: 16px;
+    background: rgba(255, 245, 242, 0.028);
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+  }
+
+  @media (min-width: 1080px) {
+    .album-body-grid.with-aside {
+      grid-template-columns: minmax(0, 1fr) 310px;
+      gap: 32px;
+    }
+  }
+
+  @media (min-width: 1080px) and (min-height: 680px) {
+    .album-aside {
+      position: sticky;
+      top: 18px;
+    }
+  }
+
+  .aside-heading {
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--silk-text-muted, var(--text-muted));
+    margin-bottom: 10px;
+  }
+
+  .album-facts {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .fact-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    font-size: 12.5px;
+    padding-bottom: 7px;
+    border-bottom: 1px solid rgba(255, 240, 236, 0.05);
+  }
+
+  .fact-row:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+  }
+
+  .fact-row dt {
+    color: var(--silk-text-muted, var(--text-muted));
+    flex-shrink: 0;
+  }
+
+  .fact-row dd {
+    margin: 0;
+    color: var(--silk-text-primary, var(--text-primary));
+    text-align: right;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .fact-row dd :global(.aside-artist-link) {
+    border: none;
+    background: transparent;
+    padding: 0;
+    font-size: 12.5px;
+    color: var(--silk-text-primary, var(--text-primary));
+    cursor: pointer;
+    outline: none;
+  }
+
+  .fact-row dd :global(.aside-artist-link:hover) {
+    color: var(--album-accent-text);
+    text-decoration: underline;
+  }
+
+  .aside-rel-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .aside-rel-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 6px;
+    border-radius: 10px;
+    border: none;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    outline: none;
+    transition: background-color 140ms var(--silk-ease, ease);
+  }
+
+  .aside-rel-item:hover {
+    background: rgba(255, 245, 242, 0.06);
+  }
+
+  .aside-rel-item img,
+  .aside-rel-empty {
+    width: 42px;
+    height: 42px;
+    border-radius: 8px;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: var(--silk-bg-surface, var(--bg-surface));
+    display: grid;
+    place-items: center;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
+  .aside-rel-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .aside-rel-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--silk-text-primary, var(--text-primary));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .aside-rel-sub {
+    font-size: 11.5px;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
+  .album-more-section {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    padding-top: 8px;
+    border-top: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+  }
+
+  .album-section-heading {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--silk-text-primary, var(--text-primary));
+  }
+
+  .album-more-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
+    gap: 14px;
+  }
+
+  .more-rel-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .more-rel-cover {
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--silk-bg-surface, var(--bg-surface));
+    border: 1px solid rgba(255, 240, 236, 0.06);
+  }
+
+  .more-rel-cover img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 280ms var(--silk-ease, ease);
+  }
+
+  .more-rel-card:hover .more-rel-cover img {
+    transform: scale(1.04);
+  }
+
+  .more-rel-empty {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
+  .more-rel-title {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--silk-text-primary, var(--text-primary));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .more-rel-sub {
+    font-size: 11px;
+    color: var(--silk-text-muted, var(--text-muted));
   }
 
   .album-atmo {

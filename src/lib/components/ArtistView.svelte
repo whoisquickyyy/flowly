@@ -288,6 +288,9 @@
 </script>
 
 {#if openedAlbum}
+  {@const otherArtistReleases = [...(yandexInfo?.albums ?? []), ...(yandexInfo?.singles ?? [])]
+    .filter((r) => r.id !== openedAlbum?.id && r.title !== openedAlbum?.title)
+    .slice(0, 8)}
   <AlbumPage
     title={openedAlbum.title}
     artist={openedAlbumTracks[0]?.artist || artistName}
@@ -296,6 +299,7 @@
     year={openedAlbum.year}
     externalUrl={openedAlbum.externalUrl}
     tracks={openedAlbumTracks}
+    otherReleases={otherArtistReleases}
     loading={openedAlbumLoading}
     {currentTrackId}
     {isPlaying}
@@ -303,6 +307,10 @@
     {localPlaylists}
     {audioProxyPort}
     onBack={() => (openedAlbum = null)}
+    onOpenOtherRelease={(rel) => {
+      const match = [...(yandexInfo?.albums ?? []), ...(yandexInfo?.singles ?? [])].find((r) => r.id === rel.id);
+      if (match) void openAlbumDrawer(match);
+    }}
     {onPlayTrack}
     {onToggleLike}
     {onOpenArtist}

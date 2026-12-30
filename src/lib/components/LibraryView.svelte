@@ -700,17 +700,24 @@
     {/if}
   {:else if section === 'albums' && selectedAlbum}
     {@const albTracks = displayedTracks}
+    {@const albArtist = albTracks[0]?.artist ?? ''}
+    {@const otherLibAlbums = groupedAlbums
+      .filter((a) => a.title !== selectedAlbum && (!albArtist || a.artist.split(/[,&]/)[0]?.trim() === albArtist.split(/[,&]/)[0]?.trim()))
+      .slice(0, 6)
+      .map((a) => ({ id: a.title, title: a.title, artwork: a.artwork, year: a.tracks[0]?.releaseYear ?? null, releaseType: 'album' }))}
     <AlbumPage
       title={selectedAlbum}
-      artist={albTracks[0]?.artist ?? ''}
+      artist={albArtist}
       artwork={albTracks[0]?.artwork ?? ''}
       tracks={albTracks}
+      otherReleases={otherLibAlbums}
       {currentTrackId}
       {isPlaying}
       {likedIds}
       {localPlaylists}
       {audioProxyPort}
       onBack={() => (selectedAlbum = null)}
+      onOpenOtherRelease={(rel) => (selectedAlbum = rel.title)}
       {onPlayTrack}
       {onToggleLike}
       {onOpenArtist}
