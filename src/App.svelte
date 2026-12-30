@@ -7519,12 +7519,13 @@
     align-items: center;
     gap: 8px;
     height: 34px;
+    width: clamp(236px, 21vw, 286px);
     padding: 0 8px 2px 5px;
     border-radius: 10px;
-    border: 1px solid transparent;
+    border: none;
     background: rgba(255, 245, 242, 0.042);
     overflow: visible;
-    max-width: clamp(200px, 22vw, 300px);
+    flex-shrink: 0;
   }
 
   .tb-mini-track {
@@ -7581,7 +7582,8 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    max-width: 150px;
+    min-width: 0;
+    flex: 1;
     transition: opacity 180ms var(--silk-ease, ease), color 180ms var(--silk-ease, ease);
   }
 
