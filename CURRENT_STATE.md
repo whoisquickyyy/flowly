@@ -37,6 +37,11 @@
   - Isolated per-album dynamic palette (`--album-accent`, `--album-on-accent`, `--album-accent-text`, `--album-amb-1/2/3`) scoped to `.silk-album-page` without touching global `:root` `--accent`.
   - Added optional `Track.disc` (`crates/flowly-core/src/models.rs`, `providers/yandex.rs`, `src/lib/types.ts`) for multi-disc grouping (`Диск 1`, `Диск 2`, ...), track versions (`splitTrackTitle`), `Explicit` badges, and unified pause-aware CSS playing indicator without focus/active borders.
 
+- **Phase 2.4 Silk Artist Profile (`ArtistView.svelte`)**:
+  - Redesigned Artist Profile with large circular portrait, `Unbounded` heading, monthly listeners, Play, Shuffle, Artist Wave, local Subscribe toggle (`flowly_followed_artists`), and isolated per-artist dynamic palette (`--artist-accent`, `--artist-on-accent`, `--artist-accent-text`, `--artist-amb-1/2/3`).
+  - Balanced 2-column centered layout (`max-width: 1220px`) with Popular Tracks (`splitTrackTitle`, `Explicit`, `ArtistLinks`, `SilkContextMenu`, pause-aware playing indicator), Discography with filters (`Все` / `Альбомы` / `Синглы и EP`), Collaborative Tracks, Similar Artists, and sticky right column (Latest Release, Personal Listening Stats from `RecapStore` + liked count, and Artist Facts).
+  - Removed leftover `.album-drawer*` / `.t-row*` dead CSS, hid native horizontal scrollbars on `.ribbon`, added `content-visibility: auto` + `loading="lazy"` + `decoding="async"`, and suppressed mouse click focus outlines.
+
 ## Checks
 - `npm run check`: 0 errors
 - `node --test src/lib/*.test.mjs`: 17/17 passed
