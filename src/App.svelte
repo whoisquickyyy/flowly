@@ -6107,6 +6107,8 @@
           {ramSaverEnabled}
           onOpenLibrary={() => goTab('library')}
           onOpenPlaylists={() => goTab('playlists')}
+          playlists={playlists.filter((p) => !p.source || enabledSources.includes(p.source))}
+          onOpenPlaylist={handleOpenPlaylist}
         />
       {:else if !activeArtist && activeTab === 'playlists'}
         <PlaylistsView

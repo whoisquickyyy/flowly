@@ -99,6 +99,7 @@
     likedTracks?: Track[];
     recentTracks?: Track[];
     localPlaylists?: Playlist[];
+    playlists?: Playlist[];
     totalPlaylistsCount?: number;
     likedIds?: Set<string>;
     layoutStyle?: LayoutStyle;
@@ -155,6 +156,7 @@
     ramSaverEnabled?: boolean;
     onOpenLibrary?: () => void;
     onOpenPlaylists?: () => void;
+    onOpenPlaylist?: (playlistId: string) => void;
   }
 
   let {
@@ -177,6 +179,7 @@
     likedTracks = [],
     recentTracks = [],
     localPlaylists = [],
+    playlists = [],
     totalPlaylistsCount,
     likedIds = new Set(),
     layoutStyle = 'modern-analog',
@@ -228,7 +231,51 @@
     ramSaverEnabled = false,
     onOpenLibrary = () => {},
     onOpenPlaylists = () => {},
+    onOpenPlaylist,
   }: Props = $props();
+
+  type ContinueItem =
+    | { id: string; kind: 'album'; title: string; subtitle: string; artwork: string; artist: string; album: string }
+    | { id: string; kind: 'playlist'; title: string; subtitle: string; artwork: string; playlistId: string };
+
+  const continueItems = $derived.by((): ContinueItem[] => {
+    const out: ContinueItem[] = [];
+    const seen = new Set<string>();
+    for (const tr of recentTracks) {
+      if (!tr.album || !tr.artwork) continue;
+      const artist = tr.artist.split(/[,&]/)[0]?.trim() || tr.artist;
+      const key = `alb:${artist.toLowerCase()}|${tr.album.trim().toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: key,
+        kind: 'album',
+        title: tr.album,
+        subtitle: artist,
+        artwork: tr.artwork,
+        artist,
+        album: tr.album,
+      });
+      if (out.length >= 3) return out;
+    }
+    for (const pl of [...localPlaylists, ...playlists]) {
+      const art = pl.artwork || pl.tracks[0]?.artwork || '';
+      if (!art) continue;
+      const key = `pl:${pl.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: key,
+        kind: 'playlist',
+        title: pl.title,
+        subtitle: `${pl.tracks.length} тр.`,
+        artwork: art,
+        playlistId: pl.id,
+      });
+      if (out.length >= 3) return out;
+    }
+    return out;
+  });
 
   // ── Клип (YouTube через yt-dlp + локальный прокси) ─────────────────────────
   type ClipMode = 'cover' | 'clip' | 'cinema';
@@ -1944,38 +1991,64 @@
             <span>{waveBusy ? 'Подбираем...' : waveActive ? 'Обновить волну' : 'Включить волну'}</span>
           </button>
 
-          <div class="silk-lib-section">
-            <div class="silk-lib-head">
-              <span>Медиатека</span>
-              <span class="silk-lib-arrow">→</span>
+          {#if continueItems.length > 0}
+            <div class="silk-continue-section">
+              <div class="silk-left-subhead">Продолжить слушать</div>
+              <div class="silk-continue-grid">
+                {#each continueItems as item (item.id)}
+                  <button
+                    type="button"
+                    class="silk-continue-card"
+                    onclick={() => {
+                      if (item.kind === 'album') onOpenAlbum?.(item.artist, item.album);
+                      else if (onOpenPlaylist) onOpenPlaylist(item.playlistId);
+                      else onOpenPlaylists();
+                    }}
+                    title={`${item.title} — ${item.subtitle}`}
+                  >
+                    <div class="silk-continue-art">
+                      <img src={item.artwork} alt={item.title} loading="lazy" decoding="async" />
+                    </div>
+                    <span class="silk-continue-title">{item.title}</span>
+                    <span class="silk-continue-sub">{item.subtitle}</span>
+                  </button>
+                {/each}
+              </div>
             </div>
-            <div class="silk-lib-list">
+          {/if}
+
+          <div class="silk-lib-section">
+            <div class="silk-left-subhead">Медиатека</div>
+            <div class="silk-lib-shortcuts">
               <button
                 type="button"
-                class="silk-lib-row clickable"
+                class="silk-lib-tile"
                 onclick={() => onOpenLibrary()}
                 title="Открыть любимые треки"
               >
-                <span class="silk-lib-row-l"><Heart size={14} /><span>Любимые</span></span>
-                <span class="silk-lib-count">{likedTracks.length}</span>
+                <span class="silk-lib-ico"><Heart size={16} /></span>
+                <span class="silk-lib-lbl">Любимые</span>
+                <span class="silk-lib-cnt">{likedTracks.length}</span>
               </button>
               <button
                 type="button"
-                class="silk-lib-row clickable"
+                class="silk-lib-tile"
                 onclick={() => onOpenPlaylists()}
                 title="Открыть плейлисты"
               >
-                <span class="silk-lib-row-l"><ListMusic size={14} /><span>Плейлисты</span></span>
-                <span class="silk-lib-count">{totalPlaylistsCount ?? localPlaylists.length}</span>
+                <span class="silk-lib-ico"><ListMusic size={16} /></span>
+                <span class="silk-lib-lbl">Плейлисты</span>
+                <span class="silk-lib-cnt">{totalPlaylistsCount ?? localPlaylists.length}</span>
               </button>
               <button
                 type="button"
-                class="silk-lib-row clickable"
+                class="silk-lib-tile"
                 disabled={collectionTracks.length === 0}
                 onclick={playRandomFromCollection}
                 title="Включить случайный трек из вашей коллекции"
               >
-                <span class="silk-lib-row-l"><Shuffle size={14} /><span>Случайный трек</span></span>
+                <span class="silk-lib-ico"><Shuffle size={16} /></span>
+                <span class="silk-lib-lbl">Случайный</span>
               </button>
             </div>
           </div>
@@ -5460,24 +5533,39 @@
     background: transparent;
     border: none;
     box-shadow: none;
-    gap: 12px;
+    gap: 10px;
     justify-content: flex-start;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+
+  .silk-left::-webkit-scrollbar {
+    display: none;
   }
 
   .silk-wave-header {
+    position: relative;
     display: flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 2px 2px 0;
+    justify-content: center;
+    min-height: 28px;
+    padding: 2px 54px 0;
     flex-shrink: 0;
   }
 
   .silk-wave-title-wrap {
-    display: flex;
+    display: inline-flex;
     align-items: center;
+    justify-content: center;
     gap: 7px;
     min-width: 0;
+  }
+
+  .silk-wave-header .wave-head-acts {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
   }
 
   .silk-wave-title {
@@ -5607,63 +5695,154 @@
     cursor: default;
   }
 
+  .silk-left-subhead {
+    text-align: center;
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(13px, 0.98vw, 16px);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
+  }
+
+  .silk-continue-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 6px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255, 240, 236, 0.08);
+    flex-shrink: 0;
+  }
+
+  .silk-continue-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .silk-continue-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    text-align: center;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .silk-continue-art {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 11px;
+    overflow: hidden;
+    background: rgba(255, 240, 236, 0.05);
+    border: 1px solid rgba(255, 240, 236, 0.07);
+  }
+
+  .silk-continue-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 220ms var(--silk-ease, ease);
+  }
+
+  .silk-continue-card:hover .silk-continue-art img {
+    transform: scale(1.05);
+  }
+
+  .silk-continue-title {
+    width: 100%;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-continue-sub {
+    width: 100%;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .silk-lib-section {
     display: flex;
     flex-direction: column;
-    gap: 8px;
-    margin-top: auto;
-    padding-top: 14px;
-    border-top: 1px solid var(--border-subtle);
+    gap: 10px;
+    margin-top: 6px;
+    padding-top: 12px;
+    border-top: 1px solid rgba(255, 240, 236, 0.08);
+    flex-shrink: 0;
   }
 
-  .silk-lib-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    font-family: var(--font-display, var(--ui-font));
-    font-size: clamp(15px, 1.15vw, 21px);
-    font-weight: 600;
-    color: var(--text-primary);
-  }
-
-  .silk-lib-arrow {
-    color: var(--text-muted);
-    font-size: 13px;
-  }
-
-  .silk-lib-list {
-    display: flex;
-    flex-direction: column;
+  .silk-lib-shortcuts {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
   }
 
-  .silk-lib-row {
+  .silk-lib-tile {
     display: flex;
+    flex-direction: column;
     align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 6px 2px;
+    justify-content: flex-start;
+    gap: 4px;
+    padding: 8px 4px;
     border: none;
+    border-radius: 10px;
     background: transparent;
     color: var(--text-secondary);
-    font-size: clamp(13px, 0.9vw, 16.5px);
-    font-weight: 500;
-    text-align: left;
-  }
-
-  .silk-lib-row.clickable {
     cursor: pointer;
-    border-radius: 8px;
+    min-width: 0;
+    transition: color 140ms ease, transform 140ms ease;
   }
 
-  .silk-lib-row.clickable:hover:not(:disabled) {
+  .silk-lib-tile:hover:not(:disabled) {
     color: var(--text-primary);
+    transform: translateY(-1px);
   }
 
-  .silk-lib-row-l {
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
+  .silk-lib-tile:hover:not(:disabled) .silk-lib-ico {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-lib-tile:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .silk-lib-ico {
+    display: grid;
+    place-items: center;
+    color: var(--text-secondary);
+    transition: color 140ms ease;
+  }
+
+  .silk-lib-lbl {
+    font-size: 11.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .silk-lib-cnt {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .silk-left button:focus:not(:focus-visible) {
+    outline: none;
   }
 
   .silk-lib-count {

@@ -2,9 +2,14 @@
 
 ## Current State
 - **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Phase 4.1 Silk Settings completed (Recap & Jam removed from Dock/navigation; Search Layout Hotfix verified) on `desktop-silk`.
+- **Phase**: Phase 4.1 + Left Column Refinement completed and verified on `desktop-silk`.
 
 ## Implemented & Verified
+- **Left Column Refinement (`DetailsView.svelte`, `App.svelte`)**:
+  - Centered «Моя волна» strictly on the dial/column axis with independent absolute-positioned reset & settings buttons.
+  - Added «Продолжить слушать» block between Wave CTA and Медиатека showing 3 square real recent album/playlist covers in one row (deduplicated by canonical ID, hidden when history is empty, zero extra RAF/polling/network requests).
+  - Replaced vertical Медиатека list with centered `Unbounded` heading and 3 horizontal icon-top shortcuts (`Любимые`, `Плейлисты`, `Случайный`) without background cards or mouse-click focus outlines.
+  - Unified central axis, thin translucent dividers, and adaptive vertical spacing without bottom-pinning or shifting center/right columns when Wave Settings opens.
 - **App Shell & Silk Composition**:
   - `SilkFloatingDock` centered at bottom with dynamic `--accent` / `--on-accent` / `--accent-text` synced to `document.documentElement.style`.
   - Wider centered search bar (`Ctrl+K` Spotlight `CommandPalette` with covers, tracks, artists, albums, playlists, history, and 220ms debounce).
