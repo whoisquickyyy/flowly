@@ -18,8 +18,12 @@
   import { behavior } from '../behavior.svelte';
   import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
-  import * as api from '../api';
-  import { fuzzySearchTracks, hasCyrillic, transliterateRuToEn } from '../fuzzySearch';
+  import { fuzzySearchTracks } from '../fuzzySearch';
+  import {
+    fetchGroupedSearch,
+    getCachedGroupedSearch,
+    buildUnifiedSearchResults,
+  } from '../searchCore';
   import type { AuthStatus, GroupedSearchResult, Playlist, SourceKind, Track } from '../types';
   import { splitTrackTitle } from '../trackTitle';
 
@@ -78,9 +82,6 @@
     onOpenTrack,
     onOpenAuth,
   }: Props = $props();
-
-  const CACHE_LIMIT = 24;
-  const searchCache = new Map<string, GroupedSearchResult[]>();
 
   let query = $state(initialQuery);
   let sourceFilter = $state<SourceKind | null>(initialSourceFilter);
@@ -194,23 +195,6 @@
 
   const quickTracks = $derived(localLibrary.slice(0, 8));
 
-  const mergedTracks = $derived.by(() => {
-    const out: Track[] = [];
-    const seen = new Set<string>();
-    const activeGroups = sourceFilter ? groups.filter((g) => g.source === sourceFilter) : groups;
-    const maxLen = activeGroups.reduce((m, g) => Math.max(m, g.tracks.length), 0);
-    for (let i = 0; i < maxLen; i++) {
-      for (const g of activeGroups) {
-        const t = g.tracks[i];
-        if (t && !seen.has(t.id)) {
-          seen.add(t.id);
-          out.push(t);
-        }
-      }
-    }
-    return out;
-  });
-
   const localFuzzyMatches = $derived.by(() => {
     if (!query.trim() || localLibrary.length === 0) return [];
     return fuzzySearchTracks(query, localLibrary, 8).filter((t) =>
@@ -218,72 +202,23 @@
     );
   });
 
-  const foundArtists = $derived.by(() => {
-    const map = new Map<string, { name: string; artwork: string }>();
-    for (const t of [...mergedTracks, ...localFuzzyMatches]) {
-      const name = t.artist.split(/[,&]/)[0]?.trim() || t.artist;
-      if (name && !map.has(name)) {
-        map.set(name, { name, artwork: t.artwork });
-        if (map.size >= 18) break;
-      }
-    }
-    return Array.from(map.values());
-  });
+  const unified = $derived.by(() =>
+    buildUnifiedSearchResults(
+      groups,
+      query,
+      localFuzzyMatches,
+      playlists,
+      localPlaylists,
+      enabledSources,
+      sourceFilter,
+    ),
+  );
 
-  const foundAlbums = $derived.by(() => {
-    const map = new Map<string, { title: string; artist: string; artwork: string; year: number | null; topTrack: Track }>();
-    for (const t of [...mergedTracks, ...localFuzzyMatches]) {
-      if (!t.album) continue;
-      const artist = t.artist.split(/[,&]/)[0]?.trim() || t.artist;
-      const key = `${artist.toLowerCase()}|${t.album.toLowerCase()}`;
-      if (!map.has(key)) {
-        map.set(key, { title: t.album, artist, artwork: t.artwork, year: t.releaseYear ?? null, topTrack: t });
-        if (map.size >= 18) break;
-      }
-    }
-    return Array.from(map.values());
-  });
-
-  const foundPlaylists = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return [];
-    const out: Playlist[] = [];
-    const seen = new Set<string>();
-    for (const pl of [...localPlaylists, ...playlists]) {
-      if (seen.has(pl.id)) continue;
-      if (!pl.isLocal && pl.source && !enabledSources.includes(pl.source)) continue;
-      if (sourceFilter && !pl.isLocal && pl.source !== sourceFilter) continue;
-      const matchTitle = pl.title.toLowerCase().includes(q);
-      const matchTrack = pl.tracks.some(
-        (t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)
-      );
-      if (matchTitle || matchTrack) {
-        seen.add(pl.id);
-        out.push(pl);
-        if (out.length >= 16) break;
-      }
-    }
-    return out;
-  });
-
-  const topResult = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return null;
-    const exactArtist = foundArtists.find(
-      (a) => a.name.toLowerCase() === q || (q.length >= 3 && a.name.toLowerCase().startsWith(q))
-    );
-    if (exactArtist) {
-      return { kind: 'artist' as const, artist: exactArtist };
-    }
-    const topTrack = mergedTracks[0] ?? localFuzzyMatches[0] ?? null;
-    if (topTrack) {
-      return { kind: 'track' as const, track: topTrack };
-    }
-    if (foundPlaylists[0]) {
-      return { kind: 'playlist' as const, playlist: foundPlaylists[0] };
-    }
-    return null;
-  });
+  const mergedTracks = $derived(unified.tracks);
+  const foundArtists = $derived(unified.artists);
+  const foundAlbums = $derived(unified.albums);
+  const foundPlaylists = $derived(unified.playlists);
+  const topResult = $derived(unified.best);
 
   const liveSuggestions = $derived.by(() => {
     const q = query.trim().toLowerCase();
@@ -323,16 +258,8 @@
       return;
     }
 
-    const effectiveFilter =
-      sourceFilter && enabledSources.includes(sourceFilter)
-        ? sourceFilter
-        : enabledSources.length === 1
-          ? enabledSources[0]
-          : null;
-
-    const cacheKey = `${effectiveFilter ?? 'all'}::${enabledSources.join(',')}::${cleanQ.toLowerCase()}`;
     if (!force) {
-      const cached = searchCache.get(cacheKey);
+      const cached = getCachedGroupedSearch(cleanQ, sourceFilter, enabledSources);
       if (cached) {
         searchSeq++;
         groups = cached;
@@ -344,38 +271,10 @@
     const seq = ++searchSeq;
     loading = true;
     try {
-      const res = await api.searchGrouped(cleanQ, effectiveFilter);
+      const filtered = await fetchGroupedSearch(cleanQ, sourceFilter, enabledSources, force);
       if (seq !== searchSeq) return;
-      const filtered = res.filter((g) => enabledSources.includes(g.source));
-
-      if (hasCyrillic(cleanQ)) {
-        const enQ = transliterateRuToEn(cleanQ);
-        if (enQ && enQ !== cleanQ.toLowerCase()) {
-          const enRes = await api.searchGrouped(enQ, effectiveFilter).catch(() => []);
-          if (seq !== searchSeq) return;
-          for (const g of filtered) {
-            const matchG = enRes.find((eg) => eg.source === g.source);
-            if (matchG) {
-              const seen = new Set(g.tracks.map((t) => t.id));
-              for (const t of matchG.tracks) {
-                if (!seen.has(t.id)) {
-                  g.tracks.push(t);
-                  seen.add(t.id);
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (searchCache.size >= CACHE_LIMIT) {
-        const oldest = searchCache.keys().next().value;
-        if (oldest !== undefined) searchCache.delete(oldest);
-      }
-      searchCache.set(cacheKey, filtered);
       groups = filtered;
-
-      if (filtered.some((g) => g.tracks.length > 0)) {
+      if (filtered.some((g) => g.tracks.length > 0 || (g.artists?.length ?? 0) > 0 || (g.albums?.length ?? 0) > 0)) {
         saveRecentQuery(cleanQ);
       }
     } finally {
@@ -388,7 +287,6 @@
   $effect(() => {
     const q = query;
     const sf = sourceFilter;
-    void sf;
     if (searchDebounce) clearTimeout(searchDebounce);
     const cleanQ = q.trim();
     if (!cleanQ) {
@@ -397,14 +295,7 @@
       loading = false;
       return;
     }
-    const effectiveFilter =
-      sf && enabledSources.includes(sf)
-        ? sf
-        : enabledSources.length === 1
-          ? enabledSources[0]
-          : null;
-    const cacheKey = `${effectiveFilter ?? 'all'}::${enabledSources.join(',')}::${cleanQ.toLowerCase()}`;
-    const cached = searchCache.get(cacheKey);
+    const cached = getCachedGroupedSearch(cleanQ, sf, enabledSources);
     if (cached) {
       searchSeq++;
       groups = cached;
@@ -721,7 +612,7 @@
           {#if topResult}
             <div class="top-col">
               <div class="sec-head"><h3>Лучший результат</h3></div>
-              {#if topResult.kind === 'artist'}
+              {#if topResult.kind === 'artist' && topResult.artist}
                 {@const art = topResult.artist}
                 <div
                   class="top-result-card"
@@ -745,24 +636,25 @@
                   <div class="tr-body">
                     <span class="tr-kind">Исполнитель</span>
                     <div class="tr-title">{art.name}</div>
+                    {#if !art.available}
+                      <div class="tr-unavail">Недоступен в регионе</div>
+                    {/if}
                     <div class="tr-actions">
                       <button
                         type="button"
                         class="tr-play-btn"
                         onclick={(e) => {
                           e.stopPropagation();
-                          const first = mergedTracks[0];
-                          if (first) onPlayTrack(first, mergedTracks, 'Из поиска');
-                          else onOpenArtist?.(art.name);
+                          onOpenArtist?.(art.name);
                         }}
                       >
-                        <Play size={15} fill="currentColor" />
-                        <span>Слушать</span>
+                        <User size={14} />
+                        <span>Открыть профиль</span>
                       </button>
                     </div>
                   </div>
                 </div>
-              {:else if topResult.kind === 'track'}
+              {:else if topResult.kind === 'track' && topResult.track}
                 {@const tr = topResult.track}
                 {@const parsed = splitTrackTitle(tr)}
                 {@const isLiked = likedIds.has(tr.id)}
@@ -839,7 +731,40 @@
                     </div>
                   </div>
                 </div>
-              {:else if topResult.kind === 'playlist'}
+              {:else if topResult.kind === 'album' && topResult.album}
+                {@const alb = topResult.album}
+                <div
+                  class="top-result-card"
+                  role="button"
+                  tabindex="0"
+                  onclick={() => onOpenAlbum?.(alb.artist, alb.title)}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onOpenAlbum?.(alb.artist, alb.title);
+                    }
+                  }}
+                >
+                  <div class="tr-art">
+                    {#if alb.artwork}
+                      <img src={alb.artwork} alt={alb.title} />
+                    {:else}
+                      <Disc3 size={34} />
+                    {/if}
+                  </div>
+                  <div class="tr-body">
+                    <span class="tr-kind">Альбом</span>
+                    <div class="tr-title">{alb.title}</div>
+                    <div class="tr-sub">
+                      <ArtistLinks artist={alb.artist} onOpenArtist={onOpenArtist} />
+                      {#if alb.year}<span> · {alb.year}</span>{/if}
+                    </div>
+                    {#if !alb.available}
+                      <div class="tr-unavail">Недоступен в регионе</div>
+                    {/if}
+                  </div>
+                </div>
+              {:else if topResult.kind === 'playlist' && topResult.playlist}
                 {@const pl = topResult.playlist}
                 <div
                   class="top-result-card"
@@ -854,8 +779,8 @@
                   }}
                 >
                   <div class="tr-art">
-                    {#if pl.artwork || pl.tracks[0]?.artwork}
-                      <img src={pl.artwork || pl.tracks[0]?.artwork} alt={pl.title} />
+                    {#if pl.artwork}
+                      <img src={pl.artwork} alt={pl.title} />
                     {:else}
                       <ListMusic size={34} />
                     {/if}
@@ -863,7 +788,7 @@
                   <div class="tr-body">
                     <span class="tr-kind">Плейлист</span>
                     <div class="tr-title">{pl.title}</div>
-                    <div class="tr-sub">{pl.tracks.length} треков</div>
+                    <div class="tr-sub">{pl.trackCount ? `${pl.trackCount} треков` : pl.owner ?? 'Плейлист'}</div>
                   </div>
                 </div>
               {/if}
@@ -970,13 +895,20 @@
               <button type="button" class="sec-more" onclick={() => (typeFilter = 'artists')}>Все</button>
             {/if}
           </div>
-          <div class="artists-grid">
-            {#each foundArtists.slice(0, 8) as art (art.name)}
-              <button type="button" class="artist-card" onclick={() => onOpenArtist?.(art.name)}>
+          <div class="h-ribbon">
+            {#each foundArtists.slice(0, 12) as art (`${art.id}-${art.name}`)}
+              <button type="button" class="artist-card ribbon-item" onclick={() => onOpenArtist?.(art.name)}>
                 <div class="artist-photo-wrap">
-                  <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+                  {#if art.artwork}
+                    <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+                  {:else}
+                    <div class="sc-placeholder"><User size={28} /></div>
+                  {/if}
                 </div>
                 <span class="artist-name">{art.name}</span>
+                {#if !art.available}
+                  <span class="card-unavail">Недоступен</span>
+                {/if}
               </button>
             {/each}
           </div>
@@ -991,10 +923,10 @@
               <button type="button" class="sec-more" onclick={() => (typeFilter = 'albums')}>Все</button>
             {/if}
           </div>
-          <div class="square-cards-grid">
-            {#each foundAlbums.slice(0, 8) as alb (`${alb.artist}|${alb.title}`)}
+          <div class="h-ribbon">
+            {#each foundAlbums.slice(0, 12) as alb (`${alb.id}-${alb.artist}|${alb.title}`)}
               <div
-                class="square-card"
+                class="square-card ribbon-card"
                 role="button"
                 tabindex="0"
                 onclick={() => onOpenAlbum?.(alb.artist, alb.title)}
@@ -1011,17 +943,6 @@
                   {:else}
                     <div class="sc-placeholder"><Disc3 size={28} /></div>
                   {/if}
-                  <button
-                    type="button"
-                    class="sc-play"
-                    aria-label="Слушать"
-                    onclick={(e) => {
-                      e.stopPropagation();
-                      onPlayTrack(alb.topTrack, mergedTracks, 'Из поиска');
-                    }}
-                  >
-                    <Play size={16} fill="currentColor" />
-                  </button>
                 </div>
                 <div class="sc-title">{alb.title}</div>
                 <div class="sc-sub">
@@ -1044,18 +965,18 @@
               <button type="button" class="sec-more" onclick={() => (typeFilter = 'playlists')}>Все</button>
             {/if}
           </div>
-          <div class="square-cards-grid">
-            {#each foundPlaylists.slice(0, 8) as pl (pl.id)}
-              <button type="button" class="square-card" onclick={() => onOpenPlaylist?.(pl.id)}>
+          <div class="h-ribbon">
+            {#each foundPlaylists.slice(0, 12) as pl (pl.id)}
+              <button type="button" class="square-card ribbon-card" onclick={() => onOpenPlaylist?.(pl.id)}>
                 <div class="sc-art">
-                  {#if pl.artwork || pl.tracks[0]?.artwork}
-                    <img src={pl.artwork || pl.tracks[0]?.artwork} alt={pl.title} loading="lazy" decoding="async" />
+                  {#if pl.artwork}
+                    <img src={pl.artwork} alt={pl.title} loading="lazy" decoding="async" />
                   {:else}
                     <div class="sc-placeholder"><ListMusic size={28} /></div>
                   {/if}
                 </div>
                 <div class="sc-title">{pl.title}</div>
-                <div class="sc-sub">{pl.tracks.length} треков</div>
+                <div class="sc-sub">{pl.trackCount ? `${pl.trackCount} треков` : pl.owner ?? 'Плейлист'}</div>
               </button>
             {/each}
           </div>
@@ -1166,12 +1087,19 @@
     {:else if typeFilter === 'artists'}
       {#if foundArtists.length > 0}
         <div class="artists-grid">
-          {#each foundArtists as art (art.name)}
+          {#each foundArtists as art (`${art.id}-${art.name}`)}
             <button type="button" class="artist-card" onclick={() => onOpenArtist?.(art.name)}>
               <div class="artist-photo-wrap">
-                <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+                {#if art.artwork}
+                  <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+                {:else}
+                  <div class="sc-placeholder"><User size={28} /></div>
+                {/if}
               </div>
               <span class="artist-name">{art.name}</span>
+              {#if !art.available}
+                <span class="card-unavail">Недоступен</span>
+              {/if}
             </button>
           {/each}
         </div>
@@ -1181,7 +1109,7 @@
     {:else if typeFilter === 'albums'}
       {#if foundAlbums.length > 0}
         <div class="square-cards-grid">
-          {#each foundAlbums as alb (`${alb.artist}|${alb.title}`)}
+          {#each foundAlbums as alb (`${alb.id}-${alb.artist}|${alb.title}`)}
             <div
               class="square-card"
               role="button"
@@ -1200,17 +1128,6 @@
                 {:else}
                   <div class="sc-placeholder"><Disc3 size={28} /></div>
                 {/if}
-                <button
-                  type="button"
-                  class="sc-play"
-                  aria-label="Слушать"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    onPlayTrack(alb.topTrack, mergedTracks, 'Из поиска');
-                  }}
-                >
-                  <Play size={16} fill="currentColor" />
-                </button>
               </div>
               <div class="sc-title">{alb.title}</div>
               <div class="sc-sub">
@@ -1231,14 +1148,14 @@
           {#each foundPlaylists as pl (pl.id)}
             <button type="button" class="square-card" onclick={() => onOpenPlaylist?.(pl.id)}>
               <div class="sc-art">
-                {#if pl.artwork || pl.tracks[0]?.artwork}
-                  <img src={pl.artwork || pl.tracks[0]?.artwork} alt={pl.title} loading="lazy" decoding="async" />
+                {#if pl.artwork}
+                  <img src={pl.artwork} alt={pl.title} loading="lazy" decoding="async" />
                 {:else}
                   <div class="sc-placeholder"><ListMusic size={28} /></div>
                 {/if}
               </div>
               <div class="sc-title">{pl.title}</div>
-              <div class="sc-sub">{pl.tracks.length} треков</div>
+              <div class="sc-sub">{pl.trackCount ? `${pl.trackCount} треков` : pl.owner ?? 'Плейлист'}</div>
             </button>
           {/each}
         </div>
@@ -1559,36 +1476,68 @@
   }
 
   .top-result-card {
-    border: 1px solid rgba(255, 240, 236, 0.1);
-    background: linear-gradient(
-      145deg,
-      color-mix(in srgb, var(--accent) 11%, rgba(255, 255, 255, 0.04)),
-      rgba(255, 255, 255, 0.02)
-    );
-    border-radius: 20px;
-    padding: 20px;
+    border: 1px solid rgba(255, 240, 236, 0.08);
+    background: rgba(255, 240, 236, 0.03);
+    border-radius: 18px;
+    padding: 18px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
+    gap: 12px;
     cursor: pointer;
     transition: border-color 160ms ease, background-color 160ms ease, transform 160ms ease;
   }
 
   .top-result-card:hover {
-    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    background: rgba(255, 240, 236, 0.045);
     transform: translateY(-1px);
   }
 
   .tr-art {
-    width: 96px;
-    height: 96px;
-    border-radius: 14px;
+    width: 88px;
+    height: 88px;
+    border-radius: 13px;
     overflow: hidden;
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(255, 255, 255, 0.05);
     display: grid;
     place-items: center;
     color: var(--text-muted);
-    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  }
+
+  .tr-unavail,
+  .card-unavail {
+    font-size: 11px;
+    color: var(--text-muted);
+    opacity: 0.85;
+  }
+
+  .h-ribbon {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: flex-start;
+    gap: 14px;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 4px;
+  }
+
+  .h-ribbon::-webkit-scrollbar {
+    display: none;
+  }
+
+  .ribbon-item {
+    flex: 0 0 136px;
+    width: 136px;
+    min-width: 136px;
+    max-width: 136px;
+  }
+
+  .ribbon-card {
+    flex: 0 0 166px;
+    width: 166px;
+    min-width: 166px;
+    max-width: 166px;
   }
 
   .tr-art.round {

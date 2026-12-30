@@ -14,8 +14,12 @@
     ArrowRight,
     X,
   } from 'lucide-svelte';
-  import * as api from '../api';
-  import type { Playlist, SourceKind, Track } from '../types';
+  import {
+    fetchGroupedSearch,
+    getCachedGroupedSearch,
+    buildUnifiedSearchResults,
+  } from '../searchCore';
+  import type { GroupedSearchResult, Playlist, SourceKind, Track } from '../types';
   import { splitTrackTitle } from '../trackTitle';
 
   interface CommandItem {
@@ -72,14 +76,13 @@
   }: Props = $props();
 
   const HISTORY_KEY = 'flowly_recent_searches';
-  const CACHE_LIMIT = 20;
-  const searchCache = new Map<string, Track[]>();
+  const searchCache = new Map<string, GroupedSearchResult[]>();
 
   let query = $state('');
   let selectedIdx = $state(0);
   let inputEl: HTMLInputElement | undefined = $state();
   let listEl: HTMLDivElement | undefined = $state();
-  let liveTracks = $state<Track[]>([]);
+  let liveGroups = $state<GroupedSearchResult[]>([]);
   let liveLoading = $state(false);
   let searchSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
@@ -140,7 +143,7 @@
     if (open) {
       query = '';
       selectedIdx = 0;
-      liveTracks = [];
+      liveGroups = [];
       liveLoading = false;
       try {
         const raw = typeof localStorage !== 'undefined' ? localStorage.getItem(HISTORY_KEY) : null;
@@ -168,16 +171,15 @@
     }
     if (q.length < 2) {
       searchSeq++;
-      liveTracks = [];
+      liveGroups = [];
       liveLoading = false;
       return;
     }
 
-    const cacheKey = `${enabledSources.join(',')}::${q.toLowerCase()}`;
-    const cached = searchCache.get(cacheKey);
+    const cached = getCachedGroupedSearch(q, null, enabledSources);
     if (cached) {
       searchSeq++;
-      liveTracks = cached;
+      liveGroups = cached;
       liveLoading = false;
       return;
     }
@@ -187,28 +189,11 @@
     searchTimer = setTimeout(async () => {
       searchTimer = null;
       try {
-        const groups = await api.searchGrouped(q, enabledSources.length === 1 ? enabledSources[0] : null);
+        const res = await fetchGroupedSearch(q, null, enabledSources);
         if (seq !== searchSeq) return;
-        const merged: Track[] = [];
-        const seen = new Set<string>();
-        for (const g of groups) {
-          if (!enabledSources.includes(g.source)) continue;
-          for (const t of g.tracks) {
-            if (!seen.has(t.id)) {
-              seen.add(t.id);
-              merged.push(t);
-            }
-          }
-        }
-        const top = merged.slice(0, 12);
-        if (searchCache.size >= CACHE_LIMIT) {
-          const oldest = searchCache.keys().next().value;
-          if (oldest !== undefined) searchCache.delete(oldest);
-        }
-        searchCache.set(cacheKey, top);
-        liveTracks = top;
+        liveGroups = res;
       } catch {
-        if (seq === searchSeq) liveTracks = [];
+        if (seq === searchSeq) liveGroups = [];
       } finally {
         if (seq === searchSeq) liveLoading = false;
       }
@@ -278,8 +263,6 @@
     }
 
     if (q.length >= 2) {
-      const seenArtists = new Set<string>();
-      const seenAlbums = new Set<string>();
       const localMatches = likedTracks
         .filter((tr) => {
           const parsed = splitTrackTitle(tr);
@@ -287,38 +270,33 @@
         })
         .slice(0, 4);
 
-      const combinedTracks: Track[] = [];
-      const seenTrackIds = new Set<string>();
-      for (const tr of [...localMatches, ...liveTracks]) {
-        if (!seenTrackIds.has(tr.id)) {
-          seenTrackIds.add(tr.id);
-          combinedTracks.push(tr);
-        }
+      const unified = buildUnifiedSearchResults(
+        liveGroups,
+        query,
+        localMatches,
+        playlists,
+        [],
+        enabledSources,
+        null,
+      );
+
+      for (const art of unified.artists.slice(0, 3)) {
+        list.push({
+          id: `art-${art.id}-${art.name}`,
+          group: 'Артисты',
+          title: art.name,
+          subtitle: art.available ? 'Профиль исполнителя' : 'Недоступен в регионе',
+          artwork: art.artwork,
+          keywords: '',
+          icon: 'artist',
+          run: () => {
+            pushSearchHistory(query);
+            onOpenArtist(art.name);
+          },
+        });
       }
 
-      // Artists (real portraits)
-      for (const tr of combinedTracks) {
-        const firstArtist = tr.artist.split(/[,&]/)[0]?.trim();
-        if (firstArtist && firstArtist.toLowerCase().includes(q) && !seenArtists.has(firstArtist.toLowerCase()) && seenArtists.size < 3) {
-          seenArtists.add(firstArtist.toLowerCase());
-          list.push({
-            id: `art-${firstArtist}`,
-            group: 'Артисты',
-            title: firstArtist,
-            subtitle: 'Профиль исполнителя',
-            artwork: tr.artwork,
-            keywords: '',
-            icon: 'artist',
-            run: () => {
-              pushSearchHistory(query);
-              onOpenArtist(firstArtist);
-            },
-          });
-        }
-      }
-
-      // Tracks (real covers + versions)
-      for (const tr of combinedTracks.slice(0, 6)) {
+      for (const tr of unified.tracks.slice(0, 6)) {
         const parsed = splitTrackTitle(tr);
         const dur = formatDuration(tr.duration);
         list.push({
@@ -333,60 +311,47 @@
           icon: 'track',
           run: () => {
             pushSearchHistory(query);
-            onPlayTrack(tr, combinedTracks, 'Из Spotlight');
+            onPlayTrack(tr, unified.tracks, 'Из Spotlight');
           },
         });
       }
 
-      // Albums (real square covers)
-      for (const tr of combinedTracks) {
-        if (tr.album && (tr.album.toLowerCase().includes(q) || tr.artist.toLowerCase().includes(q))) {
-          const albKey = `${tr.artist.toLowerCase()}::${tr.album.toLowerCase()}`;
-          if (!seenAlbums.has(albKey) && seenAlbums.size < 3) {
-            seenAlbums.add(albKey);
-            list.push({
-              id: `alb-${tr.id}`,
-              group: 'Альбомы',
-              title: tr.album,
-              subtitle: tr.releaseYear ? `${tr.artist} · ${tr.releaseYear}` : tr.artist,
-              artwork: tr.artwork,
-              keywords: '',
-              icon: 'album',
-              run: () => {
-                pushSearchHistory(query);
-                onOpenAlbum(tr.artist, tr.album!);
-              },
-            });
-          }
-        }
+      for (const alb of unified.albums.slice(0, 3)) {
+        list.push({
+          id: `alb-${alb.id}`,
+          group: 'Альбомы',
+          title: alb.title,
+          subtitle: alb.year ? `${alb.artist} · ${alb.year}` : alb.artist,
+          artwork: alb.artwork,
+          keywords: '',
+          icon: 'album',
+          run: () => {
+            pushSearchHistory(query);
+            onOpenAlbum(alb.artist, alb.title);
+          },
+        });
       }
 
-      // Playlists (real covers)
-      let plHits = 0;
-      for (const pl of playlists) {
-        if (pl.title.toLowerCase().includes(q)) {
-          list.push({
-            id: `pl-${pl.id}`,
-            group: 'Плейлисты',
-            title: pl.title,
-            subtitle: `${pl.tracks.length} треков`,
-            artwork: pl.artwork || pl.tracks[0]?.artwork || null,
-            keywords: '',
-            icon: 'playlist',
-            run: () => {
-              pushSearchHistory(query);
-              if (onOpenPlaylist) {
-                onOpenPlaylist(pl.id);
-              } else if (pl.tracks[0]) {
-                onPlayTrack(pl.tracks[0], pl.tracks, 'Из плейлиста');
-              } else {
-                onGoTab('playlists');
-              }
-            },
-          });
-          plHits += 1;
-          if (plHits >= 3) break;
-        }
+      for (const pl of unified.playlists.slice(0, 3)) {
+        list.push({
+          id: `pl-${pl.id}`,
+          group: 'Плейлисты',
+          title: pl.title,
+          subtitle: pl.trackCount ? `${pl.trackCount} треков` : pl.owner ?? 'Плейлист',
+          artwork: pl.artwork,
+          keywords: '',
+          icon: 'playlist',
+          run: () => {
+            pushSearchHistory(query);
+            if (pl.localPlaylistId && onOpenPlaylist) {
+              onOpenPlaylist(pl.localPlaylistId);
+            } else if (onOpenPlaylist) {
+              onOpenPlaylist(pl.id);
+            } else {
+              onGoTab('playlists');
+            }
+          },
+        });
       }
     }
 

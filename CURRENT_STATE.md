@@ -2,7 +2,7 @@
 
 ## Current State
 - **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Phase 2.6 Silk Search & Navigation completed and verified on `desktop-silk`.
+- **Phase**: Phase 2.6.1 Search Relevance & Final Polish completed and verified on `desktop-silk`.
 
 ## Implemented & Verified
 - **App Shell & Silk Composition**:

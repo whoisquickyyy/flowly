@@ -5810,6 +5810,7 @@
           <button
             type="button"
             class="tb-mini-track"
+            onmousedown={(e) => e.preventDefault()}
             onclick={() => {
               activeArtist = null;
               goTab('details');
@@ -5825,17 +5826,17 @@
           </button>
 
           <div class="tb-mini-controls">
-            <button type="button" class="tb-c-btn" onclick={handlePrev} aria-label="Предыдущий трек" title="Назад">
+            <button type="button" class="tb-c-btn" onmousedown={(e) => e.preventDefault()} onclick={handlePrev} aria-label="Предыдущий трек" title="Назад">
               <SkipBack size={13} fill="currentColor" />
             </button>
-            <button type="button" class="tb-play-btn" onclick={handleToggle} aria-label={player.is_playing ? 'Пауза' : 'Воспроизвести'}>
+            <button type="button" class="tb-play-btn" onmousedown={(e) => e.preventDefault()} onclick={handleToggle} aria-label={player.is_playing ? 'Пауза' : 'Воспроизвести'}>
               {#if player.is_playing}
                 <Pause size={14} fill="currentColor" />
               {:else}
                 <Play size={14} fill="currentColor" />
               {/if}
             </button>
-            <button type="button" class="tb-c-btn" onclick={() => handleNext(true)} aria-label="Следующий трек" title="Вперёд">
+            <button type="button" class="tb-c-btn" onmousedown={(e) => e.preventDefault()} onclick={() => handleNext(true)} aria-label="Следующий трек" title="Вперёд">
               <SkipForward size={13} fill="currentColor" />
             </button>
             <div class="tb-vol-wrap">
@@ -5843,6 +5844,7 @@
                 type="button"
                 class="tb-c-btn"
                 class:active={showTbVolume}
+                onmousedown={(e) => e.preventDefault()}
                 onclick={() => (showTbVolume = !showTbVolume)}
                 aria-label="Громкость"
                 title="Громкость ({player.volume}%)"
@@ -5874,6 +5876,7 @@
             class="tb-mini-progress"
             aria-label="Прогресс воспроизведения"
             title="Нажмите для перемотки"
+            onmousedown={(e) => e.preventDefault()}
             onclick={(e) => {
               const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
               const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
@@ -7195,8 +7198,9 @@
 
   .top-search {
     justify-self: center;
-    width: 100%;
-    max-width: clamp(420px, 34vw, 580px);
+    width: clamp(360px, 32vw, 460px);
+    max-width: 460px;
+    flex-shrink: 0;
     min-width: 0;
     display: flex;
     align-items: center;
