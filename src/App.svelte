@@ -6341,8 +6341,12 @@
         {#await import('./lib/components/TrendsView.svelte') then { default: TrendsView }}
           <TrendsView
             currentTrackId={player.current_track?.id ?? null}
+            isPlaying={player.is_playing}
             {likedIds}
+            {localPlaylists}
             onPlayTrack={handlePlayTrack}
+            onPlayNext={handlePlayNext}
+            onAddToPlaylist={handleAddToPlaylist}
             onOpenArtist={handleOpenArtist}
             onOpenAlbum={handleOpenAlbum}
             onToggleLike={handleToggleLike}

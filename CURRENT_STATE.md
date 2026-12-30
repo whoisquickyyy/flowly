@@ -2,7 +2,7 @@
 
 ## Current State
 - **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Phase 2.6.1 Search Relevance & Final Polish completed and verified on `desktop-silk`.
+- **Phase**: Phase 3.1 Silk Trends completed and verified on `desktop-silk`.
 
 ## Implemented & Verified
 - **App Shell & Silk Composition**:
@@ -53,6 +53,14 @@
   - Upgraded `Ctrl+K` / titlebar search trigger to a full Silk Spotlight modal with real covers (square tracks/albums/playlists, circular artists), track versions + `Explicit` badge, search history with individual/bulk clear, bounded 20-entry LRU cache, 220ms debounce, stale request cancellation, and `Arrow`/`Enter`/`Shift+Enter`/`Escape` keyboard navigation without stretching the titlebar or compact player.
   - Redesigned `SearchView.svelte` in Silk aesthetic with `Лучший результат` hero card, compact tracklist (`splitTrackTitle`, `Explicit`, `ArtistLinks`, `SilkContextMenu`, pause-aware playing indicator), circular artist portraits, square album & playlist cards, category/source filters, 260ms debounce + cache + lazy rendering (`content-visibility: auto`), and Dock bottom clearance.
   - Added `navBackStack` and preserved `SearchView` query, category tab, source filter, `PlaylistsView` `initialPlaylistId`, and scroll position across Artist/Album/Playlist/Search transitions without white flashes or mouse-click focus outlines.
+
+- **Phase 2.6.1 Search Relevance & Final Polish (`yandex.rs`, `models.rs`, `providers/mod.rs`, `searchCore.ts`, `CommandPalette.svelte`, `SearchView.svelte`, `App.svelte`)**:
+  - Upgraded Yandex Music search from `type=track` to `type=all`, parsing independent `best`, `artists`, `albums`, `playlists`, and `tracks` with regional availability flags (`available`).
+  - Unified Spotlight and `SearchView` ranking, caching, and Cyrillic transliteration in `src/lib/searchCore.ts`; verified on `Daft Punk`, `Kai Angel`, `9mice`, `Ninajirachi`, and `Bushido Zho`.
+  - Converted `Всё` category sections in `SearchView` to horizontal ribbons without native scrollbars, kept full grids in individual tabs, lightened the Top Result card, fixed `.top-search` width, and suppressed residual mouse focus on compact player buttons.
+
+- **Phase 3.1 Silk Trends (`TrendsView.svelte`, `App.svelte`)**:
+  - Redesigned `TrendsView.svelte` in Silk aesthetic with `Unbounded` headings, `ArtistLinks`, `splitTrackTitle` (track versions + `Explicit` badge), `SilkContextMenu` (right-click & `...`), pause-aware `.eq-bars` playing indicator, `content-visibility: auto`, `104px` Dock clearance, and `:focus-visible`-only outlines.
 
 ## Checks
 - `npm run check`: 0 errors
