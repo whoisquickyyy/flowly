@@ -4327,12 +4327,22 @@
   }
 
   .settings-shell {
-    padding: clamp(20px, 2.2vw, 32px) clamp(24px, 3vw, 44px);
+    padding: clamp(20px, 2.2vw, 32px) clamp(24px, 3vw, 44px) 104px;
     display: grid;
     grid-template-columns: clamp(220px, 18vw, 260px) minmax(0, clamp(760px, 58vw, 1020px));
     gap: clamp(22px, 2.2vw, 34px);
     align-items: start;
     justify-content: center;
+  }
+
+  @media (max-width: 860px) {
+    .settings-shell {
+      grid-template-columns: 1fr;
+    }
+
+    .settings-sidebar {
+      position: static;
+    }
   }
 
   .settings-sidebar {
@@ -4347,12 +4357,12 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 11px;
-    border-radius: 10px;
-    background: var(--bg-surface);
+    padding: 9px 12px;
+    border-radius: 12px;
+    background: rgba(255, 240, 236, 0.04);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
-    transition: border-color 140ms ease, box-shadow 140ms ease;
+    transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
   }
 
   .settings-search-box:focus-within {
@@ -4419,13 +4429,13 @@
   }
 
   .s-nav-btn.active {
-    background: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.06);
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 240, 236, 0.04));
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
     color: var(--text-primary);
   }
 
   .s-nav-btn.active :global(svg) {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .settings-content-head {
@@ -4436,12 +4446,12 @@
   }
 
   .settings-head-icon {
-    width: 40px;
-    height: 40px;
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    color: var(--accent);
+    width: 42px;
+    height: 42px;
+    border-radius: 13px;
+    background: color-mix(in srgb, var(--accent) 12%, rgba(255, 240, 236, 0.04));
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+    color: var(--accent-text, var(--accent));
     display: grid;
     place-items: center;
     flex-shrink: 0;
@@ -4726,9 +4736,10 @@
 
   .settings-content-head h2 {
     margin: 0;
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: clamp(20px, 1.8vw, 24px);
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
 
   .settings-content-sub {
@@ -4745,13 +4756,22 @@
   }
 
   .service-card {
-    background: rgba(255, 255, 255, 0.024);
-    border: 1px solid rgba(255, 255, 255, 0.075);
+    background: rgba(255, 240, 236, 0.025);
+    border: 1px solid rgba(255, 240, 236, 0.08);
     border-radius: 16px;
     padding: 18px 20px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  :is(button, [role='button']):focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  :is(button, [role='button']):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
+    outline-offset: 2px;
   }
 
   .service-top {

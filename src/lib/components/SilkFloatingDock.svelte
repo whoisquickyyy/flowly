@@ -5,8 +5,6 @@
     Flame,
     Library,
     ListMusic,
-    BarChart3,
-    Radio,
     User,
     Settings,
   } from 'lucide-svelte';
@@ -16,8 +14,6 @@
     | 'trends'
     | 'library'
     | 'playlists'
-    | 'recap'
-    | 'room'
     | 'settings'
     | 'account';
 
@@ -53,11 +49,9 @@
       list.push(
         { id: 'library', label: 'Библиотека' },
         { id: 'playlists', label: 'Плейлисты' },
-        { id: 'trends', label: 'Тренды' },
-        { id: 'recap', label: 'Итоги', dividerBefore: true }
+        { id: 'trends', label: 'Тренды' }
       );
     }
-    list.push({ id: 'room', label: 'Jam-комната' });
     list.push(
       {
         id: 'account',
@@ -78,9 +72,7 @@
       activeTab === 'details' ||
       activeTab === 'trends' ||
       activeTab === 'library' ||
-      activeTab === 'playlists' ||
-      activeTab === 'recap' ||
-      activeTab === 'room'
+      activeTab === 'playlists'
     ) {
       return activeTab;
     }
@@ -175,13 +167,6 @@
             <Library size={18} />
           {:else if item.id === 'playlists'}
             <ListMusic size={18} />
-          {:else if item.id === 'recap'}
-            <BarChart3 size={18} />
-          {:else if item.id === 'room'}
-            <Radio size={18} />
-            {#if jamConnected}
-              <span class="dock-live-dot"></span>
-            {/if}
           {:else if item.id === 'account'}
             {#if profile?.avatar_url}
               <img class="dock-avatar" src={profile.avatar_url} alt={profile.username} />

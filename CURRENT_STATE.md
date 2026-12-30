@@ -2,7 +2,7 @@
 
 ## Current State
 - **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Phase 3.1 Silk Trends completed and verified on `desktop-silk`.
+- **Phase**: Phase 4.1 Silk Settings completed (Recap & Jam removed from Dock/navigation; Search Layout Hotfix verified) on `desktop-silk`.
 
 ## Implemented & Verified
 - **App Shell & Silk Composition**:
@@ -61,6 +61,14 @@
 
 - **Phase 3.1 Silk Trends (`TrendsView.svelte`, `App.svelte`)**:
   - Redesigned `TrendsView.svelte` in Silk aesthetic with `Unbounded` headings, `ArtistLinks`, `splitTrackTitle` (track versions + `Explicit` badge), `SilkContextMenu` (right-click & `...`), pause-aware `.eq-bars` playing indicator, `content-visibility: auto`, `104px` Dock clearance, and `:focus-visible`-only outlines.
+
+- **Search Layout Hotfix & Recap/Jam Navigation Cleanup (`SearchView.svelte`, `SilkFloatingDock.svelte`, `CommandPalette.svelte`, `App.svelte`)**:
+  - Fixed horizontal ribbon card geometry (`.ribbon-card`, `.ribbon-item`, explicit `148px × 148px` `.sc-art`, `contain-intrinsic-size` separated for grids vs ribbons) so all album and playlist covers stay uniform squares without vertical stretching or long-title distortion.
+  - Restored compact `.top-search` width (`max-width: clamp(300px, 26vw, 400px)`) in titlebar.
+  - Cancelled Phase 3.2 (Recap) and Phase 3.3 (Jam): removed `Recap` and `Jam` from `SilkFloatingDock`, `CommandPalette` (Spotlight), and `App.svelte` navigation/background init (`jam.bindListeners`, `jam.restoreSession`, `wrappedEventActive`), deleted unused `RecapView.svelte` and `WrappedStoryModal.svelte`, and kept `RecapStore` + `RoomView.svelte` intact for Artist stats and future server use. Re-centered `SilkFloatingDock` without changing button sizes or spacing.
+
+- **Phase 4.1 Silk Settings (`SettingsView.svelte`)**:
+  - Applied Silk `Unbounded` section headings, accent-tinted active sidebar pills and header icon, warm Silk card/search surfaces, `104px` Dock bottom clearance, responsive single-column collapse below `860px`, and `:focus-visible`-only focus rings.
 
 ## Checks
 - `npm run check`: 0 errors

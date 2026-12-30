@@ -43,7 +43,7 @@
     sleepActive?: boolean;
     ramSaverEnabled?: boolean;
     onClose: () => void;
-    onGoTab: (tab: 'details' | 'trends' | 'library' | 'playlists' | 'search' | 'recap' | 'room' | 'equalizer' | 'settings') => void;
+    onGoTab: (tab: 'details' | 'trends' | 'library' | 'playlists' | 'search' | 'equalizer' | 'settings') => void;
     onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onOpenArtist?: (artist: string) => void;
     onOpenAlbum?: (artist: string, album: string) => void;
@@ -207,8 +207,6 @@
       { id: 'nav-playlists', group: 'Навигация', title: 'Плейлисты', subtitle: 'Коллекции и подборки', keywords: 'плейлисты playlists', icon: 'nav', run: () => onGoTab('playlists') },
       { id: 'nav-trends', group: 'Навигация', title: 'Тренды', subtitle: 'Чарты, новинки, волны', keywords: 'тренды чарты новинки trends', icon: 'nav', run: () => onGoTab('trends') },
       { id: 'nav-search', group: 'Навигация', title: 'Поиск', subtitle: 'Полная страница результатов', keywords: 'поиск search найти', icon: 'search', run: () => onGoTab('search') },
-      { id: 'nav-recap', group: 'Навигация', title: 'Итоги', subtitle: 'Статистика прослушиваний', keywords: 'итоги статистика год recap', icon: 'nav', run: () => onGoTab('recap') },
-      { id: 'nav-room', group: 'Навигация', title: 'Jam-комната', subtitle: 'Совместное прослушивание', keywords: 'jam комната вместе room', icon: 'nav', run: () => onGoTab('room') },
       { id: 'nav-eq', group: 'Навигация', title: 'Эквалайзер', subtitle: '10-полосный EQ и эффекты', keywords: 'эквалайзер звук eq', icon: 'nav', run: () => onGoTab('equalizer') },
       { id: 'nav-settings', group: 'Навигация', title: 'Настройки', subtitle: 'Сервисы, темы, хоткеи, бэкап', keywords: 'настройки темы хоткеи settings', icon: 'nav', run: () => onGoTab('settings') },
     ];

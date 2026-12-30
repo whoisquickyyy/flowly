@@ -1185,7 +1185,7 @@
     padding: 8px 24px 104px;
     display: flex;
     flex-direction: column;
-    gap: 22px;
+    gap: 18px;
   }
 
   .search-head {
@@ -1332,7 +1332,7 @@
   .disc-section {
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 10px;
   }
 
   .disc-head,
@@ -1531,13 +1531,26 @@
     width: 136px;
     min-width: 136px;
     max-width: 136px;
+    content-visibility: visible;
+    contain-intrinsic-size: auto;
   }
 
   .ribbon-card {
-    flex: 0 0 166px;
-    width: 166px;
-    min-width: 166px;
-    max-width: 166px;
+    flex: 0 0 164px;
+    width: 164px;
+    min-width: 164px;
+    max-width: 164px;
+    height: auto;
+    overflow: hidden;
+    content-visibility: visible;
+    contain-intrinsic-size: auto;
+  }
+
+  .ribbon-card .sc-art {
+    width: 148px;
+    height: 148px;
+    aspect-ratio: 1 / 1;
+    flex-shrink: 0;
   }
 
   .tr-art.round {
@@ -1834,9 +1847,12 @@
     align-items: center;
     gap: 10px;
     cursor: pointer;
-    content-visibility: auto;
-    contain-intrinsic-size: 168px;
     transition: background-color 140ms ease, transform 140ms ease;
+  }
+
+  .artists-grid .artist-card {
+    content-visibility: auto;
+    contain-intrinsic-size: 136px 168px;
   }
 
   .artist-card:hover {
@@ -1885,12 +1901,17 @@
     border-radius: 16px;
     display: flex;
     flex-direction: column;
+    align-items: stretch;
     gap: 8px;
     text-align: left;
     cursor: pointer;
-    content-visibility: auto;
-    contain-intrinsic-size: 224px;
+    min-width: 0;
     transition: background-color 140ms ease, transform 140ms ease;
+  }
+
+  .square-cards-grid .square-card {
+    content-visibility: auto;
+    contain-intrinsic-size: 164px 212px;
   }
 
   .square-card:hover {
@@ -1901,7 +1922,8 @@
   .sc-art {
     position: relative;
     width: 100%;
-    aspect-ratio: 1;
+    aspect-ratio: 1 / 1;
+    flex-shrink: 0;
     border-radius: 14px;
     overflow: hidden;
     background: rgba(255, 255, 255, 0.05);

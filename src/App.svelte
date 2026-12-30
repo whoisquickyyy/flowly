@@ -67,7 +67,6 @@
   import FlowlyLogo from './lib/components/FlowlyLogo.svelte';
   import ArtistView from './lib/components/ArtistView.svelte';
   import AccountModal from './lib/components/AccountModal.svelte';
-  import WrappedStoryModal from './lib/components/WrappedStoryModal.svelte';
   import ReactiveBackground from './lib/components/ReactiveBackground.svelte';
   import RadixSlider from './lib/components/ui/RadixSlider.svelte';
   import RadixDialog from './lib/components/ui/RadixDialog.svelte';
@@ -115,7 +114,6 @@
     BackgroundMode,
     CustomBgConfig,
     LayoutStyle,
-    ListeningRecap,
     MixConfig,
     CrossfadeCurve,
     MixPreset,
@@ -2487,7 +2485,6 @@
   });
 
   onMount(async () => {
-    jam.bindListeners();
     if (api.isTauri()) {
       getCurrentWindow().show().catch(() => {});
       void listen<{ cmd: string; val: number }>('web-remote-cmd', ({ payload }) => {
@@ -2700,25 +2697,6 @@
       }
     }, 2000);
 
-    setTimeout(async () => {
-      if (typeof localStorage === 'undefined') return;
-      const startKey = 'flowly_wrapped_event_2026_start';
-      const seenKey = 'flowly_wrapped_seen_2026';
-      let startTs = Number(localStorage.getItem(startKey) || 0);
-      if (!startTs) {
-        startTs = Date.now();
-        localStorage.setItem(startKey, String(startTs));
-      }
-      const withinWeek = Date.now() - startTs <= 7 * 86_400_000;
-      wrappedEventActive = withinWeek;
-      if (!withinWeek || localStorage.getItem(seenKey) === '1') return;
-      const yrRecap = await api.getListeningRecap('year').catch(() => null);
-      if (yrRecap && yrRecap.totalPlays >= 5) {
-        globalWrappedRecap = yrRecap;
-        showWrappedInvite = true;
-      }
-    }, 2600);
-
     if (api.isTauri()) {
       void listen('media:toggle', () => {
         handleToggle();
@@ -2915,16 +2893,6 @@
           syncDeckLoudness(activeDeck, player.current_track);
         })
         .catch(() => {});
-      void jam.restoreSession(liked, async () => {
-        if (!api.isTauri()) return null;
-        const isLocal = typeof localStorage !== 'undefined' && localStorage.getItem('flowly_jam_host_mode') === 'local';
-        if (!isLocal) return null;
-        const running = await api.getLocalRelayRunning().catch(() => null);
-        if (running) return `ws://127.0.0.1:${running}/ws`;
-        const savedPort = typeof localStorage !== 'undefined' ? Number(localStorage.getItem('flowly_jam_local_port')) || 8787 : 8787;
-        const info = await api.startLocalRelayServer(savedPort, true);
-        return `ws://127.0.0.1:${info.port}/ws`;
-      });
     }).catch(() => {});
 
     void api.getLibrarySection('recentlyPlayed', null).then((recent) => {
@@ -5243,59 +5211,6 @@
     playlists = await api.createLocalPlaylist(title, null);
   }
 
-  let wrappedPausedMain = false;
-  let wrappedEventActive = $state(false);
-  let showWrappedInvite = $state(false);
-  let showGlobalWrapped = $state(false);
-  let globalWrappedRecap = $state<ListeningRecap | null>(null);
-
-  function handleEnterWrapped() {
-    if (player.is_playing) {
-      wrappedPausedMain = true;
-      void handleToggle();
-    }
-  }
-
-  function handleExitWrapped() {
-    if (wrappedPausedMain) {
-      wrappedPausedMain = false;
-      if (!player.is_playing && player.current_track) {
-        void handleToggle();
-      }
-    }
-  }
-
-  async function saveWrappedPlaylist(recap: ListeningRecap) {
-    const yr = new Date().getFullYear();
-    const title = `Мой Топ-${yr}`;
-    const updated = await api.createLocalPlaylist(title, null);
-    playlists = updated;
-    const created = [...updated].reverse().find((pl) => pl.isLocal && pl.title === title) ?? updated[updated.length - 1];
-    if (!created) return;
-    for (const item of recap.topTracks.slice(0, 25)) {
-      playlists = await api.addTrackToPlaylist(created.id, item.track);
-    }
-  }
-
-  function markWrappedSeen() {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('flowly_wrapped_seen_2026', '1');
-    }
-  }
-
-  async function openGlobalWrapped() {
-    showWrappedInvite = false;
-    markWrappedSeen();
-    if (!globalWrappedRecap) {
-      globalWrappedRecap = await api.getListeningRecap('year').catch(() => null);
-    }
-    if (globalWrappedRecap) {
-      showGlobalWrapped = true;
-    } else {
-      goTab('recap');
-    }
-  }
-
   async function handleAddToPlaylist(playlistId: string, track: Track) {
     playlists = await api.addTrackToPlaylist(playlistId, track);
   }
@@ -5351,10 +5266,10 @@
     });
   }
 
-  const TAB_ORDER: TabId[] = ['details', 'library', 'playlists', 'trends', 'search', 'recap', 'room', 'equalizer', 'settings'];
+  const TAB_ORDER: TabId[] = ['details', 'library', 'playlists', 'trends', 'search', 'equalizer', 'settings'];
 
   $effect(() => {
-    if (activeTab === 'snippets') {
+    if (activeTab === 'snippets' || activeTab === 'recap' || activeTab === 'room') {
       activeTab = 'details';
     }
   });
@@ -5779,17 +5694,6 @@
       <div class="brand" data-tauri-drag-region>
         <FlowlyLogo size={20} />
         <span class="brand-name">Flowly</span>
-        {#if wrappedEventActive && !jamRoom.connected}
-          <button
-            type="button"
-            class="wrapped-pill"
-            onclick={() => void openGlobalWrapped()}
-            title="Пересмотреть твои Итоги года"
-          >
-            <Sparkles size={11} />
-            <span>Итоги {new Date().getFullYear()}</span>
-          </button>
-        {/if}
         {#if availableUpdateVersion}
           <button
             type="button"
@@ -6224,46 +6128,6 @@
           onOpenAlbum={handleOpenAlbum}
           onOpenTrack={handleOpenTrack}
         />
-      {:else if !activeArtist && activeTab === 'recap'}
-        {#await import('./lib/components/RecapView.svelte') then { default: RecapView }}
-          <RecapView
-            currentTrackId={player.current_track?.id ?? null}
-            {likedIds}
-            volume={player.volume}
-            onPlayTrack={handlePlayTrack}
-            onToggleLike={handleToggleLike}
-            onOpenArtist={handleOpenArtist}
-            onOpenAlbum={handleOpenAlbum}
-            onOpenTrack={handleOpenTrack}
-            onSaveWrappedPlaylist={saveWrappedPlaylist}
-            onEnterWrapped={handleEnterWrapped}
-            onExitWrapped={handleExitWrapped}
-          />
-        {/await}
-      {:else if !activeArtist && activeTab === 'room'}
-        {#await import('./lib/components/RoomView.svelte') then { default: RoomView }}
-          <RoomView
-            room={jamRoom}
-            inviteHint={jam.invite}
-            serverAddr={jam.serverAddr}
-            {likedTracks}
-            playlists={playlists}
-            defaultName={sbProfile?.username || sources.find((s) => s.auth.connected)?.auth.account_name || ''}
-            onCreateRoom={handleCreateRoomJam}
-            onJoinRoom={handleJoinRoomJam}
-            onLeaveRoom={jam.leaveRoom}
-            onDeleteRoom={jam.deleteRoom}
-            onUpdateTaste={jam.updateTaste}
-            onPlayTrack={jam.playTrack}
-            onTogglePlay={jam.togglePlay}
-            onSkip={jam.skip}
-            onRebuildBlend={jam.rebuildBlend}
-            onSendChat={jam.sendChat}
-            onHandoff={jam.handoff}
-            onSendReaction={jam.sendReaction}
-            reactions={jam.reactions}
-          />
-        {/await}
       {:else if !activeArtist && activeTab === 'equalizer'}
         <div class="eq-wrap tab-enter">
           {#await import('./lib/components/EqualizerPanel.svelte') then { default: EqualizerPanel }}
@@ -6577,55 +6441,6 @@
       goTab('search');
     }}
   />
-
-  {#if showWrappedInvite && globalWrappedRecap}
-    {@const wArt = globalWrappedRecap.topTracks[0]?.track.artwork || globalWrappedRecap.topArtists[0]?.artwork}
-    <div class="wrapped-invite-backdrop" role="dialog" aria-modal="true" aria-label="Итоги года">
-      <div class="wrapped-invite-card">
-        <div class="wi-aura"></div>
-        {#if wArt}
-          <img class="wi-cover" src={wArt} alt="" />
-        {/if}
-        <div class="wi-badge"><Sparkles size={12} /> ИТОГИ {new Date().getFullYear()} ГОДА</div>
-        <h3>Твой музыкальный год готов!</h3>
-        <p>{Math.max(1, Math.round(globalWrappedRecap.totalSec / 60)).toLocaleString('ru-RU')} минут музыки и твои главные треки уже собраны в историю.</p>
-        <div class="wi-actions">
-          <button type="button" class="wi-btn-primary" onclick={() => void openGlobalWrapped()}>Смотреть Wrapped</button>
-          <button
-            type="button"
-            class="wi-btn-ghost"
-            onclick={() => {
-              showWrappedInvite = false;
-              markWrappedSeen();
-            }}
-          >
-            Позже
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
-
-  {#if globalWrappedRecap}
-    <WrappedStoryModal
-      open={showGlobalWrapped}
-      recap={globalWrappedRecap}
-      period="year"
-      volume={player.volume}
-      onClose={() => {
-        showGlobalWrapped = false;
-        markWrappedSeen();
-      }}
-      onPlayTrack={(t) => void handlePlayTrack(t)}
-      onOpenShareCard={() => {
-        showGlobalWrapped = false;
-        goTab('recap');
-      }}
-      onSavePlaylist={() => saveWrappedPlaylist(globalWrappedRecap!)}
-      onEnterStory={handleEnterWrapped}
-      onExitStory={handleExitWrapped}
-    />
-  {/if}
 
   {#if miniMode}
     {@const mTrack = player.current_track}
@@ -7059,135 +6874,6 @@
     color: var(--text-primary);
   }
 
-  .wrapped-pill {
-    margin-left: 4px;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(244, 168, 150, 0.42);
-    background: linear-gradient(135deg, rgba(52, 211, 153, 0.16), rgba(244, 168, 150, 0.18));
-    color: #f4a896;
-    font-size: 11px;
-    font-weight: 700;
-    cursor: pointer;
-    transition: transform 140ms ease, filter 140ms ease;
-  }
-
-  .wrapped-pill:hover {
-    transform: translateY(-1px);
-    filter: brightness(1.12);
-  }
-
-  .wrapped-invite-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 92;
-    background: rgba(6, 7, 11, 0.76);
-    backdrop-filter: blur(14px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    animation: popover-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .wrapped-invite-card {
-    position: relative;
-    overflow: hidden;
-    width: min(380px, 92vw);
-    padding: 26px 24px 22px;
-    border-radius: 22px;
-    background: #15161c;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: 10px;
-  }
-
-  .wi-aura {
-    position: absolute;
-    inset: -30%;
-    pointer-events: none;
-    background:
-      radial-gradient(circle at 25% 20%, rgba(52, 211, 153, 0.32), transparent 55%),
-      radial-gradient(circle at 80% 75%, rgba(244, 168, 150, 0.28), transparent 55%);
-    filter: blur(28px);
-  }
-
-  .wi-cover {
-    position: relative;
-    width: 108px;
-    height: 108px;
-    border-radius: 16px;
-    object-fit: cover;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-  }
-
-  .wi-badge {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 10.5px;
-    font-weight: 800;
-    letter-spacing: 0.08em;
-    color: #f4a896;
-    margin-top: 4px;
-  }
-
-  .wrapped-invite-card h3 {
-    position: relative;
-    margin: 0;
-    font-size: 21px;
-    font-weight: 800;
-    color: #fff;
-  }
-
-  .wrapped-invite-card p {
-    position: relative;
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.45;
-    color: var(--text-secondary);
-  }
-
-  .wi-actions {
-    position: relative;
-    display: flex;
-    gap: 8px;
-    margin-top: 6px;
-    width: 100%;
-  }
-
-  .wi-btn-primary {
-    flex: 1;
-    padding: 10px 14px;
-    border-radius: 999px;
-    border: none;
-    background: #f4a896;
-    color: #141418;
-    font-size: 13px;
-    font-weight: 800;
-    cursor: pointer;
-  }
-
-  .wi-btn-ghost {
-    padding: 10px 14px;
-    border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-secondary);
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
   .ota-pill {
     margin-left: 6px;
     padding: 4px 10px;
@@ -7202,9 +6888,8 @@
 
   .top-search {
     justify-self: center;
-    width: clamp(360px, 32vw, 460px);
-    max-width: 460px;
-    flex-shrink: 0;
+    width: 100%;
+    max-width: clamp(300px, 26vw, 400px);
     min-width: 0;
     display: flex;
     align-items: center;
