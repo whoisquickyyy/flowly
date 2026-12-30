@@ -11,6 +11,7 @@
     Check,
     MoreHorizontal,
     UserPlus,
+    Search,
   } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
@@ -242,10 +243,86 @@
     allTracks.reduce((acc, t) => acc + (likedIds.has(t.id) ? 1 : 0), 0),
   );
 
-  // Совместные треки (фиты)
-  const collabTracks = $derived(
-    allTracks.filter((t) => /[,&]/.test(t.artist)),
-  );
+  const GENRE_LABELS: Record<string, string> = {
+    rusrap: 'Русский рэп',
+    rap: 'Рэп',
+    ruspop: 'Русская поп-музыка',
+    pop: 'Поп',
+    hyperpopgenre: 'Гиперпоп',
+    hyperpop: 'Гиперпоп',
+    electronic: 'Электроника',
+    electronics: 'Электроника',
+    rusrock: 'Русский рок',
+    rock: 'Рок',
+    indie: 'Инди',
+    alternative: 'Альтернатива',
+    metal: 'Метал',
+    rnb: 'R&B',
+    hiphop: 'Хип-хоп',
+    phonk: 'Фонк',
+    dance: 'Танцевальная',
+    folk: 'Фолк',
+    jazz: 'Джаз',
+    classical: 'Классика',
+    soundtrack: 'Саундтреки',
+    films: 'Саундтреки',
+    lounge: 'Лаунж',
+    ambient: 'Эмбиент',
+    punk: 'Панк',
+    all: 'Разное',
+  };
+
+  function formatGenre(g: string): string {
+    const k = g.trim().toLowerCase();
+    return GENRE_LABELS[k] ?? (g.charAt(0).toUpperCase() + g.slice(1));
+  }
+
+  function formatReleaseMeta(year: number | null | undefined, releaseType: string | null | undefined, trackCount?: number | null): string {
+    const parts: string[] = [];
+    if (releaseType) parts.push(formatReleaseType(releaseType));
+    if (year && year > 0) parts.push(String(year));
+    if (trackCount && trackCount > 0) parts.push(`${trackCount} тр.`);
+    return parts.join(' · ');
+  }
+
+  // Совместные треки (фиты) — разнообразная подборка по разным соавторам и названиям
+  const collabTracks = $derived.by(() => {
+    const raw = allTracks.filter((t) => /[,&]/.test(t.artist));
+    const seen = new Set<string>();
+    const out: Track[] = [];
+    for (const t of raw) {
+      const key = `${splitTrackTitle(t).title.toLowerCase()}::${t.artist.toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(t);
+    }
+    return out;
+  });
+
+  // Поиск и сортировка во вкладке «Треки»
+  let trackQuery = $state('');
+  let trackSort = $state<'default' | 'title' | 'album' | 'duration'>('default');
+  const filteredArtistTracks = $derived.by(() => {
+    const q = trackQuery.trim().toLowerCase();
+    const base = q
+      ? allTracks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.artist.toLowerCase().includes(q) ||
+            (t.album && t.album.toLowerCase().includes(q)),
+        )
+      : allTracks;
+    if (trackSort === 'title') {
+      return [...base].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
+    }
+    if (trackSort === 'album') {
+      return [...base].sort((a, b) => (a.album || '').localeCompare(b.album || '', 'ru'));
+    }
+    if (trackSort === 'duration') {
+      return [...base].sort((a, b) => (b.duration || 0) - (a.duration || 0));
+    }
+    return base;
+  });
 
   // Дискография с фильтром
   let discogFilter = $state<'all' | 'albums' | 'singles'>('all');
@@ -280,16 +357,15 @@
     return m > 0 ? `${h} ч ${m} мин` : `${h} ч`;
   }
 
-  // Витрина: показывать все популярные треки или только топ-6
   let showAllTracks = $state(false);
   let visibleTrackLimit = $state(90);
-  const renderedArtistTracks = $derived(allTracks.slice(0, visibleTrackLimit));
+  const renderedArtistTracks = $derived(filteredArtistTracks.slice(0, visibleTrackLimit));
 
   function observeArtistTracks(node: HTMLElement) {
     let rafId = 0;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries.some((e) => e.isIntersecting) && allTracks.length > visibleTrackLimit) {
+        if (entries.some((e) => e.isIntersecting) && filteredArtistTracks.length > visibleTrackLimit) {
           visibleTrackLimit += 90;
           rafId = requestAnimationFrame(() => {
             observer.unobserve(node);
@@ -488,7 +564,7 @@
         <div class="hero-tags-row">
           <span class="hero-eyebrow">Исполнитель</span>
           {#each genres as g (g)}
-            <span class="hero-genre">{g}</span>
+            <span class="hero-genre">{formatGenre(g)}</span>
           {/each}
           <AiBadge show={behavior.aiLabels && artistIsAi} />
         </div>
@@ -537,13 +613,14 @@
             class="btn-glass"
             class:active={isFollowed}
             onclick={toggleFollowArtist}
+            title="Локальная закладка исполнителя"
           >
             {#if isFollowed}
               <Check size={14} />
-              <span>Вы подписаны</span>
+              <span>В закладках</span>
             {:else}
               <UserPlus size={14} />
-              <span>Подписаться</span>
+              <span>В закладки</span>
             {/if}
           </button>
           {#if yandexInfo?.externalUrl}
@@ -710,7 +787,7 @@
                     </div>
                     <button type="button" class="rc-title" onclick={() => openAlbumDrawer(rel)}>{rel.title}</button>
                     <div class="rc-sub">
-                      {rel.year ?? ''}{#if rel.year && rel.releaseType} · {/if}{formatReleaseType(rel.releaseType)}
+                      {formatReleaseMeta(rel.year, rel.releaseType)}
                     </div>
                   </div>
                 {/each}
@@ -783,7 +860,7 @@
                   <div class="aside-rel-info">
                     <button type="button" class="aside-rel-title" onclick={() => openAlbumDrawer(rel)}>{rel.title}</button>
                     <div class="aside-rel-sub">
-                      {formatReleaseType(rel.releaseType)}{#if rel.year} · {rel.year}{/if}{#if rel.trackCount} · {rel.trackCount} тр.{/if}
+                      {formatReleaseMeta(rel.year, rel.releaseType, rel.trackCount)}
                     </div>
                     <button
                       type="button"
@@ -830,7 +907,7 @@
                   {#if genres.length > 0}
                     <div class="fact-row">
                       <dt>Жанры</dt>
-                      <dd>{genres.join(', ')}</dd>
+                      <dd>{genres.map(formatGenre).join(', ')}</dd>
                     </div>
                   {/if}
                   {#if albums.length > 0}
@@ -854,51 +931,116 @@
     {:else if activeTab === 'tracks'}
       <div class="section-block">
         <div class="sec-head">
-          <h2>Все треки</h2>
-          <span class="grp-count">{allTracks.length} треков</span>
+          <h2>Все треки ({filteredArtistTracks.length})</h2>
+          <div class="tracks-sub-controls">
+            <div class="sub-search-box">
+              <Search size={13} />
+              <input
+                type="text"
+                bind:value={trackQuery}
+                placeholder="Поиск по трекам..."
+              />
+            </div>
+            <button
+              type="button"
+              class="d-pill"
+              class:active={trackSort !== 'default'}
+              onclick={() => {
+                trackSort =
+                  trackSort === 'default'
+                    ? 'title'
+                    : trackSort === 'title'
+                      ? 'album'
+                      : trackSort === 'album'
+                        ? 'duration'
+                        : 'default';
+              }}
+            >
+              {trackSort === 'default'
+                ? 'Порядок'
+                : trackSort === 'title'
+                  ? 'А–Я'
+                  : trackSort === 'album'
+                    ? 'Альбом'
+                    : 'Длительность'}
+            </button>
+          </div>
         </div>
         {#if loading && allTracks.length === 0}
           <div class="state-msg">Загружаем треки...</div>
-        {:else if allTracks.length === 0}
-          <div class="state-msg">Треки артиста не найдены.</div>
+        {:else if filteredArtistTracks.length === 0}
+          <div class="state-msg">Треки не найдены.</div>
         {:else}
-          <div class="tracks-grid">
-            {#each renderedArtistTracks as tr (tr.id)}
+          <div class="artist-tracklist">
+            {#each renderedArtistTracks as tr, idx (tr.id)}
               {@const active = currentTrackId === tr.id}
               {@const liked = likedIds.has(tr.id)}
-              <div class="tk-card" class:active>
-                <div class="tk-cover">
-                  <button type="button" class="tk-open" onclick={() => onPlayTrack(tr, allTracks, 'От артиста')} aria-label={`Слушать ${tr.title}`}>
-                    <img src={tr.artwork} alt={tr.title} loading="lazy" decoding="async" />
-                  </button>
-                  <button type="button" class="tk-play" onclick={() => onPlayTrack(tr, allTracks, 'От артиста')} aria-label={`Слушать ${tr.title}`}>
-                    <Play size={15} fill="currentColor" />
-                  </button>
+              {@const parts = splitTrackTitle(tr)}
+              <div
+                class="ar-track-row"
+                class:active
+                role="button"
+                tabindex="0"
+                onclick={() => onPlayTrack(tr, filteredArtistTracks, 'От артиста')}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onPlayTrack(tr, filteredArtistTracks, 'От артиста');
+                  }
+                }}
+              >
+                <div class="ar-num">
                   {#if active}
-                    <span class="tk-eq" class:paused={!isPlaying}><i></i><i></i><i></i></span>
+                    <div class="ar-eq" class:paused={!isPlaying} aria-hidden="true"><i></i><i></i><i></i></div>
+                  {:else}
+                    <span>{idx + 1}</span>
                   {/if}
-                  <button type="button" class="tk-like" class:liked onclick={() => onToggleLike(tr)} aria-label="Лайк">
-                    <Heart size={12} fill={liked ? 'currentColor' : 'none'} />
-                  </button>
                 </div>
-                <button type="button" class="tk-title" onclick={() => onPlayTrack(tr, allTracks, 'От артиста')}>
-                  {splitTrackTitle(tr).title}
-                </button>
-                <div class="tk-sub">
-                  {#if tr.album}
-                    <button type="button" class="inline-album-btn" onclick={() => openAlbumByTitle(tr.album)}>
-                      {tr.album}
-                    </button>
-                  {/if}
-                  <AiBadge show={behavior.aiLabels && isAiTrack(tr.id)} />
+                <img class="ar-art" src={tr.artwork} alt={tr.title} loading="lazy" decoding="async" />
+                <div class="ar-main">
+                  <div class="ar-title-line">
+                    <span class="ar-title">{parts.title}</span>
+                    {#if parts.version}<span class="ar-version">({parts.version})</span>{/if}
+                    {#if tr.explicit}<span class="ar-explicit" title="Explicit">E</span>{/if}
+                    <AiBadge show={behavior.aiLabels && isAiTrack(tr.id)} />
+                  </div>
+                  <div class="ar-sub">
+                    <ArtistLinks artist={tr.artist} {onOpenArtist} className="ar-link" />
+                    {#if tr.album}
+                      <span class="ar-dot">·</span>
+                      <button type="button" class="ar-link" onclick={(e) => { e.stopPropagation(); openAlbumByTitle(tr.album); }}>
+                        {tr.album}
+                      </button>
+                    {/if}
+                  </div>
+                </div>
+                <div class="ar-dur">{formatDuration(tr.duration)}</div>
+                <div class="ar-actions">
+                  <button
+                    type="button"
+                    class="ar-icon-btn"
+                    class:liked
+                    onclick={(e) => { e.stopPropagation(); onToggleLike(tr); }}
+                    aria-label="Нравится"
+                  >
+                    <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
+                  </button>
+                  <button
+                    type="button"
+                    class="ar-icon-btn"
+                    onclick={(e) => { e.stopPropagation(); openTrackCtxMenu(tr, e.currentTarget as HTMLElement); }}
+                    aria-label="Ещё"
+                  >
+                    <MoreHorizontal size={15} />
+                  </button>
                 </div>
               </div>
             {/each}
           </div>
-          {#if allTracks.length > visibleTrackLimit}
+          {#if filteredArtistTracks.length > visibleTrackLimit}
             <div class="load-more-wrap" use:observeArtistTracks>
               <button type="button" class="sec-more" onclick={() => (visibleTrackLimit += 90)}>
-                Показать ещё ({allTracks.length - visibleTrackLimit})
+                Показать ещё ({filteredArtistTracks.length - visibleTrackLimit})
               </button>
             </div>
           {/if}
@@ -976,7 +1118,7 @@
 <style>
   .artist-view {
     position: relative;
-    padding: 20px 32px 92px;
+    padding: 20px 32px 104px;
     min-height: 100%;
     overflow-x: clip;
   }
@@ -988,9 +1130,9 @@
     pointer-events: none;
     z-index: 0;
     background:
-      radial-gradient(ellipse 68% 72% at 18% 22%, color-mix(in srgb, var(--artist-amb-1) 28%, transparent), transparent 72%),
-      radial-gradient(ellipse 56% 68% at 62% 14%, color-mix(in srgb, var(--artist-amb-2) 18%, transparent), transparent 70%),
-      radial-gradient(ellipse 52% 60% at 88% 36%, color-mix(in srgb, var(--artist-amb-3) 14%, transparent), transparent 72%);
+      radial-gradient(ellipse 68% 72% at 18% 22%, color-mix(in srgb, var(--artist-amb-1) 34%, transparent), transparent 72%),
+      radial-gradient(ellipse 56% 68% at 62% 14%, color-mix(in srgb, var(--artist-amb-2) 22%, transparent), transparent 70%),
+      radial-gradient(ellipse 52% 60% at 88% 36%, color-mix(in srgb, var(--artist-amb-3) 16%, transparent), transparent 72%);
     mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
     -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
   }
@@ -1046,8 +1188,10 @@
     border-radius: 50%;
     overflow: hidden;
     background: var(--silk-bg-surface, var(--bg-surface));
-    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.1));
-    box-shadow: 0 22px 48px rgba(0, 0, 0, 0.45);
+    border: 1px solid color-mix(in srgb, var(--artist-accent) 26%, rgba(255, 240, 236, 0.14));
+    box-shadow:
+      0 24px 56px rgba(0, 0, 0, 0.5),
+      0 0 42px -12px color-mix(in srgb, var(--artist-accent) 34%, transparent);
   }
 
   .hero-art {
@@ -1262,10 +1406,10 @@
   }
 
   .aside-card {
-    padding: 16px 18px;
+    padding: 15px 17px;
     border-radius: 16px;
-    background: rgba(255, 245, 242, 0.028);
-    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+    background: rgba(255, 245, 242, 0.018);
+    border: 1px solid rgba(255, 240, 236, 0.055);
   }
 
   .aside-heading {
@@ -1481,8 +1625,11 @@
   .btn-glass:focus,
   .btn-icon-circle:focus,
   .a-tab:focus,
-  .d-pill:focus {
+  .a-tab:focus:not(:focus-visible),
+  .d-pill:focus,
+  .d-pill:focus:not(:focus-visible) {
     outline: none;
+    box-shadow: none;
   }
 
   .ar-track-row:focus-visible,
@@ -1982,5 +2129,44 @@
     font-size: 13px;
     color: var(--silk-text-muted, var(--text-muted));
     padding: 14px 0;
+  }
+
+  .tracks-sub-controls {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .sub-search-box {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    height: 30px;
+    padding: 0 11px;
+    border-radius: 999px;
+    background: rgba(255, 245, 242, 0.04);
+    border: 1px solid rgba(255, 240, 236, 0.08);
+    color: var(--silk-text-muted, var(--text-muted));
+    transition: border-color 150ms var(--silk-ease, ease), background-color 150ms var(--silk-ease, ease);
+  }
+
+  .sub-search-box:focus-within {
+    border-color: color-mix(in srgb, var(--artist-accent) 42%, transparent);
+    background: rgba(255, 245, 242, 0.065);
+    color: var(--silk-text-primary, var(--text-primary));
+  }
+
+  .sub-search-box input {
+    width: 165px;
+    border: none;
+    background: transparent;
+    color: var(--silk-text-primary, var(--text-primary));
+    font-size: 12.5px;
+    outline: none;
+  }
+
+  .sub-search-box input::placeholder {
+    color: var(--silk-text-muted, var(--text-muted));
   }
 </style>
