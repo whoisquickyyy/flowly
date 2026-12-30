@@ -98,8 +98,10 @@
     resolveSafeHybridStartSec,
     setPendingHybridPlan,
     shouldAcceptNativeClockSample,
+    shouldSkipHybridReplan,
   } from './lib/hybridTransitionAdapter';
   import { withFxPlanTiming } from './lib/transitionFxPlan';
+  import { formatTrackTitle } from './lib/trackTitle';
   import type {
     AudioEngineBackend,
     AutoMixHybridDiagnostics,
@@ -549,10 +551,23 @@
       });
   }
 
-  function scheduleHybridPlanForPair(curTr: Track, nextTr: Track, forceReplan = false, posOverrideSec?: number) {
+  let seekReplanPending = false;
+
+  function scheduleHybridPlanForPair(
+    curTr: Track,
+    nextTr: Track,
+    forceReplan = false,
+    posOverrideSec?: number,
+    replanReason: 'auto' | 'analysis' | 'preload' | 'queue' | 'mode' | 'seek-replan' = 'auto',
+  ) {
     if (automixPlannerMode !== 'hybrid' || !mixConfig.enabled || curTr.id === nextTr.id) return;
     const pairKey = `${curTr.id}::${nextTr.id}`;
-    const sig = `${pairKey}::${player.queue_revision ?? 0}`;
+    const sig = `${pairKey}::${player.queue_revision ?? 0}::${automixTimelineMode}::${mixConfig.durationSec}::${mixConfig.preset}`;
+    if (shouldSkipHybridReplan(hybridPlanSlots, sig, replanReason)) {
+      hybridDiag = { ...hybridDiag, dedupHitsCount: hybridDiag.dedupHitsCount + 1 };
+      syncHybridDiagWindow();
+      return;
+    }
     const isSamePairReplan = Boolean(
       hybridPlanSlots.pendingPlan &&
         hybridPlanSlots.pendingPlan.fromTrackId === curTr.id &&
@@ -625,10 +640,30 @@
       .planHybridTransition(effCurTr, effNextTr, baseXf, posNow, automixTimelineMode, audioEngineBackend)
       .then((hp) => {
         if (hybridPlanInFlightKey === pairKey) hybridPlanInFlightKey = '';
-        if (!hp || player.current_track?.id !== curTr.id || automixPlannerMode !== 'hybrid') return;
+        if (!hp || player.current_track?.id !== curTr.id || automixPlannerMode !== 'hybrid') {
+          seekReplanPending = false;
+          return;
+        }
 
         const planQueueRev = player.queue_revision ?? 0;
-        hybridPlanSlots = setPendingHybridPlan(hybridPlanSlots, hp, pairTransitionId, planQueueRev);
+        const lockedPlanned =
+          Math.round(
+            resolveSafeHybridStartSec(
+              hp.outStartSourceSec,
+              posNow,
+              curTr.duration || 180,
+              effectiveCrossfadeSec(nextTr) + (mixConfig.preset === 'auto' ? 2.5 : 0),
+            ).plannedStartSec * 100,
+          ) / 100;
+        hybridPlanSlots = setPendingHybridPlan(
+          hybridPlanSlots,
+          hp,
+          pairTransitionId,
+          planQueueRev,
+          sig,
+          lockedPlanned,
+        );
+        seekReplanPending = false;
         pendingHybridPlan = hp;
         activePlannedQueueRev = planQueueRev;
         clearHybridTriggerTimer();
@@ -638,6 +673,16 @@
         if (readA === 'ready' && readB === 'ready') {
           maybeStartPrerenderForPair(curTr, nextTr, baseXf, posNow);
         }
+        console.debug('[automix-timeline]', {
+          planId: pairTransitionId,
+          generation: planQueueRev,
+          phase: readA === 'ready' && readB === 'ready' ? 'confirmed' : 'preliminary',
+          fromTrackId: curTr.id,
+          toTrackId: nextTr.id,
+          startSec: lockedPlanned,
+          durationSec: hp.durationSec,
+          trigger: replanReason,
+        });
         hybridDiag = {
           ...hybridDiag,
           requestedPlanner: 'hybrid',
@@ -654,12 +699,7 @@
           confidence: hp.confidence,
           inStartSec: hp.inStartSourceSec,
           outStartSec: hp.outStartSourceSec,
-          plannedTriggerSec: resolveSafeHybridStartSec(
-            hp.outStartSourceSec,
-            getActiveAudio()?.currentTime ?? player.position_sec,
-            curTr.duration || 180,
-            baseXf,
-          ).plannedStartSec,
+          plannedTriggerSec: lockedPlanned,
           plannedDurationSec: hp.durationSec,
           activeEffect: hp.executedRecipe ?? execMapped.preset,
           tempoStretchRatio: hp.targetTempoRatio,
@@ -737,6 +777,7 @@
         }
       })
       .catch((err) => {
+        seekReplanPending = false;
         if (hybridPlanInFlightKey === pairKey) hybridPlanInFlightKey = '';
         hybridDiag = {
           ...hybridDiag,
@@ -901,14 +942,17 @@
       lastDiagRemainingSec = dur > 1 ? Math.max(0, dur - posSec) : 999;
       const xf = effectiveCrossfadeSec() + (mixConfig.preset === 'auto' ? 2.5 : 0);
       const hasPlan = Boolean(pendingHybridPlan && pendingHybridPlan.fromTrackId === trackId);
-      const safeStart = hasPlan && pendingHybridPlan
-        ? resolveSafeHybridStartSec(pendingHybridPlan.outStartSourceSec, posSec, dur, xf)
-        : null;
-      if (dur > 4 && mixConfig.enabled && !inNativeTransition) {
+      const lockedStart =
+        hybridPlanSlots.executingPlan?.fromTrackId === trackId && hybridPlanSlots.executingPlan.plannedStartSec !== null
+          ? hybridPlanSlots.executingPlan.plannedStartSec
+          : hasPlan && hybridPlanSlots.lockedPlannedTriggerSec !== null
+            ? hybridPlanSlots.lockedPlannedTriggerSec
+            : null;
+      if (dur > 4 && mixConfig.enabled && !inNativeTransition && !seekReplanPending) {
         const plannedStartAt =
-          automixPlannerMode === 'hybrid' && safeStart
-            ? safeStart.plannedStartSec
-            : Math.max(posSec + 0.15, dur - xf);
+          automixPlannerMode === 'hybrid' && lockedStart !== null
+            ? lockedStart
+            : Math.max(0, dur - xf);
         const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
         if (hybridDiag.plannedTriggerSec === null || Math.abs(hybridDiag.plannedTriggerSec - roundedPlanned) >= 0.05) {
           hybridDiag = { ...hybridDiag, plannedTriggerSec: roundedPlanned };
@@ -916,9 +960,9 @@
         }
       }
       const plannedStartForPreload =
-        automixPlannerMode === 'hybrid' && safeStart
-          ? safeStart.plannedStartSec
-          : Math.max(posSec + 0.15, dur - xf);
+        automixPlannerMode === 'hybrid' && lockedStart !== null
+          ? lockedStart
+          : Math.max(0, dur - xf);
       // Safety-net preload ONLY when no transition is actively Scheduled or Mixing
       if (
         !inNativeTransition &&
@@ -995,12 +1039,12 @@
         (nativePreloadedForTrackId === trackId || Boolean(diag.standbyDeckReady))
       ) {
         const plannedStartAt =
-          automixPlannerMode === 'hybrid' && safeStart
-            ? safeStart.plannedStartSec
+          automixPlannerMode === 'hybrid' && lockedStart !== null
+            ? lockedStart
             : Math.max(0, dur - xf);
         const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
         const shouldFire =
-          automixPlannerMode === 'hybrid' && safeStart && !safeStart.isLatePlan
+          automixPlannerMode === 'hybrid' && lockedStart !== null
             ? posSec >= plannedStartAt - 0.15
             : dur - posSec <= xf;
         if (shouldFire) {
@@ -1408,7 +1452,7 @@
         ) {
           requestedAnalysisKeys.delete(`A:${curTr.id}`);
           requestedAnalysisKeys.delete(`B:${nextTr.id}`);
-          scheduleHybridPlanForPair(curTr, nextTr, true);
+          scheduleHybridPlanForPair(curTr, nextTr, true, undefined, 'analysis');
         }
       }).then((fn) => {
         unlistenAnalysis = fn;
@@ -2291,6 +2335,13 @@
   const accentColor = $derived(normalizeAccentHex(rawAccentColor));
   const onAccentColor = $derived(getOnAccentColor(accentColor));
   const accentTextColor = $derived(getAccentTextColor(accentColor));
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--accent', accentColor);
+    rootStyle.setProperty('--on-accent', onAccentColor);
+    rootStyle.setProperty('--accent-text', accentTextColor);
+  });
   const authStatuses = $derived(sources.map((s) => s.auth));
   const anyEnabledServiceConnected = $derived(
     sources.some((s) => enabledSources.includes(s.source) && s.auth.connected),
@@ -2377,8 +2428,9 @@
     const tr = player.current_track;
     const playing = player.is_playing;
     if (!tr) return;
+    const formattedTitle = formatTrackTitle(tr);
     api.updateSmtcState({
-      title: tr.title,
+      title: formattedTitle,
       artist: tr.artist,
       album: tr.album || 'Flowly',
       coverUrl: tr.artwork?.startsWith('http') ? tr.artwork : null,
@@ -2389,7 +2441,7 @@
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
-          title: tr.title,
+          title: formattedTitle,
           artist: tr.artist,
           album: tr.album || 'Flowly',
           artwork: tr.artwork ? [{ src: tr.artwork, sizes: '512x512', type: 'image/jpeg' }] : [],
@@ -3144,7 +3196,7 @@
                 injectV2AnalysisSnapshot(snap);
                 const nextTr = resolveUpcomingTrackForPlan();
                 if (automixPlannerMode === 'hybrid' && nextTr && player.current_track?.id === curTr.id) {
-                  scheduleHybridPlanForPair(curTr, nextTr, true);
+                  scheduleHybridPlanForPair(curTr, nextTr, true, undefined, 'analysis');
                 }
               } else {
                 void analyzeTrackAudio(curTr.id, url);
@@ -3169,7 +3221,7 @@
               preloadArtworkUrl(nextTr.artwork);
               hybridPreloadedNextTrack = nextTr;
               if (automixPlannerMode === 'hybrid' && mixConfig.enabled) {
-                scheduleHybridPlanForPair(player.current_track, nextTr, true);
+                scheduleHybridPlanForPair(player.current_track, nextTr, true, undefined, 'preload');
               }
               if (preloadedForTrackId === preloadTrackId) return;
               const nextReplacement = censorSourceFor(nextTr);
@@ -3386,7 +3438,10 @@
                   stretchRatio: hp.targetTempoRatio,
                   plannedStartSec: hybridDiag.plannedStartSec,
                   actualStartSec: hybridDiag.actualStartSec,
-                  timingErrorMs: hybridDiag.timingErrorMs,
+                  timingErrorMs:
+                    hybridDiag.plannedStartSec !== null && hybridDiag.actualStartSec !== null
+                      ? computeTimingErrorMs(hybridDiag.plannedStartSec, hybridDiag.actualStartSec)
+                      : hybridDiag.timingErrorMs,
                   fallbackReason: hp.fallbackReason,
                   cancelReason: null,
                   replanReason: null,
@@ -3433,7 +3488,10 @@
                   stretchRatio: hybridDiag.tempoStretchRatio,
                   plannedStartSec: hybridDiag.plannedStartSec,
                   actualStartSec: hybridDiag.actualStartSec,
-                  timingErrorMs: hybridDiag.timingErrorMs,
+                  timingErrorMs:
+                    hybridDiag.plannedStartSec !== null && hybridDiag.actualStartSec !== null
+                      ? computeTimingErrorMs(hybridDiag.plannedStartSec, hybridDiag.actualStartSec)
+                      : hybridDiag.timingErrorMs,
                   fallbackReason: hybridDiag.fallbackReason,
                   cancelReason: null,
                   replanReason: null,
@@ -3763,7 +3821,10 @@
                   stretchRatio: 1.0,
                   plannedStartSec: hybridDiag.plannedStartSec,
                   actualStartSec: hybridDiag.actualStartSec,
-                  timingErrorMs: hybridDiag.timingErrorMs,
+                  timingErrorMs:
+                    hybridDiag.plannedStartSec !== null && hybridDiag.actualStartSec !== null
+                      ? computeTimingErrorMs(hybridDiag.plannedStartSec, hybridDiag.actualStartSec)
+                      : hybridDiag.timingErrorMs,
                   fallbackReason: hybridDiag.fallbackReason ?? 'Hybrid plan not ready before transition',
                   cancelReason: null,
                   replanReason: null,
@@ -4136,6 +4197,9 @@
     }
     if (source !== undefined) playSource = source;
     const token = ++switchToken;
+    advanceInFlight = false;
+    if (audioEngineBackend === 'native') clearNativeArmedTransition();
+    else resetVisualTransition();
     await audioEngine.resume();
     crossfadeTriggeredForId = null;
     if (queue !== undefined) {
@@ -4374,7 +4438,10 @@
         }
       }
       pendingSkipIntent = false;
-      if (!isFreshSnapshot(resolvedNext)) return;
+      if (!isFreshSnapshot(resolvedNext)) {
+        advanceInFlight = false;
+        return;
+      }
       console.info(
         `[advance] применён: "${resolvedNext.current_track?.title}" (manual=${manual}, pos=${resolvedNext.position_sec}s)`
       );
@@ -4495,6 +4562,8 @@
     pendingManualSkipAt = performance.now();
     pendingDuckAt = 0;
     if (audioEngineBackend === 'native') clearNativeArmedTransition();
+    else resetVisualTransition();
+    advanceInFlight = false;
     const token = ++switchToken;
     try {
       const next = await api.prevTrack();
@@ -4504,6 +4573,7 @@
         audioEngine.restoreDeck(activeDeck);
         return;
       }
+      if (!isFreshSnapshot(next)) return;
       player = next;
     } catch (e) {
       pendingManualSkipAt = 0;
@@ -4846,23 +4916,20 @@
       pendingHybridPlan &&
       pendingHybridPlan.fromTrackId === trackId &&
       Number.isFinite(el.duration) &&
-      pendingHybridPlan.outStartSourceSec > 0;
-
-    const safePlanStart = hasMatchingPlan && pendingHybridPlan
-      ? resolveSafeHybridStartSec(pendingHybridPlan.outStartSourceSec, el.currentTime, el.duration, xf)
-      : null;
+      hybridPlanSlots.lockedPlannedTriggerSec !== null;
 
     const plannedStartAt =
       activeScheduledTransitionId > 0
         ? activePlannedSourceSec
-        : safePlanStart
-          ? safePlanStart.plannedStartSec
+        : hasMatchingPlan && hybridPlanSlots.lockedPlannedTriggerSec !== null
+          ? hybridPlanSlots.lockedPlannedTriggerSec
           : Number.isFinite(el.duration)
             ? Math.max(0, el.duration - xf)
             : 0;
 
     const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
     if (
+      !seekReplanPending &&
       Number.isFinite(el.duration) &&
       el.duration > 4 &&
       (hybridDiag.plannedTriggerSec === null || Math.abs(hybridDiag.plannedTriggerSec - roundedPlanned) >= 0.05)
@@ -4877,7 +4944,7 @@
     }
 
     const shouldTriggerAutoMix =
-      safePlanStart !== null && !safePlanStart.isLatePlan
+      hasMatchingPlan
         ? el.currentTime >= plannedStartAt
         : el.duration - el.currentTime <= xf;
 
@@ -4962,7 +5029,30 @@
   async function handleSeekVal(val: number) {
     const wasArmed = activeScheduledTransitionId > 0 || hybridTriggerTimer !== null;
     clearHybridTriggerTimer();
-    if (hybridPlanSlots.pendingPlan) {
+    const curTr = player.current_track;
+    const curPlan = hybridPlanSlots.pendingPlan;
+    const curXf = effectiveCrossfadeSec() + (mixConfig.preset === 'auto' ? 2.5 : 0);
+    const curLockedStart =
+      curPlan && curTr && curPlan.fromTrackId === curTr.id
+        ? hybridPlanSlots.lockedPlannedTriggerSec
+        : null;
+    const seekingIntoOrPastTrigger =
+      Boolean(hybridPlanSlots.executingPlan) ||
+      !curPlan ||
+      curLockedStart === null ||
+      val >= curLockedStart - 1.5;
+
+    if (curPlan && seekingIntoOrPastTrigger) {
+      seekReplanPending = true;
+      console.debug('[automix-timeline]', {
+        planId: hybridPlanSlots.pendingTransitionId,
+        generation: hybridPlanSlots.pendingQueueGeneration,
+        fromTrackId: curTr?.id,
+        toTrackId: curPlan.toTrackId,
+        seekVal: val,
+        lockedStart: curLockedStart,
+        reason: 'seek-into-or-past-trigger',
+      });
       hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'seek');
       pendingHybridPlan = null;
       if (wasArmed) {
@@ -4975,9 +5065,15 @@
       }
     }
     if (audioEngineBackend === 'native') {
-      resetVisualTransition();
+      if (seekingIntoOrPastTrigger || visualTransition.active) {
+        resetVisualTransition();
+      }
       if (!readyPrerenderForPair || val >= readyPrerenderForPair.res.outStartSec - 1.0) {
         clearHybridPrerenderState();
+      }
+      if (curTr && val < (curLockedStart ?? Number.POSITIVE_INFINITY) - 1.5) {
+        if (nativeScheduledFromTrackId === curTr.id) nativeScheduledFromTrackId = '';
+        if (crossfadeTriggeredForId === curTr.id) crossfadeTriggeredForId = null;
       }
       nativeClockAnchorPosSec = val;
       nativeClockAnchorPerfMs = performance.now();
@@ -5005,12 +5101,27 @@
                 nativeClockAnchorPerfMs = performance.now();
                 if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track) {
                   const nextTr = hybridPreloadedNextTrack ?? resolveUpcomingTrackForPlan();
-                  if (nextTr) {
-                    scheduleHybridPlanForPair(player.current_track, nextTr, true, nativeClockAnchorPosSec);
+                  if (nextTr && (!hybridPlanSlots.pendingPlan || seekingIntoOrPastTrigger)) {
+                    scheduleHybridPlanForPair(
+                      player.current_track,
+                      nextTr,
+                      seekingIntoOrPastTrigger,
+                      nativeClockAnchorPosSec,
+                      'seek-replan',
+                    );
+                  } else {
+                    seekReplanPending = false;
                   }
+                } else {
+                  seekReplanPending = false;
                 }
               }
+            } else {
+              seekReplanPending = false;
             }
+          })
+          .catch(() => {
+            seekReplanPending = false;
           })
           .finally(() => {
             nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
@@ -5024,6 +5135,16 @@
       const sec = Math.max(0, Math.floor(val));
       if (player.position_sec !== sec) {
         player.position_sec = sec;
+      }
+      if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track && seekingIntoOrPastTrigger) {
+        const nextTr = hybridPreloadedNextTrack ?? resolveUpcomingTrackForPlan();
+        if (nextTr) {
+          scheduleHybridPlanForPair(player.current_track, nextTr, true, val, 'seek-replan');
+        } else {
+          seekReplanPending = false;
+        }
+      } else {
+        seekReplanPending = false;
       }
     }
     if (seekSaveTimer) clearTimeout(seekSaveTimer);
@@ -5132,8 +5253,12 @@
     playlists = await api.removeTrackFromPlaylist(playlistId, trackId);
   }
 
+  const likeSeqByTrack = new Map<string, number>();
+
   async function handleToggleLike(track: Track) {
     const nextLiked = !likedIds.has(track.id);
+    const seq = (likeSeqByTrack.get(track.id) ?? 0) + 1;
+    likeSeqByTrack.set(track.id, seq);
     const nextSet = new Set(likedIds);
     if (nextLiked) {
       nextSet.add(track.id);
@@ -5148,6 +5273,7 @@
     likedIds = nextSet;
     try {
       const ids = await api.toggleLikeTrack(track, nextLiked);
+      if (likeSeqByTrack.get(track.id) !== seq) return;
       const updated = new Set(ids);
       for (const t of likedTracks) updated.add(t.id);
       if (!nextLiked) updated.delete(track.id);
@@ -5174,7 +5300,13 @@
     });
   }
 
-  const TAB_ORDER: TabId[] = ['details', 'trends', 'snippets', 'library', 'playlists', 'search', 'recap', 'room', 'equalizer', 'settings'];
+  const TAB_ORDER: TabId[] = ['details', 'library', 'playlists', 'trends', 'search', 'recap', 'room', 'equalizer', 'settings'];
+
+  $effect(() => {
+    if (activeTab === 'snippets') {
+      activeTab = 'details';
+    }
+  });
 
   // AI-проверка текущего трека (для бейджа в плеере) + автодизлайк и скип ИИ-треков
   const aiSkippedIds = new Set<string>();
@@ -5390,6 +5522,11 @@
       showCommandPalette = !showCommandPalette;
       return;
     }
+    if (e.key === 'Escape' && focusMode && !activeArtist && activeTab === 'details' && !showCommandPalette && !showUpdateModal) {
+      e.preventDefault();
+      focusMode = false;
+      return;
+    }
     const el = e.target as HTMLElement | null;
     const tag = el?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
@@ -5512,8 +5649,9 @@
   {:else if bgMode === 'ambient'}
     <div class="bg-layer bg-ambient" class:playing={player.is_playing}></div>
     <div class="bg-layer bg-ambient-orb" class:playing={player.is_playing}></div>
-  {:else if bgMode === 'dynamic-lyrics' && !bgFullView}
-    <!-- На вкладках-списках «Живая типографика» превращается в палитровую подсветку -->
+  {:else if bgMode === 'dynamic-lyrics' && (!bgFullView || !focusMode)}
+    <!-- На вкладках-списках и в обычном 3-колоночном Silk (где открыт LyricsPanel)
+         «Живая типографика» не дублирует текст поверх интерфейса, а работает в фокус-режиме -->
     <div class="bg-layer bg-ambient" class:playing={player.is_playing}></div>
     <div class="bg-layer bg-ambient-orb" class:playing={player.is_playing}></div>
   {:else if bgMode !== 'graphite' && !ecoMode && !ramSaverEnabled}
@@ -5579,7 +5717,7 @@
             {:else}
               <span class="tb-mini-art tb-mini-art-empty"><Disc3 size={14} /></span>
             {/if}
-            <span class="tb-mini-title">{tbTrack.title}</span>
+            <span class="tb-mini-title">{formatTrackTitle(tbTrack)}</span>
           </button>
 
           <div class="tb-mini-controls">
@@ -5973,27 +6111,6 @@
           onOpenAlbum={handleOpenAlbum}
           onOpenTrack={handleOpenTrack}
         />
-      {:else if !activeArtist && activeTab === 'snippets'}
-        {#await import('./lib/components/SnippetsView.svelte') then { default: SnippetsView }}
-          <SnippetsView
-            {enabledSources}
-            {likedIds}
-            {localPlaylists}
-            volume={player.volume}
-            {audioProxyPort}
-            mainIsPlaying={player.is_playing}
-            onPauseMain={() => {
-              if (player.is_playing) void handleToggle();
-            }}
-            onPlayFullTrack={(tr, q, src) => {
-              void handlePlayTrack(tr, q, src);
-              goTab('details');
-            }}
-            onToggleLike={handleToggleLike}
-            onAddToPlaylist={handleAddToPlaylist}
-            onOpenArtist={handleOpenArtist}
-          />
-        {/await}
       {:else if !activeArtist && activeTab === 'recap'}
         {#await import('./lib/components/RecapView.svelte') then { default: RecapView }}
           <RecapView
@@ -6307,7 +6424,7 @@
     {settingsInitialTab}
     jamConnected={jamRoom.connected}
     profile={sbProfile}
-    hidden={miniMode || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist && activeTab === 'details')}
+    hidden={miniMode || (focusMode && !activeArtist && activeTab === 'details')}
     onSelectTab={(tab: DockTab) => {
       if (tab === 'account') {
         settingsInitialTab = 'account';
@@ -6334,6 +6451,8 @@
     onToggleMiniMode={() => void toggleMiniMode()}
     onSetSleepTimer={(m) => setSleepTimer(m)}
     onToggleRamSaver={() => updateRamSaver(!ramSaverEnabled)}
+    onOpenArtist={(artist) => handleOpenArtist(artist)}
+    onOpenAlbum={(artist, album) => handleOpenAlbum(artist, album)}
     onSearchQuery={(q) => {
       quickSearch = q;
       goTab('search');
@@ -6413,7 +6532,7 @@
         {/if}
       </div>
       <div class="mini-info" data-tauri-drag-region>
-        <div class="mini-title">{mTrack?.title || 'Ничего не играет'}</div>
+        <div class="mini-title">{mTrack ? formatTrackTitle(mTrack) : 'Ничего не играет'}</div>
         <div class="mini-artist">{mTrack?.artist || 'Flowly'}</div>
         {#if miniLyricLine}
           <div class="mini-lyric">{miniLyricLine}</div>
@@ -6967,7 +7086,7 @@
   .top-search {
     justify-self: center;
     width: 100%;
-    max-width: clamp(380px, 30vw, 540px);
+    max-width: clamp(420px, 34vw, 580px);
     display: flex;
     align-items: center;
     gap: 9px;

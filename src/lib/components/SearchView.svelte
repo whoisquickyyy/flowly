@@ -8,6 +8,7 @@
   import * as api from '../api';
   import { fuzzySearchTracks, hasCyrillic, transliterateRuToEn } from '../fuzzySearch';
   import type { AuthStatus, GroupedSearchResult, SourceKind, Track } from '../types';
+  import { formatTrackTitle } from '../trackTitle';
 
   interface Props {
     initialQuery?: string;
@@ -446,7 +447,7 @@
                   <span class="qt-play"><Play size={14} fill="currentColor" /></span>
                 </div>
                 <div class="qt-meta">
-                  <div class="qt-title">{tr.title}</div>
+                  <div class="qt-title">{formatTrackTitle(tr)}</div>
                   <div class="qt-artist">{tr.artist}</div>
                 </div>
               </button>
@@ -482,7 +483,7 @@
               <span class="s-play"><Play size={13} fill="currentColor" /></span>
             </button>
             <div class="s-meta" role="button" tabindex="0" onclick={() => onPlayTrack(track, localFuzzyMatches, 'Из поиска')} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPlayTrack(track, localFuzzyMatches, 'Из поиска'); } }}>
-              <button type="button" class="s-title s-link" onclick={(e) => { e.stopPropagation(); if (onOpenTrack) onOpenTrack(track); else onPlayTrack(track, localFuzzyMatches, 'Из поиска'); }}>{track.title}</button>
+              <button type="button" class="s-title s-link" onclick={(e) => { e.stopPropagation(); if (onOpenTrack) onOpenTrack(track); else onPlayTrack(track, localFuzzyMatches, 'Из поиска'); }}>{formatTrackTitle(track)}</button>
               <div class="s-sub">
                 <button type="button" class="s-link" onclick={(e) => { e.stopPropagation(); onOpenArtist?.(track.artist); }}>{track.artist}</button>
                 {#if track.album}
@@ -593,7 +594,7 @@
             </div>
             <div class="s-bento-play"><Play size={17} fill="currentColor" /></div>
             <div class="s-bento-meta">
-              <div class="s-bento-title">{track.title}</div>
+              <div class="s-bento-title">{formatTrackTitle(track)}</div>
               <div class="s-bento-sub">
                 {track.artist}
                 <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />

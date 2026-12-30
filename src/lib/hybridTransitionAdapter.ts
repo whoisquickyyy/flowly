@@ -154,18 +154,26 @@ export interface ExecutingTransitionPlan {
   readonly timingErrorMs: number | null;
 }
 
+export type HybridPlanPhase = 'idle' | 'preliminary' | 'confirmed' | 'executing';
+
 export interface HybridPlanSlotState {
+  planPhase: HybridPlanPhase;
   pendingPlan: HybridTransitionPlan | null;
   pendingTransitionId: number;
   pendingQueueGeneration: number;
+  pendingSignature: string;
+  lockedPlannedTriggerSec: number | null;
   executingPlan: ExecutingTransitionPlan | null;
 }
 
 export function createInitialHybridPlanSlotState(): HybridPlanSlotState {
   return {
+    planPhase: 'idle',
     pendingPlan: null,
     pendingTransitionId: 0,
     pendingQueueGeneration: 0,
+    pendingSignature: '',
+    lockedPlannedTriggerSec: null,
     executingPlan: null,
   };
 }
@@ -175,13 +183,29 @@ export function setPendingHybridPlan(
   plan: HybridTransitionPlan,
   transitionId: number,
   queueGeneration: number,
+  signature = '',
+  lockedPlannedTriggerSec: number | null = null,
 ): HybridPlanSlotState {
+  const confirmed = Boolean(plan.fromAnalysisReady && plan.toAnalysisReady);
   return {
     ...state,
+    planPhase: confirmed ? 'confirmed' : 'preliminary',
     pendingPlan: plan,
     pendingTransitionId: transitionId,
     pendingQueueGeneration: queueGeneration,
+    pendingSignature: signature,
+    lockedPlannedTriggerSec,
   };
+}
+
+export function shouldSkipHybridReplan(
+  state: HybridPlanSlotState,
+  signature: string,
+  reason: 'auto' | 'analysis' | 'preload' | 'queue' | 'mode' | 'seek-replan' = 'auto',
+): boolean {
+  if (!state.pendingPlan || state.pendingSignature !== signature) return false;
+  if (reason === 'seek-replan' || reason === 'mode' || reason === 'queue') return false;
+  return state.planPhase === 'confirmed';
 }
 
 export function lockExecutingTransition(
@@ -220,9 +244,12 @@ export function lockExecutingTransition(
   });
   return {
     nextState: {
+      planPhase: 'executing',
       pendingPlan: null,
       pendingTransitionId: 0,
       pendingQueueGeneration: 0,
+      pendingSignature: '',
+      lockedPlannedTriggerSec: params.plannedStartSec,
       executingPlan: locked,
     },
     locked,
@@ -237,7 +264,12 @@ export function consumeExecutingTransition(
   const exec = state.executingPlan;
   if (exec && exec.fromTrackId === fromTrackId && exec.toTrackId === toTrackId) {
     return {
-      nextState: { ...state, executingPlan: null },
+      nextState: {
+        ...state,
+        planPhase: state.pendingPlan ? state.planPhase : 'idle',
+        executingPlan: null,
+        lockedPlannedTriggerSec: state.pendingPlan ? state.lockedPlannedTriggerSec : null,
+      },
       executing: exec,
     };
   }
@@ -257,16 +289,26 @@ export function consumeExecutingTransition(
     });
     return {
       nextState: {
+        planPhase: 'idle',
         pendingPlan: null,
         pendingTransitionId: 0,
         pendingQueueGeneration: 0,
+        pendingSignature: '',
+        lockedPlannedTriggerSec: null,
         executingPlan: null,
       },
       executing: fallbackExec,
     };
   }
   return {
-    nextState: exec ? { ...state, executingPlan: null } : state,
+    nextState: exec
+      ? {
+          ...state,
+          planPhase: state.pendingPlan ? state.planPhase : 'idle',
+          executingPlan: null,
+          lockedPlannedTriggerSec: state.pendingPlan ? state.lockedPlannedTriggerSec : null,
+        }
+      : state,
     executing: null,
   };
 }
@@ -287,9 +329,12 @@ export function cancelPendingTransition(
     ) {
       return {
         ...state,
+        planPhase: state.executingPlan ? 'executing' : 'idle',
         pendingPlan: null,
         pendingTransitionId: 0,
         pendingQueueGeneration: 0,
+        pendingSignature: '',
+        lockedPlannedTriggerSec: state.executingPlan ? state.executingPlan.plannedStartSec : null,
       };
     }
     return state;
@@ -297,9 +342,12 @@ export function cancelPendingTransition(
   if (reason === 'seek') {
     return {
       ...state,
+      planPhase: state.executingPlan ? 'executing' : 'idle',
       pendingPlan: null,
       pendingTransitionId: 0,
       pendingQueueGeneration: 0,
+      pendingSignature: '',
+      lockedPlannedTriggerSec: state.executingPlan ? state.executingPlan.plannedStartSec : null,
     };
   }
   return createInitialHybridPlanSlotState();

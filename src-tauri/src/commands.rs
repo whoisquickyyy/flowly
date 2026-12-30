@@ -5718,6 +5718,7 @@ mod wave_regression_tests {
             rating: None,
             accent_color: String::new(),
             background_video_url: None,
+            version: None,
         }
     }
 

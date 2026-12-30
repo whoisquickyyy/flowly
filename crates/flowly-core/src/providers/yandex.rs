@@ -661,6 +661,11 @@ impl YandexMusicProvider {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(String::from);
+        let version = t["version"]
+            .as_str()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
 
         let track_id = format!("ym:{}", id);
         if let Some((lufs, tp_lin)) = extract_yandex_r128(t) {
@@ -688,6 +693,7 @@ impl YandexMusicProvider {
             rating: None,
             accent_color: "#f59e0b".to_string(),
             background_video_url,
+            version,
         })
     }
 

@@ -3,7 +3,6 @@
   import {
     Disc3,
     Flame,
-    Zap,
     Library,
     ListMusic,
     BarChart3,
@@ -15,7 +14,6 @@
   export type DockTab =
     | 'details'
     | 'trends'
-    | 'snippets'
     | 'library'
     | 'playlists'
     | 'recap'
@@ -53,10 +51,9 @@
     const list: DockItem[] = [{ id: 'details', label: 'Сейчас играет' }];
     if (!jamConnected) {
       list.push(
-        { id: 'trends', label: 'Тренды' },
-        { id: 'snippets', label: 'Сниппеты' },
         { id: 'library', label: 'Библиотека' },
         { id: 'playlists', label: 'Плейлисты' },
+        { id: 'trends', label: 'Тренды' },
         { id: 'recap', label: 'Итоги', dividerBefore: true }
       );
     }
@@ -80,7 +77,6 @@
     if (
       activeTab === 'details' ||
       activeTab === 'trends' ||
-      activeTab === 'snippets' ||
       activeTab === 'library' ||
       activeTab === 'playlists' ||
       activeTab === 'recap' ||
@@ -116,7 +112,13 @@
   $effect(() => {
     void resolvedActive;
     void items.length;
+    void hidden;
+    if (hidden) return;
     void syncIndicator();
+    if (typeof window === 'undefined') return;
+    const onResize = () => void syncIndicator();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
   });
 
   function handleKeyDown(e: KeyboardEvent) {
@@ -169,8 +171,6 @@
             <Disc3 size={18} />
           {:else if item.id === 'trends'}
             <Flame size={18} />
-          {:else if item.id === 'snippets'}
-            <Zap size={18} />
           {:else if item.id === 'library'}
             <Library size={18} />
           {:else if item.id === 'playlists'}
@@ -229,8 +229,10 @@
     border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
     pointer-events: none;
     transition:
-      transform 0.28s var(--silk-ease, cubic-bezier(0.22, 1, 0.36, 1)),
-      width 0.28s var(--silk-ease, cubic-bezier(0.22, 1, 0.36, 1));
+      transform var(--dur-silk-base, 240ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)),
+      width var(--dur-silk-base, 240ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)),
+      background-color var(--dur-silk-base, 240ms) ease,
+      border-color var(--dur-silk-base, 240ms) ease;
   }
 
   .dock-sep {
@@ -253,7 +255,7 @@
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: color 0.16s ease, transform 0.16s ease;
+    transition: color var(--dur-silk-fast, 145ms) ease, transform var(--dur-silk-fast, 145ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
   .dock-btn:hover {

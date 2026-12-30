@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { tick } from 'svelte';
   import {
     ListPlus,
     Image as ImageIcon,
@@ -11,6 +11,7 @@
     Plus,
   } from 'lucide-svelte';
   import type { Playlist, Track } from '../types';
+  import { formatTrackTitle } from '../trackTitle';
 
   interface Props {
     open: boolean;
@@ -51,48 +52,64 @@
   let menuEl: HTMLDivElement | undefined = $state();
   let posStyle = $state('');
 
+  function portal(node: HTMLElement) {
+    if (typeof document !== 'undefined' && node.parentElement !== document.body) {
+      document.body.appendChild(node);
+    }
+    return {
+      destroy() {
+        node.remove();
+      },
+    };
+  }
+
   async function updatePosition() {
     await tick();
     if (!menuEl || !anchorEl || typeof window === 'undefined') return;
     const anchor = anchorEl.getBoundingClientRect();
     const menu = menuEl.getBoundingClientRect();
     const pad = 12;
+    const gap = 10;
     let left = anchor.right - menu.width;
-    let top = anchor.top - menu.height - 8;
+    let top = anchor.top - menu.height - gap;
+    let originY: 'top' | 'bottom' = 'bottom';
     if (left < pad) left = pad;
     if (left + menu.width > window.innerWidth - pad) {
       left = Math.max(pad, window.innerWidth - menu.width - pad);
     }
     if (top < pad) {
-      top = Math.min(window.innerHeight - menu.height - pad, anchor.bottom + 8);
+      top = Math.min(window.innerHeight - menu.height - pad, anchor.bottom + gap);
+      originY = 'top';
     }
-    posStyle = `position: fixed; left: ${Math.round(left)}px; top: ${Math.round(top)}px;`;
+    const anchorCenterX = anchor.left + anchor.width / 2;
+    const originPxX = Math.max(12, Math.min(menu.width - 12, anchorCenterX - left));
+    posStyle = `position: fixed; left: ${Math.round(left)}px; top: ${Math.round(top)}px; transform-origin: ${Math.round(originPxX)}px ${originY};`;
   }
 
   $effect(() => {
-    if (open) {
-      void updatePosition();
-    }
-  });
-
-  onMount(() => {
+    if (!open) return;
+    void updatePosition();
     const onKey = (e: KeyboardEvent) => {
-      if (open && e.key === 'Escape') {
+      if (e.key === 'Escape') {
         e.stopPropagation();
         onClose();
       }
     };
     const onPointerDown = (e: PointerEvent) => {
-      if (!open) return;
       const target = e.target as Node | null;
       if (menuEl?.contains(target) || anchorEl?.contains(target)) return;
       onClose();
     };
+    const onViewportChange = () => void updatePosition();
     window.addEventListener('keydown', onKey, true);
     window.addEventListener('pointerdown', onPointerDown, true);
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
     return () => {
       window.removeEventListener('keydown', onKey, true);
       window.removeEventListener('pointerdown', onPointerDown, true);
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
     };
   });
 </script>
@@ -100,6 +117,7 @@
 {#if open}
   <div
     class="silk-ctx-menu"
+    use:portal
     bind:this={menuEl}
     style={posStyle}
     role="menu"
@@ -112,7 +130,7 @@
         <span class="ctx-art ctx-art-empty"><Music2 size={14} /></span>
       {/if}
       <div class="ctx-meta">
-        <div class="ctx-title">{track.title}</div>
+        <div class="ctx-title">{formatTrackTitle(track)}</div>
         <div class="ctx-artist">{track.artist}</div>
       </div>
     </div>
@@ -232,7 +250,7 @@
 
 <style>
   .silk-ctx-menu {
-    z-index: 90;
+    z-index: 160;
     width: 248px;
     max-height: min(420px, calc(100vh - 32px));
     overflow-y: auto;
@@ -244,7 +262,7 @@
     display: flex;
     flex-direction: column;
     gap: 4px;
-    animation: silkCtxIn 140ms var(--silk-ease, cubic-bezier(0.22, 1, 0.36, 1)) both;
+    animation: silkCtxIn var(--dur-silk-fast, 145ms) var(--ease-silk-out, cubic-bezier(0.16, 1, 0.3, 1)) both;
   }
 
   @keyframes silkCtxIn {

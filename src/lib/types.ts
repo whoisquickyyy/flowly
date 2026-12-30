@@ -107,6 +107,7 @@ export interface Track {
   rating: number | null;
   accentColor: string;
   explicit?: boolean;
+  version?: string | null;
 }
 
 export interface Playlist {

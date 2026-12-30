@@ -16,6 +16,8 @@
   import { Play, Plus, ExternalLink, Heart, Search, FolderPlus, RefreshCw, X, LayoutGrid, List, Shuffle } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
+  import ArtistLinks from './ArtistLinks.svelte';
+  import { formatTrackTitle } from '../trackTitle';
   import { behavior } from '../behavior.svelte';
   import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
@@ -628,9 +630,9 @@
               {/if}
             </div>
             <div class="bento-meta">
-              <div class="bento-title">{track.title}</div>
+              <div class="bento-title">{formatTrackTitle(track)}</div>
               <div class="bento-sub">
-                {track.artist}
+                <ArtistLinks artist={track.artist} {onOpenArtist} className="artist-btn" />
                 <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
               </div>
             </div>
@@ -682,21 +684,13 @@
                 }}
                 title="Открыть трек"
               >
-                {track.title}
+                {formatTrackTitle(track)}
               </button>
               <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
             </div>
-            <button
-              type="button"
-              class="artist-btn"
-              onclick={(e) => {
-                e.stopPropagation();
-                onOpenArtist?.(track.artist);
-              }}
-              title="Открыть артиста"
-            >
-              {track.artist}
-            </button>
+            <div class="artist-btn" onclick={(e) => e.stopPropagation()} role="presentation">
+              <ArtistLinks artist={track.artist} {onOpenArtist} className="artist-btn" />
+            </div>
           </div>
 
           <button

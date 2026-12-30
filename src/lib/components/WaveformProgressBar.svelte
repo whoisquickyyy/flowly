@@ -252,8 +252,12 @@
     outline: none;
   }
 
+  .silk-wave-track:focus-visible {
+    outline: none;
+  }
+
   .silk-wave-track:focus-visible .silk-bars {
-    outline: 1.5px solid var(--accent);
+    outline: 1.5px solid color-mix(in srgb, var(--accent) 82%, white);
     outline-offset: 4px;
     border-radius: 6px;
   }

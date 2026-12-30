@@ -3,6 +3,7 @@
   import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
   import * as api from '../api';
   import type { Playlist, SourceKind, Track } from '../types';
+  import { formatTrackTitle } from '../trackTitle';
 
   interface Props {
     playlists: Playlist[];
@@ -574,7 +575,7 @@
                       else onPlayTrack(track, visibleTracks, 'Из плейлиста');
                     }}
                   >
-                    {track.title}
+                    {formatTrackTitle(track)}
                   </button>
                   <div class="pl-sub-row">
                     <button

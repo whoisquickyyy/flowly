@@ -9,6 +9,7 @@
     positionSec: number;
     isPlaying: boolean;
     onSeek: (sec: number) => void;
+    onAvailabilityChange?: (hasLyrics: boolean | null) => void;
   }
 
   let {
@@ -16,6 +17,7 @@
     positionSec,
     isPlaying,
     onSeek,
+    onAvailabilityChange = () => {},
   }: Props = $props();
 
   let lyrics = $state<LyricsResponse | null>(null);
@@ -108,6 +110,7 @@
     let cancelled = false;
     loading = true;
     lyrics = null;
+    onAvailabilityChange(null);
 
     const withTimeout = <T,>(p: Promise<T>, fallback: T, ms = 10000) =>
       Promise.race([
@@ -124,8 +127,12 @@
         );
         if (cancelled) return;
         lyrics = autoRes;
+        onAvailabilityChange(autoRes.lines.length > 0);
       } catch {
-        if (!cancelled) lyrics = { synced: false, source: 'Ошибка', lines: [] };
+        if (!cancelled) {
+          lyrics = { synced: false, source: 'Ошибка', lines: [] };
+          onAvailabilityChange(false);
+        }
       } finally {
         if (!cancelled) loading = false;
       }
@@ -257,7 +264,7 @@
                 <i style="--f: {isActive ? dotLevel(1) : 0}"></i>
                 <i style="--f: {isActive ? dotLevel(2) : 0}"></i>
               </span>
-            {:else if isActive && words.length > 0}
+            {:else if isActive && lyrics.syncType === 'wordSynced' && line.words && line.words.length === words.length}
               {@const nextLineMs = lyrics.lines[idx + 1]?.timeMs ?? null}
               {#each words as word, wIdx (wIdx)}
                 {@const wFill = calcWordFill(line, words, wIdx, nextLineMs)}
@@ -324,22 +331,22 @@
   }
 
   .l-line {
-    font-family: 'SF Pro Display', 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-family: var(--font-display, var(--ui-font, 'Expressway', 'Manrope', sans-serif));
     border: none;
     background: transparent;
     text-align: center;
-    font-size: 20px;
+    font-size: clamp(16px, 1.22vw, 20px);
     font-weight: 700;
-    line-height: 1.32;
-    letter-spacing: -0.025em;
-    color: rgba(255, 255, 255, 0.52);
+    line-height: 1.38;
+    letter-spacing: -0.015em;
+    color: rgba(246, 240, 237, 0.42);
     transform-origin: center center;
-    transform: scale(0.94);
+    transform: scale(0.92);
     transition:
-      transform 0.35s cubic-bezier(0.22, 1, 0.36, 1),
-      color 0.25s ease,
-      opacity 0.25s ease;
-    padding: 2px 6px;
+      transform var(--dur-silk-slow, 320ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-silk-base, 240ms) ease,
+      opacity var(--dur-silk-base, 240ms) ease;
+    padding: 4px 6px;
   }
 
   .l-line.clickable {
@@ -359,23 +366,9 @@
   }
 
   .l-line.active {
-    font-size: 25px;
-    font-weight: 800;
     transform: scale(1.04);
     opacity: 1;
-    color: rgba(255, 255, 255, 0.96);
-    animation: lyric-focus 0.56s cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-
-  @keyframes lyric-focus {
-    from {
-      opacity: 0.5;
-      transform: translateY(7px) scale(0.99);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0) scale(1.04);
-    }
+    color: var(--text-primary, #f6f0ed);
   }
 
   /* Точки в инструментальных паузах (как в Apple Music / yamusic-client) */

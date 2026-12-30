@@ -718,6 +718,7 @@ mod tests {
             rating: None,
             accent_color: "#fff".into(),
             background_video_url: None,
+            version: None,
         };
         let mut uncut_tr = base_tr.clone();
         uncut_tr.playback_url = Some("https://cdn.ugc.example/uncut/123.flac".into());

@@ -110,6 +110,8 @@ pub struct Track {
     pub accent_color: String,
     #[serde(default)]
     pub background_video_url: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

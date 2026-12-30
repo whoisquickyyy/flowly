@@ -54,6 +54,8 @@
   import WaveformProgressBar from './WaveformProgressBar.svelte';
   import SilkWaveDial, { type QuickVibeMode } from './SilkWaveDial.svelte';
   import SilkContextMenu from './SilkContextMenu.svelte';
+  import ArtistLinks from './ArtistLinks.svelte';
+  import { formatTrackTitle, splitTrackTitle } from '../trackTitle';
   import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
   import { formatGenre } from '../genres';
@@ -243,6 +245,7 @@
       ? transitionIncomingTrack
       : track,
   );
+  const viewTrack = $derived(displayTrack ?? track);
   const metaFadeOpacity = $derived.by(() => {
     if (!transitionActive || !transitionIncomingTrack) return 1;
     const p = Math.max(0, Math.min(1, transitionProgress));
@@ -264,6 +267,22 @@
   let activeArtworkTrackId = '';
   let activeArtworkUrl = '';
   let artworkFadeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastHandoffIncomingId = '';
+  let suppressCoverEnter = $state(false);
+
+  $effect(() => {
+    const preloadUrl = transitionIncomingTrack?.artwork || upNext[0]?.artwork || '';
+    if (!preloadUrl || typeof Image === 'undefined') return;
+    const preImg = new Image();
+    preImg.src = preloadUrl;
+    void preImg.decode?.().catch(() => {});
+  });
+
+  $effect(() => {
+    if (transitionActive && transitionIncomingTrack?.id) {
+      lastHandoffIncomingId = transitionIncomingTrack.id;
+    }
+  });
 
   $effect(() => {
     const tid = track?.id ?? '';
@@ -273,13 +292,20 @@
         clearTimeout(artworkFadeTimer);
         artworkFadeTimer = null;
       }
-      if (activeArtworkUrl && activeArtworkUrl !== art) {
+      if (lastHandoffIncomingId === tid) {
+        // AutoMix already crossfaded into this cover — adopt cleanly without double fade or cover-enter
+        prevArtworkUrl = null;
+        suppressCoverEnter = true;
+        lastHandoffIncomingId = '';
+      } else if (activeArtworkUrl && activeArtworkUrl !== art) {
+        suppressCoverEnter = false;
         prevArtworkUrl = activeArtworkUrl;
         artworkFadeTimer = setTimeout(() => {
           prevArtworkUrl = null;
           artworkFadeTimer = null;
         }, 420);
       } else {
+        suppressCoverEnter = false;
         prevArtworkUrl = null;
       }
       activeArtworkTrackId = tid;
@@ -287,13 +313,17 @@
     }
   });
 
+  let clipReqSeq = 0;
+
   async function requestClip(targetMode: 'clip' | 'cinema' = 'clip', force = false) {
-    if (!track || clipLoading) return;
+    if (!track) return;
     const tid = track.id;
+    const reqSeq = ++clipReqSeq;
     if (!force && clipMemory.has(tid)) {
       const cached = clipMemory.get(tid) ?? null;
       clipInfo = cached;
       clipTrackId = tid;
+      clipLoading = false;
       if (cached) {
         clipError = null;
         clipMode = targetMode;
@@ -315,7 +345,7 @@
         force,
       );
       clipMemory.set(tid, found);
-      if (track?.id === tid) {
+      if (reqSeq === clipReqSeq && track?.id === tid) {
         clipInfo = found;
         clipTrackId = tid;
         if (found) {
@@ -326,12 +356,12 @@
         }
       }
     } catch (e) {
-      if (track?.id === tid) {
+      if (reqSeq === clipReqSeq && track?.id === tid) {
         clipError = e instanceof Error ? e.message : String(e);
         clipMode = 'cover';
       }
     } finally {
-      clipLoading = false;
+      if (reqSeq === clipReqSeq) clipLoading = false;
     }
   }
 
@@ -668,7 +698,17 @@
   let showWaveSettings = $state(false);
   let quickVibeMode = $state<QuickVibeMode>('chill');
   type RightPanelMode = 'default' | 'queue' | 'lyrics' | 'sound' | 'timer' | 'artist';
-  let rightPanelMode = $state<RightPanelMode>('default');
+  const RIGHT_TAB_STORAGE_KEY = 'flowly_right_panel_mode_v1';
+  let rightPanelMode = $state<RightPanelMode>((() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(RIGHT_TAB_STORAGE_KEY) : null;
+      if (saved === 'default' || saved === 'queue' || saved === 'lyrics' || saved === 'sound' || saved === 'timer' || saved === 'artist') {
+        return saved;
+      }
+    } catch {}
+    return 'lyrics';
+  })());
+  let lyricsAvailable = $state<boolean | null>(null);
   let showSpeedPitchPop = $state(false);
 
   const QUICK_VIBE_SEEDS: Record<QuickVibeMode, string> = {
@@ -689,9 +729,48 @@
 
   function toggleRightMode(target: RightPanelMode) {
     rightPanelMode = rightPanelMode === target ? 'default' : target;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(RIGHT_TAB_STORAGE_KEY, rightPanelMode);
+      }
+    } catch {}
   }
 
-  const trackDna = $derived(track ? getTrackAudioFeatures(track) : null);
+  const MIX_EFFECT_LABELS: Record<string, string> = {
+    SmoothFade: 'Плавный кроссфейд',
+    PhraseBassSwap: 'Фразовый Bass Swap',
+    BassSwap: 'Bass Swap',
+    EchoOutWash: 'Эхо-переход',
+    EchoOut: 'Эхо-переход',
+    BeatBlend: 'Ритм-сведение',
+    PhraseMix: 'Фразовое сведение',
+    EnergyMatch: 'Баланс энергии',
+    Gapless: 'Бесшовный переход',
+    LowPassSweep: 'Мягкий фильтр',
+    FilterSweep: 'Фильтр-сведение',
+  };
+
+  function formatMixEffectLabel(raw: string | null | undefined): string {
+    if (!raw) return 'AutoMix';
+    const clean = raw.replace(/^PreRender:/i, '').trim();
+    if (MIX_EFFECT_LABELS[clean]) return MIX_EFFECT_LABELS[clean];
+    if (clean in djPresetLabels) return djPresetLabels[clean as MixPreset];
+    return clean.replace(/([a-z])([A-Z])/g, '$1 $2');
+  }
+
+  function splitAudioQuality(raw: string | null | undefined): { codec: string; detail: string } | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length >= 2) {
+      return { codec: parts[0], detail: parts.slice(1).join(' ') };
+    }
+    return { codec: trimmed, detail: 'Качество' };
+  }
+
+  const trackDna = $derived(viewTrack ? getTrackAudioFeatures(viewTrack) : null);
+  const trackQualityParts = $derived(splitAudioQuality(viewTrack?.audioQuality));
   let showMoreMenu = $state(false);
   let moreBtnEl = $state<HTMLButtonElement | null>(null);
   let showLyrics = $state(false);
@@ -784,10 +863,17 @@
 
   let queueVisibleLimit = $state(60);
 
+  let samplesReqSeq = 0;
+
   $effect(() => {
     void track?.id;
     showSamples = false;
     showMoreMenu = false;
+    samplesTrackId = null;
+    samplesData = null;
+    samplesLoading = false;
+    samplesReqSeq++;
+    lyricsAvailable = null;
     queueVisibleLimit = 60;
   });
 
@@ -800,17 +886,25 @@
   async function toggleSamplesPopover() {
     showSamples = !showSamples;
     showMoreMenu = false;
-    if (!showSamples || !track) return;
-    if (samplesTrackId === track.id && samplesData) return;
+    const t = viewTrack;
+    if (!showSamples || !t) return;
+    if (samplesTrackId === t.id && samplesData) return;
 
-    samplesTrackId = track.id;
+    const reqId = t.id;
+    const seq = ++samplesReqSeq;
+    samplesTrackId = reqId;
     samplesLoading = true;
     try {
-      samplesData = await api.getTrackSamples(track.artist, track.title);
+      const res = await api.getTrackSamples(t.artist, t.title);
+      if (seq === samplesReqSeq && viewTrack?.id === reqId) {
+        samplesData = res;
+      }
     } catch {
-      samplesData = { samples: [], whosampledUrl: '' };
+      if (seq === samplesReqSeq && viewTrack?.id === reqId) {
+        samplesData = { samples: [], whosampledUrl: '' };
+      }
     } finally {
-      samplesLoading = false;
+      if (seq === samplesReqSeq) samplesLoading = false;
     }
   }
 
@@ -1191,14 +1285,15 @@
   const artistCache = new Map<string, ArtistYandexInfo | null>();
 
   const primaryArtistName = $derived.by(() => {
-    if (!track?.artist) return '';
-    return track.artist.split(/[,&]/)[0]?.trim() || track.artist;
+    if (!viewTrack?.artist) return '';
+    return viewTrack.artist.split(/[,&]/)[0]?.trim() || viewTrack.artist;
   });
 
   $effect(() => {
     const name = primaryArtistName;
     if (!name) {
       artistInfo = null;
+      artistLoading = false;
       return;
     }
     if (artistCache.has(name)) {
@@ -1207,6 +1302,7 @@
       return;
     }
     let cancelled = false;
+    artistInfo = null;
     artistLoading = true;
     api
       .getArtistYandexInfo(name)
@@ -1454,7 +1550,7 @@
     <div class="tv-right">
       {#if showLyrics && track}
         <div class="tv-lyrics-wrap">
-          <LyricsPanel {track} {positionSec} {isPlaying} {onSeek} />
+          <LyricsPanel track={viewTrack ?? track} {positionSec} {isPlaying} {onSeek} />
         </div>
       {:else}
         <div class="tv-lounge">
@@ -1776,14 +1872,23 @@
             <span>{centerBanner.lead}{#if centerBanner.name}<span class="np-greeting-name">{centerBanner.name}</span>{/if}{centerBanner.suffix}</span>
           </button>
         {/key}
-        {#key track.id}
+        {#key (displayTrack ?? track).id}
+          {@const titleParts = splitTrackTitle(displayTrack ?? track)}
           <h1
             class="np-heading"
             style={transitionActive ? `opacity: ${metaFadeOpacity}; will-change: opacity;` : ''}
           >
-            {(displayTrack ?? track).title}
+            {titleParts.title}
             <AiBadge show={behavior.aiLabels && isAiTrack((displayTrack ?? track).id)} />
           </h1>
+          {#if titleParts.version}
+            <div
+              class="np-version"
+              style={transitionActive ? `opacity: ${metaFadeOpacity}; will-change: opacity;` : ''}
+            >
+              {titleParts.version}
+            </div>
+          {/if}
         {/key}
 
         {#if track.source === 'yandex' && (censorReplaced || censorAvailable)}
@@ -1816,30 +1921,31 @@
           <div class="artwork-glow"></div>
           <div class="artwork-media-box">
             {#if prevArtworkUrl}
-              <img
-                class="artwork-img artwork-prev"
-                src={prevArtworkUrl}
-                alt=""
-                aria-hidden="true"
-              />
-            {/if}
-            {#key track.id}
-              {#if track.artwork}
+              {#key prevArtworkUrl}
                 <img
-                  class="artwork-img"
-                  class:media-out={clipMode === 'clip' && !!clipInfo?.streamUrl}
-                  src={track.artwork}
-                  alt={track.title}
-                  style={transitionActive && transitionIncomingTrack?.artwork
-                    ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); will-change: opacity, transform;`
-                    : ''}
+                  class="artwork-img artwork-prev"
+                  src={prevArtworkUrl}
+                  alt=""
+                  aria-hidden="true"
                 />
-              {:else}
-                <div class="artwork-img artwork-placeholder">
-                  <Music2 size={56} />
-                </div>
-              {/if}
-            {/key}
+              {/key}
+            {/if}
+            {#if track.artwork}
+              <img
+                class="artwork-img"
+                class:no-enter={suppressCoverEnter}
+                class:media-out={clipMode === 'clip' && !!clipInfo?.streamUrl}
+                src={track.artwork}
+                alt={track.title}
+                style={transitionActive && transitionIncomingTrack?.artwork
+                  ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); will-change: opacity, transform;`
+                  : ''}
+              />
+            {:else}
+              <div class="artwork-img artwork-placeholder">
+                <Music2 size={56} />
+              </div>
+            {/if}
             {#if transitionActive && transitionIncomingTrack?.artwork}
               <img
                 class="artwork-img"
@@ -1847,6 +1953,33 @@
                 alt={transitionIncomingTrack.title}
                 style={`opacity: ${Math.max(0, Math.min(1, transitionProgress))}; transform: scale(${0.98 + 0.02 * transitionProgress}); animation: none; will-change: opacity, transform;`}
               />
+            {/if}
+            {#if transitionActive && !ramSaverEnabled}
+              {@const weaveOpacity = Math.sin(Math.max(0, Math.min(1, transitionProgress)) * Math.PI)}
+              <svg
+                class="silk-automix-weave"
+                viewBox="0 0 200 200"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+                style={`opacity: ${(weaveOpacity * 0.72).toFixed(3)};`}
+              >
+                <path
+                  d="M-10,124 C45,86 95,154 150,104 C178,78 196,92 212,84"
+                  fill="none"
+                  stroke="var(--accent)"
+                  stroke-width="1.35"
+                  stroke-dasharray="280"
+                  stroke-dashoffset={(1 - transitionProgress) * 140}
+                />
+                <path
+                  d="M-10,138 C52,166 106,88 158,124 C182,140 198,124 212,130"
+                  fill="none"
+                  stroke="rgba(255, 240, 236, 0.52)"
+                  stroke-width="0.95"
+                  stroke-dasharray="280"
+                  stroke-dashoffset={(transitionProgress - 0.5) * 110}
+                />
+              </svg>
             {/if}
             {#if clipInfo?.streamUrl}
               <video
@@ -1915,19 +2048,16 @@
           {/if}
         </div>
 
-        {#key track.id}
+        {#key (displayTrack ?? track).id}
           <div
             class="artist-row"
             style={transitionActive ? `opacity: ${metaFadeOpacity}; will-change: opacity;` : ''}
           >
-            <button
-              type="button"
-              class="artist-link"
-              onclick={() => onOpenArtist((displayTrack ?? track).artist)}
-              title="Открыть треки артиста"
-            >
-              {(displayTrack ?? track).artist}
-            </button>
+            <ArtistLinks
+              artist={(displayTrack ?? track).artist}
+              {onOpenArtist}
+              className="artist-link"
+            />
             {#if enabledSources.length > 1 || (displayTrack ?? track).source === 'local'}
               <SourceBadge source={(displayTrack ?? track).source} showLabel={true} />
             {/if}
@@ -1936,48 +2066,49 @@
         {/key}
 
         <div class="meta-line">
-          {#if (displayTrack ?? track).explicit || censorAvailable}
+          {#if viewTrack && (viewTrack.explicit || (viewTrack.id === track.id && censorAvailable))}
             <span class="explicit-badge" title="Explicit">E</span>
           {/if}
-          {#if track.album}
+          {#if viewTrack?.album}
             <button
               type="button"
               class="inline-meta-link"
-              onclick={() => onOpenAlbum(track.artist, track.album)}
+              onclick={() => viewTrack && onOpenAlbum(viewTrack.artist, viewTrack.album)}
               title="Открыть альбом"
             >
-              {track.album}
+              {viewTrack.album}
             </button>
           {/if}
-          {#if track.releaseYear}
+          {#if viewTrack?.releaseYear}
             <span>·</span>
-            <span>{track.releaseYear}</span>
+            <span>{viewTrack.releaseYear}</span>
           {/if}
           <span>·</span>
-          <SourceBadge source={(displayTrack ?? track).source} showLabel={true} />
-          {#if track.rating !== null}
+          <SourceBadge source={(viewTrack ?? track).source} showLabel={true} />
+          {#if viewTrack?.rating !== null && viewTrack?.rating !== undefined}
             <span>·</span>
-            <span class="rating"><Star size={11} fill="currentColor" /> {track.rating.toFixed(1)}</span>
+            <span class="rating"><Star size={11} fill="currentColor" /> {viewTrack.rating.toFixed(1)}</span>
           {/if}
         </div>
 
         <!-- Waveform progress bar Silk + компактные действия -->
+        {@const viewLiked = viewTrack ? likedIds.has(viewTrack.id) : false}
         <div class="wave-pill-row">
           <button
             type="button"
             class="circle-act like-btn"
-            class:liked={isLiked}
-            onclick={() => onToggleLike(track)}
-            title={isLiked ? 'Убрать из любимых' : 'Добавить в любимые'}
+            class:liked={viewLiked}
+            onclick={() => viewTrack && onToggleLike(viewTrack)}
+            title={viewLiked ? 'Убрать из любимых' : 'Добавить в любимые'}
             aria-label="Лайк"
           >
-            <Heart size={14} fill={isLiked ? 'currentColor' : 'none'} />
+            <Heart size={14} fill={viewLiked ? 'currentColor' : 'none'} />
           </button>
 
           <button
             type="button"
             class="circle-act dislike-btn"
-            onclick={() => onDislikeTrack(track)}
+            onclick={() => viewTrack && onDislikeTrack(viewTrack)}
             title="Не нравится (пропустить и не включать)"
             aria-label="Дизлайк"
           >
@@ -1985,7 +2116,7 @@
           </button>
 
           <WaveformProgressBar
-            trackId={track.id}
+            trackId={(viewTrack ?? track).id}
             {positionSec}
             durationSec={displayDurationSec}
             {isPlaying}
@@ -1994,20 +2125,9 @@
             mixDurationSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.mixingDurationSec ?? mix?.durationSec ?? 6) : null}
             mixActive={Boolean(showAutomixIndicator && hybridDiag?.mixingActive)}
             mixProgressPct={mixingProgressPct}
-            mixEffect={hybridDiag?.activeEffect || hybridDiag?.strategy || null}
+            mixEffect={formatMixEffectLabel(hybridDiag?.activeEffect || hybridDiag?.strategy)}
             mixNextTrack={upNext[0] ? { title: upNext[0].title, artist: upNext[0].artist } : null}
           />
-
-          <button
-            type="button"
-            class="circle-act"
-            class:on={rightPanelMode === 'lyrics'}
-            onclick={() => toggleRightMode('lyrics')}
-            title={rightPanelMode === 'lyrics' ? 'Закрыть текст песни' : 'Текст песни'}
-            aria-label="Текст песни"
-          >
-            <Quote size={14} />
-          </button>
 
           <div class="vol-pop-wrap">
             <button
@@ -2073,22 +2193,22 @@
 
             <SilkContextMenu
               open={showMoreMenu}
-              {track}
+              track={viewTrack ?? track}
               anchorEl={moreBtnEl}
               {localPlaylists}
               {copied}
               {shareCardStatus}
-              hasCensorOverride={hasOverride(track.id)}
+              hasCensorOverride={hasOverride((viewTrack ?? track).id)}
               onClose={() => (showMoreMenu = false)}
               {onPlayNext}
               onShareCard={() => void handleShareCard()}
               onOpenSamples={toggleSamplesPopover}
               onCopyLink={copyTrackLink}
-              onOpenExternal={() => api.openExternalUrl(track.externalUrl)}
+              onOpenExternal={() => api.openExternalUrl((viewTrack ?? track).externalUrl)}
               onToggleCensorOverride={() => {
                 showMoreMenu = false;
                 showCensorOverride = !showCensorOverride;
-                overrideInput = getOverride(track.id)?.source ?? '';
+                overrideInput = getOverride((viewTrack ?? track).id)?.source ?? '';
               }}
               {onAddToPlaylist}
             />
@@ -2278,15 +2398,13 @@
               class="s-title-btn"
               onclick={() => onPlayTrack(nextTr, undefined, 'Из очереди')}
             >
-              {nextTr.title}
+              {formatTrackTitle(nextTr)}
             </button>
-            <button
-              type="button"
-              class="s-link"
-              onclick={() => onOpenArtist(nextTr.artist)}
-            >
-              {nextTr.artist}
-            </button>
+            <ArtistLinks
+              artist={nextTr.artist}
+              {onOpenArtist}
+              className="s-link"
+            />
           </div>
         </div>
       {:else}
@@ -2383,16 +2501,14 @@
                     class="s-title-btn"
                     onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
                   >
-                    {item.title}
+                    {formatTrackTitle(item)}
                   </button>
                   <div class="s-artist">
-                    <button
-                      type="button"
-                      class="s-link"
-                      onclick={() => onOpenArtist(item.artist)}
-                    >
-                      {item.artist}
-                    </button>
+                    <ArtistLinks
+                      artist={item.artist}
+                      {onOpenArtist}
+                      className="s-link"
+                    />
                     {#if item.album && onOpenAlbum}
                       <span class="s-sep">·</span>
                       <button
@@ -2446,12 +2562,14 @@
                   </button>
                   <div class="s-meta">
                     <button type="button" class="s-title-btn" onclick={() => onPlayTrack(hist, undefined, 'Из истории')}>
-                      {hist.title}
+                      {formatTrackTitle(hist)}
                     </button>
                     <div class="s-artist">
-                      <button type="button" class="s-link" onclick={() => onOpenArtist(hist.artist)}>
-                        {hist.artist}
-                      </button>
+                      <ArtistLinks
+                        artist={hist.artist}
+                        {onOpenArtist}
+                        className="s-link"
+                      />
                     </div>
                   </div>
                   <span class="s-dur">{formatDuration(hist.duration)}</span>
@@ -2460,9 +2578,18 @@
             </div>
           {/if}
         </div>
-      {:else if rightPanelMode === 'lyrics' && track}
+      {:else if rightPanelMode === 'lyrics' && (viewTrack ?? track) && lyricsAvailable !== false}
+        {@const lyricsTrack = (viewTrack ?? track)!}
         <div class="silk-right-drawer silk-lyrics-drawer">
-          <LyricsPanel {track} {positionSec} {isPlaying} {onSeek} />
+          <LyricsPanel
+            track={lyricsTrack}
+            {positionSec}
+            {isPlaying}
+            {onSeek}
+            onAvailabilityChange={(avail) => {
+              lyricsAvailable = avail;
+            }}
+          />
         </div>
       {:else if rightPanelMode === 'timer'}
         <div class="silk-right-drawer silk-timer-box">
@@ -2690,11 +2817,11 @@
                 <span class="dna-val">{trackDna.keyName}</span>
                 <span class="dna-key">{trackDna.camelot}</span>
               </div>
-              {#if track.audioQuality}
+              {#if trackQualityParts}
                 <div class="dna-sep" aria-hidden="true"></div>
                 <div class="dna-col">
-                  <span class="dna-val">{track.audioQuality.replace(/\s*kbps/i, '')}</span>
-                  <span class="dna-key">Качество</span>
+                  <span class="dna-val">{trackQualityParts.codec}</span>
+                  <span class="dna-key">{trackQualityParts.detail}</span>
                 </div>
               {/if}
             </div>
@@ -2707,7 +2834,7 @@
                 <span class="am-ed-mode">{djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]}</span>
               </div>
               <div class="am-ed-body">
-                <span class="am-ed-effect">{hybridDiag.activeEffect || hybridDiag.strategy}</span>
+                <span class="am-ed-effect">{formatMixEffectLabel(hybridDiag.activeEffect || hybridDiag.strategy)}</span>
                 <span class="am-ed-dur">{Math.round(hybridDiag.mixingDurationSec ?? mix.durationSec)}с</span>
               </div>
             </div>
@@ -2782,7 +2909,8 @@
     min-height: 0;
     overflow: hidden;
     display: grid;
-    grid-template-columns: clamp(238px, 18.5vw, 316px) 1fr clamp(248px, 19.5vw, 326px);
+    grid-template-columns: clamp(244px, 18.5vw, 316px) minmax(0, 1fr) clamp(244px, 18.5vw, 316px);
+    grid-template-rows: minmax(0, 1fr);
     gap: clamp(18px, 2.2vw, 40px);
     padding: clamp(12px, 1.6vh, 20px) clamp(24px, 3vw, 48px) 84px;
     align-items: stretch;
@@ -3595,6 +3723,21 @@
     animation: trackTextIn 220ms cubic-bezier(0.25, 1, 0.5, 1) both;
   }
 
+  .np-version {
+    font-size: clamp(12.5px, 1.05vw, 15px);
+    font-weight: 500;
+    color: var(--text-muted);
+    text-align: center;
+    letter-spacing: 0.01em;
+    margin-top: -4px;
+    margin-bottom: clamp(6px, 0.9vh, 10px);
+    max-width: min(560px, 100%);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    animation: trackTextIn 220ms cubic-bezier(0.25, 1, 0.5, 1) both;
+  }
+
   /* Плашка цензуры под названием на главной */
   .np-censor {
     display: flex;
@@ -3678,6 +3821,10 @@
     opacity: 0.86;
     transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s ease, box-shadow 0.4s ease;
     animation: cover-enter 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .artwork-img.no-enter {
+    animation: none;
   }
 
   .artwork-img.artwork-prev {
@@ -4919,6 +5066,16 @@
       0 8px 28px color-mix(in srgb, var(--accent) 24%, transparent);
   }
 
+  .silk-automix-weave {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 2;
+    pointer-events: none;
+    mix-blend-mode: screen;
+  }
+
   .artwork-media-box .artwork-img {
     position: absolute;
     inset: 0;
@@ -5171,6 +5328,7 @@
     justify-content: space-between;
     gap: 8px;
     padding: 2px 2px 0;
+    flex-shrink: 0;
   }
 
   .silk-wave-title-wrap {
@@ -5194,22 +5352,43 @@
   .silk-wave-settings-panel {
     display: flex;
     flex-direction: column;
-    gap: 10px;
-    flex: 1;
+    gap: 16px;
+    flex: 0 1 auto;
+    min-width: 0;
     min-height: 0;
+    overflow: hidden;
     padding: 4px 0 0;
     background: transparent;
     border: none;
+    animation: silkWavePanelIn var(--dur-silk-base, 220ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  @keyframes silkWavePanelIn {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
   }
 
   .silk-wave-settings-scroll {
-    flex: 1;
+    flex: 0 1 auto;
+    min-width: 0;
     min-height: 0;
     overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: none;
     display: flex;
     flex-direction: column;
     gap: 10px;
     padding-right: 2px;
+  }
+
+  .silk-wave-settings-scroll::-webkit-scrollbar {
+    display: none;
   }
 
   .silk-source-row {
@@ -5218,6 +5397,7 @@
     justify-content: center;
     gap: 6px;
     flex-wrap: wrap;
+    flex-shrink: 0;
   }
 
   .silk-src-pill,

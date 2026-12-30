@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
   import { Moon, Sun, Disc } from 'lucide-svelte';
 
   export type QuickVibeMode = 'focus' | 'chill' | 'energetic';
@@ -122,7 +121,7 @@
   const staticPaths = RING_SPECS.map((s) => buildThreadPath(s, 0, 1, 0));
 
   // Isolated rAF animation loop mutating SVG path `d` attributes directly (zero app reactivity)
-  onMount(() => {
+  $effect(() => {
     const reducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
@@ -138,7 +137,8 @@
         return;
       }
       const dtMs = now - last;
-      if (dtMs >= 32) {
+      const minStep = waveActive || isPlaying ? 32 : 80;
+      if (dtMs >= minStep) {
         const dt = Math.min(0.1, dtMs / 1000);
         last = now;
         const speed =

@@ -20,6 +20,12 @@
   --glass-highlight: inset 0 1px 0 rgba(255, 245, 242, 0.11);
   --glass-blur: blur(14px) saturate(135%);
   --glass-blur-heavy: blur(22px) saturate(145%);
+  --dur-silk-fast: 145ms;
+  --dur-silk-base: 240ms;
+  --dur-silk-slow: 330ms;
+  --ease-silk: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-silk-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --silk-ease: var(--ease-silk);
   font-family: var(--ui-font, var(--font-ui-silk));
   color-scheme: dark;
 }
@@ -77,9 +83,24 @@ input[type='range'] {
   accent-color: var(--accent);
 }
 
+:focus:not(:focus-visible) {
+  outline: none !important;
+}
+
+button:focus:not(:focus-visible),
+[role='button']:focus:not(:focus-visible),
+[role='slider']:focus:not(:focus-visible),
+a:focus:not(:focus-visible) {
+  outline: none !important;
+  box-shadow: none;
+}
+
 button:focus-visible,
+[role='button']:focus-visible,
+[role='slider']:focus-visible,
+a:focus-visible,
 input:not([type='range']):focus-visible {
-  outline: 2px solid var(--accent);
+  outline: 1.5px solid color-mix(in srgb, var(--accent) 82%, white);
   outline-offset: 2px;
 }
 
