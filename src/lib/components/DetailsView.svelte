@@ -1937,15 +1937,18 @@
               {/key}
             {/if}
             {#if track.artwork}
+              {@const isHandoffAdopt = lastHandoffIncomingId === track.id}
               <img
                 class="artwork-img"
-                class:no-enter={suppressCoverEnter}
+                class:no-enter={suppressCoverEnter || isHandoffAdopt || (transitionActive && !!transitionIncomingTrack?.artwork)}
                 class:media-out={clipMode === 'clip' && !!clipInfo?.streamUrl}
                 src={track.artwork}
                 alt={track.title}
                 style={transitionActive && transitionIncomingTrack?.artwork
-                  ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); will-change: opacity, transform;`
-                  : ''}
+                  ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); transition: none; will-change: opacity, transform;`
+                  : isHandoffAdopt
+                    ? 'opacity: 1; transform: scale(1); transition: none;'
+                    : ''}
               />
             {:else}
               <div class="artwork-img artwork-placeholder">
@@ -1957,7 +1960,7 @@
                 class="artwork-img"
                 src={transitionIncomingTrack.artwork}
                 alt={transitionIncomingTrack.title}
-                style={`opacity: ${Math.max(0, Math.min(1, transitionProgress))}; transform: scale(${0.98 + 0.02 * transitionProgress}); animation: none; will-change: opacity, transform;`}
+                style={`z-index: 2; opacity: ${Math.max(0, Math.min(1, transitionProgress))}; transform: scale(${0.98 + 0.02 * transitionProgress}); transition: none; will-change: opacity, transform;`}
               />
             {/if}
             {#if transitionActive && !ramSaverEnabled}
@@ -5087,12 +5090,10 @@
     inset: 0;
     border: none;
     box-shadow: none;
-    border-radius: 11px;
-    transform: scale(0.94);
-    transition:
-      transform 0.44s cubic-bezier(0.22, 1, 0.36, 1),
-      border-radius 0.44s cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+    border-radius: 18px;
+    transform: scale(1);
+    opacity: 1;
+    transition: box-shadow 0.35s ease;
   }
 
   .artwork-wrap.playing .artwork-media-box .artwork-img {

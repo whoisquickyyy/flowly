@@ -6823,6 +6823,7 @@
 
   .bg-vibe-wrap {
     overflow: hidden;
+    background: var(--bg-graphite, #0d0b0c);
   }
 
   .bg-vibe-img {
@@ -6834,7 +6835,6 @@
     filter: blur(42px) saturate(1.28) brightness(0.58);
     opacity: 0.74;
     transform: scale(1.08);
-    transition: opacity 0.65s ease;
   }
 
   .bg-vibe-scrim {
