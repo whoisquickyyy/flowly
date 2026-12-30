@@ -694,6 +694,7 @@ impl YandexMusicProvider {
             accent_color: "#f59e0b".to_string(),
             background_video_url,
             version,
+            disc: None,
         })
     }
 
@@ -2697,10 +2698,14 @@ impl YandexMusicProvider {
         let json: Value = resp.json().await?;
         let mut tracks = Vec::new();
         if let Some(volumes) = json["result"]["volumes"].as_array() {
-            for vol in volumes {
+            let multi_disc = volumes.len() > 1;
+            for (vol_idx, vol) in volumes.iter().enumerate() {
                 if let Some(arr) = vol.as_array() {
                     for t in arr {
-                        if let Some(parsed) = Self::parse_track(t) {
+                        if let Some(mut parsed) = Self::parse_track(t) {
+                            if multi_disc {
+                                parsed.disc = Some((vol_idx + 1) as u32);
+                            }
                             tracks.push(parsed);
                         }
                     }

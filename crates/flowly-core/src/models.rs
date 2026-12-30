@@ -112,6 +112,8 @@ pub struct Track {
     pub background_video_url: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -108,6 +108,7 @@ export interface Track {
   accentColor: string;
   explicit?: boolean;
   version?: string | null;
+  disc?: number | null;
 }
 
 export interface Playlist {

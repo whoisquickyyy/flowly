@@ -17,6 +17,7 @@
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
   import ArtistLinks from './ArtistLinks.svelte';
+  import AlbumPage from './AlbumPage.svelte';
   import { formatTrackTitle } from '../trackTitle';
   import { behavior } from '../behavior.svelte';
   import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
@@ -32,6 +33,7 @@
     likedIds?: Set<string>;
     enabledSources?: SourceKind[];
     authStatuses?: AuthStatus[];
+    audioProxyPort?: number;
     onPlayTrack: (
       track: Track,
       queue?: Track[],
@@ -43,6 +45,7 @@
     onOpenArtist?: (artist: string) => void;
     onOpenAlbum?: (artist: string, albumTitle: string) => void;
     onOpenTrack?: (track: Track) => void;
+    onPlayNext?: (track: Track) => void;
     onOpenAuth?: () => void;
   }
 
@@ -53,12 +56,14 @@
     likedIds = new Set(),
     enabledSources = ['yandex', 'soundcloud'],
     authStatuses = [],
+    audioProxyPort = 0,
     onPlayTrack,
     onAddToPlaylist,
     onToggleLike,
     onOpenArtist,
     onOpenAlbum,
     onOpenTrack,
+    onPlayNext,
     onOpenAuth,
   }: Props = $props();
 
@@ -693,15 +698,27 @@
         {/each}
       </div>
     {/if}
+  {:else if section === 'albums' && selectedAlbum}
+    {@const albTracks = displayedTracks}
+    <AlbumPage
+      title={selectedAlbum}
+      artist={albTracks[0]?.artist ?? ''}
+      artwork={albTracks[0]?.artwork ?? ''}
+      tracks={albTracks}
+      {currentTrackId}
+      {isPlaying}
+      {likedIds}
+      {localPlaylists}
+      {audioProxyPort}
+      onBack={() => (selectedAlbum = null)}
+      {onPlayTrack}
+      {onToggleLike}
+      {onOpenArtist}
+      {onPlayNext}
+      {onAddToPlaylist}
+    />
   {:else}
-    {#if section === 'albums' && selectedAlbum}
-      <div class="album-bar">
-        <button type="button" class="filter-chip" onclick={() => (selectedAlbum = null)}>
-          ← Все альбомы
-        </button>
-        <span class="album-bar-title">{selectedAlbum}</span>
-      </div>
-    {:else if section === 'playlists' && selectedPlaylist}
+    {#if section === 'playlists' && selectedPlaylist}
       <div class="album-bar">
         <button type="button" class="filter-chip" onclick={() => (selectedPlaylist = null)}>
           ← Все плейлисты

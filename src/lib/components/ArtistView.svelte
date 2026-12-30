@@ -12,17 +12,21 @@
   } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
+  import AlbumPage from './AlbumPage.svelte';
   import { behavior } from '../behavior.svelte';
   import { ensureAiTracks, isAiArtistByTracks, isAiTrack } from '../aiTag.svelte';
   import * as api from '../api';
-  import type { ArtistRelease, ArtistYandexInfo, GroupedSearchResult, SourceKind, Track } from '../types';
+  import type { ArtistRelease, ArtistYandexInfo, GroupedSearchResult, Playlist, SourceKind, Track } from '../types';
 
   interface Props {
     artistName: string;
     initialAlbum?: string | null;
     currentTrackId: string | null;
+    isPlaying?: boolean;
     likedIds: Set<string>;
     enabledSources?: SourceKind[];
+    localPlaylists?: Playlist[];
+    audioProxyPort?: number;
     onBack: () => void;
     onPlayTrack: (
       track: Track,
@@ -32,6 +36,8 @@
     ) => void;
     onToggleLike: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
+    onPlayNext?: (track: Track) => void;
+    onAddToPlaylist?: (playlistId: string, track: Track) => void;
     onStartWave?: (seed: string) => void;
   }
 
@@ -39,12 +45,17 @@
     artistName,
     initialAlbum = null,
     currentTrackId,
+    isPlaying = true,
     likedIds,
     enabledSources = ['yandex', 'soundcloud'],
+    localPlaylists = [],
+    audioProxyPort = 0,
     onBack,
     onPlayTrack,
     onToggleLike,
     onOpenArtist = () => {},
+    onPlayNext,
+    onAddToPlaylist,
     onStartWave,
   }: Props = $props();
 
@@ -276,6 +287,29 @@
   }
 </script>
 
+{#if openedAlbum}
+  <AlbumPage
+    title={openedAlbum.title}
+    artist={openedAlbumTracks[0]?.artist || artistName}
+    artwork={openedAlbum.artwork || openedAlbumTracks[0]?.artwork || ''}
+    releaseType={openedAlbum.releaseType}
+    year={openedAlbum.year}
+    externalUrl={openedAlbum.externalUrl}
+    tracks={openedAlbumTracks}
+    loading={openedAlbumLoading}
+    {currentTrackId}
+    {isPlaying}
+    {likedIds}
+    {localPlaylists}
+    {audioProxyPort}
+    onBack={() => (openedAlbum = null)}
+    {onPlayTrack}
+    {onToggleLike}
+    {onOpenArtist}
+    {onPlayNext}
+    {onAddToPlaylist}
+  />
+{:else}
 <section class="artist-view tab-enter">
   <div class="artist-top">
     <button type="button" class="back-btn" onclick={onBack}>
@@ -413,87 +447,6 @@
       </button>
     {/if}
   </div>
-
-  <!-- Встроенный просмотрщик выбранного альбома/сингла -->
-  {#if openedAlbum}
-    <div class="album-drawer">
-      <div class="album-drawer-head">
-        <img class="drawer-art" src={openedAlbum.artwork} alt={openedAlbum.title} />
-        <div class="drawer-meta">
-          <span class="rel-tag">
-            {formatReleaseType(openedAlbum.releaseType)}
-            {#if openedAlbum.year} · {openedAlbum.year}{/if}
-          </span>
-          <h3>{openedAlbum.title}</h3>
-          {#if openedAlbumTracks.length > 0}
-            <div class="drawer-acts">
-              <button
-                type="button"
-                class="btn-play-all"
-                onclick={() => onPlayTrack(openedAlbumTracks[0], openedAlbumTracks, 'Из альбома')}
-              >
-                <Play size={13} fill="currentColor" />
-                <span>Слушать релиз</span>
-              </button>
-              <button
-                type="button"
-                class="btn-ext"
-                onclick={() => openedAlbum && api.openExternalUrl(openedAlbum.externalUrl)}
-              >
-                <ExternalLink size={13} />
-                <span>Открыть</span>
-              </button>
-            </div>
-          {/if}
-        </div>
-        <button
-          type="button"
-          class="drawer-close"
-          onclick={() => (openedAlbum = null)}
-          aria-label="Закрыть релиз"
-        >
-          <X size={16} />
-        </button>
-      </div>
-
-      {#if openedAlbumLoading}
-        <div class="state-msg">Загружаем треклист...</div>
-      {:else if openedAlbumTracks.length === 0}
-        <div class="state-msg">Треки релиза не найдены.</div>
-      {:else}
-        <div class="grp-tracks">
-          {#each openedAlbumTracks as tr, i (tr.id)}
-            {@const active = currentTrackId === tr.id}
-            {@const liked = likedIds.has(tr.id)}
-            <div class="t-row" class:active>
-              <button
-                type="button"
-                class="t-main"
-                onclick={() => onPlayTrack(tr, openedAlbumTracks, 'Из альбома')}
-              >
-                <span class="t-idx">{i + 1}</span>
-                <div class="t-meta">
-                  <div class="t-title">{tr.title}</div>
-                  <div class="t-sub">{tr.artist}</div>
-                </div>
-              </button>
-              <span class="t-dur">{formatDuration(tr.duration)}</span>
-              <button
-                type="button"
-                class="t-act"
-                class:liked
-                onclick={() => onToggleLike(tr)}
-                aria-label="Лайк"
-              >
-                <Heart size={14} fill={liked ? 'currentColor' : 'none'} />
-              </button>
-            </div>
-          {/each}
-        </div>
-      {/if}
-    </div>
-  {/if}
-
   {#if activeTab === 'overview'}
     <!-- Последний релиз -->
     {#if yandexInfo?.latestRelease}
@@ -819,6 +772,7 @@
     </div>
   {/if}
 </section>
+{/if}
 
 <style>
   .artist-view {

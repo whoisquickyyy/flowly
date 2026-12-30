@@ -32,6 +32,11 @@
   - Refined 2×2 Hero Bento tile (`Unbounded` display title + smooth bottom scrim) and square grid tiles; upgraded Albums, Artists (circular photos), and Playlists cards with hover play pills and drill-down, plus search/sort support across all tabs.
   - Added `content-visibility: auto` on grid tiles/cards/rows and incremental `ensureAiTracks` slice checking for large collections.
 
+- **Phase 2.3 Silk Album Page (`AlbumPage.svelte`)**:
+  - Dedicated Silk Album Page integrated into both `ArtistView.svelte` and `LibraryView.svelte` (replacing the old `.album-drawer` and `.album-bar`), with `Unbounded` title, large rounded cover, clickable co-artists (`ArtistLinks`), year, genre, track count, total duration, Play, Shuffle, Collection Like toggle, External Link, and `SilkContextMenu`.
+  - Isolated per-album dynamic palette (`--album-accent`, `--album-on-accent`, `--album-accent-text`, `--album-amb-1/2/3`) scoped to `.silk-album-page` without touching global `:root` `--accent`.
+  - Added optional `Track.disc` (`crates/flowly-core/src/models.rs`, `providers/yandex.rs`, `src/lib/types.ts`) for multi-disc grouping (`Диск 1`, `Диск 2`, ...), track versions (`splitTrackTitle`), `Explicit` badges, and unified pause-aware CSS playing indicator without focus/active borders.
+
 ## Checks
 - `npm run check`: 0 errors
 - `node --test src/lib/*.test.mjs`: 17/17 passed

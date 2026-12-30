@@ -5381,6 +5381,7 @@
     setTabDirection(to >= from ? 1 : -1);
     saveCurrentScroll();
     activeArtist = null;
+    activeAlbumTarget = null;
     activeTab = tab;
     restoreScroll(tab);
     if (tab === 'playlists' && playlists.length === 0) {
@@ -6009,17 +6010,23 @@
           artistName={activeArtist}
           initialAlbum={activeAlbumTarget?.artist === activeArtist ? activeAlbumTarget.albumTitle : null}
           currentTrackId={player.current_track?.id ?? null}
+          isPlaying={player.is_playing}
           {likedIds}
           {enabledSources}
+          {localPlaylists}
+          {audioProxyPort}
           onBack={() => {
             setTabDirection(-1);
             saveCurrentScroll();
             activeArtist = null;
+            activeAlbumTarget = null;
             restoreScroll(activeTab);
           }}
           onPlayTrack={handlePlayTrack}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
+          onPlayNext={handlePlayNext}
+          onAddToPlaylist={handleAddToPlaylist}
           onStartWave={(seed) => void handleStartWave(null, [seed])}
         />
       {/if}
@@ -6032,12 +6039,14 @@
           {likedIds}
           {enabledSources}
           {authStatuses}
+          {audioProxyPort}
           onPlayTrack={handlePlayTrack}
           onAddToPlaylist={handleAddToPlaylist}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
           onOpenAlbum={handleOpenAlbum}
           onOpenTrack={handleOpenTrack}
+          onPlayNext={handlePlayNext}
           onOpenAuth={() => {
             settingsInitialTab = 'services';
             goTab('settings');
