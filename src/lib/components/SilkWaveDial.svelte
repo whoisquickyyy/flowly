@@ -125,19 +125,19 @@
     const reducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (reducedMotion || ramSaver) return;
+    if (reducedMotion || ramSaver || (!isPlaying && !waveActive)) return;
 
     let raf = 0;
     let last = performance.now();
     let phase = 0;
 
     const tick = (now: number) => {
-      if (document.hidden || ramSaver) {
+      if (document.hidden || ramSaver || (!isPlaying && !waveActive)) {
         raf = 0;
         return;
       }
       const dtMs = now - last;
-      const minStep = waveActive || isPlaying ? 32 : 80;
+      const minStep = 50;
       if (dtMs >= minStep) {
         const dt = Math.min(0.1, dtMs / 1000);
         last = now;

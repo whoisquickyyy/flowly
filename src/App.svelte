@@ -265,18 +265,24 @@
     img.decoding = 'async';
     img.src = art;
   }
+  const inFlightPalettes = new Set<string>();
   function prefetchTrackPalette(tr?: Track | null) {
-    if (!tr?.artwork || prefetchedPalettes.has(tr.id)) return;
+    if (!tr?.artwork || prefetchedPalettes.has(tr.id) || inFlightPalettes.has(tr.id)) return;
+    inFlightPalettes.add(tr.id);
     const fallback = tr.accentColor ?? '#ffb1a3';
-    void extractCoverPalette(tr.artwork, fallback, audioProxyPort).then((res) => {
-      if (prefetchedPalettes.has(tr.id)) prefetchedPalettes.delete(tr.id);
-      while (prefetchedPalettes.size >= MAX_PREFETCHED_PALETTES) {
-        const oldest = prefetchedPalettes.keys().next().value;
-        if (oldest !== undefined) prefetchedPalettes.delete(oldest);
-        else break;
-      }
-      prefetchedPalettes.set(tr.id, res);
-    });
+    void extractCoverPalette(tr.artwork, fallback, audioProxyPort)
+      .then((res) => {
+        if (prefetchedPalettes.has(tr.id)) prefetchedPalettes.delete(tr.id);
+        while (prefetchedPalettes.size >= MAX_PREFETCHED_PALETTES) {
+          const oldest = prefetchedPalettes.keys().next().value;
+          if (oldest !== undefined) prefetchedPalettes.delete(oldest);
+          else break;
+        }
+        prefetchedPalettes.set(tr.id, res);
+      })
+      .finally(() => {
+        inFlightPalettes.delete(tr.id);
+      });
   }
 
   let visualTransition = $state<{
@@ -1177,7 +1183,7 @@
           visualTransition.progress,
           Math.min(1, nativeTransAnchorProgress + transElapsed / nativeTransDurationSec),
         );
-        if (Math.abs(nextP - visualTransition.progress) >= 0.004 || (visualTransition.progress < 0.5 && nextP >= 0.5)) {
+        if (Math.abs(nextP - visualTransition.progress) >= 0.015 || (visualTransition.progress < 0.5 && nextP >= 0.5)) {
           visualTransition.progress = nextP;
         }
         if (!nativeMidpointClockApplied && nextP >= 0.5) {

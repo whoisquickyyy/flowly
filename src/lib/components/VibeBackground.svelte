@@ -706,6 +706,13 @@ void main() {
         document.removeEventListener('visibilitychange', syncTimer);
       }
       window.removeEventListener('resize', resize);
+      try {
+        if (buf) gl.deleteBuffer(buf);
+        gl.deleteProgram(prog);
+        gl.deleteShader(vs);
+        gl.deleteShader(fs);
+        gl.getExtension('WEBGL_lose_context')?.loseContext();
+      } catch {}
     };
   });
 </script>

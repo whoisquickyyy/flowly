@@ -57,12 +57,22 @@
     if (!isPlaying) return;
     const synced = !!lyrics?.synced && lyrics.lines.length > 0;
     if (!synced) return;
+    // Для обычного lineSynced (без пословных таймингов) не крутим 60fps RAF — хватает тиков positionSec
+    const needsRaf = lyrics?.syncType === 'wordSynced';
+    if (!needsRaf) {
+      updateDots();
+      return;
+    }
 
     const startPerf = performance.now();
     let lastPush = startPerf;
     let raf = 0;
     function tick(now: number) {
-      if (now - lastPush >= 16) {
+      if (typeof document !== 'undefined' && document.hidden) {
+        raf = 0;
+        return;
+      }
+      if (now - lastPush >= 33) {
         lastPush = now;
         const speed = audioEngine.getPlaybackSpeed();
         smoothMs = baseMs + Math.min(980 * speed, (now - startPerf) * speed);
@@ -70,8 +80,20 @@
       }
       raf = requestAnimationFrame(tick);
     }
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const onVis = () => {
+      cancelAnimationFrame(raf);
+      if (typeof document !== 'undefined' && !document.hidden) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+    if (typeof document === 'undefined' || !document.hidden) {
+      raf = requestAnimationFrame(tick);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+    };
   });
 
   function updateDots() {

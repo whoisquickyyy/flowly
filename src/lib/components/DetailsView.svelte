@@ -270,6 +270,7 @@
   let lastHandoffIncomingId = '';
   let suppressCoverEnter = $state(false);
 
+  const decodedArtworks = new Set<string>();
   $effect(() => {
     const urls = [
       transitionIncomingTrack?.artwork,
@@ -280,7 +281,14 @@
     ].filter((u): u is string => Boolean(u));
     if (urls.length === 0 || typeof Image === 'undefined') return;
     for (const u of urls) {
+      if (decodedArtworks.has(u)) continue;
+      if (decodedArtworks.size >= 64) {
+        const oldest = decodedArtworks.values().next().value;
+        if (oldest !== undefined) decodedArtworks.delete(oldest);
+      }
+      decodedArtworks.add(u);
       const preImg = new Image();
+      preImg.decoding = 'async';
       preImg.src = u;
       void preImg.decode?.().catch(() => {});
     }
