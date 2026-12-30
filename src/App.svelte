@@ -5754,7 +5754,7 @@
             title="Перейти на экран «Сейчас играет»"
           >
             {#if tbTrack.artwork}
-              <img class="tb-mini-art" src={tbTrack.artwork} alt={tbTrack.title} />
+              <img class="tb-mini-art" src={tbTrack.artwork} alt={tbTrack.title} decoding="async" />
             {:else}
               <span class="tb-mini-art tb-mini-art-empty"><Disc3 size={14} /></span>
             {/if}
@@ -5767,9 +5767,9 @@
             </button>
             <button type="button" class="tb-play-btn" onclick={handleToggle} aria-label={player.is_playing ? 'Пауза' : 'Воспроизвести'}>
               {#if player.is_playing}
-                <Pause size={12} fill="currentColor" />
+                <Pause size={14} fill="currentColor" />
               {:else}
-                <Play size={12} fill="currentColor" />
+                <Play size={14} fill="currentColor" />
               {/if}
             </button>
             <button type="button" class="tb-c-btn" onclick={() => handleNext(true)} aria-label="Следующий трек" title="Вперёд">
@@ -7521,8 +7521,8 @@
     height: 34px;
     padding: 0 8px 2px 5px;
     border-radius: 10px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 245, 242, 0.045);
+    border: 1px solid transparent;
+    background: rgba(255, 245, 242, 0.042);
     overflow: visible;
     max-width: clamp(200px, 22vw, 300px);
   }
@@ -7537,19 +7537,41 @@
     background: transparent;
     color: var(--text-primary);
     padding: 0;
+    border-radius: 7px;
     cursor: pointer;
     text-align: left;
+    outline: none;
+  }
+
+  .tb-mini-track:focus,
+  .tb-mini-track:focus:not(:focus-visible),
+  .tb-c-btn:focus,
+  .tb-c-btn:focus:not(:focus-visible),
+  .tb-play-btn:focus,
+  .tb-play-btn:focus:not(:focus-visible),
+  .tb-mini-progress:focus,
+  .tb-mini-progress:focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  .tb-mini-track:focus-visible,
+  .tb-c-btn:focus-visible,
+  .tb-play-btn:focus-visible,
+  .tb-mini-progress:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 75%, white);
   }
 
   .tb-mini-art {
     width: 26px;
     height: 26px;
-    border-radius: 7px;
+    border-radius: 6px;
     object-fit: cover;
     flex-shrink: 0;
     display: grid;
     place-items: center;
     background: rgba(255, 245, 242, 0.06);
+    transition: opacity 180ms var(--silk-ease, ease);
   }
 
   .tb-mini-title {
@@ -7560,6 +7582,7 @@
     overflow: hidden;
     text-overflow: ellipsis;
     max-width: 150px;
+    transition: opacity 180ms var(--silk-ease, ease), color 180ms var(--silk-ease, ease);
   }
 
   .tb-mini-controls {
@@ -7579,6 +7602,8 @@
     display: grid;
     place-items: center;
     cursor: pointer;
+    outline: none;
+    transition: background-color 140ms var(--silk-ease, ease), color 140ms var(--silk-ease, ease);
   }
 
   .tb-c-btn:hover,
@@ -7590,17 +7615,20 @@
   .tb-play-btn {
     width: 26px;
     height: 26px;
-    border-radius: 999px;
+    border-radius: 7px;
     border: none;
-    background: var(--accent);
-    color: var(--on-accent, #151214);
+    background: transparent;
+    color: var(--accent-text, var(--accent));
     display: grid;
     place-items: center;
     cursor: pointer;
+    outline: none;
+    transition: background-color 140ms var(--silk-ease, ease), transform 140ms var(--silk-ease, ease), filter 140ms var(--silk-ease, ease);
   }
 
   .tb-play-btn:hover {
-    filter: brightness(1.08);
+    background: rgba(255, 245, 242, 0.08);
+    filter: brightness(1.1);
   }
 
   .tb-vol-wrap {
@@ -7642,19 +7670,20 @@
     left: 8px;
     right: 8px;
     bottom: 0;
-    height: 3px;
+    height: 2px;
     border: none;
     padding: 0;
-    background: rgba(255, 245, 242, 0.12);
+    background: rgba(255, 245, 242, 0.1);
     border-radius: 999px;
     overflow: hidden;
     cursor: pointer;
+    outline: none;
   }
 
   .tb-mini-progress-fill {
     display: block;
     height: 100%;
-    background: var(--accent);
+    background: var(--accent-text, var(--accent));
     border-radius: 999px;
     transition: width 150ms linear;
   }

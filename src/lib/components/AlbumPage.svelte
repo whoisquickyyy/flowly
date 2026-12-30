@@ -24,6 +24,8 @@
   interface Props {
     title: string;
     artist: string;
+    artistAvatar?: string | null;
+    artistMonthlyListeners?: number | null;
     artwork: string;
     releaseType?: string | null;
     year?: number | null;
@@ -54,6 +56,8 @@
   let {
     title,
     artist,
+    artistAvatar = null,
+    artistMonthlyListeners = null,
     artwork,
     releaseType = 'album',
     year = null,
@@ -442,6 +446,27 @@
 
       {#if tracks.length > 0 || otherReleases.length > 0}
         <aside class="album-aside">
+          {#if resolvedArtist}
+            <button
+              type="button"
+              class="aside-artist-card"
+              onclick={() => onOpenArtist?.(resolvedArtist.split(/[,&]/)[0]?.trim() || resolvedArtist)}
+            >
+              {#if artistAvatar}
+                <img class="aside-artist-ava" src={artistAvatar} alt={resolvedArtist} decoding="async" />
+              {:else}
+                <span class="aside-artist-ava aside-artist-empty"><Disc3 size={18} /></span>
+              {/if}
+              <div class="aside-artist-meta">
+                <span class="aside-artist-kicker">Исполнитель</span>
+                <span class="aside-artist-name">{resolvedArtist}</span>
+                {#if artistMonthlyListeners}
+                  <span class="aside-artist-listeners">{artistMonthlyListeners.toLocaleString('ru-RU')} слушателей / мес</span>
+                {/if}
+              </div>
+            </button>
+          {/if}
+
           <div class="album-info-block">
             <div class="aside-heading">О релизе</div>
             <dl class="album-facts">
@@ -530,7 +555,7 @@
     position: relative;
     padding: 20px 32px 84px;
     min-height: 100%;
-    overflow-x: hidden;
+    overflow-x: clip;
   }
 
   .album-shell {
@@ -580,6 +605,65 @@
       position: sticky;
       top: 18px;
     }
+  }
+
+  .aside-artist-card {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px;
+    border-radius: 12px;
+    border: 1px solid rgba(255, 240, 236, 0.06);
+    background: rgba(255, 245, 242, 0.03);
+    text-align: left;
+    cursor: pointer;
+    outline: none;
+    transition: background-color 150ms var(--silk-ease, ease), border-color 150ms var(--silk-ease, ease);
+  }
+
+  .aside-artist-card:hover {
+    background: rgba(255, 245, 242, 0.07);
+    border-color: var(--silk-divider-strong, rgba(255, 240, 236, 0.16));
+  }
+
+  .aside-artist-ava {
+    width: 48px;
+    height: 48px;
+    border-radius: 50%;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: var(--silk-bg-surface, var(--bg-surface));
+    display: grid;
+    place-items: center;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
+  .aside-artist-meta {
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .aside-artist-kicker {
+    font-size: 10.5px;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
+  .aside-artist-name {
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--silk-text-primary, var(--text-primary));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .aside-artist-listeners {
+    font-size: 11.5px;
+    color: var(--silk-text-secondary, var(--text-secondary));
   }
 
   .aside-heading {
@@ -710,18 +794,25 @@
 
   .album-section-heading {
     margin: 0;
-    font-size: 15px;
-    font-weight: 600;
+    font-family: var(--font-display);
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: -0.02em;
     color: var(--silk-text-primary, var(--text-primary));
   }
 
   .album-more-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
+    display: flex;
     gap: 14px;
+    overflow-x: auto;
+    scroll-snap-type: x proximity;
+    padding-bottom: 6px;
+    scrollbar-width: thin;
   }
 
   .more-rel-card {
+    flex: 0 0 152px;
+    scroll-snap-align: start;
     display: flex;
     flex-direction: column;
     gap: 6px;

@@ -294,6 +294,8 @@
   <AlbumPage
     title={openedAlbum.title}
     artist={openedAlbumTracks[0]?.artist || artistName}
+    artistAvatar={heroArt ?? null}
+    artistMonthlyListeners={yandexInfo?.monthlyListeners ?? null}
     artwork={openedAlbum.artwork || openedAlbumTracks[0]?.artwork || ''}
     releaseType={openedAlbum.releaseType}
     year={openedAlbum.year}
