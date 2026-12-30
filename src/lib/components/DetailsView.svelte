@@ -271,11 +271,17 @@
   let suppressCoverEnter = $state(false);
 
   $effect(() => {
-    const preloadUrl = transitionIncomingTrack?.artwork || upNext[0]?.artwork || '';
-    if (!preloadUrl || typeof Image === 'undefined') return;
-    const preImg = new Image();
-    preImg.src = preloadUrl;
-    void preImg.decode?.().catch(() => {});
+    const urls = [
+      transitionIncomingTrack?.artwork,
+      upNext[0]?.artwork,
+      upNext[1]?.artwork,
+    ].filter((u): u is string => Boolean(u));
+    if (urls.length === 0 || typeof Image === 'undefined') return;
+    for (const u of urls) {
+      const preImg = new Image();
+      preImg.src = u;
+      void preImg.decode?.().catch(() => {});
+    }
   });
 
   $effect(() => {
@@ -303,7 +309,7 @@
         artworkFadeTimer = setTimeout(() => {
           prevArtworkUrl = null;
           artworkFadeTimer = null;
-        }, 420);
+        }, 330);
       } else {
         suppressCoverEnter = false;
         prevArtworkUrl = null;
@@ -3817,19 +3823,18 @@
     object-fit: cover;
     border: 1px solid var(--border-strong);
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.58);
-    transform: scale(0.94);
-    opacity: 0.86;
-    transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s ease, box-shadow 0.4s ease;
-    animation: cover-enter 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+    transform: scale(0.97);
+    opacity: 0.92;
+    transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease, box-shadow 0.35s ease;
   }
 
   .artwork-img.no-enter {
-    animation: none;
+    transition: box-shadow 0.35s ease;
   }
 
   .artwork-img.artwork-prev {
-    z-index: 0;
-    animation: cover-exit 0.42s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    z-index: 2;
+    animation: cover-exit 0.32s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     pointer-events: none;
   }
 
@@ -5055,6 +5060,7 @@
     height: 100%;
     border-radius: 18px;
     overflow: hidden;
+    background: var(--bg-surface, #151214);
     border: 1px solid var(--border-strong);
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.58);
     transition: box-shadow 0.42s ease;
@@ -5093,6 +5099,10 @@
     transform: scale(1);
     border-radius: 18px;
     box-shadow: none;
+  }
+
+  .artwork-media-box .artwork-img.no-enter {
+    transition: none;
   }
 
   .artwork-media-box .artwork-img.media-out {
