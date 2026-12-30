@@ -6027,6 +6027,7 @@
       {#if !jamRoom.connected && !activeArtist && activeTab === 'library'}
         <LibraryView
           currentTrackId={player.current_track?.id ?? null}
+          isPlaying={player.is_playing}
           {localPlaylists}
           {likedIds}
           {enabledSources}

@@ -27,6 +27,7 @@
 
   interface Props {
     currentTrackId: string | null;
+    isPlaying?: boolean;
     localPlaylists: Playlist[];
     likedIds?: Set<string>;
     enabledSources?: SourceKind[];
@@ -47,6 +48,7 @@
 
   let {
     currentTrackId,
+    isPlaying = true,
     localPlaylists,
     likedIds = new Set(),
     enabledSources = ['yandex', 'soundcloud'],
@@ -751,7 +753,7 @@
                 </button>
               {/if}
               {#if active}
-                <div class="bento-eq" aria-hidden="true"><i></i><i></i><i></i></div>
+                <div class="bento-eq" class:paused={!isPlaying} aria-hidden="true"><i></i><i></i><i></i></div>
               {:else}
                 <div class="bento-play-pill"><Play size={15} fill="currentColor" /></div>
               {/if}
@@ -992,10 +994,21 @@
     padding: clamp(8px, 0.7vw, 11px) 12px;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
+    outline: none;
     cursor: pointer;
     content-visibility: auto;
     contain-intrinsic-size: auto 56px;
     transition: background 0.12s ease;
+  }
+
+  .track-row:focus,
+  .track-row:focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  .track-row:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 75%, white);
   }
 
   .track-row:hover {
@@ -1003,8 +1016,12 @@
   }
 
   .track-row.active {
-    background: var(--bg-elevated);
-    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    border-color: transparent;
+  }
+
+  .track-row.active .title-btn {
+    color: var(--accent-text, var(--accent));
   }
 
   .idx {
@@ -1161,10 +1178,22 @@
     display: flex;
     flex-direction: column;
     gap: 8px;
+    outline: none;
     cursor: pointer;
     content-visibility: auto;
     contain-intrinsic-size: 180px 230px;
     transition: transform 180ms var(--silk-ease, ease), background-color 180ms var(--silk-ease, ease), border-color 180ms var(--silk-ease, ease);
+  }
+
+  .lib-card:focus,
+  .lib-card:focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  .lib-card:focus-visible {
+    outline: none;
+    border-color: color-mix(in srgb, var(--accent) 75%, white);
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 75%, white);
   }
 
   .lib-card:hover {
@@ -1451,9 +1480,15 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+    outline: none;
     cursor: pointer;
     content-visibility: auto;
     contain-intrinsic-size: 160px 210px;
+  }
+
+  .bento-tile:focus,
+  .bento-tile:focus:not(:focus-visible) {
+    outline: none;
   }
 
   .bento-cover {
@@ -1471,10 +1506,9 @@
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
   }
 
-  .bento-tile:focus-visible .bento-cover,
-  .bento-tile.active .bento-cover {
+  .bento-tile:focus-visible .bento-cover {
     border-color: transparent;
-    box-shadow: 0 0 0 2px var(--accent), 0 10px 28px rgba(0, 0, 0, 0.42);
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 80%, white), 0 10px 28px rgba(0, 0, 0, 0.42);
   }
 
   .bento-cover img {
@@ -1538,12 +1572,6 @@
     visibility: visible;
   }
 
-  .bento-tile.active .bento-cover {
-    box-shadow:
-      0 0 0 2px var(--accent),
-      0 10px 26px color-mix(in srgb, var(--accent) 30%, transparent);
-  }
-
   .bento-like:hover {
     color: #fff;
   }
@@ -1603,44 +1631,51 @@
   /* Индикатор «сейчас играет» */
   .bento-eq {
     position: absolute;
-    right: 10px;
-    bottom: 10px;
-    height: 26px;
-    padding: 0 7px;
-    border-radius: 8px;
-    background: rgba(10, 10, 14, 0.72);
+    right: 8px;
+    bottom: 8px;
+    height: 22px;
+    padding: 4px 6px;
+    border-radius: 7px;
+    background: rgba(13, 11, 12, 0.64);
     display: flex;
     align-items: flex-end;
     gap: 2.5px;
+    pointer-events: none;
   }
 
   .bento-eq i {
-    width: 3px;
-    border-radius: 1.5px;
-    background: var(--accent);
+    width: 2.5px;
+    border-radius: 2px;
+    background: var(--accent-text, var(--accent));
     transform-origin: bottom;
     animation: eqBounce 0.9s ease-in-out infinite;
+    transition: transform 180ms var(--silk-ease, ease);
+  }
+
+  .bento-eq.paused i {
+    animation-play-state: paused;
+    transform: scaleY(0.45);
   }
 
   .bento-eq i:nth-child(1) {
-    height: 10px;
+    height: 9px;
     animation-delay: 0s;
   }
 
   .bento-eq i:nth-child(2) {
-    height: 16px;
+    height: 14px;
     animation-delay: 0.22s;
   }
 
   .bento-eq i:nth-child(3) {
-    height: 12px;
+    height: 11px;
     animation-delay: 0.44s;
   }
 
   @keyframes eqBounce {
     0%,
     100% {
-      transform: scaleY(0.4);
+      transform: scaleY(0.38);
     }
     50% {
       transform: scaleY(1);
@@ -1662,6 +1697,11 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    transition: color 180ms var(--silk-ease, ease);
+  }
+
+  .bento-tile.active .bento-title {
+    color: var(--accent-text, var(--accent));
   }
 
   .bento-sub {
@@ -1694,6 +1734,10 @@
     letter-spacing: -0.02em;
     line-height: 1.15;
     color: #fff;
+  }
+
+  .bento-tile.featured.active .bento-title {
+    color: var(--accent-text, var(--accent));
   }
 
   .bento-tile.featured .bento-sub {
