@@ -2,7 +2,7 @@
 
 ## Current State
 - **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Phase 1.6 + Recovery Sprint completed and verified; ready for Phase 2 upon user approval.
+- **Phase**: Phase 1.7 Performance Stabilization & Global Audit completed and verified; ready for Phase 2 (Silk Library) upon user approval.
 
 ## Implemented & Verified
 - **App Shell & Silk Composition**:
@@ -21,7 +21,14 @@
   - `ArtistLinks` + `parseArtistTokens` split co-artists into independent clickable links across Now Playing, Next, Queue, History, and Library.
   - Rust `Track.version` parsed from Yandex Music `t["version"]` (`crates/flowly-core/src/models.rs`, `providers/yandex.rs`) and formatted via `src/lib/trackTitle.ts` (`splitTrackTitle` in Now Playing/Immersive, `formatTrackTitle` in compact player, mini-player, queue, library, playlists, search, context menu, and Windows SMTC/mediaSession).
 
+- **Phase 1.7 Performance Stabilization & Dynamic Palette**:
+  - Fixed infinite Svelte 5 `$effect` loop in `DetailsView.svelte` (`stackCards` read+write without `untrack`, which caused +41 MB/s WebView2 RAM leak and 154% CPU) and keyed `stackCards` by unique `entryId` (`queueEntryId` occurrence IDs).
+  - Fixed `colorExtract.ts` (`normalizeAccentHex` + second-pass grayscale extraction) so monochrome/B&W covers keep neutral silver/white contrast instead of falling back to `#ffb1a3`; unified palette source in `App.svelte` and throttled `:root` CSS var updates during transitions.
+  - Isolated SMTC `update_smtc_state` from 1s `position_sec` ticks (`untrack`), cached `getBoundingClientRect()` on `WaveformProgressBar`/`ProgressBarMD3`/`SilkWaveDial`, moved `ProgressBarMD3` wave animation to GPU `translate`, gated `KineticTypography` rAF on `!document.hidden && S.playing`, removed heavy fullscreen `filter: blur(...)` on animated layers, fixed `AudioCacheV2.inflight` (`Weak`), capped `ai.rs` `track_cache` and `wordLyricsCache`, merged double `analysis_v2.schedule_or_get`, and made `seek_to`/`set_volume` lightweight (`u32`/`()`).
+  - Removed dead components `MarqueeText.svelte` and `SnippetsView.svelte`.
+
 ## Checks
 - `npm run check`: 0 errors
-- `node --test src/lib/*.test.mjs`: 14/14 passed
-- `cargo check` / `cargo build`: succeeded
+- `node --test src/lib/*.test.mjs`: 17/17 passed
+- `cargo build`: succeeded
+- Live runtime sample (Dev, 15s): WebView2 TopRenderer stabilized at `281–302 MB WS / 209–229 MB PM` (down from `1923–2749 MB` +41 MB/s leak)

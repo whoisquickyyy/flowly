@@ -102,21 +102,33 @@
     return `${m}:${rem.toString().padStart(2, '0')}`;
   }
 
+  let cachedRect: DOMRect | null = null;
+
+  function updateCachedRect() {
+    if (trackEl) cachedRect = trackEl.getBoundingClientRect();
+  }
+
   function pctFromEvent(e: PointerEvent): number {
     if (!trackEl) return 0;
-    const rect = trackEl.getBoundingClientRect();
+    const rect = cachedRect ?? (cachedRect = trackEl.getBoundingClientRect());
     if (rect.width <= 0) return 0;
     return Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
   }
 
   function handlePointerDown(e: PointerEvent) {
     if (durationSec <= 0) return;
+    updateCachedRect();
     dragging = true;
     dragPct = pctFromEvent(e);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
 
+  function handlePointerEnter() {
+    updateCachedRect();
+  }
+
   function handlePointerMove(e: PointerEvent) {
+    if (!cachedRect) updateCachedRect();
     const pct = pctFromEvent(e);
     hoverPct = pct;
     if (dragging) dragPct = pct;
@@ -155,6 +167,7 @@
     aria-valuemin={0}
     aria-valuemax={Math.max(0, Math.floor(durationSec))}
     aria-valuenow={Math.floor(displaySec)}
+    onpointerenter={handlePointerEnter}
     onpointerdown={handlePointerDown}
     onpointermove={handlePointerMove}
     onpointerup={handlePointerUp}

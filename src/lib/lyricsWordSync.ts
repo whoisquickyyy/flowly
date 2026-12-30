@@ -347,6 +347,12 @@ export async function fetchWordSyncedLyrics(track: Track): Promise<WordSyncedRes
 
     for (const c of candidates) {
       if (c.status === 'fulfilled' && c.value && c.value.lines.length > 0) {
+        if (wordLyricsCache.has(track.id)) wordLyricsCache.delete(track.id);
+        while (wordLyricsCache.size >= 60) {
+          const oldest = wordLyricsCache.keys().next().value;
+          if (oldest !== undefined) wordLyricsCache.delete(oldest);
+          else break;
+        }
         wordLyricsCache.set(track.id, c.value);
         return c.value;
       }

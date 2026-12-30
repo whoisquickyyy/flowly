@@ -222,9 +222,12 @@
     return 100;
   }
 
+  let userScrollUntil = 0;
+
   $effect(() => {
     const idx = activeIdx;
     if (idx < 0 || !scrollEl) return;
+    if (Date.now() < userScrollUntil) return;
     const el = lineEls[idx];
     if (el) {
       const targetTop = el.offsetTop - scrollEl.clientHeight / 2 + el.clientHeight / 2;
@@ -251,7 +254,12 @@
     </div>
   {:else}
     <div class="l-fade">
-      <div class="l-scroll" bind:this={scrollEl}>
+      <div
+        class="l-scroll"
+        bind:this={scrollEl}
+        onwheel={() => { userScrollUntil = Date.now() + 2800; }}
+        ontouchstart={() => { userScrollUntil = Date.now() + 2800; }}
+      >
         <div class="l-spacer"></div>
         {#if introDots}
           <div class="l-line l-dots-row intro">
@@ -265,7 +273,6 @@
         {#each lyrics.lines as line, idx (idx)}
           {@const isActive = lyrics.synced && idx === activeIdx}
           {@const dist = activeIdx >= 0 ? Math.abs(idx - activeIdx) : 0}
-          {@const words = line.text.split(' ')}
           <button
             type="button"
             bind:this={lineEls[idx]}
@@ -276,6 +283,7 @@
             class:clickable={line.timeMs !== null}
             onclick={() => {
               if (line.timeMs !== null) {
+                userScrollUntil = 0;
                 onSeek(Math.floor(line.timeMs / 1000));
               }
             }}
@@ -286,16 +294,21 @@
                 <i style="--f: {isActive ? dotLevel(1) : 0}"></i>
                 <i style="--f: {isActive ? dotLevel(2) : 0}"></i>
               </span>
-            {:else if isActive && lyrics.syncType === 'wordSynced' && line.words && line.words.length === words.length}
-              {@const nextLineMs = lyrics.lines[idx + 1]?.timeMs ?? null}
-              {#each words as word, wIdx (wIdx)}
-                {@const wFill = calcWordFill(line, words, wIdx, nextLineMs)}
-                <span
-                  class="l-word"
-                  class:lit={wFill > 18}
-                  style="--wfill: {wFill.toFixed(1)}%"
-                >{word}{wIdx < words.length - 1 ? ' ' : ''}</span>
-              {/each}
+            {:else if isActive && lyrics.syncType === 'wordSynced' && line.words}
+              {@const words = line.text.split(' ')}
+              {#if line.words.length === words.length}
+                {@const nextLineMs = lyrics.lines[idx + 1]?.timeMs ?? null}
+                {#each words as word, wIdx (wIdx)}
+                  {@const wFill = calcWordFill(line, words, wIdx, nextLineMs)}
+                  <span
+                    class="l-word"
+                    class:lit={wFill > 18}
+                    style="--wfill: {wFill.toFixed(1)}%"
+                  >{word}{wIdx < words.length - 1 ? ' ' : ''}</span>
+                {/each}
+              {:else}
+                {line.text}
+              {/if}
             {:else if line.text !== ''}
               {line.text}
             {/if}

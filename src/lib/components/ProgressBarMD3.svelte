@@ -42,21 +42,29 @@
     return `${m}:${rem.toString().padStart(2, '0')}`;
   }
 
+  let cachedRect: DOMRect | null = null;
+
+  function updateCachedRect() {
+    if (trackEl) cachedRect = trackEl.getBoundingClientRect();
+  }
+
   function pctFromEvent(e: PointerEvent): number {
     if (!trackEl) return 0;
-    const rect = trackEl.getBoundingClientRect();
+    const rect = cachedRect ?? (cachedRect = trackEl.getBoundingClientRect());
     if (rect.width <= 0) return 0;
     return Math.max(0, Math.min(100, ((e.clientX - rect.left) / rect.width) * 100));
   }
 
   function handlePointerDown(e: PointerEvent) {
     if (durationSec <= 0) return;
+    updateCachedRect();
     dragging = true;
     dragPct = pctFromEvent(e);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
   }
 
   function handlePointerMove(e: PointerEvent) {
+    if (!cachedRect) updateCachedRect();
     const pct = pctFromEvent(e);
     hoverPct = pct;
     if (dragging) {
@@ -77,7 +85,8 @@
     if (!trackEl) return;
     const measure = () => {
       if (!trackEl) return;
-      const w = trackEl.clientWidth;
+      cachedRect = trackEl.getBoundingClientRect();
+      const w = cachedRect.width || trackEl.clientWidth;
       if (w > 0 && Math.abs(w - trackWidth) > 1) {
         trackWidth = w;
       }
@@ -134,22 +143,23 @@
     return Math.min(trackWidth, thumbX + 7);
   });
 
-  const wavyPath = $derived.by(() => {
-    const endX = activeEndX;
-    if (endX <= 2) return '';
+  const uid = $props.id();
+  const clipId = `md3-clip-${uid}`;
+  const WAVE_LEN = 18;
+  const staticWavePath = $derived.by(() => {
     const midY = 12;
     const amp = isPlaying ? 3.2 : 0.6;
-    const wavelength = 18;
     const step = 3;
-    let d = `M 0 ${(midY + Math.sin(phase) * amp).toFixed(2)}`;
-    for (let x = step; x <= endX; x += step) {
-      const y = midY + Math.sin((x / wavelength) * Math.PI * 2 - phase) * amp;
+    const totalW = trackWidth + WAVE_LEN * 2;
+    let d = `M 0 ${midY.toFixed(2)}`;
+    for (let x = step; x <= totalW; x += step) {
+      const y = midY + Math.sin((x / WAVE_LEN) * Math.PI * 2) * amp;
       d += ` L ${x.toFixed(1)} ${y.toFixed(2)}`;
     }
-    const lastY = midY + Math.sin((endX / wavelength) * Math.PI * 2 - phase) * amp;
-    d += ` L ${endX.toFixed(1)} ${lastY.toFixed(2)}`;
     return d;
   });
+
+  const waveShiftPx = $derived(((phase / (Math.PI * 2)) * WAVE_LEN) % WAVE_LEN);
 </script>
 
 <div class="md3-progress-wrap" class:dragging>
@@ -175,6 +185,11 @@
     }}
   >
     <svg class="md3-svg" width="100%" height="24" viewBox="0 0 {trackWidth} 24" preserveAspectRatio="none">
+      <defs>
+        <clipPath id={clipId}>
+          <rect x="0" y="0" width={activeEndX} height="24" />
+        </clipPath>
+      </defs>
       {#if inactiveStartX < trackWidth - 2}
         <line
           x1={inactiveStartX}
@@ -187,15 +202,18 @@
         />
       {/if}
 
-      {#if wavyPath}
-        <path
-          d={wavyPath}
-          fill="none"
-          stroke="var(--accent)"
-          stroke-width="3.6"
-          stroke-linecap="round"
-          stroke-linejoin="round"
-        />
+      {#if activeEndX > 2}
+        <g clip-path="url(#{clipId})">
+          <path
+            d={staticWavePath}
+            transform="translate({(-waveShiftPx).toFixed(2)}, 0)"
+            fill="none"
+            stroke="var(--accent)"
+            stroke-width="3.6"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </g>
       {/if}
     </svg>
 

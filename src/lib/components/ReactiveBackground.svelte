@@ -394,10 +394,9 @@
   .rb-lyrics-ambient {
     inset: -12%;
     background:
-      radial-gradient(circle at 24% 30%, color-mix(in srgb, var(--amb-1, #ef4444) 36%, transparent), transparent 56%),
-      radial-gradient(circle at 76% 68%, color-mix(in srgb, var(--amb-2, #8b5cf6) 30%, transparent), transparent 58%),
-      radial-gradient(circle at 52% 48%, color-mix(in srgb, var(--amb-1, #ef4444) 16%, transparent), transparent 68%);
-    filter: blur(34px) saturate(1.25);
+      radial-gradient(circle at 24% 30%, color-mix(in srgb, var(--amb-1, #ef4444) 34%, transparent), transparent 62%),
+      radial-gradient(circle at 76% 68%, color-mix(in srgb, var(--amb-2, #8b5cf6) 28%, transparent), transparent 64%),
+      radial-gradient(circle at 52% 48%, color-mix(in srgb, var(--amb-1, #ef4444) 15%, transparent), transparent 72%);
     opacity: 0.72;
     transition: background 0.9s ease, opacity 0.6s ease;
     animation: rb-fog-drift 18s ease-in-out infinite alternate;

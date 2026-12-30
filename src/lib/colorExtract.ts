@@ -117,7 +117,38 @@ export async function extractCoverPalette(
             boostVibrant(item.r / item.count, item.g / item.count, item.b / item.count)
           );
 
-        if (sortedRgb.length === 0) return resolve(fallback);
+        if (sortedRgb.length === 0) {
+          // Second pass for high-contrast B&W / very dark / very bright covers
+          for (let i = 0; i < data.length; i += 4) {
+            const r = data[i];
+            const g = data[i + 1];
+            const b = data[i + 2];
+            if (data[i + 3] < 128) continue;
+            const sat = saturation(r, g, b);
+            const qr = Math.round(r / 32) * 32;
+            const qg = Math.round(g / 32) * 32;
+            const qb = Math.round(b / 32) * 32;
+            const key = `${qr},${qg},${qb}`;
+            const weight = 1 + sat * 4.5;
+            const cur = buckets.get(key);
+            if (cur) {
+              cur.r += r;
+              cur.g += g;
+              cur.b += b;
+              cur.count += 1;
+              cur.score += weight;
+            } else {
+              buckets.set(key, { r, g, b, count: 1, score: weight });
+            }
+          }
+          const fallbackSorted = [...buckets.values()]
+            .sort((a, b) => b.score - a.score)
+            .map((item) =>
+              boostVibrant(item.r / item.count, item.g / item.count, item.b / item.count)
+            );
+          if (fallbackSorted.length === 0) return resolve(fallback);
+          sortedRgb.push(...fallbackSorted);
+        }
 
         // Выбираем до 5 максимально различных оттенков для богатого Ambient Light
         const picked: [number, number, number][] = [];
@@ -266,7 +297,12 @@ export function normalizeAccentHex(hex: string): string {
   const rgb = parseHexRgb(hex);
   if (!rgb) return hex;
   const [L, C, H] = rgbToOklch(rgb[0], rgb[1], rgb[2]);
-  if (C <= 0.025) return '#ffb1a3';
+  // Achromatic / monochrome covers (black, white, grey) keep neutral silver/white without artificial saturation
+  if (C <= 0.025) {
+    const monoL = Math.max(0.80, Math.min(0.90, L < 0.45 ? 0.84 : L));
+    const [r, g, b] = oklchToRgb(monoL, 0, 0);
+    return rgbToHex(r, g, b);
+  }
   const clampedL = Math.max(0.68, Math.min(0.84, L));
   const clampedC = Math.max(0.065, Math.min(0.165, C));
   const [r, g, b] = oklchToRgb(clampedL, clampedC, H);

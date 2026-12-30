@@ -1,9 +1,8 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { LogicalSize } from '@tauri-apps/api/dpi';
   import { listen } from '@tauri-apps/api/event';
-  import MarqueeText from './lib/components/MarqueeText.svelte';
   import ChangelogContent from './lib/components/ChangelogContent.svelte';
   import {
     detectDefaultUiLang,
@@ -1444,6 +1443,7 @@
         });
     }
 
+    let disposed = false;
     let unlistenAnalysis: (() => void) | null = null;
     if (api.isTauri()) {
       void listen<string>('analysis-v2-ready', (ev) => {
@@ -1461,13 +1461,16 @@
           scheduleHybridPlanForPair(curTr, nextTr, true, undefined, 'analysis');
         }
       }).then((fn) => {
-        unlistenAnalysis = fn;
+        if (disposed) fn();
+        else unlistenAnalysis = fn;
       });
     }
 
     return () => {
+      disposed = true;
       window.removeEventListener('flowly:automix-mode-changed', onModeChange);
       window.removeEventListener('flowly:automix-timeline-changed', onTimelineChange);
+      window.removeEventListener('flowly:hybrid-prerender-changed', onPrerenderToggle);
       window.removeEventListener('flowly:audio-engine-backend-changed', onBackendChange);
       unlistenAnalysis?.();
     };
@@ -2305,25 +2308,7 @@
 
 
 
-  let coverAccent = $state<string | null>(null);
-  let coverAccentFor = '';
-  $effect(() => {
-    const art = behavior.adaptiveCoverAccent ? player.current_track?.artwork : undefined;
-    if (!art) {
-      coverAccent = null;
-      coverAccentFor = '';
-      return;
-    }
-    if (coverAccentFor === art) return;
-    coverAccentFor = art;
-    let cancelled = false;
-    void extractCoverAccent(art).then((hex) => {
-      if (!cancelled) coverAccent = hex;
-    });
-    return () => {
-      cancelled = true;
-    };
-  });
+  // Unified dynamic palette is driven by effectivePalette / extractCoverPalette
 
   const effectivePalette = $derived(
     visualTransition.active && visualTransition.toPalette
@@ -2334,19 +2319,30 @@
   const rawAccentColor = $derived(
     bgMode === 'custom-image' && customBgConfig.accentFromBg && customBgAccent
       ? customBgAccent
-      : behavior.adaptiveCoverAccent && coverAccent
-        ? coverAccent
-        : effectivePalette.primary || player.current_track?.accentColor || '#ffb1a3'
+      : effectivePalette.primary || player.current_track?.accentColor || '#ffb1a3'
   );
   const accentColor = $derived(normalizeAccentHex(rawAccentColor));
   const onAccentColor = $derived(getOnAccentColor(accentColor));
   const accentTextColor = $derived(getAccentTextColor(accentColor));
+  let lastRootAccent = '';
+  let lastRootAccentUpdateAt = 0;
   $effect(() => {
     if (typeof document === 'undefined') return;
+    const nextAccent = accentColor;
+    const nextOn = onAccentColor;
+    const nextText = accentTextColor;
+    if (nextAccent === lastRootAccent) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // During active visual transitions, throttle :root CSS var updates to ~12fps to avoid 60fps full-DOM style recalcs
+    if (visualTransition.active && visualTransition.progress > 0.02 && visualTransition.progress < 0.98 && now - lastRootAccentUpdateAt < 80) {
+      return;
+    }
+    lastRootAccent = nextAccent;
+    lastRootAccentUpdateAt = now;
     const rootStyle = document.documentElement.style;
-    rootStyle.setProperty('--accent', accentColor);
-    rootStyle.setProperty('--on-accent', onAccentColor);
-    rootStyle.setProperty('--accent-text', accentTextColor);
+    rootStyle.setProperty('--accent', nextAccent);
+    rootStyle.setProperty('--on-accent', nextOn);
+    rootStyle.setProperty('--accent-text', nextText);
   });
   const authStatuses = $derived(sources.map((s) => s.auth));
   const anyEnabledServiceConnected = $derived(
@@ -2435,6 +2431,7 @@
     const playing = player.is_playing;
     if (!tr) return;
     const formattedTitle = formatTrackTitle(tr);
+    const posSec = untrack(() => player.position_sec || 0);
     api.updateSmtcState({
       title: formattedTitle,
       artist: tr.artist,
@@ -2442,7 +2439,7 @@
       coverUrl: tr.artwork?.startsWith('http') ? tr.artwork : null,
       durationSec: tr.duration || 0,
       playing,
-      positionSec: player.position_sec || 0,
+      positionSec: posSec,
     });
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
@@ -2457,6 +2454,25 @@
         // ignore
       }
     }
+  });
+
+  let mountDisposed = false;
+  let unlistenWebRemote: (() => void) | null = null;
+  let mountStallWatchdog: ReturnType<typeof setInterval> | null = null;
+  let mountAnalyzeTimer: ReturnType<typeof setInterval> | null = null;
+  let mountActTimer: ReturnType<typeof setInterval> | null = null;
+  let mountOnOnline: (() => void) | null = null;
+  let mountOnOffline: (() => void) | null = null;
+
+  onDestroy(() => {
+    mountDisposed = true;
+    unlistenWebRemote?.();
+    unlistenWebRemote = null;
+    if (mountStallWatchdog) clearInterval(mountStallWatchdog);
+    if (mountAnalyzeTimer) clearInterval(mountAnalyzeTimer);
+    if (mountActTimer) clearInterval(mountActTimer);
+    if (mountOnOnline) window.removeEventListener('online', mountOnOnline);
+    if (mountOnOffline) window.removeEventListener('offline', mountOnOffline);
   });
 
   onMount(async () => {
@@ -2477,6 +2493,9 @@
           const t = player.queue[Math.floor(val)];
           if (t) void handlePlayTrack(t, player.queue, 'С телефона');
         }
+      }).then((fn) => {
+        if (mountDisposed) fn();
+        else unlistenWebRemote = fn;
       });
     }
 
@@ -2809,18 +2828,21 @@
     }, 2000);
     void otaTimer;
 
-    const onOnline = () => {
+    mountStallWatchdog = stallWatchdog;
+    mountAnalyzeTimer = analyzeTimer;
+
+    mountOnOnline = () => {
       isOffline = false;
     };
-    const onOffline = () => {
+    mountOnOffline = () => {
       isOffline = true;
     };
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', mountOnOnline);
+    window.addEventListener('offline', mountOnOffline);
 
     // Детектор активности (опрос раз в 2 сек с debounce 2 тика = ~4 сек)
     const actTimer = setInterval(async () => {
-      if (!activityConfig.enabled) return;
+      if (!activityConfig.enabled || (typeof document !== 'undefined' && document.hidden)) return;
       try {
         const customList = activityConfig.customGames
           .split(',')
@@ -3022,8 +3044,20 @@
       };
       return;
     }
+    const cached = prefetchedPalettes.get(tr.id);
+    if (cached) {
+      palette = cached;
+      return;
+    }
     let cancelled = false;
     extractCoverPalette(tr.artwork, fallback, audioProxyPort).then((res) => {
+      if (prefetchedPalettes.has(tr.id)) prefetchedPalettes.delete(tr.id);
+      while (prefetchedPalettes.size >= MAX_PREFETCHED_PALETTES) {
+        const oldest = prefetchedPalettes.keys().next().value;
+        if (oldest !== undefined) prefetchedPalettes.delete(oldest);
+        else break;
+      }
+      prefetchedPalettes.set(tr.id, res);
       if (!cancelled) {
         palette = res;
         if (typeof localStorage !== 'undefined') {
@@ -5156,9 +5190,9 @@
     if (seekSaveTimer) clearTimeout(seekSaveTimer);
     seekSaveTimer = setTimeout(async () => {
       try {
-        const next = await api.seekTo(val);
+        const nextPos = await api.seekTo(val);
         if (audioEngineBackend !== 'native') {
-          player.position_sec = next.position_sec;
+          player.position_sec = nextPos;
         }
         if (jamRoom.connected && jamRoom.isHost) {
           jam.pushState(false);
@@ -6769,13 +6803,12 @@
   .bg-ambient {
     inset: -60px;
     background:
-      radial-gradient(circle 420px at 50% 42%, color-mix(in srgb, var(--ambient-1) 70%, transparent) 0%, color-mix(in srgb, var(--ambient-1) 28%, transparent) 46%, transparent 76%),
-      radial-gradient(ellipse 560px 420px at 26% 28%, color-mix(in srgb, var(--ambient-2) 58%, transparent) 0%, transparent 72%),
-      radial-gradient(ellipse 520px 460px at 74% 64%, color-mix(in srgb, var(--ambient-3) 54%, transparent) 0%, transparent 74%),
-      radial-gradient(ellipse 480px 380px at 78% 24%, color-mix(in srgb, var(--ambient-4) 48%, transparent) 0%, transparent 70%),
-      radial-gradient(ellipse 460px 400px at 22% 76%, color-mix(in srgb, var(--ambient-5) 46%, transparent) 0%, transparent 72%),
+      radial-gradient(circle 480px at 50% 42%, color-mix(in srgb, var(--ambient-1) 66%, transparent) 0%, color-mix(in srgb, var(--ambient-1) 24%, transparent) 52%, transparent 82%),
+      radial-gradient(ellipse 620px 480px at 26% 28%, color-mix(in srgb, var(--ambient-2) 54%, transparent) 0%, transparent 78%),
+      radial-gradient(ellipse 580px 520px at 74% 64%, color-mix(in srgb, var(--ambient-3) 50%, transparent) 0%, transparent 80%),
+      radial-gradient(ellipse 540px 440px at 78% 24%, color-mix(in srgb, var(--ambient-4) 44%, transparent) 0%, transparent 76%),
+      radial-gradient(ellipse 520px 460px at 22% 76%, color-mix(in srgb, var(--ambient-5) 42%, transparent) 0%, transparent 78%),
       radial-gradient(circle at 50% 48%, rgba(6, 6, 9, 0) 32%, rgba(6, 6, 9, 0.82) 100%);
-    filter: blur(28px) saturate(1.85) brightness(1.18);
     opacity: 0.94;
   }
 
@@ -6787,11 +6820,10 @@
   .bg-ambient-orb {
     inset: -80px;
     background:
-      radial-gradient(circle 340px at 64% 32%, color-mix(in srgb, var(--ambient-2) 50%, transparent) 0%, transparent 70%),
-      radial-gradient(circle 320px at 34% 68%, color-mix(in srgb, var(--ambient-4) 46%, transparent) 0%, transparent 70%),
-      radial-gradient(circle 280px at 76% 72%, color-mix(in srgb, var(--ambient-5) 42%, transparent) 0%, transparent 72%),
-      radial-gradient(circle 300px at 28% 32%, color-mix(in srgb, var(--ambient-1) 44%, transparent) 0%, transparent 70%);
-    filter: blur(24px) saturate(1.9) brightness(1.2);
+      radial-gradient(circle 380px at 64% 32%, color-mix(in srgb, var(--ambient-2) 48%, transparent) 0%, transparent 76%),
+      radial-gradient(circle 360px at 34% 68%, color-mix(in srgb, var(--ambient-4) 44%, transparent) 0%, transparent 76%),
+      radial-gradient(circle 320px at 76% 72%, color-mix(in srgb, var(--ambient-5) 40%, transparent) 0%, transparent 78%),
+      radial-gradient(circle 340px at 28% 32%, color-mix(in srgb, var(--ambient-1) 42%, transparent) 0%, transparent 76%);
     opacity: 0.6;
     mix-blend-mode: screen;
   }

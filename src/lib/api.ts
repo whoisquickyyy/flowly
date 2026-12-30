@@ -164,12 +164,12 @@ export async function prevTrack(): Promise<PlayerState> {
   return invoke<PlayerState>('prev_track');
 }
 
-export async function seekTo(positionSec: number): Promise<PlayerState> {
-  return invoke<PlayerState>('seek_to', { positionSec });
+export async function seekTo(positionSec: number): Promise<number> {
+  return invoke<number>('seek_to', { positionSec });
 }
 
-export async function setVolume(volume: number): Promise<PlayerState> {
-  return invoke<PlayerState>('set_volume', { volume });
+export async function setVolume(volume: number): Promise<void> {
+  return invoke<void>('set_volume', { volume });
 }
 
 export async function toggleShuffle(): Promise<PlayerState> {

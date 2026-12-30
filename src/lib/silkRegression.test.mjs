@@ -14,11 +14,16 @@ import {
 import { formatTrackTitle, splitTrackTitle, getTrackVersion } from './trackTitle.ts';
 import { parseArtistTokens } from './artistParse.ts';
 
-test('OKLCH normalizeAccentHex falls back to #ffb1a3 for monochrome/achromatic colors', () => {
+test('OKLCH normalizeAccentHex preserves neutral silver/white for monochrome covers and keeps #ffb1a3 fallback', () => {
   assert.equal(normalizeAccentHex('#ffb1a3'), '#ffb1a3');
-  assert.equal(normalizeAccentHex('#808080'), '#ffb1a3');
-  assert.equal(normalizeAccentHex('#18181b'), '#ffb1a3');
-  assert.equal(normalizeAccentHex('#f4f4f5'), '#ffb1a3');
+  for (const hex of ['#808080', '#18181b', '#f4f4f5']) {
+    const out = normalizeAccentHex(hex);
+    assert.notEqual(out, '#ffb1a3');
+    const r = parseInt(out.slice(1, 3), 16);
+    const g = parseInt(out.slice(3, 5), 16);
+    const b = parseInt(out.slice(5, 7), 16);
+    assert.ok(Math.abs(r - g) <= 2 && Math.abs(g - b) <= 2);
+  }
 });
 
 test('OKLCH normalizeAccentHex preserves hue while clamping extreme chroma/lightness', () => {

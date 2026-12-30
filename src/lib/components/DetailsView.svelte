@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     ExternalLink,
     Star,
@@ -295,6 +296,7 @@
   });
 
   interface StackCardItem {
+    entryId: string;
     track: Track;
     role: 'pos-0' | 'pos-1' | 'pos-2' | 'exit-fwd' | 'exit-rev';
     entering?: boolean;
@@ -306,22 +308,39 @@
   let prevStackIds: string[] = [];
   let stackPruneTimer: ReturnType<typeof setTimeout> | null = null;
 
+  function buildStackEntryIds(tracks: Track[]): string[] {
+    const counts = new Map<string, number>();
+    return tracks.map((t) => {
+      const n = counts.get(t.id) ?? 0;
+      counts.set(t.id, n + 1);
+      return `${t.id}#${n}`;
+    });
+  }
+
   $effect(() => {
     const curThree = upNext.slice(0, 3);
-    const sig = curThree.map((t) => t.id).join('|');
+    const newIds = buildStackEntryIds(curThree);
+    const sig = newIds.join('|');
     if (sig === prevStackSig) {
-      // Keep track references fresh without re-triggering card flow animation
-      if (stackCards.length > 0 && curThree.length > 0) {
-        const byId = new Map(curThree.map((t, i) => [t.id, { t, i }]));
-        stackCards = stackCards.map((item) => {
-          const hit = byId.get(item.track.id);
-          return hit ? { ...item, track: hit.t } : item;
-        });
-      }
+      // Keep track references fresh without re-triggering card flow animation or $effect loop
+      untrack(() => {
+        if (stackCards.length > 0 && curThree.length > 0) {
+          const byEntryId = new Map(curThree.map((t, i) => [newIds[i], t]));
+          let changed = false;
+          const updated = stackCards.map((item) => {
+            const hit = byEntryId.get(item.entryId);
+            if (hit && hit !== item.track) {
+              changed = true;
+              return { ...item, track: hit };
+            }
+            return item;
+          });
+          if (changed) stackCards = updated;
+        }
+      });
       return;
     }
 
-    const newIds = curThree.map((t) => t.id);
     const isReverse =
       prevStackIds.length > 0 &&
       newIds.length > 1 &&
@@ -341,18 +360,21 @@
       !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
 
     const nextItems: StackCardItem[] = curThree.map((t, idx) => ({
+      entryId: newIds[idx],
       track: t,
       role: (`pos-${idx}` as 'pos-0' | 'pos-1' | 'pos-2'),
-      entering: shouldAnimate && !prevStackIds.includes(t.id),
+      entering: shouldAnimate && !prevStackIds.includes(newIds[idx]),
     }));
 
     if (shouldAnimate) {
+      const curSnapshot = untrack(() => stackCards);
       const exitingCandidate =
         dir === 'fwd'
-          ? stackCards.find((c) => c.role === 'pos-0' && !newIds.includes(c.track.id))
-          : stackCards.find((c) => c.role === 'pos-2' && !newIds.includes(c.track.id));
+          ? curSnapshot.find((c) => c.role === 'pos-0' && !newIds.includes(c.entryId))
+          : curSnapshot.find((c) => c.role === 'pos-2' && !newIds.includes(c.entryId));
       if (exitingCandidate) {
         nextItems.push({
+          entryId: `${exitingCandidate.entryId}:exit`,
           track: exitingCandidate.track,
           role: dir === 'fwd' ? 'exit-fwd' : 'exit-rev',
           entering: false,
@@ -544,11 +566,12 @@
     if (clipMode !== 'cinema' || !cinemaVideoEl || !cinemaAmbientCanvas) return;
     const video = cinemaVideoEl;
     const canvas = cinemaAmbientCanvas;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     let rafId = 0;
     let lastDraw = 0;
+    let lastProbe = 0;
     const probeCanvas = document.createElement('canvas');
     probeCanvas.width = 16;
     probeCanvas.height = 9;
@@ -572,8 +595,9 @@
         const sw = Math.round(vw * 0.68);
         ctx.drawImage(video, sx, 0, sw, vh, 0, 0, canvas.width, canvas.height);
 
-        // Проверяем крайние 6% самого кадра на вшитые чёрные полосы (pillarbox)
-        if (probeCtx) {
+        // Проверяем крайние 6% самого кадра на вшитые чёрные полосы (pillarbox) не чаще раза в 1.5с
+        if (probeCtx && ts - lastProbe >= 1500) {
+          lastProbe = ts;
           probeCtx.drawImage(video, 0, 0, 16, 9);
           const leftPx = probeCtx.getImageData(0, 4, 1, 1).data;
           const rightPx = probeCtx.getImageData(15, 4, 1, 1).data;
@@ -1273,6 +1297,10 @@
     }
     let raf = 0;
     const tick = () => {
+      if (document.hidden) {
+        raf = 0;
+        return;
+      }
       const startCtx = hybridDiag?.mixingStartedCtxSec;
       const dur = hybridDiag?.mixingDurationSec;
       if (startCtx !== null && startCtx !== undefined && dur && dur > 0) {
@@ -1284,8 +1312,21 @@
         }
       }
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const onVis = () => {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      if (!document.hidden && hybridDiag?.mixingActive && isPlaying) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    if (!document.hidden) {
+      raf = requestAnimationFrame(tick);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   });
 
   const isLiked = $derived(track ? likedIds.has(track.id) : false);
@@ -2474,7 +2515,7 @@
             title={`Включить: ${nextTr.title}`}
             aria-label={`Включить следующий трек ${nextTr.title}`}
           >
-            {#each stackCards as card (card.track.id)}
+            {#each stackCards as card (card.entryId)}
               {#if card.track.artwork}
                 <img
                   class="silk-stack-img {card.role}"

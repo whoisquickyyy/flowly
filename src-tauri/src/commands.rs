@@ -475,31 +475,14 @@ async fn play_track_inner_with_order(
             SourceKind::SoundCloud => ("sc".to_string(), 0, 0),
             SourceKind::Local => ("local".to_string(), 0, 0),
         };
-        let _ = state.analysis_v2.schedule_or_get(
-            track.clone(),
-            crate::analysis_v2::AnalysisPriority::Next,
-            &state.track_cache,
-            &a_scope,
-            a_q,
-            a_epoch,
-        );
-    }
-    if !*state.wave_active.read().await {
-        let (a_scope, a_q, a_epoch) = match track.source {
-            SourceKind::Yandex => {
-                let reg = state.registry.read().await;
-                (
-                    reg.yandex.account_scope(),
-                    reg.yandex.quality(),
-                    reg.yandex.auth_epoch(),
-                )
-            }
-            SourceKind::SoundCloud => ("sc".to_string(), 0, 0),
-            SourceKind::Local => ("local".to_string(), 0, 0),
+        let priority = if !*state.wave_active.read().await {
+            crate::analysis_v2::AnalysisPriority::Current
+        } else {
+            crate::analysis_v2::AnalysisPriority::Next
         };
         let _ = state.analysis_v2.schedule_or_get(
             track.clone(),
-            crate::analysis_v2::AnalysisPriority::Current,
+            priority,
             &state.track_cache,
             &a_scope,
             a_q,
@@ -1876,35 +1859,36 @@ pub async fn prev_track(state: State<'_, AppState>) -> Result<PlayerState, Strin
 }
 
 #[tauri::command]
-pub async fn seek_to(state: State<'_, AppState>, position_sec: u32) -> Result<PlayerState, String> {
+pub async fn seek_to(state: State<'_, AppState>, position_sec: u32) -> Result<u32, String> {
     let mut player = state.player.write().await;
     if let Some(duration) = player.current_track.as_ref().map(|t| t.duration) {
         player.position_sec = position_sec.min(duration);
     }
+    let pos = player.position_sec;
+    let snapshot_for_rpc = player.clone();
+    drop(player);
     {
         let mut vault = state.vault.write().await;
-        vault.data.last_position_sec = Some(player.position_sec);
+        vault.data.last_position_sec = Some(pos);
         let _ = vault.save();
     }
-    let snapshot = player.clone();
-    state.discord_rpc.update_from_player(&snapshot);
-    Ok(snapshot)
+    state.discord_rpc.update_from_player(&snapshot_for_rpc);
+    Ok(pos)
 }
 
 #[tauri::command]
-pub async fn set_volume(state: State<'_, AppState>, volume: u8) -> Result<PlayerState, String> {
+pub async fn set_volume(state: State<'_, AppState>, volume: u8) -> Result<(), String> {
     let clamped = volume.min(100);
-    let snapshot = {
+    {
         let mut player = state.player.write().await;
         player.volume = clamped;
-        player.clone()
-    };
+    }
     {
         let mut vault = state.vault.write().await;
         vault.data.volume = Some(clamped);
         let _ = vault.save();
     }
-    Ok(snapshot)
+    Ok(())
 }
 
 #[tauri::command]
@@ -3432,31 +3416,14 @@ pub async fn preload_next_track(state: State<'_, AppState>) -> Result<Option<Tra
             SourceKind::SoundCloud => ("sc".to_string(), 0, 0),
             SourceKind::Local => ("local".to_string(), 0, 0),
         };
-        let _ = state.analysis_v2.schedule_or_get(
-            track.clone(),
-            crate::analysis_v2::AnalysisPriority::Next,
-            &state.track_cache,
-            &a_scope,
-            a_q,
-            a_epoch,
-        );
-    }
-    if !*state.wave_active.read().await {
-        let (a_scope, a_q, a_epoch) = match track.source {
-            SourceKind::Yandex => {
-                let reg = state.registry.read().await;
-                (
-                    reg.yandex.account_scope(),
-                    reg.yandex.quality(),
-                    reg.yandex.auth_epoch(),
-                )
-            }
-            SourceKind::SoundCloud => ("sc".to_string(), 0, 0),
-            SourceKind::Local => ("local".to_string(), 0, 0),
+        let priority = if !*state.wave_active.read().await {
+            crate::analysis_v2::AnalysisPriority::Current
+        } else {
+            crate::analysis_v2::AnalysisPriority::Next
         };
         let _ = state.analysis_v2.schedule_or_get(
             track.clone(),
-            crate::analysis_v2::AnalysisPriority::Current,
+            priority,
             &state.track_cache,
             &a_scope,
             a_q,

@@ -56,10 +56,16 @@
     const key = `${def.kind}|${def.uri}`;
     let p = blockCache.get(key);
     if (!p) {
-      p = api.trendsBlock(def.kind, def.uri ?? '').then((res) => {
-        ensureTracksAi(res);
-        return res;
-      });
+      p = api
+        .trendsBlock(def.kind, def.uri ?? '')
+        .then((res) => {
+          ensureTracksAi(res);
+          return res;
+        })
+        .catch((err) => {
+          blockCache.delete(key);
+          throw err;
+        });
       blockCache.set(key, p);
     }
     return p;

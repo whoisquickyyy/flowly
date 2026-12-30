@@ -182,9 +182,11 @@
   const knobX = $derived(100 + 76 * Math.cos(knobRad));
   const knobY = $derived(96 + 76 * Math.sin(knobRad));
 
+  let cachedDialRect: DOMRect | null = null;
+
   function angleFromPointer(e: PointerEvent): number {
     if (!dialEl) return 0;
-    const rect = dialEl.getBoundingClientRect();
+    const rect = cachedDialRect ?? (cachedDialRect = dialEl.getBoundingClientRect());
     const cx = rect.left + rect.width / 2;
     const cy = rect.top + rect.height * (96 / 192);
     let deg = (Math.atan2(e.clientY - cy, e.clientX - cx) * 180) / Math.PI + 90;
@@ -200,6 +202,7 @@
 
   function handlePointerDown(e: PointerEvent) {
     if ((e.target as HTMLElement)?.closest('button')) return;
+    if (dialEl) cachedDialRect = dialEl.getBoundingClientRect();
     dragging = true;
     dragAngle = angleFromPointer(e);
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
@@ -213,6 +216,7 @@
   function handlePointerUp() {
     if (!dragging) return;
     dragging = false;
+    cachedDialRect = null;
     const next = nearestMode(dragAngle ?? targetAngle);
     dragAngle = null;
     onSelectMode(next, true);
