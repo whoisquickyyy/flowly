@@ -6150,11 +6150,15 @@
       {:else if !activeArtist && activeTab === 'playlists'}
         <PlaylistsView
           playlists={playlists.filter((p) => !p.source || enabledSources.includes(p.source))}
+          {localPlaylists}
           currentTrackId={player.current_track?.id ?? null}
           isPlaying={player.is_playing}
           {likedIds}
+          {audioProxyPort}
           onCreatePlaylist={handleCreatePlaylist}
           onPlayTrack={handlePlayTrack}
+          onPlayNext={handlePlayNext}
+          onAddToPlaylist={handleAddToPlaylist}
           onRemoveTrack={handleRemoveFromPlaylist}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}

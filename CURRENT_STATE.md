@@ -2,7 +2,7 @@
 
 ## Current State
 - **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Phase 1.7 Performance Stabilization & Global Audit completed and verified; ready for Phase 2 (Silk Library) upon user approval.
+- **Phase**: Phase 2.5 Silk Playlists completed and verified on `desktop-silk`.
 
 ## Implemented & Verified
 - **App Shell & Silk Composition**:
@@ -41,6 +41,13 @@
   - Redesigned Artist Profile with large circular portrait, `Unbounded` heading, monthly listeners, Play, Shuffle, Artist Wave, local Subscribe toggle (`flowly_followed_artists`), and isolated per-artist dynamic palette (`--artist-accent`, `--artist-on-accent`, `--artist-accent-text`, `--artist-amb-1/2/3`).
   - Balanced 2-column centered layout (`max-width: 1220px`) with Popular Tracks (`splitTrackTitle`, `Explicit`, `ArtistLinks`, `SilkContextMenu`, pause-aware playing indicator), Discography with filters (`Все` / `Альбомы` / `Синглы и EP`), Collaborative Tracks, Similar Artists, and sticky right column (Latest Release, Personal Listening Stats from `RecapStore` + liked count, and Artist Facts).
   - Removed leftover `.album-drawer*` / `.t-row*` dead CSS, hid native horizontal scrollbars on `.ribbon`, added `content-visibility: auto` + `loading="lazy"` + `decoding="async"`, and suppressed mouse click focus outlines.
+  - **Final & Subpage Polish**: Localized genre names (`formatGenre`), strengthened Hero atmospheric/ring contrast, lightened right-column `.aside-card`, fixed release metadata formatting (`formatReleaseMeta`), diversified `collabTracks`, labeled local artist bookmark honestly (`В закладки` / `В закладках`), and upgraded «Треки» tab to a compact tracklist with search, sort, lazy rendering, and Dock bottom clearance.
+
+- **Phase 2.5 Silk Playlists (`PlaylistsView.svelte`)**:
+  - Redesigned Playlists sidebar & detail view in Silk aesthetic with `Unbounded` playlist title, isolated per-playlist dynamic palette (`--pl-accent`, `--pl-accent-text`, `--pl-on-accent`, `--pl-amb-1/2/3`), lightweight radial atmospheric background, and `SilkFloatingDock` bottom clearance.
+  - Reused `ArtistLinks`, `SilkContextMenu`, `splitTrackTitle` (track versions + `Explicit` badge), and pause-aware playing indicator.
+  - Preserved local playlist creation, Yandex URL import, folder grouping (`' / '`), list/grid sidebar toggle, playlist search/source filters (including SoundCloud), track search & sort (`Порядок` / `А–Я` / `Исполнитель` / `Длительность`), and local track removal.
+  - Optimized with `content-visibility: auto`, `loading="lazy"`, `decoding="async"`, lightweight sticky bar (no heavy fullscreen blur), and `:focus-visible`-only outlines.
 
 ## Checks
 - `npm run check`: 0 errors
