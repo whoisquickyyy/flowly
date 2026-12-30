@@ -2,7 +2,7 @@
 
 ## Current State
 - **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Phase 2.5 Silk Playlists completed and verified on `desktop-silk`.
+- **Phase**: Phase 2.6 Silk Search & Navigation completed and verified on `desktop-silk`.
 
 ## Implemented & Verified
 - **App Shell & Silk Composition**:
@@ -48,6 +48,11 @@
   - Reused `ArtistLinks`, `SilkContextMenu`, `splitTrackTitle` (track versions + `Explicit` badge), and pause-aware playing indicator.
   - Preserved local playlist creation, Yandex URL import, folder grouping (`' / '`), list/grid sidebar toggle, playlist search/source filters (including SoundCloud), track search & sort (`Порядок` / `А–Я` / `Исполнитель` / `Длительность`), and local track removal.
   - Optimized with `content-visibility: auto`, `loading="lazy"`, `decoding="async"`, lightweight sticky bar (no heavy fullscreen blur), and `:focus-visible`-only outlines.
+
+- **Phase 2.6 Silk Search & Navigation (`CommandPalette.svelte`, `SearchView.svelte`, `App.svelte`, `PlaylistsView.svelte`)**:
+  - Upgraded `Ctrl+K` / titlebar search trigger to a full Silk Spotlight modal with real covers (square tracks/albums/playlists, circular artists), track versions + `Explicit` badge, search history with individual/bulk clear, bounded 20-entry LRU cache, 220ms debounce, stale request cancellation, and `Arrow`/`Enter`/`Shift+Enter`/`Escape` keyboard navigation without stretching the titlebar or compact player.
+  - Redesigned `SearchView.svelte` in Silk aesthetic with `Лучший результат` hero card, compact tracklist (`splitTrackTitle`, `Explicit`, `ArtistLinks`, `SilkContextMenu`, pause-aware playing indicator), circular artist portraits, square album & playlist cards, category/source filters, 260ms debounce + cache + lazy rendering (`content-visibility: auto`), and Dock bottom clearance.
+  - Added `navBackStack` and preserved `SearchView` query, category tab, source filter, `PlaylistsView` `initialPlaylistId`, and scroll position across Artist/Album/Playlist/Search transitions without white flashes or mouse-click focus outlines.
 
 ## Checks
 - `npm run check`: 0 errors

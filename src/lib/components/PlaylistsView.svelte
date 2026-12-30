@@ -37,6 +37,8 @@
     isPlaying?: boolean;
     likedIds?: Set<string>;
     audioProxyPort?: number | null;
+    initialPlaylistId?: string | null;
+    onSelectPlaylist?: (id: string) => void;
     onCreatePlaylist: (title: string) => Promise<void>;
     onPlayTrack: (
       track: Track,
@@ -60,6 +62,8 @@
     isPlaying = false,
     likedIds = new Set(),
     audioProxyPort = null,
+    initialPlaylistId = null,
+    onSelectPlaylist,
     onCreatePlaylist,
     onPlayTrack,
     onPlayNext,
@@ -84,7 +88,7 @@
   let playlistFilter = $state<PlaylistFilter>('all');
   let trackQuery = $state('');
   let trackSort = $state<TrackSort>('default');
-  let selectedId = $state<string | null>(null);
+  let selectedId = $state<string | null>(initialPlaylistId);
   let sidebarMode = $state<'list' | 'grid'>('list');
   let showStickyBar = $state(false);
 
@@ -142,9 +146,19 @@
     }
   }
 
+  let lastInitialPlaylistId = initialPlaylistId;
   $effect(() => {
-    if (!selectedId && playlists.length > 0) {
+    if (initialPlaylistId && initialPlaylistId !== lastInitialPlaylistId) {
+      lastInitialPlaylistId = initialPlaylistId;
+      selectedId = initialPlaylistId;
+    } else if (!selectedId && playlists.length > 0) {
       selectedId = playlists[0].id;
+    }
+  });
+
+  $effect(() => {
+    if (selectedId) {
+      onSelectPlaylist?.(selectedId);
     }
   });
 

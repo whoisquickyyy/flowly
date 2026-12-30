@@ -1,81 +1,126 @@
 <script lang="ts">
-  import { Search, Play, Sparkles, Heart, Clock, X } from 'lucide-svelte';
+  import {
+    Search,
+    Play,
+    Sparkles,
+    Heart,
+    Clock,
+    X,
+    MoreHorizontal,
+    ListMusic,
+    Disc3,
+    User,
+  } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
+  import ArtistLinks from './ArtistLinks.svelte';
+  import SilkContextMenu from './SilkContextMenu.svelte';
   import { behavior } from '../behavior.svelte';
   import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
   import * as api from '../api';
   import { fuzzySearchTracks, hasCyrillic, transliterateRuToEn } from '../fuzzySearch';
-  import type { AuthStatus, GroupedSearchResult, SourceKind, Track } from '../types';
-  import { formatTrackTitle } from '../trackTitle';
+  import type { AuthStatus, GroupedSearchResult, Playlist, SourceKind, Track } from '../types';
+  import { splitTrackTitle } from '../trackTitle';
+
+  export type SearchCategoryFilter = 'all' | 'tracks' | 'albums' | 'artists' | 'playlists';
 
   interface Props {
     initialQuery?: string;
+    initialTypeFilter?: SearchCategoryFilter;
+    initialSourceFilter?: SourceKind | null;
     active?: boolean;
+    currentTrackId?: string | null;
+    isPlaying?: boolean;
     enabledSources?: SourceKind[];
     authStatuses?: AuthStatus[];
     likedIds?: Set<string>;
     localLibrary?: Track[];
+    playlists?: Playlist[];
+    localPlaylists?: Playlist[];
+    onStateChange?: (state: {
+      query: string;
+      typeFilter: SearchCategoryFilter;
+      sourceFilter: SourceKind | null;
+    }) => void;
     onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
+    onPlayNext?: (track: Track) => void;
+    onAddToPlaylist?: (playlistId: string, track: Track) => void;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
     onOpenAlbum?: (artist: string, albumTitle: string) => void;
+    onOpenPlaylist?: (playlistId: string) => void;
     onOpenTrack?: (track: Track) => void;
     onOpenAuth?: () => void;
   }
 
   let {
     initialQuery = '',
+    initialTypeFilter = 'all',
+    initialSourceFilter = null,
     active = false,
+    currentTrackId = null,
+    isPlaying = false,
     enabledSources = ['yandex', 'soundcloud'],
     authStatuses = [],
     likedIds = new Set(),
     localLibrary = [],
+    playlists = [],
+    localPlaylists = [],
+    onStateChange,
     onPlayTrack,
+    onPlayNext,
+    onAddToPlaylist,
     onToggleLike,
     onOpenArtist,
     onOpenAlbum,
+    onOpenPlaylist,
     onOpenTrack,
     onOpenAuth,
   }: Props = $props();
 
-  let query = $state('');
-  let sourceFilter = $state<SourceKind | null>(null);
-  let typeFilter = $state<'all' | 'tracks' | 'albums' | 'artists'>('all');
+  const CACHE_LIMIT = 24;
+  const searchCache = new Map<string, GroupedSearchResult[]>();
+
+  let query = $state(initialQuery);
+  let sourceFilter = $state<SourceKind | null>(initialSourceFilter);
+  let typeFilter = $state<SearchCategoryFilter>(initialTypeFilter);
   let groups = $state<GroupedSearchResult[]>([]);
   let loading = $state(false);
   let searchInputEl: HTMLInputElement | undefined = $state();
+  let searchSeq = 0;
+
+  // Context menu state
+  let menuOpen = $state(false);
+  let menuAnchorEl = $state<HTMLElement | null>(null);
+  let menuTrack = $state<Track | null>(null);
+
+  function openTrackMenu(track: Track, anchor: HTMLElement | null) {
+    menuTrack = track;
+    menuAnchorEl = anchor;
+    menuOpen = true;
+  }
+
+  // Sync external initialQuery changes (e.g. from Spotlight)
+  let lastSyncedInitial = initialQuery;
+  $effect(() => {
+    if (initialQuery !== lastSyncedInitial) {
+      lastSyncedInitial = initialQuery;
+      query = initialQuery;
+    }
+  });
+
+  $effect(() => {
+    onStateChange?.({ query, typeFilter, sourceFilter });
+  });
 
   $effect(() => {
     if (active) {
       setTimeout(() => {
-        if (document.activeElement?.closest('.top-search')) return;
+        if (document.activeElement?.closest('.cp-modal, .top-search')) return;
         searchInputEl?.focus();
       }, 25);
     }
-  });
-
-  const liveSuggestions = $derived.by(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return [];
-    const out: { label: string; kind: 'query' | 'artist'; value: string }[] = [];
-    const seen = new Set<string>();
-    for (const rq of recentQueries) {
-      if (rq.toLowerCase().includes(q) && rq.toLowerCase() !== q && !seen.has(rq.toLowerCase())) {
-        seen.add(rq.toLowerCase());
-        out.push({ label: rq, kind: 'query', value: rq });
-        if (out.length >= 4) break;
-      }
-    }
-    for (const art of foundArtists) {
-      if (!seen.has(art.name.toLowerCase())) {
-        seen.add(art.name.toLowerCase());
-        out.push({ label: art.name, kind: 'artist', value: art.name });
-        if (out.length >= 7) break;
-      }
-    }
-    return out;
   });
 
   const RECENT_KEY = 'flowly_recent_searches';
@@ -149,12 +194,6 @@
 
   const quickTracks = $derived(localLibrary.slice(0, 8));
 
-  // AI-проверка результатов поиска (для меток AI)
-  $effect(() => {
-    if (!behavior.aiLabels) return;
-    ensureAiTracks(mergedTracks.slice(0, 60).map((t) => t.id));
-  });
-
   const mergedTracks = $derived.by(() => {
     const out: Track[] = [];
     const seen = new Set<string>();
@@ -172,61 +211,148 @@
     return out;
   });
 
+  const localFuzzyMatches = $derived.by(() => {
+    if (!query.trim() || localLibrary.length === 0) return [];
+    return fuzzySearchTracks(query, localLibrary, 8).filter((t) =>
+      enabledSources.includes(t.source) && (!sourceFilter || t.source === sourceFilter)
+    );
+  });
+
   const foundArtists = $derived.by(() => {
     const map = new Map<string, { name: string; artwork: string }>();
     for (const t of [...mergedTracks, ...localFuzzyMatches]) {
       const name = t.artist.split(/[,&]/)[0]?.trim() || t.artist;
       if (name && !map.has(name)) {
         map.set(name, { name, artwork: t.artwork });
-        if (map.size >= 16) break;
+        if (map.size >= 18) break;
       }
     }
     return Array.from(map.values());
   });
 
   const foundAlbums = $derived.by(() => {
-    const map = new Map<string, { title: string; artist: string; artwork: string; year: number | null }>();
+    const map = new Map<string, { title: string; artist: string; artwork: string; year: number | null; topTrack: Track }>();
     for (const t of [...mergedTracks, ...localFuzzyMatches]) {
       if (!t.album) continue;
       const artist = t.artist.split(/[,&]/)[0]?.trim() || t.artist;
       const key = `${artist.toLowerCase()}|${t.album.toLowerCase()}`;
       if (!map.has(key)) {
-        map.set(key, { title: t.album, artist, artwork: t.artwork, year: t.releaseYear ?? null });
-        if (map.size >= 16) break;
+        map.set(key, { title: t.album, artist, artwork: t.artwork, year: t.releaseYear ?? null, topTrack: t });
+        if (map.size >= 18) break;
       }
     }
     return Array.from(map.values());
   });
 
-  const localFuzzyMatches = $derived.by(() => {
-    if (!query.trim() || localLibrary.length === 0) return [];
-    return fuzzySearchTracks(query, localLibrary, 8).filter((t) => enabledSources.includes(t.source));
+  const foundPlaylists = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const out: Playlist[] = [];
+    const seen = new Set<string>();
+    for (const pl of [...localPlaylists, ...playlists]) {
+      if (seen.has(pl.id)) continue;
+      if (!pl.isLocal && pl.source && !enabledSources.includes(pl.source)) continue;
+      if (sourceFilter && !pl.isLocal && pl.source !== sourceFilter) continue;
+      const matchTitle = pl.title.toLowerCase().includes(q);
+      const matchTrack = pl.tracks.some(
+        (t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)
+      );
+      if (matchTitle || matchTrack) {
+        seen.add(pl.id);
+        out.push(pl);
+        if (out.length >= 16) break;
+      }
+    }
+    return out;
+  });
+
+  const topResult = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return null;
+    const exactArtist = foundArtists.find(
+      (a) => a.name.toLowerCase() === q || (q.length >= 3 && a.name.toLowerCase().startsWith(q))
+    );
+    if (exactArtist) {
+      return { kind: 'artist' as const, artist: exactArtist };
+    }
+    const topTrack = mergedTracks[0] ?? localFuzzyMatches[0] ?? null;
+    if (topTrack) {
+      return { kind: 'track' as const, track: topTrack };
+    }
+    if (foundPlaylists[0]) {
+      return { kind: 'playlist' as const, playlist: foundPlaylists[0] };
+    }
+    return null;
+  });
+
+  const liveSuggestions = $derived.by(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return [];
+    const out: { label: string; kind: 'query' | 'artist'; value: string }[] = [];
+    const seen = new Set<string>();
+    for (const rq of recentQueries) {
+      if (rq.toLowerCase().includes(q) && rq.toLowerCase() !== q && !seen.has(rq.toLowerCase())) {
+        seen.add(rq.toLowerCase());
+        out.push({ label: rq, kind: 'query', value: rq });
+        if (out.length >= 3) break;
+      }
+    }
+    for (const art of foundArtists) {
+      if (!seen.has(art.name.toLowerCase())) {
+        seen.add(art.name.toLowerCase());
+        out.push({ label: art.name, kind: 'artist', value: art.name });
+        if (out.length >= 6) break;
+      }
+    }
+    return out;
   });
 
   $effect(() => {
-    if (initialQuery) {
-      query = initialQuery;
+    if (!behavior.aiLabels) return;
+    if (mergedTracks.length > 0) {
+      ensureAiTracks(mergedTracks.slice(0, 40).map((t) => t.id));
     }
   });
 
-  async function runSearch() {
+  async function runSearch(force = false) {
+    const cleanQ = query.trim();
+    if (!cleanQ) {
+      searchSeq++;
+      groups = [];
+      loading = false;
+      return;
+    }
+
+    const effectiveFilter =
+      sourceFilter && enabledSources.includes(sourceFilter)
+        ? sourceFilter
+        : enabledSources.length === 1
+          ? enabledSources[0]
+          : null;
+
+    const cacheKey = `${effectiveFilter ?? 'all'}::${enabledSources.join(',')}::${cleanQ.toLowerCase()}`;
+    if (!force) {
+      const cached = searchCache.get(cacheKey);
+      if (cached) {
+        searchSeq++;
+        groups = cached;
+        loading = false;
+        return;
+      }
+    }
+
+    const seq = ++searchSeq;
     loading = true;
     try {
-      const effectiveFilter =
-        sourceFilter && enabledSources.includes(sourceFilter)
-          ? sourceFilter
-          : enabledSources.length === 1
-            ? enabledSources[0]
-            : null;
-      const res = await api.searchGrouped(query, effectiveFilter);
+      const res = await api.searchGrouped(cleanQ, effectiveFilter);
+      if (seq !== searchSeq) return;
       const filtered = res.filter((g) => enabledSources.includes(g.source));
 
-      // Если запрос на кириллице — дополнительно ищем по транслитерации (напр. «дефт панк» -> «daft punk»)
-      const cleanQ = query.trim();
-      if (cleanQ && hasCyrillic(cleanQ)) {
+      if (hasCyrillic(cleanQ)) {
         const enQ = transliterateRuToEn(cleanQ);
         if (enQ && enQ !== cleanQ.toLowerCase()) {
           const enRes = await api.searchGrouped(enQ, effectiveFilter).catch(() => []);
+          if (seq !== searchSeq) return;
           for (const g of filtered) {
             const matchG = enRes.find((eg) => eg.source === g.source);
             if (matchG) {
@@ -242,12 +368,18 @@
         }
       }
 
+      if (searchCache.size >= CACHE_LIMIT) {
+        const oldest = searchCache.keys().next().value;
+        if (oldest !== undefined) searchCache.delete(oldest);
+      }
+      searchCache.set(cacheKey, filtered);
       groups = filtered;
-      if (cleanQ && filtered.some((g) => g.tracks.length > 0)) {
+
+      if (filtered.some((g) => g.tracks.length > 0)) {
         saveRecentQuery(cleanQ);
       }
     } finally {
-      loading = false;
+      if (seq === searchSeq) loading = false;
     }
   }
 
@@ -255,9 +387,32 @@
 
   $effect(() => {
     const q = query;
+    const sf = sourceFilter;
+    void sf;
     if (searchDebounce) clearTimeout(searchDebounce);
+    const cleanQ = q.trim();
+    if (!cleanQ) {
+      searchSeq++;
+      groups = [];
+      loading = false;
+      return;
+    }
+    const effectiveFilter =
+      sf && enabledSources.includes(sf)
+        ? sf
+        : enabledSources.length === 1
+          ? enabledSources[0]
+          : null;
+    const cacheKey = `${effectiveFilter ?? 'all'}::${enabledSources.join(',')}::${cleanQ.toLowerCase()}`;
+    const cached = searchCache.get(cacheKey);
+    if (cached) {
+      searchSeq++;
+      groups = cached;
+      loading = false;
+      return;
+    }
+    loading = true;
     searchDebounce = setTimeout(() => {
-      void q;
       runSearch();
     }, 260);
     return () => {
@@ -273,87 +428,92 @@
 </script>
 
 <section class="search-view tab-enter">
-  <form
-    class="search-bar"
-    onsubmit={(e) => {
-      e.preventDefault();
-      if (query.trim()) saveRecentQuery(query);
-      runSearch();
-    }}
-  >
-    <Search size={16} />
-    <input
-      bind:this={searchInputEl}
-      type="text"
-      bind:value={query}
-      placeholder="Поиск по Яндекс Музыке и SoundCloud..."
-    />
-    {#if query}
-      <button
-        type="button"
-        class="search-clear"
-        onclick={() => {
-          query = '';
-          groups = [];
-        }}
-        aria-label="Очистить поиск"
-      >
-        <X size={14} />
-      </button>
-    {/if}
-    <button type="submit" class="search-btn">Найти</button>
-  </form>
-
-  {#if liveSuggestions.length > 0}
-    <div class="live-suggest-row">
-      {#each liveSuggestions as sug (`${sug.kind}-${sug.value}`)}
+  <div class="search-head">
+    <form
+      class="search-bar"
+      onsubmit={(e) => {
+        e.preventDefault();
+        if (query.trim()) saveRecentQuery(query);
+        runSearch(true);
+      }}
+    >
+      <Search size={17} class="search-bar-ic" />
+      <input
+        bind:this={searchInputEl}
+        type="text"
+        bind:value={query}
+        placeholder="Треки, артисты, альбомы, плейлисты..."
+      />
+      {#if query}
         <button
           type="button"
-          class="live-suggest-pill"
+          class="search-clear"
           onclick={() => {
-            if (sug.kind === 'artist' && onOpenArtist) {
-              onOpenArtist(sug.value);
-            } else {
-              query = sug.value;
-              saveRecentQuery(sug.value);
-              runSearch();
-            }
+            query = '';
+            groups = [];
+            searchInputEl?.focus();
           }}
+          aria-label="Очистить поиск"
         >
-          {#if sug.kind === 'query'}
-            <Clock size={11} />
-          {:else}
-            <Sparkles size={11} />
-          {/if}
-          <span>{sug.label}</span>
+          <X size={14} />
         </button>
-      {/each}
-    </div>
-  {/if}
+      {/if}
+      <button type="submit" class="search-btn">Найти</button>
+    </form>
 
-  {#if enabledSources.length > 1 || query.trim()}
-    <div class="search-toolbar">
-      {#if enabledSources.length > 1}
-        <div class="filters">
-          <button class:active={sourceFilter === null} onclick={() => { sourceFilter = null; runSearch(); }}>Все</button>
-          {#if enabledSources.includes('yandex')}
-            <button class:active={sourceFilter === 'yandex'} onclick={() => { sourceFilter = 'yandex'; runSearch(); }}>Яндекс Музыка</button>
-          {/if}
-          {#if enabledSources.includes('soundcloud')}
-            <button class:active={sourceFilter === 'soundcloud'} onclick={() => { sourceFilter = 'soundcloud'; runSearch(); }}>SoundCloud</button>
-          {/if}
-        </div>
-      {/if}
-      {#if query.trim()}
-        <div class="filters">
-          <button class:active={typeFilter === 'all'} onclick={() => (typeFilter = 'all')}>Всё</button>
-          <button class:active={typeFilter === 'tracks'} onclick={() => (typeFilter = 'tracks')}>Треки</button>
-          <button class:active={typeFilter === 'albums'} onclick={() => (typeFilter = 'albums')}>Альбомы</button>
-          <button class:active={typeFilter === 'artists'} onclick={() => (typeFilter = 'artists')}>Артисты</button>
-        </div>
-      {/if}
-    </div>
-  {/if}
+    {#if liveSuggestions.length > 0}
+      <div class="live-suggest-row">
+        {#each liveSuggestions as sug (`${sug.kind}-${sug.value}`)}
+          <button
+            type="button"
+            class="live-suggest-pill"
+            onclick={() => {
+              if (sug.kind === 'artist' && onOpenArtist) {
+                onOpenArtist(sug.value);
+              } else {
+                query = sug.value;
+                saveRecentQuery(sug.value);
+                runSearch(true);
+              }
+            }}
+          >
+            {#if sug.kind === 'query'}
+              <Clock size={11} />
+            {:else}
+              <Sparkles size={11} />
+            {/if}
+            <span>{sug.label}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
+    {#if enabledSources.length > 1 || query.trim()}
+      <div class="search-toolbar">
+        {#if query.trim()}
+          <div class="filters" role="tablist" aria-label="Категория">
+            <button type="button" class:active={typeFilter === 'all'} onclick={() => (typeFilter = 'all')}>Всё</button>
+            <button type="button" class:active={typeFilter === 'tracks'} onclick={() => (typeFilter = 'tracks')}>Треки</button>
+            <button type="button" class:active={typeFilter === 'artists'} onclick={() => (typeFilter = 'artists')}>Артисты</button>
+            <button type="button" class:active={typeFilter === 'albums'} onclick={() => (typeFilter = 'albums')}>Альбомы</button>
+            <button type="button" class:active={typeFilter === 'playlists'} onclick={() => (typeFilter = 'playlists')}>Плейлисты</button>
+          </div>
+        {/if}
+
+        {#if enabledSources.length > 1}
+          <div class="filters" role="tablist" aria-label="Источник">
+            <button type="button" class:active={sourceFilter === null} onclick={() => (sourceFilter = null)}>Все</button>
+            {#if enabledSources.includes('yandex')}
+              <button type="button" class:active={sourceFilter === 'yandex'} onclick={() => (sourceFilter = 'yandex')}>Яндекс Музыка</button>
+            {/if}
+            {#if enabledSources.includes('soundcloud')}
+              <button type="button" class:active={sourceFilter === 'soundcloud'} onclick={() => (sourceFilter = 'soundcloud')}>SoundCloud</button>
+            {/if}
+          </div>
+        {/if}
+      </div>
+    {/if}
+  </div>
 
   {#if !query.trim() && !loading}
     <div class="search-discover">
@@ -371,7 +531,7 @@
                   class="recent-chip-main"
                   onclick={() => {
                     query = rq;
-                    runSearch();
+                    runSearch(true);
                   }}
                 >
                   <Clock size={12} />
@@ -404,7 +564,7 @@
               onclick={() => {
                 query = card.q;
                 saveRecentQuery(card.q);
-                runSearch();
+                runSearch(true);
               }}
             >
               <span class="mood-title">{card.title}</span>
@@ -419,11 +579,13 @@
           <div class="disc-head">
             <h3>Артисты из вашей медиатеки</h3>
           </div>
-          <div class="fav-artists-grid">
+          <div class="artists-grid">
             {#each libraryArtists as art (art.name)}
-              <button type="button" class="fav-artist-card" onclick={() => onOpenArtist?.(art.name)}>
-                <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
-                <span>{art.name}</span>
+              <button type="button" class="artist-card" onclick={() => onOpenArtist?.(art.name)}>
+                <div class="artist-photo-wrap">
+                  <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+                </div>
+                <span class="artist-name">{art.name}</span>
               </button>
             {/each}
           </div>
@@ -435,77 +597,107 @@
           <div class="disc-head">
             <h3>Быстрый старт</h3>
           </div>
-          <div class="quick-tracks-grid">
-            {#each quickTracks as tr (tr.id)}
-              <button
-                type="button"
-                class="quick-track-card"
-                onclick={() => onPlayTrack(tr, quickTracks, 'Из поиска')}
+          <div class="track-list">
+            {#each quickTracks as track, i (track.id)}
+              {@const parsed = splitTrackTitle(track)}
+              {@const isCurr = currentTrackId === track.id}
+              {@const isLiked = likedIds.has(track.id)}
+              <div
+                class="s-row"
+                class:playing={isCurr}
+                role="button"
+                tabindex="0"
+                onclick={() => onPlayTrack(track, quickTracks, 'Из поиска')}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  openTrackMenu(track, e.currentTarget as HTMLElement);
+                }}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onPlayTrack(track, quickTracks, 'Из поиска');
+                  }
+                }}
               >
-                <div class="qt-cover">
-                  <img src={tr.artwork} alt={tr.title} loading="lazy" />
-                  <span class="qt-play"><Play size={14} fill="currentColor" /></span>
+                <span class="s-num">{i + 1}</span>
+                <div class="s-cover">
+                  <img src={track.artwork} alt="" loading="lazy" decoding="async" />
+                  <span class="s-play">
+                    {#if isCurr}
+                      <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                    {:else}
+                      <Play size={13} fill="currentColor" />
+                    {/if}
+                  </span>
                 </div>
-                <div class="qt-meta">
-                  <div class="qt-title">{formatTrackTitle(tr)}</div>
-                  <div class="qt-artist">{tr.artist}</div>
+                <div class="s-meta">
+                  <div class="s-title-row">
+                    <span class="s-title">{parsed.title}</span>
+                    {#if parsed.version}
+                      <span class="s-ver">({parsed.version})</span>
+                    {/if}
+                    {#if track.explicit}
+                      <span class="s-exp" title="Explicit">E</span>
+                    {/if}
+                  </div>
+                  <div class="s-sub">
+                    <ArtistLinks artist={track.artist} onOpenArtist={onOpenArtist} />
+                    {#if track.album}
+                      <span class="s-dot">·</span>
+                      <button
+                        type="button"
+                        class="s-link"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          onOpenAlbum?.(track.artist, track.album!);
+                        }}
+                      >
+                        {track.album}
+                      </button>
+                    {/if}
+                  </div>
                 </div>
-              </button>
+                <SourceBadge source={track.source} showLabel={false} />
+                {#if onToggleLike}
+                  <button
+                    type="button"
+                    class="s-act"
+                    class:liked={isLiked}
+                    aria-label="Нравится"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onToggleLike(track);
+                    }}
+                  >
+                    <Heart size={14} fill={isLiked ? 'currentColor' : 'none'} />
+                  </button>
+                {/if}
+                <span class="s-dur">{formatDuration(track.duration)}</span>
+                <button
+                  type="button"
+                  class="s-act"
+                  aria-label="Действия"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    openTrackMenu(track, e.currentTarget as HTMLElement);
+                  }}
+                >
+                  <MoreHorizontal size={15} />
+                </button>
+              </div>
             {/each}
           </div>
         </div>
       {/if}
     </div>
-  {/if}
-
-  {#if foundArtists.length > 0 && !loading}
-    <div class="artists-strip">
-      {#each foundArtists as art (art.name)}
-        <button type="button" class="artist-pill" onclick={() => onOpenArtist?.(art.name)}>
-          <img src={art.artwork} alt={art.name} />
-          <span>{art.name}</span>
-        </button>
-      {/each}
-    </div>
-  {/if}
-
-  {#if localFuzzyMatches.length > 0}
-    <div class="source-group fuzzy-local">
-      <div class="group-head">
-        <span class="fuzzy-badge"><Sparkles size={12} /> Умный поиск в вашей медиатеке</span>
-        <span>{localFuzzyMatches.length} совпад.</span>
-      </div>
-      <div class="group-tracks">
-        {#each localFuzzyMatches as track (track.id)}
-          <div class="s-row">
-            <button class="s-cover" onclick={() => onPlayTrack(track, localFuzzyMatches, 'Из поиска')} aria-label="Слушать">
-              <img src={track.artwork} alt={track.title} />
-              <span class="s-play"><Play size={13} fill="currentColor" /></span>
-            </button>
-            <div class="s-meta" role="button" tabindex="0" onclick={() => onPlayTrack(track, localFuzzyMatches, 'Из поиска')} onkeydown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPlayTrack(track, localFuzzyMatches, 'Из поиска'); } }}>
-              <button type="button" class="s-title s-link" onclick={(e) => { e.stopPropagation(); if (onOpenTrack) onOpenTrack(track); else onPlayTrack(track, localFuzzyMatches, 'Из поиска'); }}>{formatTrackTitle(track)}</button>
-              <div class="s-sub">
-                <button type="button" class="s-link" onclick={(e) => { e.stopPropagation(); onOpenArtist?.(track.artist); }}>{track.artist}</button>
-                {#if track.album}
-                  <span>·</span>
-                  <button type="button" class="s-link" onclick={(e) => { e.stopPropagation(); onOpenAlbum?.(track.artist, track.album); }}>{track.album}</button>
-                {/if}
-                <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
-              </div>
-            </div>
-            <SourceBadge source={track.source} showLabel={false} />
-            <span class="s-dur">{formatDuration(track.duration)}</span>
-          </div>
+  {:else if loading}
+    <div class="search-skel">
+      <div class="skel-hero"></div>
+      <div class="skel-rows">
+        {#each Array(6) as _, i (i)}
+          <div class="skel-row"></div>
         {/each}
       </div>
-    </div>
-  {/if}
-
-  {#if loading}
-    <div class="search-bento-grid">
-      {#each Array(9) as _, i (i)}
-        <div class="s-skel-tile" class:featured={i === 0}></div>
-      {/each}
     </div>
   {:else}
     {#each groups as group (group.source)}
@@ -523,188 +715,587 @@
       {/if}
     {/each}
 
-    {#if typeFilter === 'artists'}
+    {#if typeFilter === 'all'}
+      {#if topResult || mergedTracks.length > 0}
+        <div class="top-and-tracks">
+          {#if topResult}
+            <div class="top-col">
+              <div class="sec-head"><h3>Лучший результат</h3></div>
+              {#if topResult.kind === 'artist'}
+                {@const art = topResult.artist}
+                <div
+                  class="top-result-card"
+                  role="button"
+                  tabindex="0"
+                  onclick={() => onOpenArtist?.(art.name)}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onOpenArtist?.(art.name);
+                    }
+                  }}
+                >
+                  <div class="tr-art round">
+                    {#if art.artwork}
+                      <img src={art.artwork} alt={art.name} />
+                    {:else}
+                      <User size={34} />
+                    {/if}
+                  </div>
+                  <div class="tr-body">
+                    <span class="tr-kind">Исполнитель</span>
+                    <div class="tr-title">{art.name}</div>
+                    <div class="tr-actions">
+                      <button
+                        type="button"
+                        class="tr-play-btn"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          const first = mergedTracks[0];
+                          if (first) onPlayTrack(first, mergedTracks, 'Из поиска');
+                          else onOpenArtist?.(art.name);
+                        }}
+                      >
+                        <Play size={15} fill="currentColor" />
+                        <span>Слушать</span>
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              {:else if topResult.kind === 'track'}
+                {@const tr = topResult.track}
+                {@const parsed = splitTrackTitle(tr)}
+                {@const isLiked = likedIds.has(tr.id)}
+                <div
+                  class="top-result-card"
+                  role="button"
+                  tabindex="0"
+                  onclick={() => onPlayTrack(tr, mergedTracks, 'Из поиска')}
+                  oncontextmenu={(e) => {
+                    e.preventDefault();
+                    openTrackMenu(tr, e.currentTarget as HTMLElement);
+                  }}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onPlayTrack(tr, mergedTracks, 'Из поиска');
+                    }
+                  }}
+                >
+                  <div class="tr-art">
+                    <img src={tr.artwork} alt={tr.title} />
+                  </div>
+                  <div class="tr-body">
+                    <span class="tr-kind">Трек</span>
+                    <div class="tr-title-wrap">
+                      <span class="tr-title">{parsed.title}</span>
+                      {#if tr.explicit}
+                        <span class="s-exp" title="Explicit">E</span>
+                      {/if}
+                    </div>
+                    {#if parsed.version}
+                      <div class="tr-ver">{parsed.version}</div>
+                    {/if}
+                    <div class="tr-sub">
+                      <ArtistLinks artist={tr.artist} onOpenArtist={onOpenArtist} />
+                    </div>
+                    <div class="tr-actions">
+                      <button
+                        type="button"
+                        class="tr-play-btn"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          onPlayTrack(tr, mergedTracks, 'Из поиска');
+                        }}
+                      >
+                        <Play size={15} fill="currentColor" />
+                        <span>Слушать</span>
+                      </button>
+                      {#if onToggleLike}
+                        <button
+                          type="button"
+                          class="tr-icon-btn"
+                          class:liked={isLiked}
+                          aria-label="Нравится"
+                          onclick={(e) => {
+                            e.stopPropagation();
+                            onToggleLike(tr);
+                          }}
+                        >
+                          <Heart size={15} fill={isLiked ? 'currentColor' : 'none'} />
+                        </button>
+                      {/if}
+                      <button
+                        type="button"
+                        class="tr-icon-btn"
+                        aria-label="Действия"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          openTrackMenu(tr, e.currentTarget as HTMLElement);
+                        }}
+                      >
+                        <MoreHorizontal size={15} />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              {:else if topResult.kind === 'playlist'}
+                {@const pl = topResult.playlist}
+                <div
+                  class="top-result-card"
+                  role="button"
+                  tabindex="0"
+                  onclick={() => onOpenPlaylist?.(pl.id)}
+                  onkeydown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      onOpenPlaylist?.(pl.id);
+                    }
+                  }}
+                >
+                  <div class="tr-art">
+                    {#if pl.artwork || pl.tracks[0]?.artwork}
+                      <img src={pl.artwork || pl.tracks[0]?.artwork} alt={pl.title} />
+                    {:else}
+                      <ListMusic size={34} />
+                    {/if}
+                  </div>
+                  <div class="tr-body">
+                    <span class="tr-kind">Плейлист</span>
+                    <div class="tr-title">{pl.title}</div>
+                    <div class="tr-sub">{pl.tracks.length} треков</div>
+                  </div>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if mergedTracks.length > 0}
+            <div class="tracks-col">
+              <div class="sec-head">
+                <h3>Треки</h3>
+                {#if mergedTracks.length > 5}
+                  <button type="button" class="sec-more" onclick={() => (typeFilter = 'tracks')}>Показать все</button>
+                {/if}
+              </div>
+              <div class="track-list compact">
+                {#each mergedTracks.slice(0, 5) as track, i (track.id)}
+                  {@const parsed = splitTrackTitle(track)}
+                  {@const isCurr = currentTrackId === track.id}
+                  {@const isLiked = likedIds.has(track.id)}
+                  <div
+                    class="s-row"
+                    class:playing={isCurr}
+                    role="button"
+                    tabindex="0"
+                    onmouseenter={() => scheduleHoverPreload(track)}
+                    onmouseleave={cancelHoverPreload}
+                    onclick={() => onPlayTrack(track, mergedTracks, 'Из поиска')}
+                    oncontextmenu={(e) => {
+                      e.preventDefault();
+                      openTrackMenu(track, e.currentTarget as HTMLElement);
+                    }}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onPlayTrack(track, mergedTracks, 'Из поиска');
+                      }
+                    }}
+                  >
+                    <div class="s-cover">
+                      <img src={track.artwork} alt="" loading="lazy" decoding="async" />
+                      <span class="s-play">
+                        {#if isCurr}
+                          <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                        {:else}
+                          <Play size={13} fill="currentColor" />
+                        {/if}
+                      </span>
+                    </div>
+                    <div class="s-meta">
+                      <div class="s-title-row">
+                        <span class="s-title">{parsed.title}</span>
+                        {#if parsed.version}
+                          <span class="s-ver">({parsed.version})</span>
+                        {/if}
+                        {#if track.explicit}
+                          <span class="s-exp" title="Explicit">E</span>
+                        {/if}
+                      </div>
+                      <div class="s-sub">
+                        <ArtistLinks artist={track.artist} onOpenArtist={onOpenArtist} />
+                        <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+                      </div>
+                    </div>
+                    <SourceBadge source={track.source} showLabel={false} />
+                    {#if onToggleLike}
+                      <button
+                        type="button"
+                        class="s-act"
+                        class:liked={isLiked}
+                        aria-label="Нравится"
+                        onclick={(e) => {
+                          e.stopPropagation();
+                          onToggleLike(track);
+                        }}
+                      >
+                        <Heart size={14} fill={isLiked ? 'currentColor' : 'none'} />
+                      </button>
+                    {/if}
+                    <span class="s-dur">{formatDuration(track.duration)}</span>
+                    <button
+                      type="button"
+                      class="s-act"
+                      aria-label="Действия"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        openTrackMenu(track, e.currentTarget as HTMLElement);
+                      }}
+                    >
+                      <MoreHorizontal size={15} />
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+
       {#if foundArtists.length > 0}
-        <div class="fav-artists-grid">
-          {#each foundArtists as art (art.name)}
-            <button type="button" class="fav-artist-card" onclick={() => onOpenArtist?.(art.name)}>
-              <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
-              <span>{art.name}</span>
-            </button>
-          {/each}
+        <div class="disc-section">
+          <div class="sec-head">
+            <h3>Исполнители</h3>
+            {#if foundArtists.length > 6}
+              <button type="button" class="sec-more" onclick={() => (typeFilter = 'artists')}>Все</button>
+            {/if}
+          </div>
+          <div class="artists-grid">
+            {#each foundArtists.slice(0, 8) as art (art.name)}
+              <button type="button" class="artist-card" onclick={() => onOpenArtist?.(art.name)}>
+                <div class="artist-photo-wrap">
+                  <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+                </div>
+                <span class="artist-name">{art.name}</span>
+              </button>
+            {/each}
+          </div>
         </div>
-      {:else if query.trim()}
-        <div class="hint">Артисты по запросу «{query}» не найдены.</div>
       {/if}
-    {:else if typeFilter === 'albums'}
+
       {#if foundAlbums.length > 0}
-        <div class="search-albums-grid">
-          {#each foundAlbums as alb (`${alb.artist}|${alb.title}`)}
-            <button
-              type="button"
-              class="search-album-card"
-              onclick={() => onOpenAlbum?.(alb.artist, alb.title)}
-            >
-              <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
-              <div class="sa-title">{alb.title}</div>
-              <div class="sa-sub">{alb.artist}{alb.year ? ` · ${alb.year}` : ''}</div>
-            </button>
-          {/each}
+        <div class="disc-section">
+          <div class="sec-head">
+            <h3>Альбомы</h3>
+            {#if foundAlbums.length > 6}
+              <button type="button" class="sec-more" onclick={() => (typeFilter = 'albums')}>Все</button>
+            {/if}
+          </div>
+          <div class="square-cards-grid">
+            {#each foundAlbums.slice(0, 8) as alb (`${alb.artist}|${alb.title}`)}
+              <div
+                class="square-card"
+                role="button"
+                tabindex="0"
+                onclick={() => onOpenAlbum?.(alb.artist, alb.title)}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onOpenAlbum?.(alb.artist, alb.title);
+                  }
+                }}
+              >
+                <div class="sc-art">
+                  {#if alb.artwork}
+                    <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
+                  {:else}
+                    <div class="sc-placeholder"><Disc3 size={28} /></div>
+                  {/if}
+                  <button
+                    type="button"
+                    class="sc-play"
+                    aria-label="Слушать"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      onPlayTrack(alb.topTrack, mergedTracks, 'Из поиска');
+                    }}
+                  >
+                    <Play size={16} fill="currentColor" />
+                  </button>
+                </div>
+                <div class="sc-title">{alb.title}</div>
+                <div class="sc-sub">
+                  <ArtistLinks artist={alb.artist} onOpenArtist={onOpenArtist} />
+                  {#if alb.year}
+                    <span> · {alb.year}</span>
+                  {/if}
+                </div>
+              </div>
+            {/each}
+          </div>
         </div>
-      {:else if query.trim()}
-        <div class="hint">Альбомы по запросу «{query}» не найдены.</div>
       {/if}
-    {:else if mergedTracks.length > 0}
-      <div class="search-bento-grid">
-        {#each mergedTracks as track, idx (track.id)}
-          {@const isLiked = likedIds.has(track.id)}
-          <div
-            class="s-bento-tile"
-            class:featured={idx === 0 && mergedTracks.length > 3}
-            role="button"
-            tabindex="0"
-            onmouseenter={() => scheduleHoverPreload(track)}
-            onmouseleave={cancelHoverPreload}
-            onclick={() => onPlayTrack(track, mergedTracks, 'Из поиска')}
-            onkeydown={(e) => {
-              if (e.key === 'Enter' || e.key === ' ') {
+
+      {#if foundPlaylists.length > 0}
+        <div class="disc-section">
+          <div class="sec-head">
+            <h3>Плейлисты</h3>
+            {#if foundPlaylists.length > 6}
+              <button type="button" class="sec-more" onclick={() => (typeFilter = 'playlists')}>Все</button>
+            {/if}
+          </div>
+          <div class="square-cards-grid">
+            {#each foundPlaylists.slice(0, 8) as pl (pl.id)}
+              <button type="button" class="square-card" onclick={() => onOpenPlaylist?.(pl.id)}>
+                <div class="sc-art">
+                  {#if pl.artwork || pl.tracks[0]?.artwork}
+                    <img src={pl.artwork || pl.tracks[0]?.artwork} alt={pl.title} loading="lazy" decoding="async" />
+                  {:else}
+                    <div class="sc-placeholder"><ListMusic size={28} /></div>
+                  {/if}
+                </div>
+                <div class="sc-title">{pl.title}</div>
+                <div class="sc-sub">{pl.tracks.length} треков</div>
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
+
+      {#if mergedTracks.length === 0 && foundArtists.length === 0 && foundAlbums.length === 0 && foundPlaylists.length === 0 && localFuzzyMatches.length === 0}
+        <div class="hint">Ничего не найдено по запросу «{query}».</div>
+      {/if}
+    {:else if typeFilter === 'tracks'}
+      {#if mergedTracks.length > 0}
+        <div class="track-list">
+          {#each mergedTracks as track, i (track.id)}
+            {@const parsed = splitTrackTitle(track)}
+            {@const isCurr = currentTrackId === track.id}
+            {@const isLiked = likedIds.has(track.id)}
+            <div
+              class="s-row"
+              class:playing={isCurr}
+              role="button"
+              tabindex="0"
+              onmouseenter={() => scheduleHoverPreload(track)}
+              onmouseleave={cancelHoverPreload}
+              onclick={() => onPlayTrack(track, mergedTracks, 'Из поиска')}
+              oncontextmenu={(e) => {
                 e.preventDefault();
-                onPlayTrack(track, mergedTracks, 'Из поиска');
-              }
-            }}
-          >
-            <img src={track.artwork} alt={track.title} loading="lazy" decoding="async" />
-            <div class="s-bento-grad"></div>
-            <div class="s-bento-top">
+                openTrackMenu(track, e.currentTarget as HTMLElement);
+              }}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onPlayTrack(track, mergedTracks, 'Из поиска');
+                }
+              }}
+            >
+              <span class="s-num">{i + 1}</span>
+              <div class="s-cover">
+                <img src={track.artwork} alt="" loading="lazy" decoding="async" />
+                <span class="s-play">
+                  {#if isCurr}
+                    <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+                  {:else}
+                    <Play size={13} fill="currentColor" />
+                  {/if}
+                </span>
+              </div>
+              <div class="s-meta">
+                <div class="s-title-row">
+                  <span class="s-title">{parsed.title}</span>
+                  {#if parsed.version}
+                    <span class="s-ver">({parsed.version})</span>
+                  {/if}
+                  {#if track.explicit}
+                    <span class="s-exp" title="Explicit">E</span>
+                  {/if}
+                </div>
+                <div class="s-sub">
+                  <ArtistLinks artist={track.artist} onOpenArtist={onOpenArtist} />
+                  {#if track.album}
+                    <span class="s-dot">·</span>
+                    <button
+                      type="button"
+                      class="s-link"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        onOpenAlbum?.(track.artist, track.album!);
+                      }}
+                    >
+                      {track.album}
+                    </button>
+                  {/if}
+                  <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+                </div>
+              </div>
               <SourceBadge source={track.source} showLabel={false} />
               {#if onToggleLike}
                 <button
                   type="button"
-                  class="s-bento-like"
+                  class="s-act"
                   class:liked={isLiked}
+                  aria-label="Нравится"
                   onclick={(e) => {
                     e.stopPropagation();
                     onToggleLike(track);
                   }}
-                  aria-label="Нравится"
                 >
-                  <Heart size={13} fill={isLiked ? 'currentColor' : 'none'} />
+                  <Heart size={14} fill={isLiked ? 'currentColor' : 'none'} />
                 </button>
               {/if}
+              <span class="s-dur">{formatDuration(track.duration)}</span>
+              <button
+                type="button"
+                class="s-act"
+                aria-label="Действия"
+                onclick={(e) => {
+                  e.stopPropagation();
+                  openTrackMenu(track, e.currentTarget as HTMLElement);
+                }}
+              >
+                <MoreHorizontal size={15} />
+              </button>
             </div>
-            <div class="s-bento-play"><Play size={17} fill="currentColor" /></div>
-            <div class="s-bento-meta">
-              <div class="s-bento-title">{formatTrackTitle(track)}</div>
-              <div class="s-bento-sub">
-                {track.artist}
-                <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
+          {/each}
+        </div>
+      {:else}
+        <div class="hint">Треки по запросу «{query}» не найдены.</div>
+      {/if}
+    {:else if typeFilter === 'artists'}
+      {#if foundArtists.length > 0}
+        <div class="artists-grid">
+          {#each foundArtists as art (art.name)}
+            <button type="button" class="artist-card" onclick={() => onOpenArtist?.(art.name)}>
+              <div class="artist-photo-wrap">
+                <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+              </div>
+              <span class="artist-name">{art.name}</span>
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <div class="hint">Артисты по запросу «{query}» не найдены.</div>
+      {/if}
+    {:else if typeFilter === 'albums'}
+      {#if foundAlbums.length > 0}
+        <div class="square-cards-grid">
+          {#each foundAlbums as alb (`${alb.artist}|${alb.title}`)}
+            <div
+              class="square-card"
+              role="button"
+              tabindex="0"
+              onclick={() => onOpenAlbum?.(alb.artist, alb.title)}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  e.preventDefault();
+                  onOpenAlbum?.(alb.artist, alb.title);
+                }
+              }}
+            >
+              <div class="sc-art">
+                {#if alb.artwork}
+                  <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
+                {:else}
+                  <div class="sc-placeholder"><Disc3 size={28} /></div>
+                {/if}
+                <button
+                  type="button"
+                  class="sc-play"
+                  aria-label="Слушать"
+                  onclick={(e) => {
+                    e.stopPropagation();
+                    onPlayTrack(alb.topTrack, mergedTracks, 'Из поиска');
+                  }}
+                >
+                  <Play size={16} fill="currentColor" />
+                </button>
+              </div>
+              <div class="sc-title">{alb.title}</div>
+              <div class="sc-sub">
+                <ArtistLinks artist={alb.artist} onOpenArtist={onOpenArtist} />
+                {#if alb.year}
+                  <span> · {alb.year}</span>
+                {/if}
               </div>
             </div>
-          </div>
-        {/each}
-      </div>
-    {:else if query.trim()}
-      <div class="hint">Ничего не найдено по запросу «{query}».</div>
+          {/each}
+        </div>
+      {:else}
+        <div class="hint">Альбомы по запросу «{query}» не найдены.</div>
+      {/if}
+    {:else if typeFilter === 'playlists'}
+      {#if foundPlaylists.length > 0}
+        <div class="square-cards-grid">
+          {#each foundPlaylists as pl (pl.id)}
+            <button type="button" class="square-card" onclick={() => onOpenPlaylist?.(pl.id)}>
+              <div class="sc-art">
+                {#if pl.artwork || pl.tracks[0]?.artwork}
+                  <img src={pl.artwork || pl.tracks[0]?.artwork} alt={pl.title} loading="lazy" decoding="async" />
+                {:else}
+                  <div class="sc-placeholder"><ListMusic size={28} /></div>
+                {/if}
+              </div>
+              <div class="sc-title">{pl.title}</div>
+              <div class="sc-sub">{pl.tracks.length} треков</div>
+            </button>
+          {/each}
+        </div>
+      {:else}
+        <div class="hint">Плейлисты по запросу «{query}» не найдены.</div>
+      {/if}
     {/if}
   {/if}
 </section>
 
+{#if menuTrack}
+  <SilkContextMenu
+    open={menuOpen}
+    track={menuTrack}
+    anchorEl={menuAnchorEl}
+    {localPlaylists}
+    onClose={() => (menuOpen = false)}
+    onPlayNext={onPlayNext}
+    onAddToPlaylist={onAddToPlaylist}
+  />
+{/if}
+
 <style>
-  .live-suggest-row {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    margin-top: -8px;
-  }
-
-  .live-suggest-pill {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 5px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    background: rgba(255, 255, 255, 0.04);
-    color: var(--text-secondary);
-    font-size: 11.5px;
-    cursor: pointer;
-    transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
-  }
-
-  .live-suggest-pill:hover {
-    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.06));
-    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-    color: var(--text-primary);
-  }
-
-  .search-albums-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-    gap: 14px;
-  }
-
-  .search-album-card {
-    border: 1px solid var(--border-subtle);
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.03);
-    padding: 10px;
-    text-align: left;
-    color: inherit;
-    cursor: pointer;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    transition: background-color 0.14s ease, transform 0.14s ease;
-  }
-
-  .search-album-card:hover {
-    background: rgba(255, 255, 255, 0.07);
-    transform: translateY(-2px);
-  }
-
-  .search-album-card img {
-    width: 100%;
-    aspect-ratio: 1;
-    border-radius: 8px;
-    object-fit: cover;
-  }
-
-  .sa-title {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--text-primary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .sa-sub {
-    font-size: 11.5px;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
   .search-view {
-    padding: clamp(20px, 2.2vw, 32px) clamp(24px, 3vw, 44px);
-    max-width: 1260px;
-    width: 100%;
+    max-width: 1220px;
     margin: 0 auto;
+    padding: 8px 24px 104px;
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 22px;
+  }
+
+  .search-head {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
   }
 
   .search-bar {
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 8px 10px 8px 14px;
-    border-radius: var(--radius-md);
-    background: var(--bg-surface);
+    padding: 8px 10px 8px 16px;
+    border-radius: 16px;
     border: 1px solid var(--border-subtle);
-    color: var(--text-secondary);
+    background: rgba(255, 240, 236, 0.04);
+    transition: border-color 140ms ease, background-color 140ms ease;
+  }
+
+  .search-bar:focus-within {
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+    background: rgba(255, 240, 236, 0.06);
+  }
+
+  :global(.search-bar-ic) {
+    color: var(--accent-text, var(--accent));
+    flex-shrink: 0;
   }
 
   .search-bar input {
@@ -712,17 +1303,22 @@
     border: none;
     background: transparent;
     color: var(--text-primary);
-    font-size: 14px;
+    font-size: 15px;
     outline: none;
+    min-width: 0;
+  }
+
+  .search-bar input::placeholder {
+    color: var(--text-muted);
   }
 
   .search-clear {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
+    width: 28px;
+    height: 28px;
+    border-radius: 999px;
     border: none;
     background: rgba(255, 255, 255, 0.06);
-    color: var(--text-muted);
+    color: var(--text-secondary);
     display: grid;
     place-items: center;
     cursor: pointer;
@@ -733,11 +1329,87 @@
     color: var(--text-primary);
   }
 
+  .search-btn {
+    border: none;
+    border-radius: 11px;
+    padding: 8px 16px;
+    background: var(--accent);
+    color: var(--on-accent, #181316);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .search-btn:hover {
+    filter: brightness(1.06);
+  }
+
+  .live-suggest-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .live-suggest-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .live-suggest-pill:hover {
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.06));
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+    color: var(--text-primary);
+  }
+
+  .search-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .filters button {
+    border: 1px solid transparent;
+    background: rgba(255, 255, 255, 0.04);
+    color: var(--text-secondary);
+    padding: 6px 14px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .filters button:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+  }
+
+  .filters button.active {
+    background: color-mix(in srgb, var(--accent) 18%, rgba(255, 255, 255, 0.04));
+    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    color: var(--accent-text, var(--accent));
+    font-weight: 600;
+  }
+
   .search-discover {
     display: flex;
     flex-direction: column;
-    gap: 24px;
-    margin-top: 4px;
+    gap: 26px;
   }
 
   .disc-section {
@@ -746,29 +1418,40 @@
     gap: 12px;
   }
 
-  .disc-head {
+  .disc-head,
+  .sec-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 12px;
   }
 
-  .disc-head h3 {
+  .disc-head h3,
+  .sec-head h3 {
     margin: 0;
-    font-size: clamp(14px, 1.1vw, 16px);
-    font-weight: 700;
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: 16px;
+    font-weight: 600;
+    letter-spacing: -0.01em;
     color: var(--text-primary);
   }
 
-  .disc-clear-btn {
+  .disc-clear-btn,
+  .sec-more {
     border: none;
     background: transparent;
     color: var(--text-muted);
-    font-size: 12px;
+    font-size: 12.5px;
+    font-weight: 500;
     cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 8px;
   }
 
-  .disc-clear-btn:hover {
-    color: var(--text-primary);
+  .disc-clear-btn:hover,
+  .sec-more:hover {
+    color: var(--accent-text, var(--accent));
+    background: rgba(255, 255, 255, 0.05);
   }
 
   .recent-chips {
@@ -781,317 +1464,272 @@
     display: inline-flex;
     align-items: center;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.055);
     border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.04);
     overflow: hidden;
-    transition: background 0.14s ease, border-color 0.14s ease;
-  }
-
-  .recent-chip:hover {
-    background: rgba(255, 255, 255, 0.09);
-    border-color: rgba(255, 255, 255, 0.18);
   }
 
   .recent-chip-main {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 7px 10px 7px 12px;
+    gap: 6px;
     border: none;
     background: transparent;
-    color: var(--text-primary);
+    color: var(--text-secondary);
+    padding: 6px 10px 6px 12px;
     font-size: 12.5px;
     cursor: pointer;
+  }
+
+  .recent-chip-main:hover {
+    color: var(--text-primary);
   }
 
   .recent-chip-del {
     border: none;
     background: transparent;
     color: var(--text-muted);
-    padding: 7px 10px 7px 2px;
+    padding: 6px 10px 6px 4px;
     display: grid;
     place-items: center;
     cursor: pointer;
   }
 
   .recent-chip-del:hover {
-    color: #fb7185;
+    color: var(--text-primary);
   }
 
   .mood-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(clamp(180px, 15vw, 240px), 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
     gap: 12px;
   }
 
   .mood-card {
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    border-radius: 14px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 16px;
     padding: 16px 18px;
-    min-height: 86px;
+    min-height: 82px;
     display: flex;
     flex-direction: column;
-    justify-content: space-between;
+    justify-content: flex-end;
     align-items: flex-start;
+    gap: 3px;
     text-align: left;
+    color: #fff;
     cursor: pointer;
-    position: relative;
-    overflow: hidden;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
-    transition: transform 0.15s ease, filter 0.15s ease;
+    transition: transform 150ms ease, filter 150ms ease;
   }
 
   .mood-card:hover {
     transform: translateY(-2px);
-    filter: brightness(1.1);
+    filter: brightness(1.08);
   }
 
   .mood-title {
-    font-size: 15px;
-    font-weight: 800;
-    color: #fff;
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: 14px;
+    font-weight: 600;
   }
 
   .mood-sub {
     font-size: 11.5px;
-    color: rgba(255, 255, 255, 0.8);
+    opacity: 0.85;
   }
 
-  .fav-artists-grid {
+  .top-and-tracks {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
-    gap: 12px;
+    grid-template-columns: minmax(280px, 370px) minmax(0, 1fr);
+    gap: 22px;
+    align-items: start;
   }
 
-  .fav-artist-card {
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.03);
-    border-radius: 14px;
-    padding: 12px 10px;
+  @media (max-width: 900px) {
+    .top-and-tracks {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .top-col,
+  .tracks-col {
     display: flex;
     flex-direction: column;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
-    transition: background 0.14s ease, transform 0.14s ease;
+    gap: 12px;
+    min-width: 0;
   }
 
-  .fav-artist-card:hover {
-    background: rgba(255, 255, 255, 0.07);
-    transform: translateY(-2px);
-  }
-
-  .fav-artist-card img {
-    width: 68px;
-    height: 68px;
-    border-radius: 50%;
-    object-fit: cover;
-    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-  }
-
-  .fav-artist-card span {
-    font-size: 12px;
-    font-weight: 600;
-    color: var(--text-primary);
-    max-width: 100%;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .quick-tracks-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(230px, 1fr));
-    gap: 10px;
-  }
-
-  .quick-track-card {
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.035);
-    border-radius: 12px;
-    padding: 8px 10px;
+  .top-result-card {
+    border: 1px solid rgba(255, 240, 236, 0.1);
+    background: linear-gradient(
+      145deg,
+      color-mix(in srgb, var(--accent) 11%, rgba(255, 255, 255, 0.04)),
+      rgba(255, 255, 255, 0.02)
+    );
+    border-radius: 20px;
+    padding: 20px;
     display: flex;
-    align-items: center;
-    gap: 10px;
-    text-align: left;
+    flex-direction: column;
+    gap: 14px;
     cursor: pointer;
-    transition: background 0.14s ease;
+    transition: border-color 160ms ease, background-color 160ms ease, transform 160ms ease;
   }
 
-  .quick-track-card:hover {
-    background: rgba(255, 255, 255, 0.08);
+  .top-result-card:hover {
+    border-color: color-mix(in srgb, var(--accent) 36%, transparent);
+    transform: translateY(-1px);
   }
 
-  .qt-cover {
-    position: relative;
-    width: 44px;
-    height: 44px;
-    border-radius: 8px;
+  .tr-art {
+    width: 96px;
+    height: 96px;
+    border-radius: 14px;
     overflow: hidden;
-    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.06);
+    display: grid;
+    place-items: center;
+    color: var(--text-muted);
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
   }
 
-  .qt-cover img {
+  .tr-art.round {
+    border-radius: 50%;
+  }
+
+  .tr-art img {
     width: 100%;
     height: 100%;
     object-fit: cover;
     display: block;
   }
 
-  .qt-play {
-    position: absolute;
-    inset: 0;
+  .tr-body {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+
+  .tr-kind {
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--accent-text, var(--accent));
+  }
+
+  .tr-title-wrap {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .tr-title {
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: 20px;
+    font-weight: 600;
+    line-height: 1.22;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tr-ver {
+    font-size: 13px;
+    color: var(--text-muted);
+  }
+
+  .tr-sub {
+    font-size: 13.5px;
+    color: var(--text-secondary);
+  }
+
+  .tr-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .tr-play-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    border: none;
+    border-radius: 999px;
+    padding: 9px 18px;
+    background: var(--accent);
+    color: var(--on-accent, #181316);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .tr-play-btn:hover {
+    filter: brightness(1.06);
+  }
+
+  .tr-icon-btn {
+    width: 34px;
+    height: 34px;
+    border-radius: 999px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.05);
+    color: var(--text-secondary);
     display: grid;
     place-items: center;
-    background: rgba(0, 0, 0, 0.45);
-    color: #fff;
-    opacity: 0;
-    transition: opacity 0.12s ease;
+    cursor: pointer;
   }
 
-  .quick-track-card:hover .qt-play {
-    opacity: 1;
+  .tr-icon-btn:hover,
+  .tr-icon-btn.liked {
+    color: var(--accent-text, var(--accent));
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   }
 
-  .qt-meta {
-    flex: 1;
-    min-width: 0;
+  .track-list {
     display: flex;
     flex-direction: column;
     gap: 2px;
-  }
-
-  .qt-title {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: var(--text-primary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .qt-artist {
-    font-size: 11px;
-    color: var(--text-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .search-btn {
-    padding: 6px 14px;
-    border-radius: var(--radius-sm);
-    border: none;
-    background: var(--accent);
-    color: #111215;
-    font-size: 12px;
-    font-weight: 700;
-    cursor: pointer;
-  }
-
-  .filters {
-    display: flex;
-    gap: 6px;
-  }
-
-  .filters button {
-    padding: 5px 12px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 12px;
-    cursor: pointer;
-  }
-
-  .filters button.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-  }
-
-  .source-group {
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    border-radius: var(--radius-md);
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
-
-  .group-head {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
-
-  .unauth-card {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 10px 14px;
-    border-radius: var(--radius-sm);
-    background: color-mix(in srgb, var(--accent, #6366f1) 10%, var(--bg-elevated));
-    border: 1px solid color-mix(in srgb, var(--accent, #6366f1) 28%, transparent);
-  }
-
-  .unauth-text {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .unauth-text strong {
-    font-size: 13px;
-    color: var(--text-primary);
-  }
-
-  .unauth-btn {
-    flex-shrink: 0;
-    padding: 6px 14px;
-    border-radius: var(--radius-sm);
-    border: none;
-    background: var(--accent, #6366f1);
-    color: var(--on-accent, #ffffff);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-
-  .unauth-btn:hover {
-    filter: brightness(1.08);
-  }
-
-  .group-tracks {
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
   }
 
   .s-row {
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 6px 8px;
-    border-radius: var(--radius-sm);
+    padding: 7px 10px;
+    border-radius: 12px;
+    cursor: pointer;
+    content-visibility: auto;
+    contain-intrinsic-size: 56px;
+    transition: background-color 120ms ease;
   }
 
   .s-row:hover {
-    background: var(--bg-elevated);
+    background: rgba(255, 240, 236, 0.06);
+  }
+
+  .s-row.playing .s-title {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .s-num {
+    width: 22px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
   }
 
   .s-cover {
     position: relative;
-    width: 38px;
-    height: 38px;
-    border-radius: var(--radius-sm);
+    width: 42px;
+    height: 42px;
+    border-radius: 9px;
     overflow: hidden;
-    border: none;
-    padding: 0;
-    cursor: pointer;
+    background: rgba(255, 255, 255, 0.06);
     flex-shrink: 0;
   }
 
@@ -1099,263 +1737,391 @@
     width: 100%;
     height: 100%;
     object-fit: cover;
+    display: block;
   }
 
   .s-play {
     position: absolute;
     inset: 0;
-    background: rgba(0, 0, 0, 0.5);
-    color: white;
     display: grid;
     place-items: center;
+    background: rgba(12, 10, 11, 0.54);
+    color: #fff;
     opacity: 0;
+    transition: opacity 120ms ease;
   }
 
-  .s-row:hover .s-play {
+  .s-row:hover .s-play,
+  .s-row.playing .s-play {
     opacity: 1;
   }
 
   .s-meta {
     flex: 1;
     min-width: 0;
-    cursor: pointer;
-    border: none;
-    background: transparent;
-    text-align: left;
-    color: inherit;
-    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .s-title-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
   }
 
   .s-title {
-    font-size: 13px;
+    font-size: 13.5px;
     font-weight: 600;
+    color: var(--text-primary);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .s-ver {
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .s-exp {
+    display: inline-grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    background: rgba(255, 240, 236, 0.14);
+    color: var(--text-secondary);
+    font-size: 9px;
+    font-weight: 700;
+    flex-shrink: 0;
   }
 
   .s-sub {
-    font-size: 12px;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .s-dur {
+    display: flex;
+    align-items: center;
+    gap: 5px;
     font-size: 12px;
     color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .hint {
-    padding: 32px;
-    text-align: center;
-    font-size: 13px;
-    color: var(--text-secondary);
-  }
-
-  .fuzzy-badge {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    font-weight: 700;
-    color: var(--accent-text, var(--accent));
-  }
-
-  .search-toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    flex-wrap: wrap;
-  }
-
-  .artists-strip {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    overflow-x: auto;
-    padding-bottom: 4px;
-  }
-
-  .artist-pill {
-    flex-shrink: 0;
-    display: inline-flex;
-    align-items: center;
-    gap: 8px;
-    padding: 4px 12px 4px 4px;
-    border-radius: 999px;
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
-    color: var(--text-primary);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease;
-  }
-
-  .artist-pill:hover {
-    background: var(--bg-elevated);
-    border-color: rgba(255, 255, 255, 0.22);
-  }
-
-  .artist-pill img {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    object-fit: cover;
-  }
-
-  .search-bento-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-    grid-auto-rows: 156px;
-    grid-auto-flow: dense;
-    gap: 12px;
-  }
-
-  .s-bento-tile {
-    position: relative;
-    border-radius: 14px;
-    overflow: hidden;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    cursor: pointer;
-    transition: transform 140ms ease, border-color 140ms ease;
-  }
-
-  .s-bento-tile.featured {
-    grid-column: span 2;
-    grid-row: span 2;
-  }
-
-  .s-bento-tile:hover {
-    transform: translateY(-2px);
-    border-color: rgba(255, 255, 255, 0.22);
-  }
-
-  .s-bento-tile img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-
-  .s-bento-grad {
-    position: absolute;
-    inset: 0;
-    background: linear-gradient(180deg, rgba(0, 0, 0, 0.1) 0%, rgba(0, 0, 0, 0.14) 45%, rgba(8, 8, 12, 0.88) 100%);
-  }
-
-  .s-bento-top {
-    position: absolute;
-    top: 8px;
-    left: 8px;
-    right: 8px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-
-  .s-bento-like {
-    width: 26px;
-    height: 26px;
-    border-radius: 50%;
-    border: none;
-    background: rgba(12, 12, 16, 0.72);
-    color: rgba(255, 255, 255, 0.78);
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-  }
-
-  .s-bento-like.liked {
-    color: var(--accent-text, var(--accent));
-  }
-
-  .s-bento-play {
-    position: absolute;
-    top: 50%;
-    left: 50%;
-    transform: translate(-50%, -50%) scale(0.9);
-    width: 42px;
-    height: 42px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: var(--on-accent, #ffffff);
-    display: grid;
-    place-items: center;
-    opacity: 0;
-    transition: opacity 140ms ease, transform 140ms ease;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
-  }
-
-  .s-bento-tile:hover .s-bento-play {
-    opacity: 1;
-    transform: translate(-50%, -50%) scale(1);
-  }
-
-  .s-bento-meta {
-    position: absolute;
-    left: 10px;
-    right: 10px;
-    bottom: 9px;
-    display: flex;
-    flex-direction: column;
-    gap: 1px;
-  }
-
-  .s-bento-title {
-    font-size: 12.5px;
-    font-weight: 700;
-    color: #fff;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
-  .s-bento-tile.featured .s-bento-title {
-    font-size: 16px;
+  .s-dot {
+    opacity: 0.6;
   }
 
-  .s-bento-sub {
-    font-size: 11px;
-    color: rgba(255, 255, 255, 0.74);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .s-skel-tile {
-    border-radius: 14px;
-    background: linear-gradient(90deg, rgba(255, 255, 255, 0.04) 25%, rgba(255, 255, 255, 0.08) 50%, rgba(255, 255, 255, 0.04) 75%);
-    background-size: 200% 100%;
-    animation: sSkel 1.4s infinite linear;
-  }
-
-  .s-skel-tile.featured {
-    grid-column: span 2;
-    grid-row: span 2;
-  }
-
-  @keyframes sSkel {
-    0% { background-position: 200% 0; }
-    100% { background-position: -200% 0; }
-  }
   .s-link {
     border: none;
     background: transparent;
     padding: 0;
     color: inherit;
     font: inherit;
-    text-align: left;
     cursor: pointer;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .s-link:hover {
-    color: var(--accent-text, var(--accent));
+    color: var(--text-primary);
     text-decoration: underline;
+  }
+
+  .s-act {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0.72;
+    flex-shrink: 0;
+  }
+
+  .s-row:hover .s-act,
+  .s-act.liked {
+    opacity: 1;
+  }
+
+  .s-act:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+  }
+
+  .s-act.liked {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .s-dur {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    min-width: 36px;
+    text-align: right;
+    flex-shrink: 0;
+  }
+
+  .artists-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(136px, 1fr));
+    gap: 16px;
+  }
+
+  .artist-card {
+    border: none;
+    background: transparent;
+    padding: 10px;
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+    content-visibility: auto;
+    contain-intrinsic-size: 168px;
+    transition: background-color 140ms ease, transform 140ms ease;
+  }
+
+  .artist-card:hover {
+    background: rgba(255, 240, 236, 0.05);
+    transform: translateY(-2px);
+  }
+
+  .artist-photo-wrap {
+    width: 112px;
+    height: 112px;
+    border-radius: 50%;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.06);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 240, 236, 0.1);
+  }
+
+  .artist-photo-wrap img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .artist-name {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    text-align: center;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .square-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(164px, 1fr));
+    gap: 16px;
+  }
+
+  .square-card {
+    border: none;
+    background: transparent;
+    padding: 8px;
+    border-radius: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    text-align: left;
+    cursor: pointer;
+    content-visibility: auto;
+    contain-intrinsic-size: 224px;
+    transition: background-color 140ms ease, transform 140ms ease;
+  }
+
+  .square-card:hover {
+    background: rgba(255, 240, 236, 0.05);
+    transform: translateY(-2px);
+  }
+
+  .sc-art {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 1;
+    border-radius: 14px;
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.05);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.3);
+  }
+
+  .sc-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+  }
+
+  .sc-placeholder {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    color: var(--text-muted);
+  }
+
+  .sc-play {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    border: none;
+    background: var(--accent);
+    color: var(--on-accent, #181316);
+    display: grid;
+    place-items: center;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 150ms ease, transform 150ms ease;
+    cursor: pointer;
+    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
+  }
+
+  .square-card:hover .sc-play {
+    opacity: 1;
+    transform: translateY(0);
+  }
+
+  .sc-title {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .sc-sub {
+    font-size: 12px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .unauth-card {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    padding: 14px 18px;
+    border-radius: 16px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 255, 255, 0.03);
+  }
+
+  .unauth-text {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 13px;
+  }
+
+  .unauth-text span {
+    color: var(--text-muted);
+    font-size: 12px;
+  }
+
+  .unauth-btn {
+    border: none;
+    border-radius: 10px;
+    padding: 8px 16px;
+    background: var(--accent);
+    color: var(--on-accent, #181316);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .search-skel {
+    display: grid;
+    grid-template-columns: minmax(280px, 370px) minmax(0, 1fr);
+    gap: 22px;
+  }
+
+  .skel-hero {
+    height: 220px;
+    border-radius: 20px;
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .skel-rows {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .skel-row {
+    height: 52px;
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.04);
+  }
+
+  .hint {
+    padding: 36px 16px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 14px;
+  }
+
+  .eq-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+  }
+
+  .eq-bars span {
+    width: 2.5px;
+    background: var(--accent);
+    border-radius: 2px;
+    animation: eqBar 780ms ease-in-out infinite alternate;
+  }
+
+  .eq-bars span:nth-child(2) {
+    animation-delay: 180ms;
+  }
+
+  .eq-bars span:nth-child(3) {
+    animation-delay: 360ms;
+  }
+
+  .eq-bars.paused span {
+    animation-play-state: paused;
+    height: 4px;
+  }
+
+  @keyframes eqBar {
+    from {
+      height: 3px;
+    }
+    to {
+      height: 12px;
+    }
+  }
+
+  :is(button, [role='button']):focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  :is(button, [role='button']):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
+    outline-offset: 2px;
   }
 </style>

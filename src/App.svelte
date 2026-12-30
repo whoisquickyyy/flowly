@@ -163,6 +163,17 @@
 
   let activeTab = $state<TabId>('details');
   let quickSearch = $state('');
+  let searchTypeFilter = $state<'all' | 'tracks' | 'albums' | 'artists' | 'playlists'>('all');
+  let searchSourceFilter = $state<import('./lib/types').SourceKind | null>(null);
+  let activePlaylistId = $state<string | null>(null);
+  interface NavEntry {
+    activeTab: TabId;
+    activeArtist: string | null;
+    activeAlbumTarget: { artist: string; albumTitle: string } | null;
+    activePlaylistId: string | null;
+    scrollTop: number;
+  }
+  let navBackStack: NavEntry[] = [];
   let sources = $state<SourceStatus[]>([]);
   let playlists = $state<Playlist[]>([]);
   let effects = $state<AudioEffectsConfig>(
@@ -5375,11 +5386,44 @@
     document.documentElement.style.setProperty('--tab-dir', String(dir));
   }
 
+  function pushNavSnapshot() {
+    navBackStack = [
+      ...navBackStack.slice(-19),
+      {
+        activeTab,
+        activeArtist,
+        activeAlbumTarget,
+        activePlaylistId,
+        scrollTop: mainAreaEl?.scrollTop ?? 0,
+      },
+    ];
+  }
+
+  function handleNavBack() {
+    setTabDirection(-1);
+    saveCurrentScroll();
+    const prev = navBackStack.pop();
+    if (prev) {
+      activeTab = prev.activeTab;
+      activeArtist = prev.activeArtist;
+      activeAlbumTarget = prev.activeAlbumTarget;
+      activePlaylistId = prev.activePlaylistId;
+      requestAnimationFrame(() => {
+        if (mainAreaEl) mainAreaEl.scrollTop = prev.scrollTop;
+      });
+      return;
+    }
+    activeArtist = null;
+    activeAlbumTarget = null;
+    restoreScroll(activeTab);
+  }
+
   function goTab(tab: TabId) {
     const from = TAB_ORDER.indexOf(activeTab);
     const to = TAB_ORDER.indexOf(tab);
     setTabDirection(to >= from ? 1 : -1);
     saveCurrentScroll();
+    navBackStack = [];
     activeArtist = null;
     activeAlbumTarget = null;
     activeTab = tab;
@@ -5392,6 +5436,8 @@
   }
 
   function handleOpenArtist(artist: string) {
+    if (activeArtist === artist && !activeAlbumTarget) return;
+    pushNavSnapshot();
     activeAlbumTarget = null;
     setTabDirection(1);
     saveCurrentScroll();
@@ -5403,11 +5449,28 @@
     const cleanArtist = artist.trim();
     const cleanAlbum = albumTitle.trim();
     if (!cleanArtist || !cleanAlbum) return;
+    pushNavSnapshot();
     activeAlbumTarget = { artist: cleanArtist, albumTitle: cleanAlbum };
     setTabDirection(1);
     saveCurrentScroll();
     activeArtist = cleanArtist;
     restoreScroll(`artist:${cleanArtist}`);
+  }
+
+  function handleOpenPlaylist(playlistId: string) {
+    pushNavSnapshot();
+    setTabDirection(1);
+    saveCurrentScroll();
+    activeArtist = null;
+    activeAlbumTarget = null;
+    activePlaylistId = playlistId;
+    activeTab = 'playlists';
+    if (playlists.length === 0) {
+      api.getAllPlaylists().then((pls) => {
+        if (pls.length > 0) playlists = pls;
+      }).catch(() => {});
+    }
+    restoreScroll('playlists');
   }
 
   function handleOpenTrack(track?: Track) {
@@ -5824,35 +5887,18 @@
     </div>
 
     {#if !jamRoom.connected}
-      <form
+      <button
+        type="button"
         class="top-search"
-        onsubmit={(e) => {
-          e.preventDefault();
-          activeTab = 'search';
-        }}
+        onclick={() => (showCommandPalette = true)}
+        aria-label="Быстрый поиск (Ctrl+K)"
       >
         <Search size={14} />
-        <input
-          type="text"
-          bind:value={quickSearch}
-          placeholder="Что хочешь послушать?"
-          onfocus={() => {
-            if (quickSearch.trim()) {
-              activeArtist = null;
-              activeTab = 'search';
-            }
-          }}
-          oninput={() => {
-            if (quickSearch.trim()) {
-              activeArtist = null;
-              if (activeTab !== 'search') activeTab = 'search';
-            }
-          }}
-        />
-        {#if !quickSearch.trim()}
-          <kbd class="search-kbd">Ctrl K</kbd>
-        {/if}
-      </form>
+        <span class="top-search-text" class:has-query={activeTab === 'search' && quickSearch.trim().length > 0}>
+          {activeTab === 'search' && quickSearch.trim() ? quickSearch.trim() : 'Что хочешь послушать?'}
+        </span>
+        <kbd class="search-kbd">Ctrl K</kbd>
+      </button>
     {/if}
 
     <div class="topbar-right">
@@ -6015,13 +6061,7 @@
           {enabledSources}
           {localPlaylists}
           {audioProxyPort}
-          onBack={() => {
-            setTabDirection(-1);
-            saveCurrentScroll();
-            activeArtist = null;
-            activeAlbumTarget = null;
-            restoreScroll(activeTab);
-          }}
+          onBack={handleNavBack}
           onPlayTrack={handlePlayTrack}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
@@ -6057,15 +6097,29 @@
       {#if !jamRoom.connected && !activeArtist && activeTab === 'search'}
         <SearchView
           initialQuery={quickSearch}
+          initialTypeFilter={searchTypeFilter}
+          initialSourceFilter={searchSourceFilter}
           active={!activeArtist && activeTab === 'search'}
+          currentTrackId={player.current_track?.id ?? null}
+          isPlaying={player.is_playing}
           {enabledSources}
           {authStatuses}
           {likedIds}
           localLibrary={searchLocalLibrary}
+          playlists={playlists.filter((p) => !p.source || enabledSources.includes(p.source))}
+          {localPlaylists}
+          onStateChange={(st) => {
+            quickSearch = st.query;
+            searchTypeFilter = st.typeFilter;
+            searchSourceFilter = st.sourceFilter;
+          }}
           onPlayTrack={handlePlayTrack}
+          onPlayNext={handlePlayNext}
+          onAddToPlaylist={handleAddToPlaylist}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
           onOpenAlbum={handleOpenAlbum}
+          onOpenPlaylist={handleOpenPlaylist}
           onOpenTrack={handleOpenTrack}
           onOpenAuth={() => {
             settingsInitialTab = 'services';
@@ -6151,6 +6205,8 @@
         <PlaylistsView
           playlists={playlists.filter((p) => !p.source || enabledSources.includes(p.source))}
           {localPlaylists}
+          initialPlaylistId={activePlaylistId}
+          onSelectPlaylist={(id) => (activePlaylistId = id)}
           currentTrackId={player.current_track?.id ?? null}
           isPlaying={player.is_playing}
           {likedIds}
@@ -6496,6 +6552,7 @@
     open={showCommandPalette}
     {likedTracks}
     {playlists}
+    {enabledSources}
     sleepActive={sleepTimerSec !== null || sleepOnTrackEnd}
     {ramSaverEnabled}
     onClose={() => (showCommandPalette = false)}
@@ -6507,6 +6564,7 @@
     onToggleRamSaver={() => updateRamSaver(!ramSaverEnabled)}
     onOpenArtist={(artist) => handleOpenArtist(artist)}
     onOpenAlbum={(artist, album) => handleOpenAlbum(artist, album)}
+    onOpenPlaylist={(plId) => handleOpenPlaylist(plId)}
     onSearchQuery={(q) => {
       quickSearch = q;
       goTab('search');
@@ -7139,6 +7197,7 @@
     justify-self: center;
     width: 100%;
     max-width: clamp(420px, 34vw, 580px);
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 9px;
@@ -7147,12 +7206,30 @@
     background: rgba(255, 255, 255, 0.04);
     border: 1px solid rgba(255, 255, 255, 0.07);
     color: var(--text-secondary);
+    cursor: pointer;
+    text-align: left;
     transition: border-color 140ms ease, background-color 140ms ease;
   }
 
-  .top-search:focus-within {
+  .top-search:hover,
+  .top-search:focus-visible {
     background: rgba(255, 255, 255, 0.065);
     border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    outline: none;
+  }
+
+  .top-search-text {
+    flex: 1;
+    min-width: 0;
+    font-size: clamp(12.5px, 0.92vw, 14px);
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .top-search-text.has-query {
+    color: var(--text-primary);
   }
 
   .search-kbd {
@@ -7371,15 +7448,6 @@
   .ram-pill.on {
     background: color-mix(in srgb, var(--accent) 24%, transparent);
     color: var(--text-primary);
-  }
-
-  .top-search input {
-    width: 100%;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: clamp(12.5px, 0.92vw, 14px);
-    outline: none;
   }
 
   .win-btn.sleep-btn.active {
