@@ -41,8 +41,8 @@
     WaveSessionSummary,
   } from '../types';
 
-  type SettingsTabId = 'general' | 'appearance' | 'sound' | 'account' | 'services' | 'advanced' | 'about';
-  type LegacyInitialTab = SettingsTabId | 'network' | 'integrations';
+  type SettingsTabId = 'account' | 'appearance' | 'playback' | 'sound' | 'performance' | 'storage' | 'system' | 'about' | 'advanced';
+  type LegacyInitialTab = SettingsTabId | 'general' | 'services' | 'network' | 'integrations' | 'data';
   type AdvancedSubTab = 'network' | 'integrations' | 'data';
 
   interface Props {
@@ -698,15 +698,19 @@
     }
   }
 
-  let settingsTab = $state<SettingsTabId>('general');
-  let advancedTab = $state<AdvancedSubTab>('network');
+  let settingsTab = $state<SettingsTabId>('account');
+  let confirmClearCache = $state(false);
   $effect(() => {
-    if (initialTab === 'network') {
+    if (initialTab === 'services') {
+      settingsTab = 'account';
+    } else if (initialTab === 'general') {
+      settingsTab = 'playback';
+    } else if (initialTab === 'network') {
       settingsTab = 'advanced';
-      advancedTab = 'network';
     } else if (initialTab === 'integrations') {
-      settingsTab = 'advanced';
-      advancedTab = 'integrations';
+      settingsTab = 'system';
+    } else if (initialTab === 'data') {
+      settingsTab = 'storage';
     } else {
       settingsTab = initialTab;
     }
@@ -714,13 +718,15 @@
   let settingsQuery = $state('');
 
   const settingsTabs: { id: SettingsTabId; label: string; keywords: string; rare?: boolean }[] = [
-    { id: 'general', label: 'Общие', keywords: 'закрытие трей озу память автозапуск windows сессия восстановление горячие клавиши шорткаты' },
-    { id: 'appearance', label: 'Оформление', keywords: 'тема css стиль цвета масштаб шрифт погода динамическая тема фон обложка макет' },
-    { id: 'sound', label: 'Звук', keywords: 'flac качество ynison устройство вывод наушники нормализация lufs кроссфейд automix микс dj переход' },
-    { id: 'account', label: 'Профиль', keywords: 'аккаунт профиль flowly друзья вход авторизация достижения' },
-    { id: 'services', label: 'Подключения', keywords: 'яндекс токен сервисы площадки подключения музыка' },
-    { id: 'advanced', label: 'Дополнительно', keywords: 'сеть doh dns диагностика discord rpc obs пульт телефон remote qr оверлей виджет стрим цензура fckcensordata ии slopless интеграции кэш лимит папка резервная копия бэкап json', rare: true },
-    { id: 'about', label: 'О программе', keywords: 'о программе версия создатель telegram обновления ota помощь справка ошибки лог', rare: true },
+    { id: 'account', label: 'Аккаунт и источники', keywords: 'аккаунт профиль flowly друзья яндекс токен сервисы подключения музыка' },
+    { id: 'appearance', label: 'Внешний вид', keywords: 'тема css стиль цвета масштаб шрифт динамическая тема фон обложка макет' },
+    { id: 'playback', label: 'Воспроизведение', keywords: 'сессия восстановление горячие клавиши шорткаты цензура fckcensordata ии slopless' },
+    { id: 'sound', label: 'Звук и AutoMix', keywords: 'flac качество ynison устройство вывод наушники нормализация lufs кроссфейд automix микс dj переход' },
+    { id: 'performance', label: 'Производительность', keywords: 'озу память ресурсы экономия предзагрузка hover' },
+    { id: 'storage', label: 'Хранилище и кэш', keywords: 'кэш очистка лайки офлайн скачать лимит папка резервная копия бэкап json' },
+    { id: 'system', label: 'Система и интеграции', keywords: 'закрытие трей автозапуск windows discord rpc obs пульт телефон remote qr оверлей виджет стрим игры' },
+    { id: 'about', label: 'О приложении', keywords: 'о программе версия создатель telegram обновления ota помощь справка ошибки лог', rare: true },
+    { id: 'advanced', label: 'Расширенные настройки', keywords: 'сеть doh dns диагностика пинг разработчиков debug hud audio engine planner', rare: true },
   ];
 
   const filteredSettingsTabs = $derived.by(() => {
@@ -732,34 +738,35 @@
   });
 
   const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; sub?: AdvancedSubTab; devTools?: boolean; kw: string }[] = [
-    { title: 'Закрытие окна и трей', path: 'Общие', tab: 'general', kw: 'закрытие крестик трей сворачивать' },
-    { title: 'Автозапуск с Windows', path: 'Общие', tab: 'general', kw: 'автозапуск windows старт система' },
-    { title: 'Режим экономии ОЗУ', path: 'Общие', tab: 'general', kw: 'озу память ресурсы экономия' },
-    { title: 'Восстановление сессии', path: 'Общие', tab: 'general', kw: 'перезапуск сессия очередь автозапуск' },
-    { title: 'Горячие клавиши', path: 'Общие', tab: 'general', kw: 'горячие клавиши шорткаты бинды' },
-    { title: 'Масштаб и шрифт интерфейса', path: 'Оформление', tab: 'appearance', kw: 'масштаб zoom размер шрифт inter manrope jetbrains' },
-    { title: 'Акцентный цвет по обложке', path: 'Оформление', tab: 'appearance', kw: 'цвет акцент обложка адаптивный' },
-    { title: 'Свой фон приложения', path: 'Оформление', tab: 'appearance', kw: 'фон обои картинка gif размытие' },
-    { title: 'Макет и темы CSS', path: 'Оформление', tab: 'appearance', kw: 'макет студия кинозал тема css стиль' },
-    { title: 'Качество звука и Ynison', path: 'Звук', tab: 'sound', kw: 'flac качество 320 192 ynison синхронизация' },
-    { title: 'Устройство вывода звука', path: 'Звук', tab: 'sound', kw: 'устройство вывод наушники колонки звук' },
-    { title: 'Нормализация (EBU R128)', path: 'Звук', tab: 'sound', kw: 'баланс громкость lufs нормализация' },
-    { title: tr('Настройки микса (AutoMix)', 'Mix settings (AutoMix)'), path: tr('Звук', 'Sound'), tab: 'sound', kw: 'кроссфейд automix микс переход настройки микса mix settings classic intelligent dj mix индикатор indicator' },
-    { title: 'Профиль Flowly и друзья', path: 'Профиль', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
-    { title: 'Подключение Яндекс Музыки', path: 'Подключения', tab: 'services', kw: 'яндекс вход токен площадки сервисы подключения' },
-    { title: 'DNS-over-HTTPS и диагностика', path: 'Дополнительно · Сеть', tab: 'advanced', sub: 'network', kw: 'сеть doh dns диагностика пинг серверы' },
-    { title: 'Discord Rich Presence', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'discord rpc статус профиль кнопка' },
-    { title: 'OBS-виджет для стримов', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'obs оверлей виджет стрим браузер' },
-    { title: 'Пульт с телефона (Web Remote)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'пульт телефон remote qr wi-fi управление' },
-    { title: 'Обход цензуры (FckCensorData)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'цензура fckcensordata мат оригинал' },
-    { title: 'ИИ-музыка (Slopless)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'ии ai slopless автопропуск' },
-    { title: 'Кэш и офлайн-лайки', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'кэш очистка лайки офлайн скачать предзагрузка наведение hover' },
-    { title: 'Лимиты и папка кэша', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'лимит папка хранилище диск' },
-    { title: 'Резервная копия JSON', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'бэкап экспорт импорт json плейлисты' },
-    { title: 'Обновления и помощь', path: 'О программе', tab: 'about', kw: 'версия обновления ota логи справка telegram' },
-    { title: 'Поддержать Flowly и VIP', path: 'О программе', tab: 'about', kw: 'поддержать донат бусти boosty donationalerts vip подписка' },
-    { title: 'Зал славы и баг-репорт', path: 'О программе', tab: 'about', kw: 'зал славы тестеры благодарности баг репорт ошибка логи диагностика' },
-    { title: tr('Для разработчиков', 'Developer tools'), path: tr('Дополнительно', 'Advanced'), tab: 'advanced', devTools: true, kw: 'для разработчиков developer debug hud audio engine planner hybrid pre-render audio quality lab smart mix analysisv2 логи logs wave' },
+    { title: 'Профиль Flowly и друзья', path: 'Аккаунт и источники', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
+    { title: 'Подключение Яндекс Музыки', path: 'Аккаунт и источники', tab: 'account', kw: 'яндекс вход токен площадки сервисы подключения' },
+    { title: 'Масштаб и шрифт интерфейса', path: 'Внешний вид', tab: 'appearance', kw: 'масштаб zoom размер шрифт inter manrope jetbrains' },
+    { title: 'Акцентный цвет по обложке', path: 'Внешний вид', tab: 'appearance', kw: 'цвет акцент обложка адаптивный' },
+    { title: 'Свой фон приложения', path: 'Внешний вид', tab: 'appearance', kw: 'фон обои картинка gif размытие' },
+    { title: 'Макет и темы CSS', path: 'Внешний вид', tab: 'appearance', kw: 'макет студия кинозал тема css стиль' },
+    { title: 'Восстановление сессии', path: 'Воспроизведение', tab: 'playback', kw: 'перезапуск сессия очередь автозапуск' },
+    { title: 'Горячие клавиши', path: 'Воспроизведение', tab: 'playback', kw: 'горячие клавиши шорткаты бинды' },
+    { title: 'Обход цензуры (FckCensorData)', path: 'Воспроизведение', tab: 'playback', kw: 'цензура fckcensordata мат оригинал' },
+    { title: 'ИИ-музыка (Slopless)', path: 'Воспроизведение', tab: 'playback', kw: 'ии ai slopless автопропуск' },
+    { title: 'Качество звука и Ynison', path: 'Звук и AutoMix', tab: 'sound', kw: 'flac качество 320 192 ynison синхронизация' },
+    { title: 'Устройство вывода звука', path: 'Звук и AutoMix', tab: 'sound', kw: 'устройство вывод наушники колонки звук' },
+    { title: 'Нормализация (EBU R128)', path: 'Звук и AutoMix', tab: 'sound', kw: 'баланс громкость lufs нормализация' },
+    { title: tr('Настройки микса (AutoMix)', 'Mix settings (AutoMix)'), path: tr('Звук и AutoMix', 'Sound & AutoMix'), tab: 'sound', kw: 'кроссфейд automix микс переход настройки микса mix settings classic intelligent dj mix индикатор indicator' },
+    { title: 'Режим экономии ОЗУ', path: 'Производительность', tab: 'performance', kw: 'озу память ресурсы экономия' },
+    { title: 'Предзагрузка при наведении', path: 'Производительность', tab: 'performance', kw: 'предзагрузка наведение hover' },
+    { title: 'Кэш и офлайн-лайки', path: 'Хранилище и кэш', tab: 'storage', kw: 'кэш очистка лайки офлайн скачать' },
+    { title: 'Лимиты и папка кэша', path: 'Хранилище и кэш', tab: 'storage', kw: 'лимит папка хранилище диск' },
+    { title: 'Резервная копия JSON', path: 'Хранилище и кэш', tab: 'storage', kw: 'бэкап экспорт импорт json плейлисты' },
+    { title: 'Закрытие окна и трей', path: 'Система и интеграции', tab: 'system', kw: 'закрытие крестик трей сворачивать' },
+    { title: 'Автозапуск с Windows', path: 'Система и интеграции', tab: 'system', kw: 'автозапуск windows старт система' },
+    { title: 'Discord Rich Presence', path: 'Система и интеграции', tab: 'system', kw: 'discord rpc статус профиль кнопка' },
+    { title: 'OBS-виджет для стримов', path: 'Система и интеграции', tab: 'system', kw: 'obs оверлей виджет стрим браузер' },
+    { title: 'Пульт с телефона (Web Remote)', path: 'Система и интеграции', tab: 'system', kw: 'пульт телефон remote qr wi-fi управление' },
+    { title: 'Обновления и помощь', path: 'О приложении', tab: 'about', kw: 'версия обновления ota логи справка telegram' },
+    { title: 'Поддержать Flowly и VIP', path: 'О приложении', tab: 'about', kw: 'поддержать донат бусти boosty donationalerts vip подписка' },
+    { title: 'Зал славы и баг-репорт', path: 'О приложении', tab: 'about', kw: 'зал славы тестеры благодарности баг репорт ошибка логи диагностика' },
+    { title: 'DNS-over-HTTPS и диагностика', path: 'Расширенные настройки', tab: 'advanced', kw: 'сеть doh dns диагностика пинг серверы' },
+    { title: tr('Для разработчиков', 'Developer tools'), path: tr('Расширенные настройки', 'Advanced'), tab: 'advanced', devTools: true, kw: 'для разработчиков developer debug hud audio engine planner hybrid pre-render audio quality lab smart mix analysisv2 логи logs wave' },
   ];
 
   // TODO: вставьте свои прямые ссылки на Boosty и DonationAlerts
@@ -830,7 +837,6 @@
 
   function jumpToSetting(item: (typeof SETTINGS_SEARCH_INDEX)[number]) {
     settingsTab = item.tab;
-    if (item.sub) advancedTab = item.sub;
     if (item.devTools) {
       devToolsOpen = true;
       settingsQuery = '';
@@ -1531,20 +1537,24 @@
           class:active={settingsTab === st.id}
           onclick={() => (settingsTab = st.id)}
         >
-          {#if st.id === 'general'}
-            <Globe size={15} />
+          {#if st.id === 'account'}
+            <User size={15} />
           {:else if st.id === 'appearance'}
             <Sparkles size={15} />
+          {:else if st.id === 'playback'}
+            <Play size={15} />
           {:else if st.id === 'sound'}
             <Headphones size={15} />
-          {:else if st.id === 'account'}
-            <User size={15} />
-          {:else if st.id === 'services'}
-            <KeyRound size={15} />
-          {:else if st.id === 'advanced'}
+          {:else if st.id === 'performance'}
             <Cpu size={15} />
-          {:else}
+          {:else if st.id === 'storage'}
+            <Layers size={15} />
+          {:else if st.id === 'system'}
+            <Globe size={15} />
+          {:else if st.id === 'about'}
             <Info size={15} />
+          {:else}
+            <Shield size={15} />
           {/if}
           <span>{st.label}</span>
         </button>
@@ -1563,83 +1573,53 @@
   <div class="settings-content">
     <div class="settings-content-head">
       <div class="settings-head-icon" aria-hidden="true">
-        {#if settingsTab === 'general'}
-          <Globe size={19} />
+        {#if settingsTab === 'account'}
+          <User size={19} />
         {:else if settingsTab === 'appearance'}
           <Sparkles size={19} />
+        {:else if settingsTab === 'playback'}
+          <Play size={19} />
         {:else if settingsTab === 'sound'}
           <Headphones size={19} />
-        {:else if settingsTab === 'account'}
-          <User size={19} />
-        {:else if settingsTab === 'services'}
-          <KeyRound size={19} />
-        {:else if settingsTab === 'advanced'}
+        {:else if settingsTab === 'performance'}
           <Cpu size={19} />
-        {:else}
+        {:else if settingsTab === 'storage'}
+          <Layers size={19} />
+        {:else if settingsTab === 'system'}
+          <Globe size={19} />
+        {:else if settingsTab === 'about'}
           <Info size={19} />
+        {:else}
+          <Shield size={19} />
         {/if}
       </div>
       <div>
         <h2>{settingsTabs.find((t) => t.id === settingsTab)?.label ?? 'Настройки'}</h2>
         <p class="settings-content-sub">
-          {#if settingsTab === 'general'}
-            Закрытие окна, автозапуск, горячие клавиши и экономия ОЗУ.
+          {#if settingsTab === 'account'}
+            Профиль Flowly, подключение Яндекс Музыки и активные источники.
           {:else if settingsTab === 'appearance'}
             Масштаб, шрифт, темы оформления, фон окна и CSS.
+          {:else if settingsTab === 'playback'}
+            Восстановление сессии, горячие клавиши, обход цензуры и фильтр ИИ.
           {:else if settingsTab === 'sound'}
-            Качество звука (FLAC), Ynison, кроссфейд и озвучка треков.
-          {:else if settingsTab === 'account'}
-            Профиль Flowly, друзья, значки и закреплённые плейлисты.
-          {:else if settingsTab === 'services'}
-            Подключение Яндекс Музыки и активные источники.
-          {:else if settingsTab === 'advanced'}
-            Сеть (DoH), интеграции (Discord RPC, игры) и хранилище данных.
+            Качество звука (FLAC), Ynison, кроссфейд и AutoMix.
+          {:else if settingsTab === 'performance'}
+            Экономия ОЗУ, фоновые эффекты и предзагрузка треков.
+          {:else if settingsTab === 'storage'}
+            Кэш треков, офлайн-лайки, лимиты хранения и резервные копии.
+          {:else if settingsTab === 'system'}
+            Закрытие окна, автозапуск, Discord RPC, OBS и Web Remote.
+          {:else if settingsTab === 'about'}
+            Версия, обновления, поддержка и сведения о приложении.
           {:else}
-            Версия, обновления, диагностика и сведения о приложении.
+            Сеть (DoH), диагностика и инструменты разработчика.
           {/if}
         </p>
       </div>
     </div>
 
-    {#if settingsTab === 'advanced'}
-      <div class="adv-subtabs" role="tablist" aria-label="Дополнительные настройки">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={advancedTab === 'network'}
-          class="adv-subtab"
-          class:active={advancedTab === 'network'}
-          onclick={() => (advancedTab = 'network')}
-        >
-          <Globe size={14} />
-          <span>Сеть</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={advancedTab === 'integrations'}
-          class="adv-subtab"
-          class:active={advancedTab === 'integrations'}
-          onclick={() => (advancedTab = 'integrations')}
-        >
-          <Sparkles size={14} />
-          <span>Интеграции</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={advancedTab === 'data'}
-          class="adv-subtab"
-          class:active={advancedTab === 'data'}
-          onclick={() => (advancedTab = 'data')}
-        >
-          <History size={14} />
-          <span>Данные</span>
-        </button>
-      </div>
-    {/if}
-
-  {#if settingsTab === 'services'}
+  {#if settingsTab === 'account'}
   {#if sources.length > 1}
   <!-- Выбор активных источников музыки -->
   <div class="service-card">
@@ -1689,7 +1669,7 @@
   {/if}
   {/if}
 
-  {#if settingsTab === 'general'}
+  {#if settingsTab === 'system'}
   <!-- Поведение при закрытии окна и автозапуск -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
@@ -1697,7 +1677,7 @@
         <span class="sc-icon-box"><Shield size={15} /></span>
         <div>
           <div class="net-title">Система и запуск</div>
-          <div class="sc-sub-desc">Закрытие окна, автозапуск и режим работы</div>
+          <div class="sc-sub-desc">Закрытие окна и автозапуск с Windows</div>
         </div>
       </div>
     </div>
@@ -1738,7 +1718,22 @@
           onCheckedChange={toggleAutostart}
         />
       </div>
+    </div>
+  </div>
+  {/if}
 
+  {#if settingsTab === 'performance'}
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Cpu size={15} /></span>
+        <div>
+          <div class="net-title">Производительность и ресурсы</div>
+          <div class="sc-sub-desc">Экономия оперативной памяти и предзагрузка треков</div>
+        </div>
+      </div>
+    </div>
+    <div class="sc-card-body">
       <div class="sc-row">
         <div class="sc-row-info">
           <div class="sc-row-title">Режим экономии ОЗУ и ресурсов</div>
@@ -1750,8 +1745,25 @@
           onCheckedChange={(v) => onRamSaverChange(v)}
         />
       </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Предзагрузка при наведении</div>
+          <div class="sc-row-desc">
+            Прогревать ссылку и начало трека, когда курсор задерживается на нём, чтобы он включался сразу
+          </div>
+        </div>
+        <RadixSwitch
+          checked={behavior.hoverPreload}
+          ariaLabel="Предзагрузка при наведении"
+          onCheckedChange={(v) => updateBehavior({ hoverPreload: v })}
+        />
+      </div>
     </div>
   </div>
+  {/if}
+
+  {#if settingsTab === 'playback'}
 
   <!-- Восстановление после перезапуска -->
   <div class="service-card sc-card">
@@ -1854,7 +1866,7 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'advanced' && advancedTab === 'integrations'}
+  {#if settingsTab === 'playback'}
   <!-- Обход цензуры (FckCensorData) -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
@@ -1918,7 +1930,7 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'services'}
+  {#if settingsTab === 'account'}
   <div class="services-list">
     {#each sources as src (src.source)}
       <div class="service-card">
@@ -2122,7 +2134,7 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'advanced' && advancedTab === 'network'}
+  {#if settingsTab === 'advanced'}
   <!-- Настройки DoH и Spicy Lyrics -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
@@ -2220,7 +2232,7 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'advanced' && advancedTab === 'integrations'}
+  {#if settingsTab === 'system'}
   <!-- Discord Rich Presence (в стиле SoundCloud Desktop) -->
   {@const dcMode = netLyrics.discord_rpc_mode ?? 'track'}
   {@const dcStatus = dcMode === 'activity' ? 'app' : (dcMode === 'artist' && netLyrics.discord_rpc_status === 'track' ? 'artist' : (netLyrics.discord_rpc_status ?? 'app'))}
@@ -3144,7 +3156,7 @@
   />
   {/if}
 
-  {#if settingsTab === 'advanced' && advancedTab === 'data'}
+  {#if settingsTab === 'storage'}
   {@const totalCacheBytes = cacheStats.audioBytes + cacheStats.loudnessBytes}
   {@const limitBytes = cacheStats.limitMb > 0 && cacheStats.limitMb < 999999 ? cacheStats.limitMb * 1024 * 1024 : 0}
   {@const fillPct = limitBytes > 0 ? Math.min(100, Math.round((cacheStats.audioBytes / limitBytes) * 100)) : (cacheStats.audioBytes > 0 ? 18 : 0)}
@@ -3175,16 +3187,36 @@
         </div>
         <div class="cache-row-right">
           <span class="cache-size">{formatBytes(cacheStats.audioBytes)}</span>
-          <button
-            type="button"
-            class="cache-trash-btn"
-            disabled={cacheStats.audioBytes === 0}
-            onclick={handleClearAudioCache}
-            title="Очистить аудиокэш"
-            aria-label="Очистить аудиокэш"
-          >
-            <Trash2 size={14} />
-          </button>
+          {#if confirmClearCache}
+            <button
+              type="button"
+              class="btn-sm danger-confirm"
+              onclick={async () => {
+                confirmClearCache = false;
+                await handleClearAudioCache();
+              }}
+            >
+              Подтвердить
+            </button>
+            <button
+              type="button"
+              class="btn-sm"
+              onclick={() => (confirmClearCache = false)}
+            >
+              Отмена
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="cache-trash-btn"
+              disabled={cacheStats.audioBytes === 0}
+              onclick={() => (confirmClearCache = true)}
+              title="Очистить аудиокэш"
+              aria-label="Очистить аудиокэш"
+            >
+              <Trash2 size={14} />
+            </button>
+          {/if}
         </div>
       </div>
 
@@ -3209,20 +3241,6 @@
           <Download size={12} class={cachingLikes ? 'spin' : ''} />
           <span>{cachingLikes ? 'Загрузка...' : 'Скачать'}</span>
         </button>
-      </div>
-
-      <div class="sc-row">
-        <div class="sc-row-info">
-          <div class="sc-row-title">Предзагрузка при наведении</div>
-          <div class="sc-row-desc">
-            Прогревать ссылку и начало трека, когда курсор задерживается на нём, чтобы он включался сразу
-          </div>
-        </div>
-        <RadixSwitch
-          checked={behavior.hoverPreload}
-          ariaLabel="Предзагрузка при наведении"
-          onCheckedChange={(v) => updateBehavior({ hoverPreload: v })}
-        />
       </div>
     </div>
   </div>
@@ -3415,7 +3433,6 @@
           class="btn-sm"
           onclick={() => {
             settingsTab = 'advanced';
-            advancedTab = 'network';
             void handleRunNetCheck();
           }}
         >
@@ -4756,13 +4773,19 @@
   }
 
   .service-card {
-    background: rgba(255, 240, 236, 0.025);
-    border: 1px solid rgba(255, 240, 236, 0.08);
+    background: rgba(255, 240, 236, 0.02);
+    border: 1px solid rgba(255, 240, 236, 0.06);
     border-radius: 16px;
     padding: 18px 20px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .danger-confirm {
+    border-color: color-mix(in srgb, #ef4444 55%, transparent);
+    background: color-mix(in srgb, #ef4444 18%, transparent);
+    color: #fca5a5;
   }
 
   :is(button, [role='button']):focus:not(:focus-visible) {

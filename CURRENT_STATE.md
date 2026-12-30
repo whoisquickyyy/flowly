@@ -2,9 +2,14 @@
 
 ## Current State
 - **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Phase 4.1 + Left Column Refinement completed and verified on `desktop-silk`.
+- **Phase**: Now Playing Final Polish & Phase 4.1 Silk Settings completed and verified on `desktop-silk` (Now Playing composition approved & locked).
 
 ## Implemented & Verified
+- **Now Playing Final Polish (`DetailsView.svelte`)**:
+  - Added 14–15px breathing room above and below «Продолжить слушать», increased Медиатека shortcut icons (`19px`) and labels (`13.5px` / `12px`) by ~18%, tightened `.np-version` under the track title, and eliminated residual mouse-click focus outlines on Wave Settings buttons while preserving `:focus-visible`.
+
+- **Phase 4.1 Silk Settings (`SettingsView.svelte`)**:
+  - Reorganized settings into 9 Silk categories (`Аккаунт и источники`, `Внешний вид`, `Воспроизведение`, `Звук и AutoMix`, `Производительность`, `Хранилище и кэш`, `Система и интеграции`, `О приложении`, `Расширенные настройки`) with `Unbounded` headings, Silk surfaces, collapsible Developer Tools, and 2-step confirmation for destructive cache clearing.
 - **Left Column Refinement (`DetailsView.svelte`, `App.svelte`)**:
   - Centered «Моя волна» strictly on the dial/column axis with independent absolute-positioned reset & settings buttons.
   - Added «Продолжить слушать» block between Wave CTA and Медиатека showing 3 square real recent album/playlist covers in one row (deduplicated by canonical ID, hidden when history is empty, zero extra RAF/polling/network requests).

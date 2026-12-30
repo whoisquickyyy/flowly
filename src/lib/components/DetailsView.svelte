@@ -1783,6 +1783,7 @@
                   class="wave-set-pill"
                   class:active={selectedSeeds[g.name] === o.seed}
                   title={o.name}
+                  onmousedown={(e) => e.preventDefault()}
                   onclick={() => toggleWaveSeed(g.name, o.seed)}
                 >
                   {o.name}
@@ -1915,6 +1916,7 @@
               <button
                 type="button"
                 class="wave-gear"
+                onmousedown={(e) => e.preventDefault()}
                 onclick={onResetWave}
                 title="Сбросить волну"
                 aria-label="Сбросить волну"
@@ -1926,6 +1928,7 @@
               type="button"
               class="wave-gear"
               class:on={showWaveSettings}
+              onmousedown={(e) => e.preventDefault()}
               onclick={() => (showWaveSettings = !showWaveSettings)}
               title="Настройки волны"
               aria-label="Настройки волны"
@@ -2026,7 +2029,7 @@
                 onclick={() => onOpenLibrary()}
                 title="Открыть любимые треки"
               >
-                <span class="silk-lib-ico"><Heart size={16} /></span>
+                <span class="silk-lib-ico"><Heart size={19} /></span>
                 <span class="silk-lib-lbl">Любимые</span>
                 <span class="silk-lib-cnt">{likedTracks.length}</span>
               </button>
@@ -2036,7 +2039,7 @@
                 onclick={() => onOpenPlaylists()}
                 title="Открыть плейлисты"
               >
-                <span class="silk-lib-ico"><ListMusic size={16} /></span>
+                <span class="silk-lib-ico"><ListMusic size={19} /></span>
                 <span class="silk-lib-lbl">Плейлисты</span>
                 <span class="silk-lib-cnt">{totalPlaylistsCount ?? localPlaylists.length}</span>
               </button>
@@ -2047,7 +2050,7 @@
                 onclick={playRandomFromCollection}
                 title="Включить случайный трек из вашей коллекции"
               >
-                <span class="silk-lib-ico"><Shuffle size={16} /></span>
+                <span class="silk-lib-ico"><Shuffle size={19} /></span>
                 <span class="silk-lib-lbl">Случайный</span>
               </button>
             </div>
@@ -3942,8 +3945,9 @@
     color: var(--text-muted);
     text-align: center;
     letter-spacing: 0.01em;
-    margin-top: -4px;
-    margin-bottom: clamp(6px, 0.9vh, 10px);
+    line-height: 1.15;
+    margin-top: clamp(-10px, -0.9vh, -6px);
+    margin-bottom: clamp(8px, 1vh, 12px);
     max-width: min(560px, 100%);
     white-space: nowrap;
     overflow: hidden;
@@ -5708,8 +5712,9 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    margin-top: 6px;
-    padding-top: 12px;
+    margin-top: 14px;
+    padding-top: 15px;
+    padding-bottom: 14px;
     border-top: 1px solid rgba(255, 240, 236, 0.08);
     flex-shrink: 0;
   }
@@ -5777,8 +5782,8 @@
     display: flex;
     flex-direction: column;
     gap: 10px;
-    margin-top: 6px;
-    padding-top: 12px;
+    margin-top: 2px;
+    padding-top: 14px;
     border-top: 1px solid rgba(255, 240, 236, 0.08);
     flex-shrink: 0;
   }
@@ -5827,7 +5832,7 @@
   }
 
   .silk-lib-lbl {
-    font-size: 11.5px;
+    font-size: 13.5px;
     font-weight: 600;
     white-space: nowrap;
     overflow: hidden;
@@ -5836,13 +5841,23 @@
   }
 
   .silk-lib-cnt {
-    font-size: 10.5px;
+    font-size: 12px;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
   }
 
-  .silk-left button:focus:not(:focus-visible) {
+  .silk-left button:focus:not(:focus-visible),
+  .wave-gear:focus:not(:focus-visible),
+  .wave-set-pill:focus:not(:focus-visible) {
     outline: none;
+    box-shadow: none;
+  }
+
+  .silk-left button:focus-visible,
+  .wave-gear:focus-visible,
+  .wave-set-pill:focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
+    outline-offset: 2px;
   }
 
   .silk-lib-count {
