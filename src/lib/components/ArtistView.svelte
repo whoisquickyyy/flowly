@@ -1842,7 +1842,13 @@
 
   .ribbon .release-card {
     flex: 0 0 156px;
+    width: 156px;
+    min-width: 156px;
+    max-width: 156px;
+    overflow: hidden;
     scroll-snap-align: start;
+    content-visibility: visible;
+    contain-intrinsic-size: auto;
   }
 
   .releases-grid {

@@ -895,7 +895,7 @@
               <button type="button" class="sec-more" onclick={() => (typeFilter = 'artists')}>Все</button>
             {/if}
           </div>
-          <div class="h-ribbon">
+          <div class="h-ribbon silk-ribbon">
             {#each foundArtists.slice(0, 12) as art (`${art.id}-${art.name}`)}
               <button type="button" class="artist-card ribbon-item" onclick={() => onOpenArtist?.(art.name)}>
                 <div class="artist-photo-wrap">
@@ -923,10 +923,10 @@
               <button type="button" class="sec-more" onclick={() => (typeFilter = 'albums')}>Все</button>
             {/if}
           </div>
-          <div class="h-ribbon">
+          <div class="h-ribbon silk-ribbon">
             {#each foundAlbums.slice(0, 12) as alb (`${alb.id}-${alb.artist}|${alb.title}`)}
               <div
-                class="square-card ribbon-card"
+                class="square-card silk-ribbon-card ribbon-card"
                 role="button"
                 tabindex="0"
                 onclick={() => onOpenAlbum?.(alb.artist, alb.title)}
@@ -937,7 +937,7 @@
                   }
                 }}
               >
-                <div class="sc-art">
+                <div class="sc-art silk-square-art">
                   {#if alb.artwork}
                     <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
                   {:else}
@@ -965,10 +965,10 @@
               <button type="button" class="sec-more" onclick={() => (typeFilter = 'playlists')}>Все</button>
             {/if}
           </div>
-          <div class="h-ribbon">
+          <div class="h-ribbon silk-ribbon">
             {#each foundPlaylists.slice(0, 12) as pl (pl.id)}
-              <button type="button" class="square-card ribbon-card" onclick={() => onOpenPlaylist?.(pl.id)}>
-                <div class="sc-art">
+              <button type="button" class="square-card silk-ribbon-card ribbon-card" onclick={() => onOpenPlaylist?.(pl.id)}>
+                <div class="sc-art silk-square-art">
                   {#if pl.artwork}
                     <img src={pl.artwork} alt={pl.title} loading="lazy" decoding="async" />
                   {:else}

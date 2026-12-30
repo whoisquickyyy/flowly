@@ -3,6 +3,7 @@
   import ArtistLinks from './ArtistLinks.svelte';
   import SilkContextMenu from './SilkContextMenu.svelte';
   import { splitTrackTitle } from '../trackTitle';
+  import { formatGenre } from '../genres';
   import {
     extractCoverPalette,
     normalizeAccentHex,
@@ -115,7 +116,23 @@
 
   const resolvedArtist = $derived(artist || tracks[0]?.artist || '');
   const resolvedYear = $derived(year ?? tracks.find((t) => t.releaseYear)?.releaseYear ?? null);
-  const resolvedGenre = $derived(genre ?? tracks.find((t) => t.genre)?.genre ?? null);
+  const resolvedGenre = $derived(formatGenre(genre ?? tracks.find((t) => t.genre)?.genre ?? null));
+
+  function hscroll(node: HTMLElement) {
+    const onWheel = (e: WheelEvent) => {
+      if (node.scrollWidth <= node.clientWidth) return;
+      if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
+        e.preventDefault();
+        node.scrollLeft += e.deltaY;
+      }
+    };
+    node.addEventListener('wheel', onWheel, { passive: false });
+    return {
+      destroy() {
+        node.removeEventListener('wheel', onWheel);
+      },
+    };
+  }
 
   const totalDurationSec = $derived(tracks.reduce((acc, t) => acc + (t.duration || 0), 0));
 
@@ -418,14 +435,14 @@
         {#if otherReleases.length > 0}
           <section class="album-more-section">
             <h2 class="album-section-heading">Другие релизы исполнителя</h2>
-            <div class="album-more-grid">
-              {#each otherReleases.slice(0, 6) as rel (rel.id)}
+            <div class="album-more-grid silk-ribbon" use:hscroll>
+              {#each otherReleases.slice(0, 10) as rel (rel.id)}
                 <button
                   type="button"
-                  class="more-rel-card"
+                  class="more-rel-card silk-ribbon-card"
                   onclick={() => onOpenOtherRelease?.(rel)}
                 >
-                  <div class="more-rel-cover">
+                  <div class="more-rel-cover silk-square-art">
                     {#if rel.artwork}
                       <img src={rel.artwork} alt={rel.title} loading="lazy" decoding="async" />
                     {:else}
@@ -502,33 +519,6 @@
               {/if}
             </dl>
           </div>
-
-          {#if otherReleases.length > 0}
-            <div class="album-aside-releases">
-              <div class="aside-heading">Ещё у артиста</div>
-              <div class="aside-rel-list">
-                {#each otherReleases.slice(0, 4) as rel (rel.id)}
-                  <button
-                    type="button"
-                    class="aside-rel-item"
-                    onclick={() => onOpenOtherRelease?.(rel)}
-                  >
-                    {#if rel.artwork}
-                      <img src={rel.artwork} alt={rel.title} loading="lazy" decoding="async" />
-                    {:else}
-                      <span class="aside-rel-empty"><Disc3 size={16} /></span>
-                    {/if}
-                    <div class="aside-rel-meta">
-                      <span class="aside-rel-title">{rel.title}</span>
-                      <span class="aside-rel-sub">
-                        {formatReleaseLabel(rel.releaseType)}{#if rel.year} · {rel.year}{/if}
-                      </span>
-                    </div>
-                  </button>
-                {/each}
-              </div>
-            </div>
-          {/if}
         </aside>
       {/if}
     </div>
@@ -801,18 +791,7 @@
     color: var(--silk-text-primary, var(--text-primary));
   }
 
-  .album-more-grid {
-    display: flex;
-    gap: 14px;
-    overflow-x: auto;
-    scroll-snap-type: x proximity;
-    padding-bottom: 6px;
-    scrollbar-width: thin;
-  }
-
   .more-rel-card {
-    flex: 0 0 152px;
-    scroll-snap-align: start;
     display: flex;
     flex-direction: column;
     gap: 6px;
@@ -825,19 +804,12 @@
   }
 
   .more-rel-cover {
-    width: 100%;
-    aspect-ratio: 1;
     border-radius: 12px;
-    overflow: hidden;
     background: var(--silk-bg-surface, var(--bg-surface));
     border: 1px solid rgba(255, 240, 236, 0.06);
   }
 
   .more-rel-cover img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
     transition: transform 280ms var(--silk-ease, ease);
   }
 
@@ -854,6 +826,7 @@
   }
 
   .more-rel-title {
+    width: 100%;
     font-size: 12.5px;
     font-weight: 600;
     color: var(--silk-text-primary, var(--text-primary));
@@ -863,8 +836,12 @@
   }
 
   .more-rel-sub {
+    width: 100%;
     font-size: 11px;
     color: var(--silk-text-muted, var(--text-muted));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .album-atmo {
