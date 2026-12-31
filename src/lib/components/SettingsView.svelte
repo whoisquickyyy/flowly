@@ -43,7 +43,6 @@
 
   type SettingsTabId = 'account' | 'appearance' | 'playback' | 'sound' | 'performance' | 'storage' | 'system' | 'about' | 'advanced';
   type LegacyInitialTab = SettingsTabId | 'general' | 'services' | 'network' | 'integrations' | 'data';
-  type AdvancedSubTab = 'network' | 'integrations' | 'data';
 
   interface Props {
     sources: SourceStatus[];
@@ -737,7 +736,7 @@
     );
   });
 
-  const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; sub?: AdvancedSubTab; devTools?: boolean; kw: string }[] = [
+  const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; devTools?: boolean; kw: string }[] = [
     { title: 'Профиль Flowly и друзья', path: 'Аккаунт и источники', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
     { title: 'Подключение Яндекс Музыки', path: 'Аккаунт и источники', tab: 'account', kw: 'яндекс вход токен площадки сервисы подключения' },
     { title: 'Масштаб и шрифт интерфейса', path: 'Внешний вид', tab: 'appearance', kw: 'масштаб zoom размер шрифт inter manrope jetbrains' },
@@ -3264,14 +3263,13 @@
           <div class="sc-row-desc">Первыми удаляются треки, которые вы дольше всего не слушали</div>
         </div>
         <div class="cache-slider-wrap">
-          <input
-            type="range"
-            min="0"
-            max={CACHE_LIMIT_STEPS.length - 1}
-            step="1"
+          <RadixSlider
             value={cacheStepIdx}
-            aria-label="Лимит аудиокэша"
-            oninput={(e) => handleCacheLimitStep(Number((e.target as HTMLInputElement).value))}
+            min={0}
+            max={CACHE_LIMIT_STEPS.length - 1}
+            step={1}
+            ariaLabel="Лимит аудиокэша"
+            onValueChange={handleCacheLimitStep}
           />
           <div class="cache-slider-labels">
             <span>Выкл</span>
@@ -3859,15 +3857,21 @@
               <span class="setting-hint">Force Recipe, Preview/Replay, Export WAV, Loop &amp; LUFS</span>
             </div>
             <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <select class="btn-sm" bind:value={labForceRecipe} aria-label="Force Recipe">
-                <option value="Auto">Auto</option>
-                <option value="SmoothFade">SmoothFade</option>
-                <option value="HarmonicBlend">HarmonicBlend</option>
-                <option value="PhraseBassSwap">PhraseBassSwap</option>
-                <option value="VocalPocketLoop">VocalPocketLoop</option>
-                <option value="DropSwap">DropSwap</option>
-                <option value="EchoOutWash">EchoOutWash</option>
-              </select>
+              <div style="min-width: 165px;">
+                <RadixSelect
+                  value={labForceRecipe}
+                  options={[
+                    { value: 'Auto', label: 'Auto' },
+                    { value: 'SmoothFade', label: 'SmoothFade' },
+                    { value: 'HarmonicBlend', label: 'HarmonicBlend' },
+                    { value: 'PhraseBassSwap', label: 'PhraseBassSwap' },
+                    { value: 'VocalPocketLoop', label: 'VocalPocketLoop' },
+                    { value: 'DropSwap', label: 'DropSwap' },
+                    { value: 'EchoOutWash', label: 'EchoOutWash' },
+                  ]}
+                  onValueChange={(v) => (labForceRecipe = v)}
+                />
+              </div>
               <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(false)}>
                 {labBusy ? tr('Рендер...', 'Rendering...') : 'Preview'}
               </button>
@@ -4663,12 +4667,8 @@
   .cache-slider-wrap {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-  }
-
-  .cache-slider-wrap input[type='range'] {
-    width: 100%;
-    cursor: pointer;
+    gap: 8px;
+    padding-top: 4px;
   }
 
   .cache-slider-labels {
@@ -4684,41 +4684,10 @@
     background: var(--border-subtle);
   }
 
-  .adv-subtabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px;
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    margin-bottom: 12px;
-    width: fit-content;
-  }
-
-  .adv-subtab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 7px 14px;
-    border: none;
-    border-radius: 9px;
-    background: transparent;
+  .setting-hint {
+    font-size: 11px;
     color: var(--text-muted);
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-
-  .adv-subtab:hover:not(.active) {
-    color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.05);
-  }
-
-  .adv-subtab.active {
-    background: rgba(255, 255, 255, 0.11);
-    color: var(--text-primary);
+    line-height: 1.35;
   }
 
   .settings-sec-note {
@@ -4909,6 +4878,13 @@
     background: var(--bg-graphite);
     color: var(--text-primary);
     font-size: 12px;
+    transition: border-color var(--dur-silk-fast) var(--silk-ease), box-shadow var(--dur-silk-fast) var(--silk-ease);
+  }
+
+  .auth-row input:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
   }
 
   .btn-accent {
@@ -4919,10 +4895,11 @@
     border-radius: var(--radius-sm);
     border: none;
     background: var(--accent);
-    color: #111215;
+    color: var(--on-accent, #151214);
     font-size: 12px;
     font-weight: 700;
     cursor: pointer;
+    transition: filter var(--dur-silk-fast) var(--silk-ease), transform var(--dur-silk-fast) var(--silk-ease);
   }
 
   .btn-sm {
@@ -4947,60 +4924,12 @@
     color: #fb7185;
   }
 
-  .proxy-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
   .row-lbl {
     display: inline-flex;
     align-items: center;
     gap: 5px;
     font-size: 12px;
     color: var(--text-secondary);
-  }
-
-  .mode-pills {
-    display: flex;
-    gap: 4px;
-  }
-
-  .mode-pills button {
-    padding: 4px 9px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    cursor: pointer;
-  }
-
-  .mode-pills button.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    border-color: var(--border-strong);
-  }
-
-  .p-host,
-  .p-port {
-    padding: 5px 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-graphite);
-    color: var(--text-primary);
-    font-size: 12px;
-  }
-
-  .p-host {
-    width: 120px;
-  }
-
-  .p-port {
-    width: 72px;
   }
 
   .caps-row {
@@ -5074,6 +5003,12 @@
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
+  }
+
+  @media (max-width: 720px) {
+    .doh-grid {
+      grid-template-columns: 1fr;
+    }
   }
 
   .doh-card {
@@ -5159,13 +5094,11 @@
     border: 1px solid var(--glass-border);
     background: var(--glass-pill-bg);
     box-shadow: var(--glass-highlight);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.14s ease;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), border-color var(--dur-silk-fast) var(--silk-ease), color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .src-toggle-pill.on {
