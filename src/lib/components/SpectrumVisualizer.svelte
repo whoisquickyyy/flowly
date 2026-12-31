@@ -44,7 +44,7 @@
       if (!cachedGrad || cachedGradH !== h || cachedGradColor !== accentColor) {
         const g = ctx.createLinearGradient(0, 0, 0, h);
         g.addColorStop(0, accentColor);
-        g.addColorStop(1, 'rgba(255,255,255,0.12)');
+        g.addColorStop(1, 'rgba(255, 240, 236, 0.12)');
         cachedGrad = g;
         cachedGradH = h;
         cachedGradColor = accentColor;

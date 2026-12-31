@@ -3097,7 +3097,6 @@
         <div class="sc-seg" role="radiogroup" aria-label="Режим перехода">
           <button type="button" class="sc-seg-item" data-active={mix.preset === 'auto' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'auto' })}>Auto</button>
           <button type="button" class="sc-seg-item" data-active={mix.preset === 'fade' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'fade' })}>Fade</button>
-          <button type="button" class="sc-seg-item" data-active={mix.preset === 'rise' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'rise' })}>Rise</button>
         </div>
       </div>
       <div class="sc-row" class:sc-row-disabled={!mix.enabled || mix.preset === 'auto'}>

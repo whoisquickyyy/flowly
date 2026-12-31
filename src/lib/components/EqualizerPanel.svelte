@@ -675,7 +675,7 @@
               <stop offset="100%" stop-color={accentColor} stop-opacity="0.0" />
             </linearGradient>
           </defs>
-          <line x1="0" y1="70" x2="600" y2="70" stroke="rgba(255,255,255,0.08)" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
+          <line x1="0" y1="70" x2="600" y2="70" stroke="rgba(255,240,236,0.1)" stroke-dasharray="4 4" vector-effect="non-scaling-stroke" />
           <path d={svgAreaPath} fill="url(#eqAreaGrad)" />
           <path d={svgPath} fill="none" stroke={accentColor} stroke-width="2.2" opacity="0.92" vector-effect="non-scaling-stroke" />
         </svg>
@@ -925,8 +925,20 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+    max-width: 1120px;
+    margin: 0 auto;
+    padding-bottom: 104px;
     min-width: 0;
     overflow-x: hidden;
+  }
+
+  .eq-page :is(button, input, textarea):focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  .eq-page :is(button, input, textarea):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+    outline-offset: 2px;
   }
 
   .top-row {
@@ -946,29 +958,32 @@
   .eq-icon {
     width: 42px;
     height: 42px;
-    border-radius: 12px;
+    border-radius: var(--radius-md);
     display: grid;
     place-items: center;
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    color: var(--text-primary);
-    border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 240, 236, 0.04));
+    color: var(--accent-text, var(--accent));
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
   }
 
   .title-block h2 {
-    font-size: 17px;
-    font-weight: 700;
+    font-family: var(--font-display);
+    font-size: 20px;
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
 
   .title-block p {
     font-size: 12px;
     color: var(--text-secondary);
-    margin-top: 2px;
+    margin-top: 3px;
   }
 
   .top-actions {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-wrap: wrap;
   }
 
   .toggle-pill,
@@ -976,31 +991,34 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 13px;
-    border-radius: 10px;
+    padding: 8px 14px;
+    border-radius: 999px;
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
     border: 1px solid var(--border-subtle);
-    background: var(--bg-surface);
+    background: var(--glass-pill-bg);
     color: var(--text-secondary);
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), border-color var(--dur-silk-fast) var(--silk-ease), color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .toggle-pill.active {
     background: var(--accent);
-    color: #09090d;
+    color: var(--on-accent, #151214);
     border-color: transparent;
   }
 
-  .reset-btn:hover {
+  .reset-btn:hover,
+  .toggle-pill:not(.active):hover {
     color: var(--text-primary);
-    background: var(--bg-elevated);
+    background: var(--glass-pill-hover);
+    border-color: var(--border-strong);
   }
 
   .spectrum-card {
     padding: 14px 16px;
-    border-radius: 14px;
-    background: var(--bg-surface);
+    border-radius: var(--radius-md);
+    background: rgba(255, 240, 236, 0.025);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
@@ -1011,8 +1029,8 @@
     height: 64px;
     display: grid;
     place-items: center;
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.03);
+    border-radius: var(--radius-sm);
+    background: rgba(255, 240, 236, 0.03);
     border: 1px dashed var(--border-subtle);
     color: var(--text-secondary);
     font-size: 11px;
@@ -1102,14 +1120,12 @@
     border-radius: 999px;
     font-size: 12px;
     font-weight: 500;
-    border: 1px solid var(--glass-border);
+    border: 1px solid var(--border-subtle);
     background: var(--glass-pill-bg);
     box-shadow: var(--glass-highlight);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
     color: var(--text-secondary);
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), border-color var(--dur-silk-fast) var(--silk-ease), color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .preset-chip:hover {
@@ -1118,21 +1134,19 @@
   }
 
   .preset-chip.active {
-    background: color-mix(in srgb, var(--accent) 22%, transparent);
-    border-color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 20%, rgba(255, 240, 236, 0.04));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     color: var(--text-primary);
   }
 
   .eq-board {
     position: relative;
     padding: 18px 16px;
-    border-radius: 16px;
-    background: var(--glass-bg);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    border: 1px solid var(--glass-border);
+    border-radius: var(--radius-lg);
+    background: rgba(255, 240, 236, 0.025);
+    border: 1px solid var(--border-subtle);
     box-shadow: var(--glass-highlight);
-    transition: opacity 0.2s ease;
+    transition: opacity var(--dur-silk-base) var(--silk-ease);
   }
 
   .curve-wrap {
@@ -1187,8 +1201,8 @@
 
   .preamp-col {
     padding: 18px 8px;
-    border-radius: 14px;
-    background: var(--bg-surface);
+    border-radius: var(--radius-lg);
+    background: rgba(255, 240, 236, 0.025);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
@@ -1198,9 +1212,9 @@
   }
 
   .apo-card {
-    padding: 12px 14px;
-    border-radius: 12px;
-    background: var(--bg-surface);
+    padding: 14px 16px;
+    border-radius: var(--radius-md);
+    background: rgba(255, 240, 236, 0.025);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
@@ -1219,9 +1233,9 @@
   .apo-area {
     width: 100%;
     padding: 8px 10px;
-    border-radius: 8px;
+    border-radius: var(--radius-sm);
     border: 1px solid var(--border-subtle);
-    background: rgba(10, 10, 14, 0.7);
+    background: var(--bg-graphite);
     color: var(--text-primary);
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 11.5px;
@@ -1270,13 +1284,13 @@
   }
 
   .mix-card {
-    padding: 14px 16px;
-    border-radius: 14px;
-    background: var(--bg-surface);
+    padding: 16px 18px;
+    border-radius: var(--radius-lg);
+    background: rgba(255, 240, 236, 0.025);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
-    gap: 12px;
+    gap: 14px;
   }
 
   .mix-head {
@@ -1329,27 +1343,71 @@
     color: var(--text-muted);
   }
 
-        .mix-presets-row {
+  .rg-lbl {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .eq-seg-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: 999px;
+    background: rgba(255, 240, 236, 0.04);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .eq-seg-btn {
+    padding: 5px 12px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), color var(--dur-silk-fast) var(--silk-ease);
+  }
+
+  .eq-seg-btn:hover:not(.active) {
+    color: var(--text-primary);
+    background: var(--glass-pill-bg);
+  }
+
+  .eq-seg-btn.active {
+    background: var(--accent);
+    color: var(--on-accent, #151214);
+  }
+
+  .mix-presets-row {
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
     gap: 8px;
   }
 
   .mix-preset-btn {
-    padding: 8px 10px;
-    border-radius: 10px;
+    padding: 10px 12px;
+    border-radius: var(--radius-md);
     border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.02);
+    background: rgba(255, 240, 236, 0.02);
     text-align: left;
     cursor: pointer;
     display: flex;
     flex-direction: column;
     gap: 2px;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), border-color var(--dur-silk-fast) var(--silk-ease);
+  }
+
+  .mix-preset-btn:hover:not(.active) {
+    background: rgba(255, 240, 236, 0.045);
+    border-color: var(--border-strong);
   }
 
   .mix-preset-btn.active {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 14%, var(--bg-elevated));
+    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 240, 236, 0.03));
   }
 
   .mp-name {
@@ -1389,8 +1447,8 @@
 
   .feat-card {
     padding: 14px 16px;
-    border-radius: 14px;
-    background: var(--bg-surface);
+    border-radius: var(--radius-md);
+    background: rgba(255, 240, 236, 0.025);
     border: 1px solid var(--border-subtle);
     display: flex;
     flex-direction: column;
@@ -1401,12 +1459,17 @@
 
   .feat-card.toggleable {
     cursor: pointer;
-    transition: border-color 0.15s ease, background 0.15s ease;
+    transition: border-color var(--dur-silk-fast) var(--silk-ease), background-color var(--dur-silk-fast) var(--silk-ease);
+  }
+
+  .feat-card.toggleable:hover:not(.on) {
+    background: rgba(255, 240, 236, 0.045);
+    border-color: var(--border-strong);
   }
 
   .feat-card.toggleable.on {
     border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    background: color-mix(in srgb, var(--accent) 10%, var(--bg-surface));
+    background: color-mix(in srgb, var(--accent) 11%, rgba(255, 240, 236, 0.03));
   }
 
   .feat-top {
@@ -1435,13 +1498,13 @@
     font-weight: 700;
     padding: 3px 8px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
+    background: var(--glass-pill-bg);
     color: var(--text-secondary);
   }
 
   .feat-card.toggleable.on .switch-dot {
     background: var(--accent);
-    color: #09090d;
+    color: var(--on-accent, #151214);
   }
 
   .vibe-seg-row {
@@ -1449,9 +1512,9 @@
     grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 4px;
     padding: 3px;
-    border-radius: 10px;
-    background: rgba(0, 0, 0, 0.24);
-    border: 1px solid rgba(255, 255, 255, 0.06);
+    border-radius: var(--radius-sm);
+    background: var(--bg-graphite);
+    border: 1px solid var(--border-subtle);
   }
 
   .vibe-seg-btn {
@@ -1459,16 +1522,16 @@
     border-radius: 7px;
     border: none;
     background: transparent;
-    color: var(--muted, #8e8e98);
+    color: var(--text-muted);
     font-size: 11px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.14s ease;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .vibe-seg-btn.on {
     background: var(--accent);
-    color: #09090d;
+    color: var(--on-accent, #151214);
   }
 
   .feat-card p {
@@ -1478,12 +1541,10 @@
   }
 
   .autoeq-card {
-    padding: 12px 14px;
-    border-radius: 14px;
-    background: var(--glass-bg);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    border: 1px solid var(--glass-border);
+    padding: 14px 16px;
+    border-radius: var(--radius-md);
+    background: rgba(255, 240, 236, 0.025);
+    border: 1px solid var(--border-subtle);
     box-shadow: var(--glass-highlight);
     display: flex;
     flex-direction: column;
@@ -1516,9 +1577,9 @@
     align-items: center;
     gap: 8px;
     padding: 7px 10px;
-    border-radius: 10px;
-    border: 1px solid var(--glass-border);
-    background: rgba(10, 10, 14, 0.55);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-graphite);
     color: var(--text-muted);
   }
 
@@ -1613,7 +1674,7 @@
 
   .autoeq-saved-chip.active,
   .autoeq-saved-pill.active {
-    background: color-mix(in srgb, var(--accent) 18%, rgba(255, 255, 255, 0.06));
+    background: color-mix(in srgb, var(--accent) 18%, rgba(255, 240, 236, 0.05));
     border-color: color-mix(in srgb, var(--accent) 55%, transparent);
     color: var(--text-primary);
   }
@@ -1652,8 +1713,8 @@
     justify-content: space-between;
     gap: 10px;
     padding: 7px 10px;
-    border-radius: 9px;
-    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 255, 255, 0.04));
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 240, 236, 0.04));
     border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
     font-size: 11.5px;
     color: var(--text-primary);
