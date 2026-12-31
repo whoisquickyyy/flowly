@@ -1754,18 +1754,6 @@
     gap: 18px;
   }
 
-  /* Focus-visible only */
-  button:focus:not(:focus-visible),
-  input:focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  button:focus-visible,
-  input:focus-visible {
-    outline: 2px solid var(--profile-accent);
-    outline-offset: 2px;
-  }
-
   /* Silk Hero */
   .silk-hero {
     position: relative;

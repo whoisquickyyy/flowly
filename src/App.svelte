@@ -6655,15 +6655,6 @@
     user-select: none;
   }
 
-  .mini-player-shell :is(button):focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  .mini-player-shell :is(button):focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
-    outline-offset: 2px;
-  }
-
   .mini-art-wrap {
     flex-shrink: 0;
   }
@@ -7458,22 +7449,10 @@
   }
 
   .tb-mini-track:focus,
-  .tb-mini-track:focus:not(:focus-visible),
   .tb-c-btn:focus,
-  .tb-c-btn:focus:not(:focus-visible),
   .tb-play-btn:focus,
-  .tb-play-btn:focus:not(:focus-visible),
-  .tb-mini-progress:focus,
-  .tb-mini-progress:focus:not(:focus-visible) {
+  .tb-mini-progress:focus {
     outline: none;
-  }
-
-  .tb-mini-track:focus-visible,
-  .tb-c-btn:focus-visible,
-  .tb-play-btn:focus-visible,
-  .tb-mini-progress:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 75%, white);
   }
 
   .tb-mini-art {
@@ -7769,15 +7748,6 @@
   .update-close-btn:hover:not(:disabled) {
     background: rgba(255, 255, 255, 0.08);
     color: var(--text-primary);
-  }
-
-  .update-close-btn:focus-visible,
-  .update-lang-switch button:focus-visible,
-  .update-gh-link:focus-visible,
-  .update-later-btn:focus-visible,
-  .update-now-btn:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
   }
 
   .update-progress-wrap {

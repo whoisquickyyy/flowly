@@ -83,25 +83,23 @@ input[type='range'] {
   accent-color: var(--accent);
 }
 
-:focus:not(:focus-visible) {
+/* Global Silk Focus Policy:
+   - Never show visual focus rings on mouse/pointer/touch interaction.
+   - Show a single minimalist Silk indicator only during keyboard navigation. */
+:focus:not(:focus-visible),
+html[data-input-modality='pointer'] :is(button, a, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [tabindex]):focus,
+html[data-input-modality='pointer'] :is(button, a, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [tabindex]):focus-visible {
   outline: none !important;
 }
 
-button:focus:not(:focus-visible),
-[role='button']:focus:not(:focus-visible),
-[role='slider']:focus:not(:focus-visible),
-a:focus:not(:focus-visible) {
-  outline: none !important;
-  box-shadow: none;
-}
-
-button:focus-visible,
-[role='button']:focus-visible,
-[role='slider']:focus-visible,
-a:focus-visible,
-input:not([type='range']):focus-visible {
-  outline: 1.5px solid color-mix(in srgb, var(--accent) 82%, white);
+html[data-input-modality='keyboard'] :is(button, a, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [tabindex]):focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--accent) 55%, transparent);
   outline-offset: 2px;
+}
+
+input:not([type='range']):focus-visible,
+textarea:focus-visible {
+  outline: none;
 }
 
 input[type='range']:focus-visible {

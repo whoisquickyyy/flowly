@@ -242,22 +242,8 @@
     transition: color var(--dur-silk-fast, 145ms) ease, transform var(--dur-silk-fast, 145ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1));
   }
 
-  .dock-btn:focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  .dock-btn:hover {
-    color: var(--text-primary);
-    transform: translateY(-2px);
-  }
-
   .dock-btn.active {
     color: var(--accent-text, var(--accent));
-  }
-
-  .dock-btn:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
   }
 
   .dock-ico {

@@ -1041,16 +1041,6 @@
     transition: background-color 140ms var(--silk-ease, ease);
   }
 
-  .album-track-row:focus,
-  .album-track-row:focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  .album-track-row:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--album-accent) 75%, white);
-  }
-
   .album-track-row:hover {
     background: rgba(255, 245, 242, 0.05);
   }

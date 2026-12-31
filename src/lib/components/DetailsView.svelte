@@ -5821,20 +5821,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .silk-left button:focus:not(:focus-visible),
-  .wave-gear:focus:not(:focus-visible),
-  .wave-set-pill:focus:not(:focus-visible) {
-    outline: none;
-    box-shadow: none;
-  }
-
-  .silk-left button:focus-visible,
-  .wave-gear:focus-visible,
-  .wave-set-pill:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
-    outline-offset: 2px;
-  }
-
   .silk-lib-count {
     font-size: 12px;
     color: var(--text-muted);

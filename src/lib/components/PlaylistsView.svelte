@@ -1789,39 +1789,6 @@
     color: #fb7185;
   }
 
-  /* Focus-visible only (no sticky outline after mouse clicks) */
-  .pl-row:focus:not(:focus-visible),
-  .pl-item:focus:not(:focus-visible),
-  .pl-folder-head:focus:not(:focus-visible),
-  .pl-add-toggle:focus:not(:focus-visible),
-  .pl-filter-pills button:focus:not(:focus-visible),
-  .btn-hero-play:focus:not(:focus-visible),
-  .btn-hero-ghost:focus:not(:focus-visible),
-  .btn-sort-pill:focus:not(:focus-visible),
-  .row-icon-btn:focus:not(:focus-visible),
-  .col-num-btn:focus:not(:focus-visible),
-  .pl-cover-btn:focus:not(:focus-visible),
-  .pl-t:focus:not(:focus-visible),
-  .pl-a:focus:not(:focus-visible),
-  .pl-alb-btn:focus:not(:focus-visible) {
-    outline: none;
-    box-shadow: none;
-  }
-
-  .pl-row:focus-visible,
-  .pl-item:focus-visible,
-  .pl-folder-head:focus-visible,
-  .pl-add-toggle:focus-visible,
-  .pl-filter-pills button:focus-visible,
-  .btn-hero-play:focus-visible,
-  .btn-hero-ghost:focus-visible,
-  .btn-sort-pill:focus-visible,
-  .row-icon-btn:focus-visible,
-  .col-num-btn:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--pl-accent) 75%, white);
-  }
-
   @media (max-width: 900px) {
     .playlists-view {
       grid-template-columns: 1fr;

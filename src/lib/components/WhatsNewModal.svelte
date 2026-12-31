@@ -179,14 +179,6 @@
     color: var(--text-primary);
   }
 
-  .wn-close:focus-visible,
-  .wn-btn:focus-visible,
-  .wn-lang-switch button:focus-visible,
-  .wn-gh-link:focus-visible {
-    outline: 2px solid var(--accent);
-    outline-offset: 2px;
-  }
-
   .wn-stage {
     padding: 16px;
     border-radius: var(--radius-md);

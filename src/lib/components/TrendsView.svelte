@@ -1223,13 +1223,4 @@
       height: 12px;
     }
   }
-
-  :is(button, [role='button']):focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  :is(button, [role='button']):focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
-    outline-offset: 2px;
-  }
 </style>

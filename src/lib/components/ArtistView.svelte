@@ -1614,34 +1614,6 @@
     transition: background-color 140ms var(--silk-ease, ease);
   }
 
-  .ar-track-row:focus,
-  .ar-track-row:focus:not(:focus-visible),
-  .release-card button:focus,
-  .similar-card:focus,
-  .back-btn:focus,
-  .btn-play-all:focus,
-  .btn-glass:focus,
-  .btn-icon-circle:focus,
-  .a-tab:focus,
-  .a-tab:focus:not(:focus-visible),
-  .d-pill:focus,
-  .d-pill:focus:not(:focus-visible) {
-    outline: none;
-    box-shadow: none;
-  }
-
-  .ar-track-row:focus-visible,
-  .similar-card:focus-visible,
-  .back-btn:focus-visible,
-  .btn-play-all:focus-visible,
-  .btn-glass:focus-visible,
-  .btn-icon-circle:focus-visible,
-  .a-tab:focus-visible,
-  .d-pill:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--artist-accent) 75%, white);
-  }
-
   .ar-track-row:hover {
     background: rgba(255, 245, 242, 0.05);
   }

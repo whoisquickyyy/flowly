@@ -850,13 +850,4 @@
   .cp-full-btn:hover {
     background: color-mix(in srgb, var(--accent) 26%, rgba(255, 255, 255, 0.08));
   }
-
-  :is(button, [role='button']):focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  :is(button, [role='button']):focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
-    outline-offset: 2px;
-  }
 </style>

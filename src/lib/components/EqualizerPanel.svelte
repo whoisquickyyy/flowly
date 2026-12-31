@@ -932,15 +932,6 @@
     overflow-x: hidden;
   }
 
-  .eq-page :is(button, input, textarea):focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  .eq-page :is(button, input, textarea):focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
-    outline-offset: 2px;
-  }
-
   .top-row {
     display: flex;
     align-items: center;

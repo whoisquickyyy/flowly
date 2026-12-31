@@ -109,8 +109,8 @@
   transform: scale(1.15);
 }
 
-.rx-slider-thumb:focus-visible {
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #ffb1a3) 40%, transparent);
+html[data-input-modality='keyboard'] .rx-slider-thumb:focus-visible {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent, #ffb1a3) 34%, transparent);
 }
 
 /* Switch */
@@ -135,8 +135,8 @@
   border-color: var(--accent, #ffb1a3);
 }
 
-.rx-switch-root:focus-visible {
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #ffb1a3) 35%, transparent);
+html[data-input-modality='keyboard'] .rx-switch-root:focus-visible {
+  box-shadow: 0 0 0 2.5px color-mix(in srgb, var(--accent, #ffb1a3) 32%, transparent);
 }
 
 .rx-switch-thumb {
@@ -177,9 +177,9 @@
   border-color: var(--border-strong, rgba(255, 240, 236, 0.22));
 }
 
-.rx-select-trigger:focus-visible {
+html[data-input-modality='keyboard'] .rx-select-trigger:focus-visible {
   border-color: var(--accent, #ffb1a3);
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #ffb1a3) 30%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent, #ffb1a3) 26%, transparent);
 }
 
 .rx-select-content {

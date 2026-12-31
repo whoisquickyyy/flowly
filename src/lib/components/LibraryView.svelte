@@ -1025,16 +1025,6 @@
     transition: background 0.12s ease;
   }
 
-  .track-row:focus,
-  .track-row:focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  .track-row:focus-visible {
-    outline: none;
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 75%, white);
-  }
-
   .track-row:hover {
     background: var(--bg-surface);
   }
@@ -1207,17 +1197,6 @@
     content-visibility: auto;
     contain-intrinsic-size: 180px 230px;
     transition: transform 180ms var(--silk-ease, ease), background-color 180ms var(--silk-ease, ease), border-color 180ms var(--silk-ease, ease);
-  }
-
-  .lib-card:focus,
-  .lib-card:focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  .lib-card:focus-visible {
-    outline: none;
-    border-color: color-mix(in srgb, var(--accent) 75%, white);
-    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 75%, white);
   }
 
   .lib-card:hover {

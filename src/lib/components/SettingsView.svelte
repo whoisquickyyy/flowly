@@ -4909,15 +4909,6 @@
     color: #fca5a5;
   }
 
-  button:focus:not(:focus-visible) {
-    outline: none;
-  }
-
-  button:focus-visible {
-    outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
-    outline-offset: 2px;
-  }
-
   .service-top {
     display: flex;
     align-items: center;
