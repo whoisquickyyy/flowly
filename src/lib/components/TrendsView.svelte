@@ -110,9 +110,14 @@
     api
       .trendsSkeleton()
       .then((sk) => {
+        if (!sk || (sk.head.length === 0 && sk.tabs.length === 0)) {
+          error = 'Тренды временно недоступны';
+          loading = false;
+          return;
+        }
         cachedTrendsSkeleton = { ts: Date.now(), data: sk };
         skeleton = sk;
-        selectedTab = sk?.selected ?? 0;
+        selectedTab = sk.selected ?? 0;
         loading = false;
       })
       .catch(() => {
@@ -354,6 +359,14 @@
         {/await}
       {/if}
     {/each}
+  {:else}
+    <div class="trends-state">
+      <p>Не удалось отобразить Тренды</p>
+      <button type="button" class="retry-btn" onclick={() => loadTrends(true)}>
+        <RefreshCw size={14} />
+        Повторить
+      </button>
+    </div>
   {/if}
 </section>
 
