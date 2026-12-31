@@ -274,10 +274,10 @@
   .silk-wave-track {
     position: relative;
     flex: 1;
-    height: 44px;
-    padding-top: 2px;
+    height: 28px;
+    padding-top: 0;
     display: flex;
-    align-items: flex-start;
+    align-items: center;
     cursor: pointer;
     touch-action: none;
     outline: none;
@@ -314,13 +314,13 @@
 
   .silk-playhead {
     position: absolute;
-    top: 2px;
+    top: 50%;
     height: 24px;
     width: 2.5px;
     border-radius: 999px;
     background: #ffffff;
     box-shadow: 0 0 8px rgba(255, 255, 255, 0.55);
-    transform: translateX(-50%);
+    transform: translate(-50%, -50%);
     pointer-events: none;
   }
 
@@ -354,7 +354,7 @@
 
   .silk-mix-bracket {
     position: absolute;
-    bottom: 0;
+    top: calc(100% + 1px);
     height: 13px;
     pointer-events: none;
     display: flex;

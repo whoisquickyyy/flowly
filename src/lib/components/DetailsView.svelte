@@ -2433,7 +2433,7 @@
             {onSeek}
             hideTimecodes={true}
             mixMarkerSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
-            mixDurationSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.mixingDurationSec ?? mix?.durationSec ?? 6) : null}
+            mixDurationSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.mixingActive ? (hybridDiag?.mixingDurationSec ?? hybridDiag?.plannedDurationSec ?? mix?.durationSec ?? 6) : (hybridDiag?.plannedDurationSec ?? mix?.durationSec ?? 6)) : null}
             mixActive={Boolean(showAutomixIndicator && hybridDiag?.mixingActive)}
             mixProgressPct={mixingProgressPct}
             mixEffect={formatMixEffectLabel(hybridDiag?.activeEffect || hybridDiag?.strategy)}

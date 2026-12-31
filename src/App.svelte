@@ -733,6 +733,7 @@
           outStartSec: hp.outStartSourceSec,
           plannedTriggerSec: lockedPlanned,
           plannedDurationSec: hp.durationSec,
+          mixingDurationSec: hybridDiag.mixingActive ? hybridDiag.mixingDurationSec : null,
           activeEffect: hp.executedRecipe ?? execMapped.preset,
           tempoStretchRatio: hp.targetTempoRatio,
           fallbackReason: hp.fallbackReason,
@@ -1002,8 +1003,20 @@
             ? lockedStart
             : Math.max(0, dur - xf);
         const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
-        if (hybridDiag.plannedTriggerSec === null || Math.abs(hybridDiag.plannedTriggerSec - roundedPlanned) >= 0.05) {
-          hybridDiag = { ...hybridDiag, plannedTriggerSec: roundedPlanned };
+        const roundedDuration =
+          automixPlannerMode === 'hybrid' && hasPlan && lockedStart !== null
+            ? hybridDiag.plannedDurationSec
+            : Math.round(xf * 100) / 100;
+        if (
+          hybridDiag.plannedTriggerSec === null ||
+          Math.abs(hybridDiag.plannedTriggerSec - roundedPlanned) >= 0.05 ||
+          hybridDiag.plannedDurationSec !== roundedDuration
+        ) {
+          hybridDiag = {
+            ...hybridDiag,
+            plannedTriggerSec: roundedPlanned,
+            plannedDurationSec: roundedDuration,
+          };
           syncHybridDiagWindow();
         }
       }
@@ -3508,8 +3521,9 @@
                   pendingHybridPlan.inStartSourceSec > 0.4
                     ? pendingHybridPlan.inStartSourceSec
                     : 0;
-                void api.nativeAudioPreload(nextProxy, cueSec).then((ok) => {
-                  if (ok && player.current_track?.id === preloadTrackId) {
+                const preloadSeq = nativeLoadSeq;
+                void api.nativeAudioPreload(nextProxy, cueSec, preloadSeq).then((ok) => {
+                  if (ok && preloadSeq === nativeLoadSeq && player.current_track?.id === preloadTrackId) {
                     nativePreloadedForTrackId = preloadTrackId;
                     syncDeckLoudness(nativeActiveDeck === 'A' ? 'B' : 'A', nextTr);
                     skipTelemetry.deckReadyMs = Math.round(performance.now() - preloadStartMs);
@@ -3797,8 +3811,8 @@
           syncNativeEffects(effects);
           syncDeckLoudness(targetDeck, player.current_track);
           const loadPromise = isNativeManualSkip
-            ? api.nativeAudioManualSkipLoad(url, player.volume, 'filter-cut')
-            : api.nativeAudioLoadAndPlay(url, player.volume, player.is_playing);
+            ? api.nativeAudioManualSkipLoad(url, player.volume, 'filter-cut', seq)
+            : api.nativeAudioLoadAndPlay(url, player.volume, player.is_playing, seq);
           void loadPromise
             .then((d) => {
               if (d) nativeConfirmedSeekSeq = d.seekSeq;
@@ -3989,7 +4003,7 @@
                 if (mixingEndTimer) clearTimeout(mixingEndTimer);
                 if (xfTargetSec > 0.1) {
                   mixingEndTimer = setTimeout(() => {
-                    hybridDiag = { ...hybridDiag, mixingActive: false };
+                    hybridDiag = { ...hybridDiag, mixingActive: false, mixingDurationSec: null };
                     syncHybridDiagWindow();
                   }, Math.round((xfTargetSec + beatDelaySec) * 1000));
                 }
@@ -4169,7 +4183,7 @@
               if (mixingEndTimer) clearTimeout(mixingEndTimer);
               if (xfTargetSec > 0.1) {
                 mixingEndTimer = setTimeout(() => {
-                  hybridDiag = { ...hybridDiag, mixingActive: false };
+                  hybridDiag = { ...hybridDiag, mixingActive: false, mixingDurationSec: null };
                   syncHybridDiagWindow();
                 }, Math.round((xfTargetSec + beatDelaySec) * 1000));
               }
@@ -4317,6 +4331,7 @@
           const onSkipError = () => {
             if (handoffDone) return;
             handoffDone = true;
+            if (skipGen !== switchToken || activeDeck !== targetDeck) return;
             audioEngine.restoreDeck(targetDeck);
             audioEngine.restoreDeck(outgoingDeck);
           };
@@ -4329,6 +4344,8 @@
           audioEngine.crossfadeTo(targetDeck, 0, mixConfig.preset, mixConfig.curve);
         }
 
+        const loadToken = switchToken;
+        const expectedUrl = url;
         if (player.is_playing) {
           void audioEngine.resume();
           incoming.play().catch((e) => {
@@ -4336,7 +4353,13 @@
             incoming.addEventListener(
               'canplay',
               () => {
-                if (player.is_playing && activeDeck === targetDeck && incoming.paused) {
+                if (
+                  loadToken === switchToken &&
+                  player.is_playing &&
+                  activeDeck === targetDeck &&
+                  incoming.paused &&
+                  incoming.src === expectedUrl
+                ) {
                   void audioEngine.resume();
                   void incoming.play().catch(() => {});
                 }
@@ -4346,7 +4369,7 @@
           });
         }
 
-        if (cleanupSec === 0 && outgoing && !outgoing.paused) {
+        if (cleanupSec === 0 && outgoing) {
           clearDeckTimers(outgoingDeck);
           outgoing.pause();
           outgoing.removeAttribute('src');
@@ -5286,7 +5309,9 @@
       hybridDiag = {
         ...hybridDiag,
         plannedTriggerSec: roundedPlanned,
-        plannedDurationSec: hybridDiag.plannedDurationSec ?? xf,
+        plannedDurationSec: hasMatchingPlan
+          ? (hybridDiag.plannedDurationSec ?? Math.round(xf * 100) / 100)
+          : Math.round(xf * 100) / 100,
         transitionId: activeScheduledTransitionId || hybridTransitionSeq,
       };
       syncHybridDiagWindow();
@@ -5786,7 +5811,7 @@
     miniLyricsLines = [];
     let cancelled = false;
     void api.getTrackLyrics(tr).then((res) => {
-      if (cancelled || !res?.synced) return;
+      if (cancelled || miniLyricsForId !== tr.id || !res?.synced) return;
       miniLyricsLines = res.lines ?? [];
     }).catch(() => {});
     return () => {
