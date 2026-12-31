@@ -6503,7 +6503,20 @@
           <Maximize2 size={13} />
         </button>
       </div>
-      <div class="mini-progress"><i style={`width: ${mPct}%`}></i></div>
+      <button
+        type="button"
+        class="mini-progress"
+        aria-label="Прогресс воспроизведения"
+        title="Нажмите для перемотки"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={(e) => {
+          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          handleSeekVal(Math.round(ratio * mDur));
+        }}
+      >
+        <i style={`width: ${mPct}%`}></i>
+      </button>
     </div>
   {/if}
 
@@ -6520,10 +6533,24 @@
     align-items: center;
     gap: 12px;
     padding: 12px 14px 16px;
-    background: rgba(14, 14, 20, 0.94);
-    backdrop-filter: blur(22px);
+    background:
+      radial-gradient(circle at 12% 20%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 60%),
+      var(--glass-bg-strong);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    backdrop-filter: var(--glass-blur-heavy);
     -webkit-app-region: drag;
     user-select: none;
+  }
+
+  .mini-player-shell :is(button):focus:not(:focus-visible) {
+    outline: none;
+  }
+
+  .mini-player-shell :is(button):focus-visible {
+    outline: 2px solid color-mix(in srgb, var(--accent) 65%, transparent);
+    outline-offset: 2px;
   }
 
   .mini-art-wrap {
@@ -6533,7 +6560,7 @@
   .mini-art {
     width: 56px;
     height: 56px;
-    border-radius: 10px;
+    border-radius: var(--radius-sm);
     object-fit: cover;
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
   }
@@ -6541,7 +6568,7 @@
   .mini-art-empty {
     display: grid;
     place-items: center;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--glass-pill-bg);
     color: var(--text-muted);
   }
 
@@ -6593,7 +6620,7 @@
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: transform 0.12s, background 0.15s, color 0.15s;
+    transition: transform var(--dur-silk-fast) var(--silk-ease), background-color var(--dur-silk-fast) var(--silk-ease), color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .mini-btn {
@@ -6604,7 +6631,7 @@
   }
 
   .mini-btn:hover {
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--glass-pill-hover);
     color: var(--text-primary);
   }
 
@@ -6616,7 +6643,7 @@
     width: 32px;
     height: 32px;
     background: var(--accent);
-    color: var(--on-accent, #ffffff);
+    color: var(--on-accent, #151214);
   }
 
   .mini-play-btn:hover {
@@ -6628,8 +6655,12 @@
     left: 0;
     right: 0;
     bottom: 0;
-    height: 3px;
-    background: rgba(255, 255, 255, 0.1);
+    height: 4px;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+    background: rgba(255, 240, 236, 0.1);
   }
 
   .mini-progress i {
@@ -7413,13 +7444,14 @@
     align-items: center;
     gap: 8px;
     padding: 8px 12px;
-    border-radius: 12px;
-    border: 1px solid var(--border-strong);
+    border-radius: var(--radius-md);
+    border: 1px solid var(--glass-border);
     background: var(--glass-bg-strong);
     -webkit-backdrop-filter: var(--glass-blur-heavy);
     backdrop-filter: var(--glass-blur-heavy);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+    box-shadow: var(--glass-highlight), 0 14px 36px rgba(0, 0, 0, 0.55);
     width: 148px;
+    animation: popover-in var(--dur-silk-fast) var(--silk-ease);
   }
 
   .tb-vol-popover :global(.rx-slider-root) {
@@ -7497,12 +7529,12 @@
   .update-icon-badge {
     width: 40px;
     height: 40px;
-    border-radius: 12px;
+    border-radius: var(--radius-md);
     display: grid;
     place-items: center;
-    background: linear-gradient(135deg, rgba(99, 102, 241, 0.28), rgba(168, 85, 247, 0.24));
-    border: 1px solid rgba(129, 140, 248, 0.35);
-    color: #c7d2fe;
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 240, 236, 0.04));
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+    color: var(--accent-text, var(--accent));
     flex-shrink: 0;
   }
 
@@ -7516,7 +7548,9 @@
 
   .update-head h3 {
     margin: 2px 0 0;
+    font-family: var(--font-display);
     font-size: 17px;
+    font-weight: 600;
     color: var(--text-primary);
   }
 
@@ -7627,7 +7661,7 @@
   .update-gh-link:focus-visible,
   .update-later-btn:focus-visible,
   .update-now-btn:focus-visible {
-    outline: 2px solid var(--accent, #818cf8);
+    outline: 2px solid var(--accent);
     outline-offset: 2px;
   }
 
@@ -7647,15 +7681,15 @@
   .update-progress-track {
     height: 6px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 240, 236, 0.08);
     overflow: hidden;
   }
 
   .update-progress-fill {
     height: 100%;
     border-radius: 999px;
-    background: linear-gradient(90deg, var(--accent, #6366f1), #a855f7);
-    transition: width 0.2s ease;
+    background: var(--accent);
+    transition: width var(--dur-silk-base) var(--silk-ease);
   }
 
   .update-progress-fill.indeterminate {
@@ -7694,28 +7728,29 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 14px;
-    border-radius: 9px;
+    padding: 8px 16px;
+    border-radius: 999px;
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
     border: 1px solid transparent;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), filter var(--dur-silk-fast) var(--silk-ease);
   }
 
   .update-later-btn {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--glass-pill-bg);
     border-color: var(--border-subtle);
     color: var(--text-secondary);
   }
 
   .update-later-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--glass-pill-hover);
     color: var(--text-primary);
   }
 
   .update-now-btn {
-    background: var(--accent, #6366f1);
-    color: var(--on-accent, #ffffff);
+    background: var(--accent);
+    color: var(--on-accent, #151214);
   }
 
   .update-now-btn:hover:not(:disabled) {

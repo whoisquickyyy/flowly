@@ -1377,8 +1377,8 @@
     flex-direction: column;
     gap: 12px;
     padding: 16px 18px;
-    border-radius: 14px;
-    background: var(--bg-surface);
+    border-radius: var(--radius-lg);
+    background: rgba(255, 240, 236, 0.025);
     border: 1px solid var(--border-subtle);
   }
 
@@ -1552,7 +1552,7 @@
 
   .tabs button.active {
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
   }
 
   .field {
@@ -1565,9 +1565,9 @@
 
   .field input {
     padding: 9px 12px;
-    border-radius: 10px;
+    border-radius: var(--radius-sm);
     border: 1px solid var(--border-subtle);
-    background: rgba(10, 10, 14, 0.75);
+    background: var(--bg-graphite);
     color: var(--text-primary);
     font-size: 13px;
     outline: none;
@@ -1619,7 +1619,7 @@
     border-radius: 50%;
     overflow: hidden;
     border: 2px solid var(--accent);
-    background: #0b0b0e;
+    background: var(--bg-graphite);
     display: grid;
     place-items: center;
     cursor: grab;
@@ -1760,8 +1760,8 @@
     gap: 5px;
     padding: 5px 10px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(12, 12, 16, 0.55);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg-strong);
     backdrop-filter: blur(10px);
     color: var(--text-primary);
     font-size: 11px;
@@ -1786,14 +1786,14 @@
     border-radius: 50%;
     object-fit: cover;
     display: block;
-    border: 2px solid #0e0e13;
+    border: 2px solid var(--bg-surface);
   }
 
   .p-avatar.placeholder {
     display: grid;
     place-items: center;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
     font-weight: 800;
     font-size: 20px;
   }
@@ -1877,7 +1877,7 @@
     gap: 2px;
     padding: 8px 6px;
     min-width: 0;
-    background: rgba(14, 14, 19, 0.72);
+    background: rgba(255, 240, 236, 0.03);
   }
 
   .ps-val {
@@ -2005,7 +2005,7 @@
 
   .ppl-card-play:hover {
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
   }
 
   .req-dot {
@@ -2014,7 +2014,7 @@
     font-size: 10px;
     font-weight: 700;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
   }
 
   .social-card {
@@ -2207,7 +2207,7 @@
     padding: 7px 10px;
     border-radius: 8px;
     border: 1px solid var(--border-subtle);
-    background: rgba(10, 10, 14, 0.75);
+    background: var(--bg-graphite);
     color: var(--text-primary);
     font-size: 12px;
     outline: none;
@@ -2507,7 +2507,7 @@
     border-radius: 10px;
     border: none;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
     font-size: 13px;
     font-weight: 800;
     cursor: pointer;
