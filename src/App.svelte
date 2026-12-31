@@ -58,6 +58,11 @@
 
   import DetailsView from './lib/components/DetailsView.svelte';
   import SilkFloatingDock, { type DockTab } from './lib/components/SilkFloatingDock.svelte';
+  import {
+    FriendsActivityManager,
+    type FriendActivityItem,
+    type FriendsPrivacySettings,
+  } from './lib/friendsActivity';
   import LibraryView from './lib/components/LibraryView.svelte';
   import SearchView from './lib/components/SearchView.svelte';
   import PlaylistsView from './lib/components/PlaylistsView.svelte';
@@ -1746,28 +1751,95 @@
   const searchLocalLibrary = $derived([...likedTracks, ...recentTracks, ...localTracks]);
   let settingsInitialTab = $state<'services' | 'appearance' | 'sound' | 'network' | 'integrations' | 'account' | 'general' | 'about'>('services');
 
-  let lastPresenceTrackId = '';
+  let friendsActivityList = $state<FriendActivityItem[]>([]);
+  let friendsPrivacy = $state<FriendsPrivacySettings>({ shareNowPlaying: false, shareLastTrack: false });
+  const friendsActivityMgr = new FriendsActivityManager({
+    supabaseUrl: sb.SUPABASE_URL,
+    supabaseAnonKey: sb.SUPABASE_ANON_KEY,
+    realtimeWsUrl: sb.getSupabaseRealtimeWsUrl(),
+    fallbackFetchFriends: sb.fetchFriendships,
+    onFriendsChange: (list) => {
+      friendsActivityList = list;
+    },
+    onPrivacyChange: (next) => {
+      friendsPrivacy = next;
+    },
+  });
+  friendsPrivacy = friendsActivityMgr.getPrivacy();
+
+  let profileInitialTab = $state<'overview' | 'friends' | 'top'>('overview');
+  let profileInitialFriendId = $state<string | null>(null);
+
+  function openFriendsTab() {
+    profileInitialTab = 'friends';
+    profileInitialFriendId = null;
+    goTab('profile');
+  }
+
+  function openFriendProfile(userId: string) {
+    profileInitialTab = 'friends';
+    profileInitialFriendId = userId;
+    goTab('profile');
+  }
+
+  function playFriendTrack(item: FriendActivityItem) {
+    if (!item.trackId || !item.title || !item.artist) return;
+    const src = (item.source || 'yandex') as Track['source'];
+    if (src === 'local' || !enabledSources.includes(src)) return;
+    const status = sources.find((s) => s.source === src);
+    if (src === 'yandex' && status && !status.auth?.connected) {
+      settingsInitialTab = 'account';
+      goTab('settings');
+      return;
+    }
+    const track: Track = {
+      id: item.trackId,
+      title: item.title,
+      artist: item.artist,
+      album: '',
+      duration: 0,
+      source: src,
+      artwork: item.artwork || '',
+      genre: null,
+      releaseYear: null,
+      playbackUrl: null,
+      externalUrl: '',
+      audioQuality: null,
+      rating: null,
+      accentColor: '#ffb1a3',
+      explicit: false,
+    };
+    void handlePlayTrack(track, [track], `Слушает ${item.username}`);
+  }
+
+  let lastActivityTrackId = '';
+  let lastActivityPlaying = false;
   $effect(() => {
-    const sess = sbSession;
     const tr = player.current_track;
-    if (!sess || !tr || tr.id === lastPresenceTrackId) return;
-    if (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_share_listening') === '0') return;
-    lastPresenceTrackId = tr.id;
-    const timer = setTimeout(() => {
-      void sb.updateProfileSocial(sess, {
-        now_playing: {
-          id: tr.id,
-          title: tr.title,
-          artist: tr.artist,
-          artwork: tr.artwork,
-          duration: tr.duration,
-          source: tr.source,
-          external_url: tr.externalUrl,
-        },
-        now_playing_at: new Date().toISOString(),
-      });
-    }, 1500);
-    return () => clearTimeout(timer);
+    const playing = Boolean(player.is_playing && tr);
+    const tid = tr?.id ?? '';
+    if (tid === lastActivityTrackId && playing === lastActivityPlaying) return;
+    const reason =
+      !tr
+        ? 'stop'
+        : tid !== lastActivityTrackId
+          ? isNaturalEndTransition
+            ? 'automix_handoff'
+            : 'track_change'
+          : playing
+            ? 'resume'
+            : 'pause';
+    lastActivityTrackId = tid;
+    lastActivityPlaying = playing;
+    void friendsActivityMgr.notifyPlaybackEvent({
+      reason,
+      track: tr,
+      isPlaying: playing,
+    });
+  });
+
+  $effect(() => {
+    void friendsActivityMgr.setSession(sbSession);
   });
   let availableUpdateVersion = $state<string | null>(null);
   let availableUpdateNotes = $state<string>('');
@@ -2624,6 +2696,7 @@
     if (mountOnOnline) window.removeEventListener('online', mountOnOnline);
     if (mountOnOffline) window.removeEventListener('offline', mountOnOffline);
     if (mountOnCollectionPalette) window.removeEventListener('flowly:collection-palette', mountOnCollectionPalette);
+    friendsActivityMgr.dispose();
   });
 
   onMount(async () => {
@@ -6358,6 +6431,11 @@
           onSetSleepTimer={setSleepTimer}
           {ramSaverEnabled}
           onOpenLibrary={() => goTab('library')}
+          {friendsActivityList}
+          friendsSignedIn={Boolean(sbSession)}
+          onPlayFriendTrack={playFriendTrack}
+          onOpenFriendProfile={openFriendProfile}
+          onOpenFriendsTab={openFriendsTab}
           onOpenPlaylists={() => goTab('playlists')}
           playlists={playlists.filter((p) => !p.source || enabledSources.includes(p.source))}
           onOpenPlaylist={handleOpenPlaylist}
@@ -6438,6 +6516,8 @@
             }}
             onOpenSettings={() => goTab('settings')}
             onOpenTrack={handleOpenTrack}
+            initialTab={profileInitialTab}
+            initialFriendId={profileInitialFriendId}
           />
         {/await}
       {:else if !activeArtist && activeTab === 'settings'}
@@ -6477,6 +6557,10 @@
             onUseCustomBgMode={() => selectBgMode('custom-image')}
             {sbSession}
             {sbProfile}
+            {friendsPrivacy}
+            onFriendsPrivacyChange={async (next) => {
+              await friendsActivityMgr.updatePrivacy(next);
+            }}
             currentTrack={player.current_track}
             onPlayTrack={handlePlayTrack}
             onAuthChange={async (s, p) => {

@@ -18,6 +18,7 @@
     setPreferredAudioEngineBackend,
   } from '../audioBackend.svelte';
   import { fetchHallOfFame, type FlowlyProfile, type HallOfFameEntry, type SupabaseSession } from '../supabase';
+  import type { FriendsPrivacySettings } from '../friendsActivity';
   import { planAutoTransition } from '../transitionPlanner';
   import type {
     ActivityConfig,
@@ -79,6 +80,8 @@
     onUseCustomBgMode?: () => void;
     currentTrack?: Track | null;
     onPlayTrack?: (track: Track, queue?: Track[]) => void;
+    friendsPrivacy?: FriendsPrivacySettings;
+    onFriendsPrivacyChange?: (next: FriendsPrivacySettings) => Promise<void> | void;
   }
 
   let {
@@ -136,6 +139,8 @@
     onUseCustomBgMode = () => {},
     currentTrack = null,
     onPlayTrack = () => {},
+    friendsPrivacy = { shareNowPlaying: false, shareLastTrack: false },
+    onFriendsPrivacyChange = () => {},
   }: Props = $props();
 
   let customBgDragOver = $state(false);
@@ -761,6 +766,7 @@
 
   const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; devTools?: boolean; kw: string }[] = [
     { title: 'Профиль Flowly и друзья', path: 'Аккаунт и источники', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
+    { title: 'Приватность активности друзей', path: 'Аккаунт и источники', tab: 'account', kw: 'приватность друзья показывать слушаю последний трек' },
     { title: 'Подключение Яндекс Музыки', path: 'Аккаунт и источники', tab: 'account', kw: 'яндекс вход токен площадки сервисы подключения' },
     { title: 'Масштаб интерфейса', path: 'Внешний вид', tab: 'appearance', kw: 'масштаб zoom размер интерфейс' },
     { title: 'Акцентный цвет по обложке', path: 'Внешний вид', tab: 'appearance', kw: 'цвет акцент обложка адаптивный' },
@@ -3293,6 +3299,32 @@
         </button>
       </div>
     </div>
+
+    {#if sbSession}
+      <div class="setting-row" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,240,236,0.06);">
+        <div class="setting-copy">
+          <div class="setting-title">Показывать друзьям, что я слушаю</div>
+          <div class="setting-desc">Транслирует текущий трек и статус воспроизведения подтверждённым друзьям (без позиции и потоковых ссылок)</div>
+        </div>
+        <RadixSwitch
+          checked={friendsPrivacy.shareNowPlaying}
+          onCheckedChange={(v) => void onFriendsPrivacyChange({ ...friendsPrivacy, shareNowPlaying: v })}
+          ariaLabel="Показывать друзьям, что я слушаю"
+        />
+      </div>
+
+      <div class="setting-row" style="margin-top: 8px;">
+        <div class="setting-copy">
+          <div class="setting-title">Показывать последний прослушанный трек</div>
+          <div class="setting-desc">Позволяет друзьям видеть последний прослушанный трек, когда вы не в сети</div>
+        </div>
+        <RadixSwitch
+          checked={friendsPrivacy.shareLastTrack}
+          onCheckedChange={(v) => void onFriendsPrivacyChange({ ...friendsPrivacy, shareLastTrack: v })}
+          ariaLabel="Показывать последний прослушанный трек"
+        />
+      </div>
+    {/if}
   </div>
   {/if}
 

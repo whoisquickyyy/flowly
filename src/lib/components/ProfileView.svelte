@@ -78,6 +78,8 @@
     onSyncCloudSettings?: () => Promise<void> | void;
     onOpenSettings?: () => void;
     onOpenTrack?: (track: Track) => void;
+    initialTab?: 'overview' | 'friends' | 'top';
+    initialFriendId?: string | null;
   }
 
   let {
@@ -98,6 +100,8 @@
     onSyncCloudSettings,
     onOpenSettings,
     onOpenTrack,
+    initialTab = 'overview',
+    initialFriendId = null,
   }: Props = $props();
 
   const BANNER_PRESETS = [
@@ -247,6 +251,21 @@
   $effect(() => {
     if (session && profile) {
       void refreshFriends();
+    }
+  });
+
+  $effect(() => {
+    if (initialTab) {
+      profileTab = initialTab;
+    }
+  });
+
+  $effect(() => {
+    if (!initialFriendId || friendships.length === 0) return;
+    const hit = friendships.find((f) => f.direction === 'accepted' && f.profile.id === initialFriendId);
+    if (hit) {
+      profileTab = 'friends';
+      viewingFriend = hit.profile;
     }
   });
 

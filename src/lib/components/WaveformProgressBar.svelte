@@ -12,6 +12,7 @@
     mixEffect?: string | null;
     mixNextTrack?: { title: string; artist: string } | null;
     peaks?: number[] | null;
+    hideTimecodes?: boolean;
   }
 
   let {
@@ -27,6 +28,7 @@
     mixEffect = null,
     mixNextTrack = null,
     peaks = null,
+    hideTimecodes = false,
   }: Props = $props();
 
   const BAR_COUNT = 60;
@@ -156,7 +158,9 @@
 </script>
 
 <div class="silk-wave-wrap" class:playing={isPlaying}>
-  <span class="silk-time">{formatTime(displaySec)}</span>
+  {#if !hideTimecodes}
+    <span class="silk-time">{formatTime(displaySec)}</span>
+  {/if}
 
   <div
     class="silk-wave-track"
@@ -229,7 +233,9 @@
     ></span>
   </div>
 
-  <span class="silk-time right">{formatTime(durationSec)}</span>
+  {#if !hideTimecodes}
+    <span class="silk-time right">{formatTime(durationSec)}</span>
+  {/if}
 </div>
 
 <style>

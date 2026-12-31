@@ -41,6 +41,11 @@
     Film,
     ListMusic,
   } from 'lucide-svelte';
+  import {
+    formatRelativeListenTime,
+    isFriendLive,
+    type FriendActivityItem,
+  } from '../friendsActivity';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import SourceBadge from './SourceBadge.svelte';
   import { shareTrackCardPng } from '../shareCard';
@@ -157,6 +162,11 @@
     onOpenLibrary?: () => void;
     onOpenPlaylists?: () => void;
     onOpenPlaylist?: (playlistId: string) => void;
+    friendsActivityList?: FriendActivityItem[];
+    friendsSignedIn?: boolean;
+    onPlayFriendTrack?: (friend: FriendActivityItem) => void;
+    onOpenFriendProfile?: (userId: string) => void;
+    onOpenFriendsTab?: () => void;
   }
 
   let {
@@ -232,7 +242,14 @@
     onOpenLibrary = () => {},
     onOpenPlaylists = () => {},
     onOpenPlaylist,
+    friendsActivityList = [],
+    friendsSignedIn = false,
+    onPlayFriendTrack = () => {},
+    onOpenFriendProfile = () => {},
+    onOpenFriendsTab = () => {},
   }: Props = $props();
+
+  const visibleFriends = $derived(friendsActivityList.slice(0, 4));
 
   type ContinueItem =
     | { id: string; kind: 'album'; title: string; subtitle: string; artwork: string; artist: string; album: string }
@@ -2056,6 +2073,81 @@
               </button>
             </div>
           </div>
+
+          <div class="silk-friends-section">
+            <div class="silk-left-subhead">Друзья</div>
+            {#if visibleFriends.length > 0}
+              <div class="silk-friends-list">
+                {#each visibleFriends as friend (friend.userId)}
+                  {@const live = isFriendLive(friend)}
+                  {@const hasTrack = Boolean(friend.trackId && friend.title)}
+                  <div class="silk-friend-row" class:live>
+                    <button
+                      type="button"
+                      class="silk-friend-ava"
+                      class:live
+                      onclick={() => onOpenFriendProfile(friend.userId)}
+                      title={`Открыть профиль ${friend.username}`}
+                    >
+                      {#if friend.avatarUrl}
+                        <img src={friend.avatarUrl} alt={friend.username} loading="lazy" decoding="async" />
+                      {:else}
+                        <span>{friend.username.slice(0, 1).toUpperCase()}</span>
+                      {/if}
+                      {#if live}
+                        <i class="silk-friend-dot" aria-hidden="true"></i>
+                      {/if}
+                    </button>
+
+                    <button
+                      type="button"
+                      class="silk-friend-track-btn"
+                      disabled={!hasTrack}
+                      onclick={() => hasTrack && onPlayFriendTrack(friend)}
+                      title={hasTrack ? `Включить ${friend.title} — ${friend.artist}` : friend.username}
+                    >
+                      <span class="silk-friend-meta">
+                        <span class="silk-friend-top">
+                          <span class="silk-friend-name">{friend.username}</span>
+                          {#if live}
+                            <span class="silk-friend-live-eq" aria-label="Слушает сейчас">
+                              <i></i><i></i><i></i>
+                            </span>
+                          {:else if hasTrack}
+                            <span class="silk-friend-time">
+                              {formatRelativeListenTime(friend.lastPlayedAt || friend.updatedAt)}
+                            </span>
+                          {/if}
+                        </span>
+                        {#if hasTrack}
+                          <span class="silk-friend-song">{friend.title} · {friend.artist}</span>
+                        {:else}
+                          <span class="silk-friend-song muted">Не в сети</span>
+                        {/if}
+                      </span>
+                      {#if hasTrack && friend.artwork}
+                        <img class="silk-friend-art" src={friend.artwork} alt="" loading="lazy" decoding="async" />
+                      {/if}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+              <button type="button" class="silk-friends-all-btn" onclick={() => onOpenFriendsTab()}>
+                <span>Все друзья</span>
+              </button>
+            {:else}
+              <div class="silk-friends-empty">
+                <span>
+                  {friendsSignedIn
+                    ? 'Добавьте друзей, чтобы видеть, что они слушают'
+                    : 'Войдите в Flowly, чтобы видеть активность друзей'}
+                </span>
+                <button type="button" class="silk-friends-all-btn" onclick={() => onOpenFriendsTab()}>
+                  <span>{friendsSignedIn ? 'Найти друзей' : 'Открыть профиль'}</span>
+                </button>
+              </div>
+            {/if}
+          </div>
         {:else}
           <div class="silk-wave-settings-panel">
             <div class="silk-wave-settings-scroll">
@@ -2308,26 +2400,30 @@
         <!-- Waveform progress bar Silk + компактные действия -->
         {@const viewLiked = viewTrack ? likedIds.has(viewTrack.id) : false}
         <div class="wave-pill-row">
-          <button
-            type="button"
-            class="circle-act like-btn"
-            class:liked={viewLiked}
-            onclick={() => viewTrack && onToggleLike(viewTrack)}
-            title={viewLiked ? 'Убрать из любимых' : 'Добавить в любимые'}
-            aria-label="Лайк"
-          >
-            <Heart size={14} fill={viewLiked ? 'currentColor' : 'none'} />
-          </button>
+          <div class="wave-side-left">
+            <button
+              type="button"
+              class="circle-act like-btn"
+              class:liked={viewLiked}
+              onclick={() => viewTrack && onToggleLike(viewTrack)}
+              title={viewLiked ? 'Убрать из любимых' : 'Добавить в любимые'}
+              aria-label="Лайк"
+            >
+              <Heart size={14} fill={viewLiked ? 'currentColor' : 'none'} />
+            </button>
 
-          <button
-            type="button"
-            class="circle-act dislike-btn"
-            onclick={() => viewTrack && onDislikeTrack(viewTrack)}
-            title="Не нравится (пропустить и не включать)"
-            aria-label="Дизлайк"
-          >
-            <ThumbsDown size={13} />
-          </button>
+            <button
+              type="button"
+              class="circle-act dislike-btn"
+              onclick={() => viewTrack && onDislikeTrack(viewTrack)}
+              title="Не нравится (пропустить и не включать)"
+              aria-label="Дизлайк"
+            >
+              <ThumbsDown size={13} />
+            </button>
+
+            <span class="wave-timecode">{formatDuration(positionSec)}</span>
+          </div>
 
           <WaveformProgressBar
             trackId={(viewTrack ?? track).id}
@@ -2335,6 +2431,7 @@
             durationSec={displayDurationSec}
             {isPlaying}
             {onSeek}
+            hideTimecodes={true}
             mixMarkerSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
             mixDurationSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.mixingDurationSec ?? mix?.durationSec ?? 6) : null}
             mixActive={Boolean(showAutomixIndicator && hybridDiag?.mixingActive)}
@@ -2343,24 +2440,26 @@
             mixNextTrack={upNext[0] ? { title: upNext[0].title, artist: upNext[0].artist } : null}
           />
 
-          <div class="vol-pop-wrap">
-            <button
-              type="button"
-              class="circle-act"
-              class:on={showMoreMenu || showSamples}
-              bind:this={moreBtnEl}
-              onclick={() => {
-                if (showSamples) {
-                  showSamples = false;
-                } else {
-                  showMoreMenu = !showMoreMenu;
-                }
-              }}
-              title="Ещё"
-              aria-label="Ещё действия"
-            >
-              <MoreHorizontal size={15} />
-            </button>
+          <div class="wave-side-right">
+            <span class="wave-timecode">{formatDuration(displayDurationSec)}</span>
+            <div class="vol-pop-wrap">
+              <button
+                type="button"
+                class="circle-act"
+                class:on={showMoreMenu || showSamples}
+                bind:this={moreBtnEl}
+                onclick={() => {
+                  if (showSamples) {
+                    showSamples = false;
+                  } else {
+                    showMoreMenu = !showMoreMenu;
+                  }
+                }}
+                title="Ещё"
+                aria-label="Ещё действия"
+              >
+                <MoreHorizontal size={15} />
+              </button>
 
             {#if showSamples}
               <div class="samples-popover">
@@ -2463,6 +2562,7 @@
                 </div>
               </div>
             {/if}
+            </div>
           </div>
         </div>
 
@@ -4545,11 +4645,36 @@
 
   /* Pill Waveform */
   .wave-pill-row {
-    display: flex;
+    display: grid;
+    grid-template-columns: minmax(108px, 1fr) minmax(0, clamp(236px, 23vw, 390px)) minmax(108px, 1fr);
     align-items: center;
     gap: 10px;
     width: 100%;
-    max-width: clamp(440px, 36vw, 640px);
+    max-width: clamp(472px, 40vw, 680px);
+  }
+
+  .wave-side-left {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .wave-side-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .wave-timecode {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .circle-act {
@@ -5813,6 +5938,200 @@
     overflow: hidden;
     text-overflow: ellipsis;
     max-width: 100%;
+  }
+
+  .silk-friends-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 2px;
+    padding-top: 14px;
+    border-top: 1px solid rgba(255, 240, 236, 0.08);
+    flex-shrink: 0;
+  }
+
+  .silk-friends-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .silk-friend-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: 10px;
+    transition: background-color 140ms ease;
+  }
+
+  .silk-friend-row:hover {
+    background: rgba(255, 245, 242, 0.045);
+  }
+
+  .silk-friend-ava {
+    position: relative;
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 240, 236, 0.14);
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    flex-shrink: 0;
+    cursor: pointer;
+    overflow: visible;
+  }
+
+  .silk-friend-ava.live {
+    border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  }
+
+  .silk-friend-ava img {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    object-fit: cover;
+  }
+
+  .silk-friend-dot {
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 1.5px solid #131014;
+  }
+
+  .silk-friend-track-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .silk-friend-track-btn:disabled {
+    cursor: default;
+  }
+
+  .silk-friend-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .silk-friend-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .silk-friend-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-friend-time {
+    font-size: 10px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .silk-friend-live-eq {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 1.5px;
+    height: 9px;
+    flex-shrink: 0;
+  }
+
+  .silk-friend-live-eq i {
+    width: 2px;
+    height: 100%;
+    border-radius: 1px;
+    background: var(--accent);
+    transform-origin: bottom;
+    animation: eqPulse 0.9s ease-in-out infinite alternate;
+  }
+
+  .silk-friend-live-eq i:nth-child(2) {
+    animation-delay: 0.2s;
+  }
+
+  .silk-friend-live-eq i:nth-child(3) {
+    animation-delay: 0.4s;
+  }
+
+  .silk-friend-song {
+    font-size: 11px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-friend-song.muted {
+    color: var(--text-muted);
+  }
+
+  .silk-friend-art {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: rgba(255, 245, 242, 0.06);
+  }
+
+  .silk-friends-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    text-align: center;
+    font-size: 11.5px;
+    line-height: 1.35;
+    color: var(--text-muted);
+  }
+
+  .silk-friends-all-btn {
+    align-self: center;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 240, 236, 0.08);
+    background: rgba(255, 245, 242, 0.03);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
+  }
+
+  .silk-friends-all-btn:hover {
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--text-primary);
   }
 
   .silk-lib-cnt {
