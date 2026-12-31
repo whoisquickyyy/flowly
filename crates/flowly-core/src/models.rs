@@ -110,6 +110,10 @@ pub struct Track {
     pub accent_color: String,
     #[serde(default)]
     pub background_video_url: Option<String>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disc: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -137,10 +141,63 @@ pub enum LibrarySection {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct SearchArtistItem {
+    pub id: String,
+    pub name: String,
+    pub artwork: Option<String>,
+    pub available: bool,
+    pub source: SourceKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchAlbumItem {
+    pub id: String,
+    pub title: String,
+    pub artist: String,
+    pub artwork: Option<String>,
+    pub year: Option<u32>,
+    pub track_count: Option<u32>,
+    pub release_type: Option<String>,
+    pub available: bool,
+    pub source: SourceKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchPlaylistItem {
+    pub id: String,
+    pub title: String,
+    pub owner: Option<String>,
+    pub artwork: Option<String>,
+    pub track_count: Option<u32>,
+    pub source: SourceKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SearchBestResult {
+    pub kind: String,
+    pub track: Option<Track>,
+    pub artist: Option<SearchArtistItem>,
+    pub album: Option<SearchAlbumItem>,
+    pub playlist: Option<SearchPlaylistItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct GroupedSearchResult {
     pub source: SourceKind,
     pub source_name: String,
     pub tracks: Vec<Track>,
+    #[serde(default)]
+    pub best: Option<SearchBestResult>,
+    #[serde(default)]
+    pub artists: Vec<SearchArtistItem>,
+    #[serde(default)]
+    pub albums: Vec<SearchAlbumItem>,
+    #[serde(default)]
+    pub playlists: Vec<SearchPlaylistItem>,
     pub error: Option<String>,
 }
 

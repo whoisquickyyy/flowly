@@ -1,6 +1,6 @@
 # FLOWLY DESKTOP MIGRATION PLAN
 
-> Текущий статус: **PC 0 – PC 6 приняты, PC 7 (AutoMix Hybrid) реализован (ожидает ручной приёмки)** на ветке `main`. По умолчанию активен **Legacy AutoMix**.
+> Текущий статус: **PC 0 – PC 6 приняты, PC 7 (AutoMix Hybrid) реализован** на ветке `main`; на ветке **`desktop-silk`** завершён редизайн **Flowly 2.0 Silk** (Phases 4.1–4.4, Audio Regression `ManualSkip`, Phase 5, см. [CURRENT_STATE.md](file:///c:/Projects/music-zcode/CURRENT_STATE.md)). По умолчанию активен **Legacy AutoMix**.
 > Репозиторий: `whoisquickyyy/flowly` (`c:\Projects\music-zcode`).
 
 ## Статус этапов миграции

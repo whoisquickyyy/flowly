@@ -1,26 +1,32 @@
 :root {
-  --bg-graphite: #0b0b0e;
-  --bg-surface: #131318;
-  --bg-elevated: #1b1b22;
-  --bg-hover: #24242d;
-  --border-subtle: rgba(255, 255, 255, 0.07);
-  --border-strong: rgba(255, 255, 255, 0.14);
-  --text-primary: #f5f5f7;
-  --text-secondary: #c4c4d2;
-  --text-muted: #9090a2;
-  --accent: #ff3b5c;
-  --radius-sm: 8px;
-  --radius-md: 12px;
-  --radius-lg: 16px;
-  --glass-bg: color-mix(in srgb, var(--bg-surface) 74%, rgba(255, 255, 255, 0.045));
-  --glass-bg-strong: color-mix(in srgb, var(--bg-surface) 88%, rgba(255, 255, 255, 0.04));
-  --glass-pill-bg: color-mix(in srgb, var(--bg-elevated) 68%, rgba(255, 255, 255, 0.06));
-  --glass-pill-hover: color-mix(in srgb, var(--bg-hover) 78%, rgba(255, 255, 255, 0.1));
-  --glass-border: rgba(255, 255, 255, 0.14);
-  --glass-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.13);
-  --glass-blur: blur(12px) saturate(140%);
-  --glass-blur-heavy: blur(20px) saturate(150%);
-  font-family: var(--ui-font, 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif);
+  --bg-graphite: var(--silk-bg-deep, #0d0b0c);
+  --bg-surface: var(--silk-bg-surface, #151214);
+  --bg-elevated: var(--silk-bg-elevated, #1e191c);
+  --bg-hover: var(--silk-bg-hover, #282125);
+  --border-subtle: var(--silk-divider, rgba(255, 240, 236, 0.08));
+  --border-strong: var(--silk-divider-strong, rgba(255, 240, 236, 0.16));
+  --text-primary: var(--silk-text-primary, #f6f0ed);
+  --text-secondary: var(--silk-text-secondary, #c8bdb9);
+  --text-muted: var(--silk-text-muted, #8e827f);
+  --accent: var(--silk-accent, #ffb1a3);
+  --radius-sm: var(--silk-radius-sm, 10px);
+  --radius-md: var(--silk-radius-md, 14px);
+  --radius-lg: var(--silk-radius-lg, 20px);
+  --glass-bg: color-mix(in srgb, var(--bg-surface) 68%, rgba(255, 240, 236, 0.04));
+  --glass-bg-strong: color-mix(in srgb, var(--bg-surface) 84%, rgba(255, 240, 236, 0.045));
+  --glass-pill-bg: color-mix(in srgb, var(--bg-elevated) 62%, rgba(255, 240, 236, 0.06));
+  --glass-pill-hover: color-mix(in srgb, var(--bg-hover) 74%, rgba(255, 240, 236, 0.11));
+  --glass-border: rgba(255, 240, 236, 0.12);
+  --glass-highlight: inset 0 1px 0 rgba(255, 245, 242, 0.11);
+  --glass-blur: blur(14px) saturate(135%);
+  --glass-blur-heavy: blur(22px) saturate(145%);
+  --dur-silk-fast: 145ms;
+  --dur-silk-base: 240ms;
+  --dur-silk-slow: 330ms;
+  --ease-silk: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-silk-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --silk-ease: var(--ease-silk);
+  font-family: var(--ui-font, var(--font-ui-silk));
   color-scheme: dark;
 }
 
@@ -38,7 +44,7 @@ body,
   overflow: hidden;
   background: var(--bg-graphite);
   color: var(--text-primary);
-  font-family: var(--ui-font, 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif);
+  font-family: var(--font-ui-silk);
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
@@ -77,10 +83,23 @@ input[type='range'] {
   accent-color: var(--accent);
 }
 
-button:focus-visible,
-input:not([type='range']):focus-visible {
-  outline: 2px solid var(--accent);
+/* Global Silk Focus Policy:
+   - Never show visual focus rings on mouse/pointer/touch interaction.
+   - Show a single minimalist Silk indicator only during keyboard navigation. */
+:focus:not(:focus-visible),
+html[data-input-modality='pointer'] :is(button, a, select, summary, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [role='combobox'], [role='option'], [role='radio'], [role='checkbox'], input[type='checkbox'], input[type='radio'], [tabindex]):focus,
+html[data-input-modality='pointer'] :is(button, a, select, summary, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [role='combobox'], [role='option'], [role='radio'], [role='checkbox'], input[type='checkbox'], input[type='radio'], [tabindex]):focus-visible {
+  outline: none !important;
+}
+
+html[data-input-modality='keyboard'] :is(button, a, select, summary, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [role='combobox'], [role='option'], [role='radio'], [role='checkbox'], input[type='checkbox'], input[type='radio'], [tabindex]):focus-visible {
+  outline: 1.5px solid color-mix(in srgb, var(--accent) 55%, transparent);
   outline-offset: 2px;
+}
+
+input:not([type='range']):focus-visible,
+textarea:focus-visible {
+  outline: none;
 }
 
 input[type='range']:focus-visible {
@@ -171,3 +190,46 @@ html.power-save *::after {
 }
 
 /* Текстовые карусели в паузе не тратят ничего дополнительно — уже paused через props */
+
+/* Shared Silk Horizontal Ribbon & Square Card Geometry */
+.silk-ribbon {
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 14px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  scroll-snap-type: x proximity;
+  padding-bottom: 4px;
+}
+
+.silk-ribbon::-webkit-scrollbar {
+  display: none;
+}
+
+.silk-ribbon-card {
+  flex: 0 0 156px;
+  width: 156px;
+  min-width: 156px;
+  max-width: 156px;
+  height: auto;
+  overflow: hidden;
+  scroll-snap-align: start;
+  content-visibility: visible !important;
+  contain-intrinsic-size: auto !important;
+}
+
+.silk-square-art {
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+.silk-square-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}

@@ -8,32 +8,53 @@
 <script lang="ts">
   // Вкладка «Тренды» («Для вас и Тренды» Яндекса): серверные блоки лендинга.
   // Скелет задаёт порядок и вкладки, каждый блок грузится отдельно по source.uri.
-  import { Flame, Play, ArrowUp, ArrowDown, Sparkles, ExternalLink, Heart, RefreshCw } from 'lucide-svelte';
+  import { Flame, Play, ArrowUp, ArrowDown, Sparkles, ExternalLink, Heart, RefreshCw, MoreHorizontal } from 'lucide-svelte';
   import * as api from '../api';
-  import type { LandingBlock, LandingBlockDef, LandingCard, LandingSkeleton } from '../types';
+  import type { LandingBlock, LandingBlockDef, LandingCard, LandingSkeleton, Playlist, Track } from '../types';
   import { behavior } from '../behavior.svelte';
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
   import AiBadge from './AiBadge.svelte';
+  import ArtistLinks from './ArtistLinks.svelte';
+  import SilkContextMenu from './SilkContextMenu.svelte';
+  import { splitTrackTitle } from '../trackTitle';
 
   interface Props {
     currentTrackId?: string | null;
+    isPlaying?: boolean;
     likedIds?: Set<string>;
-    onPlayTrack: (track: import('../types').Track, queue?: import('../types').Track[], source?: string) => void;
+    localPlaylists?: Playlist[];
+    onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
+    onPlayNext?: (track: Track) => void;
+    onAddToPlaylist?: (playlistId: string, track: Track) => void;
     onOpenArtist: (artist: string) => void;
     onOpenAlbum?: (artist: string, albumTitle: string) => void;
-    onToggleLike?: (track: import('../types').Track) => void;
+    onToggleLike?: (track: Track) => void;
     onStartStation?: (seed: string) => void;
   }
 
   let {
     currentTrackId = null,
+    isPlaying = false,
     likedIds = new Set(),
+    localPlaylists = [],
     onPlayTrack,
+    onPlayNext,
+    onAddToPlaylist,
     onOpenArtist,
     onOpenAlbum,
     onToggleLike,
     onStartStation,
   }: Props = $props();
+
+  let menuOpen = $state(false);
+  let menuAnchorEl = $state<HTMLElement | null>(null);
+  let menuTrack = $state<Track | null>(null);
+
+  function openTrackMenu(track: Track, anchor: HTMLElement | null) {
+    menuTrack = track;
+    menuAnchorEl = anchor;
+    menuOpen = true;
+  }
 
   // Подпись источника по типу блока (для «откуда играет» на главной)
   function blockLabel(kind: string): string {
@@ -56,10 +77,16 @@
     const key = `${def.kind}|${def.uri}`;
     let p = blockCache.get(key);
     if (!p) {
-      p = api.trendsBlock(def.kind, def.uri ?? '').then((res) => {
-        ensureTracksAi(res);
-        return res;
-      });
+      p = api
+        .trendsBlock(def.kind, def.uri ?? '')
+        .then((res) => {
+          ensureTracksAi(res);
+          return res;
+        })
+        .catch((err) => {
+          blockCache.delete(key);
+          throw err;
+        });
       blockCache.set(key, p);
     }
     return p;
@@ -83,9 +110,14 @@
     api
       .trendsSkeleton()
       .then((sk) => {
+        if (!sk || (sk.head.length === 0 && sk.tabs.length === 0)) {
+          error = 'Тренды временно недоступны';
+          loading = false;
+          return;
+        }
         cachedTrendsSkeleton = { ts: Date.now(), data: sk };
         skeleton = sk;
-        selectedTab = sk?.selected ?? 0;
+        selectedTab = sk.selected ?? 0;
         loading = false;
       })
       .catch(() => {
@@ -253,31 +285,34 @@
       </button>
     </div>
   {:else if skeleton}
-    <div class="trends-top-bar">
-      {#if skeleton.tabs.length > 1}
-        <div class="trends-tabs">
-          {#each skeleton.tabs as tab, i (tab.id)}
-            <button
-              type="button"
-              class="t-pill"
-              class:active={selectedTab === i}
-              onclick={() => (selectedTab = i)}
-            >
-              {tab.title}
-            </button>
-          {/each}
-        </div>
-      {/if}
-      <button
-        type="button"
-        class="t-pill t-refresh"
-        onclick={() => loadTrends(true)}
-        title="Обновить Тренды"
-      >
-        <RefreshCw size={12} class={loading ? 'spin' : ''} />
-        <span>Обновить</span>
-      </button>
-    </div>
+    <header class="trends-header">
+      <h1 class="trends-title">Тренды</h1>
+      <div class="trends-top-bar">
+        {#if skeleton.tabs.length > 1}
+          <div class="trends-tabs">
+            {#each skeleton.tabs as tab, i (tab.id)}
+              <button
+                type="button"
+                class="t-pill"
+                class:active={selectedTab === i}
+                onclick={() => (selectedTab = i)}
+              >
+                {tab.title}
+              </button>
+            {/each}
+          </div>
+        {/if}
+        <button
+          type="button"
+          class="t-pill t-refresh"
+          onclick={() => loadTrends(true)}
+          title="Обновить Тренды"
+        >
+          <RefreshCw size={12} class={loading ? 'spin' : ''} />
+          <span>Обновить</span>
+        </button>
+      </div>
+    </header>
 
     {#each currentDefs as def (def.id + def.kind)}
       <!-- Описание жанра — текст из самого скелета -->
@@ -324,6 +359,14 @@
         {/await}
       {/if}
     {/each}
+  {:else}
+    <div class="trends-state">
+      <p>Не удалось отобразить Тренды</p>
+      <button type="button" class="retry-btn" onclick={() => loadTrends(true)}>
+        <RefreshCw size={14} />
+        Повторить
+      </button>
+    </div>
   {/if}
 </section>
 
@@ -351,12 +394,17 @@
         {@const TrendIcon = trendIcon(trendT)}
         {@const isActive = currentTrackId === tr.id}
         {@const isLiked = likedIds.has(tr.id)}
+        {@const parsed = splitTrackTitle(tr)}
         <div
           class="tl-row"
           class:active={isActive}
           role="button"
           tabindex="0"
           onclick={() => onPlayTrack(tr, block.tracks, blockLabel(def.kind))}
+          oncontextmenu={(e) => {
+            e.preventDefault();
+            openTrackMenu(tr, e.currentTarget as HTMLElement);
+          }}
           onkeydown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
@@ -371,25 +419,31 @@
             {:else}
               <span class="tl-trend"></span>
             {/if}
-          {:else}
-            <img class="tl-cover" src={tr.artwork} alt="" loading="lazy" />
           {/if}
+          <div class="tl-cover-wrap">
+            <img class="tl-cover" src={tr.artwork} alt="" loading="lazy" decoding="async" />
+            <span class="tl-cover-play">
+              {#if isActive}
+                <span class="eq-bars" class:paused={!isPlaying}><span></span><span></span><span></span></span>
+              {:else}
+                <Play size={12} fill="currentColor" />
+              {/if}
+            </span>
+          </div>
           <span class="tl-meta">
             <span class="tl-title">
-              {tr.title}
+              <span class="tl-title-txt">{parsed.title}</span>
+              {#if parsed.version}
+                <span class="tl-ver">({parsed.version})</span>
+              {/if}
+              {#if tr.explicit}
+                <span class="tl-exp" title="Explicit">E</span>
+              {/if}
               <AiBadge show={behavior.aiLabels && isAiTrack(tr.id)} />
             </span>
-            <button
-              type="button"
-              class="tl-artist tl-artist-btn"
-              onclick={(e) => {
-                e.stopPropagation();
-                onOpenArtist(tr.artist);
-              }}
-              title="Открыть артиста"
-            >
-              {tr.artist}
-            </button>
+            <span class="tl-artist">
+              <ArtistLinks artist={tr.artist} {onOpenArtist} />
+            </span>
           </span>
           {#if onToggleLike}
             <button
@@ -408,7 +462,17 @@
           <span class="tl-dur">
             {Math.floor(tr.duration / 60)}:{String(tr.duration % 60).padStart(2, '0')}
           </span>
-          <span class="tl-play"><Play size={13} fill="currentColor" /></span>
+          <button
+            type="button"
+            class="tl-more"
+            aria-label="Действия"
+            onclick={(e) => {
+              e.stopPropagation();
+              openTrackMenu(tr, e.currentTarget as HTMLElement);
+            }}
+          >
+            <MoreHorizontal size={14} />
+          </button>
         </div>
       {/each}
     </div>
@@ -416,15 +480,16 @@
     {@const cards = block.tabs.length > 0 ? (block.tabs[inner]?.cards ?? []) : block.cards}
     <div class="card-row" use:hscroll>
       {#each cards as card (card.title + card.target)}
+        {@const isVibe = card.target.startsWith('station:')}
         {@const canQuickPlay = card.target.startsWith('album:') || card.target.startsWith('playlist:')}
         <div
           role="button"
           tabindex="0"
           class="l-card"
           class:round={card.round}
-          class:vibe={card.target.startsWith('station:')}
+          class:vibe={isVibe}
           class:loading={loadingTarget === card.target}
-          style={card.bg ? `background: linear-gradient(135deg, ${card.bg}, ${card.fg ?? card.bg})` : ''}
+          style={card.bg ? `--card-bg: ${card.bg}` : ''}
           onclick={() => openCard(card, blockLabel(def.kind))}
           onkeydown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
@@ -445,7 +510,7 @@
                 (e.currentTarget as HTMLImageElement).style.display = 'none';
               }}
             />
-          {:else if card.bg && !card.target.startsWith('station:')}
+          {:else if !isVibe}
             <span class="card-placeholder">{card.title.slice(0, 1)}</span>
           {/if}
           {#if canQuickPlay}
@@ -476,17 +541,42 @@
   {/if}
 {/snippet}
 
+{#if menuTrack}
+  <SilkContextMenu
+    open={menuOpen}
+    track={menuTrack}
+    anchorEl={menuAnchorEl}
+    {localPlaylists}
+    onClose={() => (menuOpen = false)}
+    {onPlayNext}
+    {onAddToPlaylist}
+  />
+{/if}
+
 <style>
   .trends-view {
-    /* Снизу хватит паддинга main-area (108px под плавающий плеер):
-       раньше тут было ещё +100-130px, получалась пустота в конце списка */
-    padding: clamp(16px, 2vw, 28px) clamp(24px, 3vw, 44px) 24px;
-    max-width: 1260px;
+    padding: 8px clamp(20px, 3vw, 40px) 104px;
+    max-width: 1220px;
     width: 100%;
     margin: 0 auto;
     display: flex;
     flex-direction: column;
-    gap: 22px;
+    gap: 24px;
+  }
+
+  .trends-header {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .trends-title {
+    margin: 0;
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: clamp(22px, 2.2vw, 28px);
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    color: var(--text-primary);
   }
 
   .trends-skeleton {
@@ -621,6 +711,7 @@
   /* Горизонтальная лента карточек — без скроллбара, крутится колесом мыши */
   .card-row {
     display: flex;
+    align-items: flex-start;
     gap: 12px;
     overflow-x: auto;
     padding-bottom: 4px;
@@ -661,19 +752,41 @@
   }
 
   .l-card.vibe {
-    border-radius: 14px;
-    padding: 10px 12px 12px;
+    flex: 0 0 168px;
+    width: 168px;
+    height: 124px;
     min-height: 124px;
+    border-radius: 14px;
+    padding: 12px 14px;
     justify-content: flex-end;
     overflow: hidden;
     isolation: isolate;
-    box-shadow: inset 0 -58px 44px -18px rgba(0, 0, 0, 0.55);
-    transition: transform 0.16s ease, box-shadow 0.16s ease;
+    background:
+      radial-gradient(circle at 86% 18%, color-mix(in srgb, var(--card-bg, var(--accent)) 42%, transparent), transparent 64%),
+      linear-gradient(145deg, color-mix(in srgb, var(--card-bg, var(--accent)) 24%, #17131a) 0%, color-mix(in srgb, var(--card-bg, var(--accent)) 10%, #110f14) 100%);
+    border: 1px solid rgba(255, 240, 236, 0.08);
+    box-shadow: inset 0 -46px 36px -18px rgba(10, 8, 12, 0.72);
+    transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .l-card.vibe::before {
+    content: '';
+    position: absolute;
+    top: -22px;
+    right: -22px;
+    width: 84px;
+    height: 84px;
+    border-radius: 50%;
+    border: 1px solid color-mix(in srgb, var(--card-bg, var(--accent)) 36%, rgba(255, 240, 236, 0.16));
+    background: radial-gradient(circle, color-mix(in srgb, var(--card-bg, var(--accent)) 22%, transparent), transparent 70%);
+    pointer-events: none;
+    z-index: 0;
   }
 
   .l-card.vibe:hover {
     transform: translateY(-2px);
-    box-shadow: inset 0 -58px 44px -18px rgba(0, 0, 0, 0.65), 0 10px 24px rgba(0, 0, 0, 0.35);
+    border-color: color-mix(in srgb, var(--card-bg, var(--accent)) 40%, rgba(255, 240, 236, 0.18));
+    box-shadow: inset 0 -46px 36px -18px rgba(10, 8, 12, 0.78), 0 10px 24px rgba(0, 0, 0, 0.32);
   }
 
   .card-play-fab {
@@ -697,7 +810,7 @@
   }
 
   .l-card:hover .card-play-fab,
-  .card-play-fab:focus-visible {
+  :global(html[data-input-modality='keyboard']) .card-play-fab:focus-visible {
     opacity: 1;
     transform: translateY(0);
   }
@@ -716,25 +829,51 @@
     object-fit: cover;
     margin-bottom: 0;
     z-index: -1;
-    opacity: 0.85;
+    opacity: 0.42;
+    mask-image: radial-gradient(circle at 82% 24%, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0.35) 54%, transparent 84%);
+    -webkit-mask-image: radial-gradient(circle at 82% 24%, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0.35) 54%, transparent 84%);
   }
 
-  .l-card.vibe .card-title,
+  .l-card.vibe .card-title {
+    position: relative;
+    z-index: 1;
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.28;
+    color: #fff;
+    white-space: normal;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+  }
+
   .l-card.vibe .card-extra {
     position: relative;
-    color: #fff;
-    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+    z-index: 1;
+    font-family: 'Expressway', sans-serif;
+    font-size: 9.5px;
+    color: color-mix(in srgb, var(--card-bg, var(--accent)) 36%, #fff);
+    opacity: 0.88;
+    margin-bottom: 2px;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
   }
 
   .card-placeholder {
     width: 148px;
-    height: 96px;
-    border-radius: 14px;
+    height: 148px;
+    border-radius: 12px;
     display: grid;
     place-items: center;
-    font-size: 34px;
-    font-weight: 800;
-    color: rgba(255, 255, 255, 0.85);
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: 32px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.88);
+    background:
+      radial-gradient(circle at 28% 24%, color-mix(in srgb, var(--card-bg, var(--accent)) 56%, #2a222c), color-mix(in srgb, var(--card-bg, var(--accent)) 20%, #131017) 78%);
+    border: 1px solid rgba(255, 240, 236, 0.08);
     margin-bottom: 6px;
   }
 
@@ -1003,5 +1142,152 @@
   .tl-artist-btn:hover {
     color: var(--accent-text, var(--accent));
     text-decoration: underline;
+  }
+
+  .block-head h3,
+  .playlist-name {
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    letter-spacing: -0.01em;
+  }
+
+  .l-card {
+    content-visibility: auto;
+    contain-intrinsic-size: 148px 196px;
+  }
+
+  .l-card.vibe {
+    contain-intrinsic-size: 168px 124px;
+  }
+
+  .tl-row {
+    content-visibility: auto;
+    contain-intrinsic-size: 56px;
+  }
+
+  .tl-cover-wrap {
+    position: relative;
+    width: 38px;
+    height: 38px;
+    border-radius: 8px;
+    overflow: hidden;
+    flex-shrink: 0;
+    background: rgba(255, 255, 255, 0.05);
+  }
+
+  .tl-cover-wrap .tl-cover {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    border-radius: 0;
+  }
+
+  .tl-cover-play {
+    position: absolute;
+    inset: 0;
+    display: grid;
+    place-items: center;
+    background: rgba(12, 10, 11, 0.56);
+    color: #fff;
+    opacity: 0;
+    transition: opacity 120ms ease;
+  }
+
+  .tl-row:hover .tl-cover-play,
+  .tl-row.active .tl-cover-play {
+    opacity: 1;
+  }
+
+  .tl-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .tl-title-txt {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tl-ver {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-weight: 400;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .tl-exp {
+    display: inline-grid;
+    place-items: center;
+    width: 14px;
+    height: 14px;
+    border-radius: 3px;
+    background: rgba(255, 240, 236, 0.14);
+    color: var(--text-secondary);
+    font-size: 9px;
+    font-weight: 700;
+    flex-shrink: 0;
+  }
+
+  .tl-more {
+    border: none;
+    background: transparent;
+    color: var(--text-muted);
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    opacity: 0.7;
+    flex-shrink: 0;
+  }
+
+  .tl-row:hover .tl-more {
+    opacity: 1;
+  }
+
+  .tl-more:hover {
+    background: rgba(255, 255, 255, 0.08);
+    color: var(--text-primary);
+  }
+
+  .eq-bars {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 2px;
+    height: 12px;
+  }
+
+  .eq-bars span {
+    width: 2.5px;
+    background: var(--accent);
+    border-radius: 2px;
+    animation: eqBar 780ms ease-in-out infinite alternate;
+  }
+
+  .eq-bars span:nth-child(2) {
+    animation-delay: 180ms;
+  }
+
+  .eq-bars span:nth-child(3) {
+    animation-delay: 360ms;
+  }
+
+  .eq-bars.paused span {
+    animation-play-state: paused;
+    height: 4px;
+  }
+
+  @keyframes eqBar {
+    from {
+      height: 3px;
+    }
+    to {
+      height: 12px;
+    }
   }
 </style>

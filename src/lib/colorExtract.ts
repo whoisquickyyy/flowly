@@ -117,7 +117,38 @@ export async function extractCoverPalette(
             boostVibrant(item.r / item.count, item.g / item.count, item.b / item.count)
           );
 
-        if (sortedRgb.length === 0) return resolve(fallback);
+        if (sortedRgb.length === 0) {
+          // Second pass for high-contrast B&W / very dark / very bright covers
+          for (let i = 0; i < data.length; i += 4) {
+            const r = data[i];
+            const g = data[i + 1];
+            const b = data[i + 2];
+            if (data[i + 3] < 128) continue;
+            const sat = saturation(r, g, b);
+            const qr = Math.round(r / 32) * 32;
+            const qg = Math.round(g / 32) * 32;
+            const qb = Math.round(b / 32) * 32;
+            const key = `${qr},${qg},${qb}`;
+            const weight = 1 + sat * 4.5;
+            const cur = buckets.get(key);
+            if (cur) {
+              cur.r += r;
+              cur.g += g;
+              cur.b += b;
+              cur.count += 1;
+              cur.score += weight;
+            } else {
+              buckets.set(key, { r, g, b, count: 1, score: weight });
+            }
+          }
+          const fallbackSorted = [...buckets.values()]
+            .sort((a, b) => b.score - a.score)
+            .map((item) =>
+              boostVibrant(item.r / item.count, item.g / item.count, item.b / item.count)
+            );
+          if (fallbackSorted.length === 0) return resolve(fallback);
+          sortedRgb.push(...fallbackSorted);
+        }
 
         // Выбираем до 5 максимально различных оттенков для богатого Ambient Light
         const picked: [number, number, number][] = [];
@@ -206,13 +237,75 @@ function relativeLuminance(r: number, g: number, b: number): number {
 }
 
 /** Нормализует акцент: не даёт ему быть слишком тёмным или выбеленным */
+function srgbToLinear(c: number): number {
+  const v = c / 255;
+  return v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+}
+
+function linearToSrgb(v: number): number {
+  const clamped = Math.max(0, Math.min(1, v));
+  const s = clamped <= 0.0031308 ? 12.92 * clamped : 1.055 * Math.pow(clamped, 1 / 2.4) - 0.055;
+  return Math.round(Math.max(0, Math.min(255, s * 255)));
+}
+
+function rgbToOklch(r: number, g: number, b: number): [number, number, number] {
+  const lr = srgbToLinear(r);
+  const lg = srgbToLinear(g);
+  const lb = srgbToLinear(b);
+  const l = Math.cbrt(0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb);
+  const m = Math.cbrt(0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb);
+  const s = Math.cbrt(0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb);
+  const L = 0.2104542553 * l + 0.793617785 * m - 0.0040720468 * s;
+  const a = 1.9779984951 * l - 2.428592205 * m + 0.4505937099 * s;
+  const bk = 0.0259040371 * l + 0.7827717662 * m - 0.808675766 * s;
+  const C = Math.hypot(a, bk);
+  let H = (Math.atan2(bk, a) * 180) / Math.PI;
+  if (H < 0) H += 360;
+  return [L, C, H];
+}
+
+function oklchToRgb(L: number, C: number, H: number): [number, number, number] {
+  const hRad = (H * Math.PI) / 180;
+  // Binary-search chroma down if out of sRGB gamut while preserving L and H
+  let lo = 0;
+  let hi = C;
+  let best: [number, number, number] = [0, 0, 0];
+  for (let iter = 0; iter < 10; iter++) {
+    const mid = iter === 0 ? C : (lo + hi) / 2;
+    const a = mid * Math.cos(hRad);
+    const bk = mid * Math.sin(hRad);
+    const l_ = L + 0.3963377774 * a + 0.2158037573 * bk;
+    const m_ = L - 0.1055613458 * a - 0.0638541728 * bk;
+    const s_ = L - 0.0894841775 * a - 1.291485548 * bk;
+    const l = l_ * l_ * l_;
+    const m = m_ * m_ * m_;
+    const s = s_ * s_ * s_;
+    const r = +4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s;
+    const g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s;
+    const b = -0.0041960863 * l - 0.7034186147 * m + 1.707614701 * s;
+    const inGamut = r >= -0.002 && r <= 1.002 && g >= -0.002 && g <= 1.002 && b >= -0.002 && b <= 1.002;
+    best = [linearToSrgb(r), linearToSrgb(g), linearToSrgb(b)];
+    if (iter === 0 && inGamut) break;
+    if (inGamut) lo = mid;
+    else hi = mid;
+  }
+  return best;
+}
+
 export function normalizeAccentHex(hex: string): string {
+  if (hex.trim().toLowerCase() === '#ffb1a3') return '#ffb1a3';
   const rgb = parseHexRgb(hex);
   if (!rgb) return hex;
-  const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
-  const clampedL = Math.max(0.44, Math.min(0.66, l));
-  const clampedS = s > 0.08 ? Math.max(0.32, s) : s;
-  const [r, g, b] = hslToRgb(h, clampedS, clampedL);
+  const [L, C, H] = rgbToOklch(rgb[0], rgb[1], rgb[2]);
+  // Achromatic / monochrome covers (black, white, grey) keep neutral silver/white without artificial saturation
+  if (C <= 0.025) {
+    const monoL = Math.max(0.80, Math.min(0.90, L < 0.45 ? 0.84 : L));
+    const [r, g, b] = oklchToRgb(monoL, 0, 0);
+    return rgbToHex(r, g, b);
+  }
+  const clampedL = Math.max(0.68, Math.min(0.84, L));
+  const clampedC = Math.max(0.065, Math.min(0.165, C));
+  const [r, g, b] = oklchToRgb(clampedL, clampedC, H);
   return rgbToHex(r, g, b);
 }
 
@@ -228,9 +321,10 @@ export function getOnAccentColor(hex: string): '#0b0b0e' | '#ffffff' {
 export function getAccentTextColor(hex: string): string {
   const rgb = parseHexRgb(hex);
   if (!rgb) return hex;
-  const [h, s, l] = rgbToHsl(rgb[0], rgb[1], rgb[2]);
-  const textL = Math.max(0.64, Math.min(0.78, l));
-  const [r, g, b] = hslToRgb(h, s, textL);
+  const [L, C, H] = rgbToOklch(rgb[0], rgb[1], rgb[2]);
+  const textL = Math.max(0.76, Math.min(0.88, L));
+  const textC = Math.min(0.145, C);
+  const [r, g, b] = oklchToRgb(textL, textC, H);
   return rgbToHex(r, g, b);
 }
 

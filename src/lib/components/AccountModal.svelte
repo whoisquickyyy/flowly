@@ -1377,8 +1377,8 @@
     flex-direction: column;
     gap: 12px;
     padding: 16px 18px;
-    border-radius: 14px;
-    background: var(--bg-surface);
+    border-radius: var(--radius-lg);
+    background: rgba(255, 240, 236, 0.025);
     border: 1px solid var(--border-subtle);
   }
 
@@ -1456,49 +1456,6 @@
     color: var(--text-secondary);
   }
 
-  .badges-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 8px;
-  }
-
-  .badge-tile {
-    padding: 8px 6px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    background: rgba(255, 255, 255, 0.03);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 5px;
-    cursor: default;
-    color: var(--text-muted);
-    transition: transform 0.14s, border-color 0.15s, background 0.15s;
-  }
-
-  .badge-tile.unlocked {
-    cursor: pointer;
-    color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.06);
-  }
-
-  .badge-tile.unlocked:hover {
-    transform: translateY(-2px);
-    border-color: rgba(255, 255, 255, 0.24);
-  }
-
-  .badge-tile.equipped {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.06));
-  }
-
-  .bt-name {
-    font-size: 10px;
-    font-weight: 600;
-    text-align: center;
-    line-height: 1.15;
-  }
-
   .modal-head {
     display: flex;
     align-items: center;
@@ -1552,7 +1509,7 @@
 
   .tabs button.active {
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
   }
 
   .field {
@@ -1565,9 +1522,9 @@
 
   .field input {
     padding: 9px 12px;
-    border-radius: 10px;
+    border-radius: var(--radius-sm);
     border: 1px solid var(--border-subtle);
-    background: rgba(10, 10, 14, 0.75);
+    background: var(--bg-graphite);
     color: var(--text-primary);
     font-size: 13px;
     outline: none;
@@ -1619,7 +1576,7 @@
     border-radius: 50%;
     overflow: hidden;
     border: 2px solid var(--accent);
-    background: #0b0b0e;
+    background: var(--bg-graphite);
     display: grid;
     place-items: center;
     cursor: grab;
@@ -1760,8 +1717,8 @@
     gap: 5px;
     padding: 5px 10px;
     border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(12, 12, 16, 0.55);
+    border: 1px solid var(--glass-border);
+    background: var(--glass-bg-strong);
     backdrop-filter: blur(10px);
     color: var(--text-primary);
     font-size: 11px;
@@ -1786,14 +1743,14 @@
     border-radius: 50%;
     object-fit: cover;
     display: block;
-    border: 2px solid #0e0e13;
+    border: 2px solid var(--bg-surface);
   }
 
   .p-avatar.placeholder {
     display: grid;
     place-items: center;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
     font-weight: 800;
     font-size: 20px;
   }
@@ -1877,7 +1834,7 @@
     gap: 2px;
     padding: 8px 6px;
     min-width: 0;
-    background: rgba(14, 14, 19, 0.72);
+    background: rgba(255, 240, 236, 0.03);
   }
 
   .ps-val {
@@ -2005,7 +1962,7 @@
 
   .ppl-card-play:hover {
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
   }
 
   .req-dot {
@@ -2014,7 +1971,7 @@
     font-size: 10px;
     font-weight: 700;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
   }
 
   .social-card {
@@ -2207,7 +2164,7 @@
     padding: 7px 10px;
     border-radius: 8px;
     border: 1px solid var(--border-subtle);
-    background: rgba(10, 10, 14, 0.75);
+    background: var(--bg-graphite);
     color: var(--text-primary);
     font-size: 12px;
     outline: none;
@@ -2471,32 +2428,6 @@
     align-items: center;
   }
 
-  .btn-cloud {
-    padding: 9px 12px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-primary);
-    font-size: 12px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease;
-  }
-
-  .btn-cloud:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.11);
-    border-color: rgba(255, 255, 255, 0.24);
-  }
-
-  .btn-cloud:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
-  }
-
   .btn-primary {
     flex: 1;
     display: inline-flex;
@@ -2507,7 +2438,7 @@
     border-radius: 10px;
     border: none;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
     font-size: 13px;
     font-weight: 800;
     cursor: pointer;

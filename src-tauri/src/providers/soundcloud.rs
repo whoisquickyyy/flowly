@@ -364,6 +364,8 @@ impl SoundCloudProvider {
             rating: None,
             accent_color: "#f97316".to_string(),
             background_video_url: None,
+            version: None,
+            disc: None,
         })
     }
 

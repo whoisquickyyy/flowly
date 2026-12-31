@@ -661,6 +661,11 @@ impl YandexMusicProvider {
             .as_str()
             .filter(|s| !s.trim().is_empty())
             .map(String::from);
+        let version = t["version"]
+            .as_str()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(String::from);
 
         let track_id = format!("ym:{}", id);
         if let Some((lufs, tp_lin)) = extract_yandex_r128(t) {
@@ -688,6 +693,8 @@ impl YandexMusicProvider {
             rating: None,
             accent_color: "#f59e0b".to_string(),
             background_video_url,
+            version,
+            disc: None,
         })
     }
 
@@ -2641,7 +2648,117 @@ impl YandexMusicProvider {
         Ok(None)
     }
 
-    pub async fn search_page(&self, query: &str, page: u32) -> Result<Vec<Track>, ProviderError> {
+    fn parse_search_cover(v: &Value, size: &str) -> Option<String> {
+        let uri = v["coverUri"]
+            .as_str()
+            .or_else(|| v["cover"]["uri"].as_str())
+            .or_else(|| v["ogImage"].as_str())
+            .or_else(|| v["cover"]["itemsUri"].as_array().and_then(|a| a.first()).and_then(|x| x.as_str()))
+            .unwrap_or("")
+            .trim();
+        if uri.is_empty() {
+            None
+        } else {
+            Some(format!("https://{}", uri.replace("%%", size)))
+        }
+    }
+
+    fn parse_search_artist(a: &Value) -> Option<crate::models::SearchArtistItem> {
+        let id = a["id"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| a["id"].as_str().map(str::to_string))?;
+        let name = a["name"].as_str()?.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let available = a["available"].as_bool().unwrap_or(true);
+        Some(crate::models::SearchArtistItem {
+            id,
+            name,
+            artwork: Self::parse_search_cover(a, "400x400"),
+            available,
+            source: SourceKind::Yandex,
+        })
+    }
+
+    fn parse_search_album(a: &Value) -> Option<crate::models::SearchAlbumItem> {
+        let id = a["id"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| a["id"].as_str().map(str::to_string))?;
+        let title = a["title"].as_str()?.trim().to_string();
+        if title.is_empty() {
+            return None;
+        }
+        let artist = a["artists"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x["name"].as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Неизвестный исполнитель".to_string());
+        Some(crate::models::SearchAlbumItem {
+            id,
+            title,
+            artist,
+            artwork: Self::parse_search_cover(a, "400x400"),
+            year: a["year"].as_u64().map(|y| y as u32),
+            track_count: a["trackCount"].as_u64().map(|c| c as u32),
+            release_type: a["type"]
+                .as_str()
+                .or_else(|| a["metaType"].as_str())
+                .map(str::to_string),
+            available: a["available"].as_bool().unwrap_or(true),
+            source: SourceKind::Yandex,
+        })
+    }
+
+    fn parse_search_playlist(p: &Value) -> Option<crate::models::SearchPlaylistItem> {
+        let kind = p["kind"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| p["kind"].as_str().map(str::to_string))?;
+        let uid = p["uid"]
+            .as_u64()
+            .map(|n| n.to_string())
+            .or_else(|| p["owner"]["uid"].as_u64().map(|n| n.to_string()))
+            .or_else(|| p["owner"]["uid"].as_str().map(str::to_string))
+            .unwrap_or_default();
+        let title = p["title"].as_str()?.trim().to_string();
+        if title.is_empty() {
+            return None;
+        }
+        let id = if uid.is_empty() {
+            format!("yandex:pl:{}", kind)
+        } else {
+            format!("yandex:{}:{}", uid, kind)
+        };
+        Some(crate::models::SearchPlaylistItem {
+            id,
+            title,
+            owner: p["owner"]["name"].as_str().map(|s| s.trim().to_string()),
+            artwork: Self::parse_search_cover(p, "400x400"),
+            track_count: p["trackCount"].as_u64().map(|c| c as u32),
+            source: SourceKind::Yandex,
+        })
+    }
+
+    pub async fn search_all_page(
+        &self,
+        query: &str,
+        page: u32,
+    ) -> Result<(
+        Vec<Track>,
+        Option<crate::models::SearchBestResult>,
+        Vec<crate::models::SearchArtistItem>,
+        Vec<crate::models::SearchAlbumItem>,
+        Vec<crate::models::SearchPlaylistItem>,
+    ), ProviderError> {
         let token = self.token.as_ref().ok_or(ProviderError::Unauthorized)?;
         let page_str = page.to_string();
         let resp = send_idempotent_with_retry(2, || {
@@ -2649,8 +2766,9 @@ impl YandexMusicProvider {
                 .get("https://api.music.yandex.net/search")
                 .query(&[
                     ("text", query),
-                    ("type", "track"),
+                    ("type", "all"),
                     ("page", page_str.as_str()),
+                    ("nocorrect", "false"),
                 ])
                 .header("Authorization", format!("OAuth {}", token))
                 .header("User-Agent", "Yandex-Music-API")
@@ -2665,10 +2783,73 @@ impl YandexMusicProvider {
             .json()
             .await
             .map_err(|e| ProviderError::InvalidResponse(e.to_string()))?;
-        Ok(json["result"]["tracks"]["results"]
+
+        let result = &json["result"];
+        let tracks: Vec<Track> = result["tracks"]["results"]
             .as_array()
             .map(|arr| arr.iter().filter_map(Self::parse_track).collect())
-            .unwrap_or_default())
+            .unwrap_or_default();
+
+        let artists: Vec<crate::models::SearchArtistItem> = result["artists"]["results"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Self::parse_search_artist).collect())
+            .unwrap_or_default();
+
+        let albums: Vec<crate::models::SearchAlbumItem> = result["albums"]["results"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Self::parse_search_album).collect())
+            .unwrap_or_default();
+
+        let playlists: Vec<crate::models::SearchPlaylistItem> = result["playlists"]["results"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(Self::parse_search_playlist).collect())
+            .unwrap_or_default();
+
+        let best = result.get("best").and_then(|b| {
+            let kind = b["type"].as_str()?.trim().to_string();
+            let item = &b["result"];
+            if item.is_null() {
+                return None;
+            }
+            match kind.as_str() {
+                "artist" => Self::parse_search_artist(item).map(|artist| crate::models::SearchBestResult {
+                    kind,
+                    track: None,
+                    artist: Some(artist),
+                    album: None,
+                    playlist: None,
+                }),
+                "track" => Self::parse_track(item).map(|track| crate::models::SearchBestResult {
+                    kind,
+                    track: Some(track),
+                    artist: None,
+                    album: None,
+                    playlist: None,
+                }),
+                "album" => Self::parse_search_album(item).map(|album| crate::models::SearchBestResult {
+                    kind,
+                    track: None,
+                    artist: None,
+                    album: Some(album),
+                    playlist: None,
+                }),
+                "playlist" => Self::parse_search_playlist(item).map(|playlist| crate::models::SearchBestResult {
+                    kind,
+                    track: None,
+                    artist: None,
+                    album: None,
+                    playlist: Some(playlist),
+                }),
+                _ => None,
+            }
+        });
+
+        Ok((tracks, best, artists, albums, playlists))
+    }
+
+    pub async fn search_page(&self, query: &str, page: u32) -> Result<Vec<Track>, ProviderError> {
+        let (tracks, _, _, _, _) = self.search_all_page(query, page).await?;
+        Ok(tracks)
     }
 
     pub async fn fetch_album_tracks(&self, album_id: &str) -> Result<Vec<Track>, ProviderError> {
@@ -2691,10 +2872,14 @@ impl YandexMusicProvider {
         let json: Value = resp.json().await?;
         let mut tracks = Vec::new();
         if let Some(volumes) = json["result"]["volumes"].as_array() {
-            for vol in volumes {
+            let multi_disc = volumes.len() > 1;
+            for (vol_idx, vol) in volumes.iter().enumerate() {
                 if let Some(arr) = vol.as_array() {
                     for t in arr {
-                        if let Some(parsed) = Self::parse_track(t) {
+                        if let Some(mut parsed) = Self::parse_track(t) {
+                            if multi_disc {
+                                parsed.disc = Some((vol_idx + 1) as u32);
+                            }
                             tracks.push(parsed);
                         }
                     }

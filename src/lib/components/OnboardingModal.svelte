@@ -163,7 +163,7 @@
         {:else if step === 1}
           <h3>1. Подключи аккаунты и сеть</h3>
           <p>
-            Открой <b>Настройки</b> (иконка шестерёнки слева внизу) и подключи свои сервисы. Если
+            Открой <b>Настройки</b> на нижней панели Silk Dock и подключи свои сервисы. Если
             какой-то сервис не открывается, там же включается <b>DoH</b> или локальный <b>SOCKS5/HTTP прокси</b>.
           </p>
         {:else if step === 2}
@@ -176,14 +176,13 @@
           <h3>3. Эквалайзер, DJ-микс и живые фоны</h3>
           <p>
             Настраивай звук во вкладке <b>Эквалайзер</b> (10 полос, Bass Boost, Auto-Mix переходы),
-            а в правом верхнем углу нажми на <b>Палитру</b>, чтобы выбрать Ambient Light, Космос,
-            Дождь или Живую типографику.
+            а на верхней панели нажми на <b>Инструменты</b>, чтобы выбрать живой фон или таймер сна.
           </p>
         {:else}
-          <h3>4. Профиль, Итоги и Комнаты (Jam)</h3>
+          <h3>4. Профиль Silk, Друзья и Фокус</h3>
           <p>
-            Создай аккаунт Flowly (иконка профиля слева), загрузи и обрезь аватарку. Включай вкладку
-            <b>«Итоги»</b> для анализа вкуса и заходи в <b>«Комнату»</b>, чтобы слушать общий микс с друзьями!
+            Создай аккаунт Flowly в правом верхнем углу, загрузи и обрезь аватарку. Включай
+            <b>Иммерсивный режим</b> для текстов в реальном времени или сворачивай плеер в <b>Мини-плеер</b>!
           </p>
         {/if}
       </div>
@@ -262,8 +261,8 @@
 
   .ob-stage {
     height: 190px;
-    border-radius: 16px;
-    background: rgba(8, 8, 13, 0.78);
+    border-radius: var(--radius-md);
+    background: var(--bg-graphite);
     border: 1px solid var(--border-subtle);
     display: grid;
     place-items: center;
@@ -345,7 +344,7 @@
     height: 28px;
     border-radius: 50%;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
     display: grid;
     place-items: center;
   }
@@ -471,7 +470,7 @@
     height: 22px;
     border-radius: 50%;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
     font-size: 11px;
     font-weight: 800;
     display: grid;
@@ -494,8 +493,9 @@
   }
 
   .ob-body h3 {
-    font-size: 19px;
-    font-weight: 800;
+    font-family: var(--font-display);
+    font-size: 18px;
+    font-weight: 700;
     margin-bottom: 6px;
   }
 
@@ -523,10 +523,10 @@
     height: 8px;
     border-radius: 999px;
     border: none;
-    background: rgba(255, 255, 255, 0.18);
+    background: rgba(255, 240, 236, 0.18);
     padding: 0;
     cursor: pointer;
-    transition: width 0.2s ease, background 0.2s ease;
+    transition: width var(--dur-silk-base) var(--silk-ease), background-color var(--dur-silk-base) var(--silk-ease);
   }
 
   .dot.active {
@@ -548,17 +548,18 @@
     font-size: 12.5px;
     font-weight: 700;
     cursor: pointer;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), filter var(--dur-silk-fast) var(--silk-ease);
   }
 
   .ob-btn.ghost {
     border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--glass-pill-bg);
     color: var(--text-primary);
   }
 
   .ob-btn.primary {
     border: none;
     background: var(--accent);
-    color: #0b0b0e;
+    color: var(--on-accent, #151214);
   }
 </style>

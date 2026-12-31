@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     ExternalLink,
     Star,
@@ -38,7 +39,13 @@
     ListPlus,
     GripVertical,
     Film,
+    ListMusic,
   } from 'lucide-svelte';
+  import {
+    formatRelativeListenTime,
+    isFriendLive,
+    type FriendActivityItem,
+  } from '../friendsActivity';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import SourceBadge from './SourceBadge.svelte';
   import { shareTrackCardPng } from '../shareCard';
@@ -50,6 +57,11 @@
   import { getOverride, hasOverride, setOverride, clearOverride } from '../censorOverrides';
   import LyricsPanel from './LyricsPanel.svelte';
   import ProgressBarMD3 from './ProgressBarMD3.svelte';
+  import WaveformProgressBar from './WaveformProgressBar.svelte';
+  import SilkWaveDial, { type QuickVibeMode } from './SilkWaveDial.svelte';
+  import SilkContextMenu from './SilkContextMenu.svelte';
+  import ArtistLinks from './ArtistLinks.svelte';
+  import { formatTrackTitle, splitTrackTitle } from '../trackTitle';
   import RadixSlider from './ui/RadixSlider.svelte';
   import * as api from '../api';
   import { formatGenre } from '../genres';
@@ -92,6 +104,7 @@
     likedTracks?: Track[];
     recentTracks?: Track[];
     localPlaylists?: Playlist[];
+    playlists?: Playlist[];
     totalPlaylistsCount?: number;
     likedIds?: Set<string>;
     layoutStyle?: LayoutStyle;
@@ -142,6 +155,18 @@
     onPlayNext?: (track: Track) => void;
     onReorderQueue?: (nextUpNext: Track[]) => void;
     onRemoveFromQueue?: (trackId: string) => void;
+    sleepTimerSec?: number | null;
+    sleepOnTrackEnd?: boolean;
+    onSetSleepTimer?: (minutes: number | 'track-end' | null) => void;
+    ramSaverEnabled?: boolean;
+    onOpenLibrary?: () => void;
+    onOpenPlaylists?: () => void;
+    onOpenPlaylist?: (playlistId: string) => void;
+    friendsActivityList?: FriendActivityItem[];
+    friendsSignedIn?: boolean;
+    onPlayFriendTrack?: (friend: FriendActivityItem) => void;
+    onOpenFriendProfile?: (userId: string) => void;
+    onOpenFriendsTab?: () => void;
   }
 
   let {
@@ -164,6 +189,7 @@
     likedTracks = [],
     recentTracks = [],
     localPlaylists = [],
+    playlists = [],
     totalPlaylistsCount,
     likedIds = new Set(),
     layoutStyle = 'modern-analog',
@@ -209,7 +235,64 @@
     onPlayNext,
     onReorderQueue,
     onRemoveFromQueue,
+    sleepTimerSec = null,
+    sleepOnTrackEnd = false,
+    onSetSleepTimer = () => {},
+    ramSaverEnabled = false,
+    onOpenLibrary = () => {},
+    onOpenPlaylists = () => {},
+    onOpenPlaylist,
+    friendsActivityList = [],
+    friendsSignedIn = false,
+    onPlayFriendTrack = () => {},
+    onOpenFriendProfile = () => {},
+    onOpenFriendsTab = () => {},
   }: Props = $props();
+
+  const visibleFriends = $derived(friendsActivityList.slice(0, 4));
+
+  type ContinueItem =
+    | { id: string; kind: 'album'; title: string; subtitle: string; artwork: string; artist: string; album: string }
+    | { id: string; kind: 'playlist'; title: string; subtitle: string; artwork: string; playlistId: string };
+
+  const continueItems = $derived.by((): ContinueItem[] => {
+    const out: ContinueItem[] = [];
+    const seen = new Set<string>();
+    for (const tr of recentTracks) {
+      if (!tr.album || !tr.artwork) continue;
+      const artist = tr.artist.split(/[,&]/)[0]?.trim() || tr.artist;
+      const key = `alb:${artist.toLowerCase()}|${tr.album.trim().toLowerCase()}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: key,
+        kind: 'album',
+        title: tr.album,
+        subtitle: artist,
+        artwork: tr.artwork,
+        artist,
+        album: tr.album,
+      });
+      if (out.length >= 3) return out;
+    }
+    for (const pl of [...localPlaylists, ...playlists]) {
+      const art = pl.artwork || pl.tracks[0]?.artwork || '';
+      if (!art) continue;
+      const key = `pl:${pl.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({
+        id: key,
+        kind: 'playlist',
+        title: pl.title,
+        subtitle: `${pl.tracks.length} тр.`,
+        artwork: art,
+        playlistId: pl.id,
+      });
+      if (out.length >= 3) return out;
+    }
+    return out;
+  });
 
   // ── Клип (YouTube через yt-dlp + локальный прокси) ─────────────────────────
   type ClipMode = 'cover' | 'clip' | 'cinema';
@@ -227,6 +310,7 @@
       ? transitionIncomingTrack
       : track,
   );
+  const viewTrack = $derived(displayTrack ?? track);
   const metaFadeOpacity = $derived.by(() => {
     if (!transitionActive || !transitionIncomingTrack) return 1;
     const p = Math.max(0, Math.min(1, transitionProgress));
@@ -248,6 +332,136 @@
   let activeArtworkTrackId = '';
   let activeArtworkUrl = '';
   let artworkFadeTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastHandoffIncomingId = $state('');
+  let suppressCoverEnter = $state(false);
+
+  const decodedArtworks = new Set<string>();
+  $effect(() => {
+    const urls = [
+      transitionIncomingTrack?.artwork,
+      upNext[0]?.artwork,
+      upNext[1]?.artwork,
+      upNext[2]?.artwork,
+      upNext[3]?.artwork,
+    ].filter((u): u is string => Boolean(u));
+    if (urls.length === 0 || typeof Image === 'undefined') return;
+    for (const u of urls) {
+      if (decodedArtworks.has(u)) continue;
+      if (decodedArtworks.size >= 64) {
+        const oldest = decodedArtworks.values().next().value;
+        if (oldest !== undefined) decodedArtworks.delete(oldest);
+      }
+      decodedArtworks.add(u);
+      const preImg = new Image();
+      preImg.decoding = 'async';
+      preImg.src = u;
+      void preImg.decode?.().catch(() => {});
+    }
+  });
+
+  interface StackCardItem {
+    entryId: string;
+    track: Track;
+    role: 'pos-0' | 'pos-1' | 'pos-2' | 'exit-fwd' | 'exit-rev';
+    entering?: boolean;
+  }
+
+  let stackCards = $state<StackCardItem[]>([]);
+  let stackDir = $state<'fwd' | 'rev'>('fwd');
+  let prevStackSig = '';
+  let prevStackIds: string[] = [];
+  let stackPruneTimer: ReturnType<typeof setTimeout> | null = null;
+
+  function buildStackEntryIds(tracks: Track[]): string[] {
+    const counts = new Map<string, number>();
+    return tracks.map((t) => {
+      const n = counts.get(t.id) ?? 0;
+      counts.set(t.id, n + 1);
+      return `${t.id}#${n}`;
+    });
+  }
+
+  $effect(() => {
+    const curThree = upNext.slice(0, 3);
+    const newIds = buildStackEntryIds(curThree);
+    const sig = newIds.join('|');
+    if (sig === prevStackSig) {
+      // Keep track references fresh without re-triggering card flow animation or $effect loop
+      untrack(() => {
+        if (stackCards.length > 0 && curThree.length > 0) {
+          const byEntryId = new Map(curThree.map((t, i) => [newIds[i], t]));
+          let changed = false;
+          const updated = stackCards.map((item) => {
+            const hit = byEntryId.get(item.entryId);
+            if (hit && hit !== item.track) {
+              changed = true;
+              return { ...item, track: hit };
+            }
+            return item;
+          });
+          if (changed) stackCards = updated;
+        }
+      });
+      return;
+    }
+
+    const isReverse =
+      prevStackIds.length > 0 &&
+      newIds.length > 1 &&
+      prevStackIds[0] === newIds[1];
+    const dir: 'fwd' | 'rev' = isReverse ? 'rev' : 'fwd';
+    stackDir = dir;
+
+    if (stackPruneTimer) {
+      clearTimeout(stackPruneTimer);
+      stackPruneTimer = null;
+    }
+
+    const shouldAnimate =
+      !ramSaverEnabled &&
+      prevStackIds.length > 0 &&
+      curThree.length > 0 &&
+      !(typeof window !== 'undefined' && window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+    const nextItems: StackCardItem[] = curThree.map((t, idx) => ({
+      entryId: newIds[idx],
+      track: t,
+      role: (`pos-${idx}` as 'pos-0' | 'pos-1' | 'pos-2'),
+      entering: shouldAnimate && !prevStackIds.includes(newIds[idx]),
+    }));
+
+    if (shouldAnimate) {
+      const curSnapshot = untrack(() => stackCards);
+      const exitingCandidate =
+        dir === 'fwd'
+          ? curSnapshot.find((c) => c.role === 'pos-0' && !newIds.includes(c.entryId))
+          : curSnapshot.find((c) => c.role === 'pos-2' && !newIds.includes(c.entryId));
+      if (exitingCandidate) {
+        nextItems.push({
+          entryId: `${exitingCandidate.entryId}:exit`,
+          track: exitingCandidate.track,
+          role: dir === 'fwd' ? 'exit-fwd' : 'exit-rev',
+          entering: false,
+        });
+      }
+      stackPruneTimer = setTimeout(() => {
+        stackPruneTimer = null;
+        stackCards = stackCards
+          .filter((c) => c.role === 'pos-0' || c.role === 'pos-1' || c.role === 'pos-2')
+          .map((c) => (c.entering ? { ...c, entering: false } : c));
+      }, 430);
+    }
+
+    stackCards = nextItems;
+    prevStackSig = sig;
+    prevStackIds = newIds;
+  });
+
+  $effect(() => {
+    if (transitionActive && transitionIncomingTrack?.id) {
+      lastHandoffIncomingId = transitionIncomingTrack.id;
+    }
+  });
 
   $effect(() => {
     const tid = track?.id ?? '';
@@ -257,13 +471,20 @@
         clearTimeout(artworkFadeTimer);
         artworkFadeTimer = null;
       }
-      if (activeArtworkUrl && activeArtworkUrl !== art) {
+      if (lastHandoffIncomingId === tid) {
+        // AutoMix already crossfaded into this cover — adopt cleanly without double fade or cover-enter
+        prevArtworkUrl = null;
+        suppressCoverEnter = true;
+        lastHandoffIncomingId = '';
+      } else if (activeArtworkUrl && activeArtworkUrl !== art) {
+        suppressCoverEnter = false;
         prevArtworkUrl = activeArtworkUrl;
         artworkFadeTimer = setTimeout(() => {
           prevArtworkUrl = null;
           artworkFadeTimer = null;
-        }, 420);
+        }, 330);
       } else {
+        suppressCoverEnter = false;
         prevArtworkUrl = null;
       }
       activeArtworkTrackId = tid;
@@ -271,13 +492,17 @@
     }
   });
 
+  let clipReqSeq = 0;
+
   async function requestClip(targetMode: 'clip' | 'cinema' = 'clip', force = false) {
-    if (!track || clipLoading) return;
+    if (!track) return;
     const tid = track.id;
+    const reqSeq = ++clipReqSeq;
     if (!force && clipMemory.has(tid)) {
       const cached = clipMemory.get(tid) ?? null;
       clipInfo = cached;
       clipTrackId = tid;
+      clipLoading = false;
       if (cached) {
         clipError = null;
         clipMode = targetMode;
@@ -299,7 +524,7 @@
         force,
       );
       clipMemory.set(tid, found);
-      if (track?.id === tid) {
+      if (reqSeq === clipReqSeq && track?.id === tid) {
         clipInfo = found;
         clipTrackId = tid;
         if (found) {
@@ -310,12 +535,12 @@
         }
       }
     } catch (e) {
-      if (track?.id === tid) {
+      if (reqSeq === clipReqSeq && track?.id === tid) {
         clipError = e instanceof Error ? e.message : String(e);
         clipMode = 'cover';
       }
     } finally {
-      clipLoading = false;
+      if (reqSeq === clipReqSeq) clipLoading = false;
     }
   }
 
@@ -405,11 +630,12 @@
     if (clipMode !== 'cinema' || !cinemaVideoEl || !cinemaAmbientCanvas) return;
     const video = cinemaVideoEl;
     const canvas = cinemaAmbientCanvas;
-    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
     let rafId = 0;
     let lastDraw = 0;
+    let lastProbe = 0;
     const probeCanvas = document.createElement('canvas');
     probeCanvas.width = 16;
     probeCanvas.height = 9;
@@ -433,8 +659,9 @@
         const sw = Math.round(vw * 0.68);
         ctx.drawImage(video, sx, 0, sw, vh, 0, 0, canvas.width, canvas.height);
 
-        // Проверяем крайние 6% самого кадра на вшитые чёрные полосы (pillarbox)
-        if (probeCtx) {
+        // Проверяем крайние 6% самого кадра на вшитые чёрные полосы (pillarbox) не чаще раза в 1.5с
+        if (probeCtx && ts - lastProbe >= 1500) {
+          lastProbe = ts;
           probeCtx.drawImage(video, 0, 0, 16, 9);
           const leftPx = probeCtx.getImageData(0, 4, 1, 1).data;
           const rightPx = probeCtx.getImageData(15, 4, 1, 1).data;
@@ -650,8 +877,83 @@
   let prevVolume = $state(80);
   let waveBusy = $state(false);
   let showWaveSettings = $state(false);
+  let quickVibeMode = $state<QuickVibeMode>('chill');
+  type RightPanelMode = 'default' | 'queue' | 'lyrics' | 'sound' | 'timer' | 'artist';
+  const RIGHT_TAB_STORAGE_KEY = 'flowly_right_panel_mode_v1';
+  let rightPanelMode = $state<RightPanelMode>((() => {
+    try {
+      const saved = typeof localStorage !== 'undefined' ? localStorage.getItem(RIGHT_TAB_STORAGE_KEY) : null;
+      if (saved === 'default' || saved === 'queue' || saved === 'lyrics' || saved === 'sound' || saved === 'timer' || saved === 'artist') {
+        return saved;
+      }
+    } catch {}
+    return 'lyrics';
+  })());
+  let lyricsAvailable = $state<boolean | null>(null);
   let showSpeedPitchPop = $state(false);
+
+  const QUICK_VIBE_SEEDS: Record<QuickVibeMode, string> = {
+    focus: 'activity:work',
+    chill: 'mood:calm',
+    energetic: 'mood:energetic',
+  };
+
+  function handleQuickVibeSelect(next: QuickVibeMode, launch = true) {
+    quickVibeMode = next;
+    if (launch) {
+      waveBusy = true;
+      void onStartWave(waveConfig.sourceFilter ?? null, [QUICK_VIBE_SEEDS[next]]).finally(() => {
+        waveBusy = false;
+      });
+    }
+  }
+
+  function toggleRightMode(target: RightPanelMode) {
+    rightPanelMode = rightPanelMode === target ? 'default' : target;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(RIGHT_TAB_STORAGE_KEY, rightPanelMode);
+      }
+    } catch {}
+  }
+
+  const MIX_EFFECT_LABELS: Record<string, string> = {
+    SmoothFade: 'Плавный кроссфейд',
+    PhraseBassSwap: 'Фразовый Bass Swap',
+    BassSwap: 'Bass Swap',
+    EchoOutWash: 'Эхо-переход',
+    EchoOut: 'Эхо-переход',
+    BeatBlend: 'Ритм-сведение',
+    PhraseMix: 'Фразовое сведение',
+    EnergyMatch: 'Баланс энергии',
+    Gapless: 'Бесшовный переход',
+    LowPassSweep: 'Мягкий фильтр',
+    FilterSweep: 'Фильтр-сведение',
+  };
+
+  function formatMixEffectLabel(raw: string | null | undefined): string {
+    if (!raw) return 'AutoMix';
+    const clean = raw.replace(/^PreRender:/i, '').trim();
+    if (MIX_EFFECT_LABELS[clean]) return MIX_EFFECT_LABELS[clean];
+    if (clean in djPresetLabels) return djPresetLabels[clean as MixPreset];
+    return clean.replace(/([a-z])([A-Z])/g, '$1 $2');
+  }
+
+  function splitAudioQuality(raw: string | null | undefined): { codec: string; detail: string } | null {
+    if (!raw) return null;
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length >= 2) {
+      return { codec: parts[0], detail: parts.slice(1).join(' ') };
+    }
+    return { codec: trimmed, detail: 'Качество' };
+  }
+
+  const trackDna = $derived(viewTrack ? getTrackAudioFeatures(viewTrack) : null);
+  const trackQualityParts = $derived(splitAudioQuality(viewTrack?.audioQuality));
   let showMoreMenu = $state(false);
+  let moreBtnEl = $state<HTMLButtonElement | null>(null);
   let showLyrics = $state(false);
   // Свой звук без цензуры (override) для текущего трека
   let showCensorOverride = $state(false);
@@ -742,10 +1044,17 @@
 
   let queueVisibleLimit = $state(60);
 
+  let samplesReqSeq = 0;
+
   $effect(() => {
     void track?.id;
     showSamples = false;
     showMoreMenu = false;
+    samplesTrackId = null;
+    samplesData = null;
+    samplesLoading = false;
+    samplesReqSeq++;
+    lyricsAvailable = null;
     queueVisibleLimit = 60;
   });
 
@@ -758,17 +1067,25 @@
   async function toggleSamplesPopover() {
     showSamples = !showSamples;
     showMoreMenu = false;
-    if (!showSamples || !track) return;
-    if (samplesTrackId === track.id && samplesData) return;
+    const t = viewTrack;
+    if (!showSamples || !t) return;
+    if (samplesTrackId === t.id && samplesData) return;
 
-    samplesTrackId = track.id;
+    const reqId = t.id;
+    const seq = ++samplesReqSeq;
+    samplesTrackId = reqId;
     samplesLoading = true;
     try {
-      samplesData = await api.getTrackSamples(track.artist, track.title);
+      const res = await api.getTrackSamples(t.artist, t.title);
+      if (seq === samplesReqSeq && viewTrack?.id === reqId) {
+        samplesData = res;
+      }
     } catch {
-      samplesData = { samples: [], whosampledUrl: '' };
+      if (seq === samplesReqSeq && viewTrack?.id === reqId) {
+        samplesData = { samples: [], whosampledUrl: '' };
+      }
     } finally {
-      samplesLoading = false;
+      if (seq === samplesReqSeq) samplesLoading = false;
     }
   }
 
@@ -1044,6 +1361,10 @@
     }
     let raf = 0;
     const tick = () => {
+      if (document.hidden) {
+        raf = 0;
+        return;
+      }
       const startCtx = hybridDiag?.mixingStartedCtxSec;
       const dur = hybridDiag?.mixingDurationSec;
       if (startCtx !== null && startCtx !== undefined && dur && dur > 0) {
@@ -1055,8 +1376,21 @@
         }
       }
     };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const onVis = () => {
+      cancelAnimationFrame(raf);
+      raf = 0;
+      if (!document.hidden && hybridDiag?.mixingActive && isPlaying) {
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    document.addEventListener('visibilitychange', onVis);
+    if (!document.hidden) {
+      raf = requestAnimationFrame(tick);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      document.removeEventListener('visibilitychange', onVis);
+    };
   });
 
   const isLiked = $derived(track ? likedIds.has(track.id) : false);
@@ -1149,14 +1483,15 @@
   const artistCache = new Map<string, ArtistYandexInfo | null>();
 
   const primaryArtistName = $derived.by(() => {
-    if (!track?.artist) return '';
-    return track.artist.split(/[,&]/)[0]?.trim() || track.artist;
+    if (!viewTrack?.artist) return '';
+    return viewTrack.artist.split(/[,&]/)[0]?.trim() || viewTrack.artist;
   });
 
   $effect(() => {
     const name = primaryArtistName;
     if (!name) {
       artistInfo = null;
+      artistLoading = false;
       return;
     }
     if (artistCache.has(name)) {
@@ -1165,6 +1500,7 @@
       return;
     }
     let cancelled = false;
+    artistInfo = null;
     artistLoading = true;
     api
       .getArtistYandexInfo(name)
@@ -1412,7 +1748,7 @@
     <div class="tv-right">
       {#if showLyrics && track}
         <div class="tv-lyrics-wrap">
-          <LyricsPanel {track} {positionSec} {isPlaying} {onSeek} />
+          <LyricsPanel track={viewTrack ?? track} {positionSec} {isPlaying} {onSeek} />
         </div>
       {:else}
         <div class="tv-lounge">
@@ -1464,6 +1800,7 @@
                   class="wave-set-pill"
                   class:active={selectedSeeds[g.name] === o.seed}
                   title={o.name}
+                  onmousedown={(e) => e.preventDefault()}
                   onclick={() => toggleWaveSeed(g.name, o.seed)}
                 >
                   {o.name}
@@ -1528,6 +1865,7 @@
   {/snippet}
   <section
     class="sc-stage tab-enter"
+    role="presentation"
     class:jam-stage={jamActive}
     class:focus-stage={focusMode || clipMode === 'cinema'}
     class:cinema-stage={clipMode === 'cinema' && !!clipInfo?.streamUrl}
@@ -1582,189 +1920,245 @@
       </div>
     {/if}
     {#if !jamActive}
-      <!-- Левая колонка: Моя волна и Медиатека (скрывается в Jam-комнате и плавно уезжает в Фокус-режиме) -->
-      <aside class="side-panel side-left" aria-hidden={focusMode}>
-        {#if !waveActive}
-          <div class="wave-stub">
-            <div class="wave-stub-icon">
-              <Radio size={20} />
-            </div>
-            <div class="wave-stub-title">{waveCardTitle}</div>
-
-            {#if enabledSources.length > 1}
-              <div class="wave-sources">
-                {#if enabledSources.includes('yandex')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'yandex'}
-                    onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'yandex' })}
-                  >
-                    ЯМ
-                  </button>
-                {/if}
-                {#if enabledSources.includes('soundcloud')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'soundcloud'}
-                    onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'soundcloud' })}
-                  >
-                    SC
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class:active={waveConfig.sourceFilter === null}
-                  onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: null })}
-                >
-                  Микс
-                </button>
-              </div>
+      <!-- Левая колонка: Моя волна (на общем динамическом фоне) и Медиатека / Расширенные настройки -->
+      <aside class="side-panel side-left silk-left" aria-hidden={focusMode}>
+        <div class="silk-wave-header">
+          <div class="silk-wave-title-wrap">
+            {#if waveActive}
+              <span class="wave-live-dot"></span>
             {/if}
-
-            <button type="button" class="wave-tune-toggle" onclick={() => (showWaveTuning = !showWaveTuning)}>
-              <ChevronDown size={12} class={showWaveTuning ? 'open' : ''} />
-              <span>Настроить волну{waveTuneCount > 0 ? ` (${waveTuneCount})` : ''}</span>
+            <span class="silk-wave-title">{waveCardTitle}</span>
+          </div>
+          <div class="wave-head-acts">
+            {#if waveActive}
+              <button
+                type="button"
+                class="wave-gear"
+                onmousedown={(e) => e.preventDefault()}
+                onclick={onResetWave}
+                title="Сбросить волну"
+                aria-label="Сбросить волну"
+              >
+                <RotateCcw size={12} />
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="wave-gear"
+              class:on={showWaveSettings}
+              onmousedown={(e) => e.preventDefault()}
+              onclick={() => (showWaveSettings = !showWaveSettings)}
+              title="Настройки волны"
+              aria-label="Настройки волны"
+            >
+              <SlidersHorizontal size={12} />
             </button>
-            {#if showWaveTuning}
-              {@render waveSettings()}
-            {/if}
+          </div>
+        </div>
 
-            <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={() => launchWave()}>
-              <Sparkles size={14} />
-              <span>{waveBusy ? 'Подбираем треки...' : 'Включить волну'}</span>
+        <SilkWaveDial
+          mode={quickVibeMode}
+          {waveActive}
+          {isPlaying}
+          busy={waveBusy}
+          ramSaver={ramSaverEnabled}
+          onSelectMode={handleQuickVibeSelect}
+          onToggleWave={() => void launchWave()}
+        />
+
+        {#if enabledSources.length > 1}
+          <div class="silk-source-row">
+            {#if enabledSources.includes('yandex')}
+              <button
+                type="button"
+                class="silk-src-pill"
+                class:active={waveConfig.sourceFilter === 'yandex'}
+                onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'yandex' })}
+              >
+                <span class="silk-src-dot ym"></span>
+                <span>Яндекс Музыка</span>
+              </button>
+            {/if}
+            {#if enabledSources.includes('soundcloud')}
+              <button
+                type="button"
+                class="silk-src-pill"
+                class:active={waveConfig.sourceFilter === 'soundcloud'}
+                onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: 'soundcloud' })}
+              >
+                <span class="silk-src-dot sc"></span>
+                <span>SC</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="silk-src-pill"
+              class:active={waveConfig.sourceFilter === null}
+              onclick={() => onWaveConfigChange({ ...waveConfig, sourceFilter: null })}
+            >
+              <span>Микс</span>
             </button>
           </div>
         {:else}
-          <div class="wave-stub active-wave">
-            <div class="wave-card-top">
-              <span class="wave-live-pill">
-                <span class="wave-live-dot"></span>
-                {waveCardTitle}
-              </span>
-              <div class="wave-head-acts">
-                <button
-                  type="button"
-                  class="wave-gear"
-                  onclick={onResetWave}
-                  title="Сбросить волну"
-                  aria-label="Сбросить волну"
-                >
-                  <RotateCcw size={12} />
-                </button>
-                <button
-                  type="button"
-                  class="wave-gear"
-                  class:on={showWaveSettings}
-                  onclick={() => (showWaveSettings = !showWaveSettings)}
-                  title="Настройки волны"
-                  aria-label="Настройки волны"
-                >
-                  <SlidersHorizontal size={12} />
-                </button>
-              </div>
-            </div>
-            {#if enabledSources.length > 1}
-              <div class="wave-sources">
-                {#if enabledSources.includes('yandex')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'yandex'}
-                    onclick={() => {
-                      onWaveConfigChange({ ...waveConfig, sourceFilter: 'yandex' });
-                      void launchWave('yandex');
-                    }}
-                  >
-                    ЯМ
-                  </button>
-                {/if}
-                {#if enabledSources.includes('soundcloud')}
-                  <button
-                    type="button"
-                    class:active={waveConfig.sourceFilter === 'soundcloud'}
-                    onclick={() => {
-                      onWaveConfigChange({ ...waveConfig, sourceFilter: 'soundcloud' });
-                      void launchWave('soundcloud');
-                    }}
-                  >
-                    SC
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class:active={waveConfig.sourceFilter === null}
-                  onclick={() => {
-                    onWaveConfigChange({ ...waveConfig, sourceFilter: null });
-                    void launchWave(null);
-                  }}
-                >
-                  Микс
-                </button>
-              </div>
-            {/if}
-            <div class="wave-stub-icon" class:spinning={isPlaying}>
-              <Radio size={22} />
-            </div>
-            <div class="wave-stub-title">Волна активна</div>
-            <p class="wave-stub-desc">
-              {effectiveWaveSource === 'soundcloud'
-                ? 'SoundWave: похожие треки, жанры и фидбэк без повторов.'
-                : effectiveWaveSource === 'yandex'
-                  ? 'Бесконечный поток музыки под ваш вкус и настроение.'
-                  : 'Бесконечный поток подбирается автоматически без повторов.'}
-            </p>
-
-            {#if showWaveSettings}
-              {@render waveSettings()}
-            {/if}
-
-            <button type="button" class="wave-start-btn" disabled={waveBusy} onclick={() => launchWave()}>
-              <Sparkles size={14} />
-              <span>{waveBusy ? 'Подбираем...' : 'Применить и обновить'}</span>
-            </button>
+          <div class="silk-source-single">
+            <span class="silk-src-dot ym"></span>
+            <span>{effectiveWaveSource === 'soundcloud' ? 'SoundCloud' : 'Яндекс Музыка'}</span>
           </div>
         {/if}
 
-        <div class="lib-quick-card">
-          <div class="lib-quick-head">
-            <div class="lib-quick-title">
-              <Library size={14} />
-              <span>Медиатека</span>
+        {#if !showWaveSettings}
+          <button type="button" class="silk-wave-cta" disabled={waveBusy} onclick={() => launchWave()}>
+            <Play size={13} fill="currentColor" />
+            <span>{waveBusy ? 'Подбираем...' : waveActive ? 'Обновить волну' : 'Включить волну'}</span>
+          </button>
+
+          {#if continueItems.length > 0}
+            <div class="silk-continue-section">
+              <div class="silk-left-subhead">Продолжить слушать</div>
+              <div class="silk-continue-grid">
+                {#each continueItems as item (item.id)}
+                  <button
+                    type="button"
+                    class="silk-continue-card"
+                    onclick={() => {
+                      if (item.kind === 'album') onOpenAlbum?.(item.artist, item.album);
+                      else if (onOpenPlaylist) onOpenPlaylist(item.playlistId);
+                      else onOpenPlaylists();
+                    }}
+                    title={`${item.title} — ${item.subtitle}`}
+                  >
+                    <div class="silk-continue-art">
+                      <img src={item.artwork} alt={item.title} loading="lazy" decoding="async" />
+                    </div>
+                    <span class="silk-continue-title">{item.title}</span>
+                    <span class="silk-continue-sub">{item.subtitle}</span>
+                  </button>
+                {/each}
+              </div>
             </div>
-            <span class="lib-quick-count">{collectionTracks.length} тр.</span>
+          {/if}
+
+          <div class="silk-lib-section">
+            <div class="silk-left-subhead">Медиатека</div>
+            <div class="silk-lib-shortcuts">
+              <button
+                type="button"
+                class="silk-lib-tile"
+                onclick={() => onOpenLibrary()}
+                title="Открыть любимые треки"
+              >
+                <span class="silk-lib-ico"><Heart size={19} /></span>
+                <span class="silk-lib-lbl">Любимые</span>
+                <span class="silk-lib-cnt">{likedTracks.length}</span>
+              </button>
+              <button
+                type="button"
+                class="silk-lib-tile"
+                onclick={() => onOpenPlaylists()}
+                title="Открыть плейлисты"
+              >
+                <span class="silk-lib-ico"><ListMusic size={19} /></span>
+                <span class="silk-lib-lbl">Плейлисты</span>
+                <span class="silk-lib-cnt">{totalPlaylistsCount ?? localPlaylists.length}</span>
+              </button>
+              <button
+                type="button"
+                class="silk-lib-tile"
+                disabled={collectionTracks.length === 0}
+                onclick={playRandomFromCollection}
+                title="Включить случайный трек из вашей коллекции"
+              >
+                <span class="silk-lib-ico"><Shuffle size={19} /></span>
+                <span class="silk-lib-lbl">Случайный</span>
+              </button>
+            </div>
           </div>
-          <div class="lib-quick-sub">
-            {#if collectionTracks.length > 0}
-              Любимые ({likedTracks.length}) · Плейлисты ({totalPlaylistsCount ?? localPlaylists.length})
+
+          <div class="silk-friends-section">
+            <div class="silk-left-subhead">Друзья</div>
+            {#if visibleFriends.length > 0}
+              <div class="silk-friends-list">
+                {#each visibleFriends as friend (friend.userId)}
+                  {@const live = isFriendLive(friend)}
+                  {@const hasTrack = Boolean(friend.trackId && friend.title)}
+                  <div class="silk-friend-row" class:live>
+                    <button
+                      type="button"
+                      class="silk-friend-ava"
+                      class:live
+                      onclick={() => onOpenFriendProfile(friend.userId)}
+                      title={`Открыть профиль ${friend.username}`}
+                    >
+                      {#if friend.avatarUrl}
+                        <img src={friend.avatarUrl} alt={friend.username} loading="lazy" decoding="async" />
+                      {:else}
+                        <span>{friend.username.slice(0, 1).toUpperCase()}</span>
+                      {/if}
+                      {#if live}
+                        <i class="silk-friend-dot" aria-hidden="true"></i>
+                      {/if}
+                    </button>
+
+                    <button
+                      type="button"
+                      class="silk-friend-track-btn"
+                      disabled={!hasTrack}
+                      onclick={() => hasTrack && onPlayFriendTrack(friend)}
+                      title={hasTrack ? `Включить ${friend.title} — ${friend.artist}` : friend.username}
+                    >
+                      <span class="silk-friend-meta">
+                        <span class="silk-friend-top">
+                          <span class="silk-friend-name">{friend.username}</span>
+                          {#if live}
+                            <span class="silk-friend-live-eq" aria-label="Слушает сейчас">
+                              <i></i><i></i><i></i>
+                            </span>
+                          {:else if hasTrack}
+                            <span class="silk-friend-time">
+                              {formatRelativeListenTime(friend.lastPlayedAt || friend.updatedAt)}
+                            </span>
+                          {/if}
+                        </span>
+                        {#if hasTrack}
+                          <span class="silk-friend-song">{friend.title} · {friend.artist}</span>
+                        {:else}
+                          <span class="silk-friend-song muted">Не в сети</span>
+                        {/if}
+                      </span>
+                      {#if hasTrack && friend.artwork}
+                        <img class="silk-friend-art" src={friend.artwork} alt="" loading="lazy" decoding="async" />
+                      {/if}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+              <button type="button" class="silk-friends-all-btn" onclick={() => onOpenFriendsTab()}>
+                <span>Все друзья</span>
+              </button>
             {:else}
-              Лайкните треки или добавьте плейлисты
+              <div class="silk-friends-empty">
+                <span>
+                  {friendsSignedIn
+                    ? 'Добавьте друзей, чтобы видеть, что они слушают'
+                    : 'Войдите в Flowly, чтобы видеть активность друзей'}
+                </span>
+                <button type="button" class="silk-friends-all-btn" onclick={() => onOpenFriendsTab()}>
+                  <span>{friendsSignedIn ? 'Найти друзей' : 'Открыть профиль'}</span>
+                </button>
+              </div>
             {/if}
           </div>
-          <button
-            type="button"
-            class="lib-rand-btn"
-            disabled={collectionTracks.length === 0}
-            onclick={playRandomFromCollection}
-            title="Включить случайный трек из вашей коллекции"
-          >
-            <Shuffle size={14} />
-            <span>Случайный трек</span>
-          </button>
-        </div>
-
-        <div class="lib-quick-card">
-          <div class="lib-quick-head">
-            <div class="lib-quick-title">
-              <Sparkles size={14} />
-              <span>Быстрый вайб</span>
+        {:else}
+          <div class="silk-wave-settings-panel">
+            <div class="silk-wave-settings-scroll">
+              {@render waveSettings()}
             </div>
-            <span class="lib-quick-count">{queue.length} в очереди</span>
+            <button type="button" class="silk-wave-cta" disabled={waveBusy} onclick={() => launchWave()}>
+              <Play size={13} fill="currentColor" />
+              <span>{waveBusy ? 'Подбираем...' : 'Включить волну'}</span>
+            </button>
           </div>
-          <div class="quick-vibe-row">
-            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['mood:energetic'])}>Бодрое</button>
-            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['mood:calm'])}>Чилл</button>
-            <button type="button" class="qv-pill" onclick={() => onStartWave(null, ['activity:work'])}>Фокус</button>
-          </div>
-        </div>
+        {/if}
       </aside>
     {/if}
 
@@ -1778,27 +2172,26 @@
             onclick={toggleGreetingMode}
             title="Нажмите, чтобы переключить приветствие / статус"
           >
-            <span class="np-greeting-ico" class:live={isPlaying}>
-              {#if centerBanner.kind === 'sun'}
-                <Sun size={15} />
-              {:else if centerBanner.kind === 'moon'}
-                <Moon size={15} />
-              {:else}
-                <Sparkles size={15} />
-              {/if}
-            </span>
             <span>{centerBanner.lead}{#if centerBanner.name}<span class="np-greeting-name">{centerBanner.name}</span>{/if}{centerBanner.suffix}</span>
           </button>
         {/key}
-        <div class="np-caption">{sourceLabel}</div>
-        {#key track.id}
+        {#key (displayTrack ?? track).id}
+          {@const titleParts = splitTrackTitle(displayTrack ?? track)}
           <h1
             class="np-heading"
             style={transitionActive ? `opacity: ${metaFadeOpacity}; will-change: opacity;` : ''}
           >
-            {(displayTrack ?? track).title}
+            {titleParts.title}
             <AiBadge show={behavior.aiLabels && isAiTrack((displayTrack ?? track).id)} />
           </h1>
+          {#if titleParts.version}
+            <div
+              class="np-version"
+              style={transitionActive ? `opacity: ${metaFadeOpacity}; will-change: opacity;` : ''}
+            >
+              {titleParts.version}
+            </div>
+          {/if}
         {/key}
 
         {#if track.source === 'yandex' && (censorReplaced || censorAvailable)}
@@ -1825,38 +2218,74 @@
         <div
           class="artwork-wrap"
           class:playing={isPlaying}
-          class:lyrics-art={showLyrics && clipMode !== 'clip'}
           class:clip-art={clipMode === 'clip' && !!clipInfo?.streamUrl}
           class:cinema-hidden={clipMode === 'cinema' && !!clipInfo?.streamUrl}
         >
           <div class="artwork-glow"></div>
           <div class="artwork-media-box">
             {#if prevArtworkUrl}
-              <img
-                class="artwork-img artwork-prev"
-                src={prevArtworkUrl}
-                alt=""
-                aria-hidden="true"
-              />
+              {#key prevArtworkUrl}
+                <img
+                  class="artwork-img artwork-prev"
+                  src={prevArtworkUrl}
+                  alt=""
+                  aria-hidden="true"
+                />
+              {/key}
             {/if}
-            {#key track.id}
+            {#if track.artwork}
+              {@const isHandoffAdopt = lastHandoffIncomingId === track.id}
               <img
                 class="artwork-img"
+                class:no-enter={suppressCoverEnter || isHandoffAdopt || (transitionActive && !!transitionIncomingTrack?.artwork)}
                 class:media-out={clipMode === 'clip' && !!clipInfo?.streamUrl}
                 src={track.artwork}
                 alt={track.title}
                 style={transitionActive && transitionIncomingTrack?.artwork
-                  ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); will-change: opacity, transform;`
-                  : ''}
+                  ? `opacity: ${Math.max(0, 1 - transitionProgress)}; transform: scale(${1 - 0.02 * transitionProgress}); transition: none; will-change: opacity, transform;`
+                  : isHandoffAdopt
+                    ? 'opacity: 1; transform: scale(1); transition: none;'
+                    : ''}
               />
-            {/key}
+            {:else}
+              <div class="artwork-img artwork-placeholder">
+                <Music2 size={56} />
+              </div>
+            {/if}
             {#if transitionActive && transitionIncomingTrack?.artwork}
               <img
                 class="artwork-img"
                 src={transitionIncomingTrack.artwork}
                 alt={transitionIncomingTrack.title}
-                style={`opacity: ${Math.max(0, Math.min(1, transitionProgress))}; transform: scale(${0.98 + 0.02 * transitionProgress}); animation: none; will-change: opacity, transform;`}
+                style={`z-index: 2; opacity: ${Math.max(0, Math.min(1, transitionProgress))}; transform: scale(${0.98 + 0.02 * transitionProgress}); transition: none; will-change: opacity, transform;`}
               />
+            {/if}
+            {#if transitionActive && !ramSaverEnabled}
+              {@const weaveOpacity = Math.sin(Math.max(0, Math.min(1, transitionProgress)) * Math.PI)}
+              <svg
+                class="silk-automix-weave"
+                viewBox="0 0 200 200"
+                preserveAspectRatio="none"
+                aria-hidden="true"
+                style={`opacity: ${(weaveOpacity * 0.72).toFixed(3)};`}
+              >
+                <path
+                  d="M-10,124 C45,86 95,154 150,104 C178,78 196,92 212,84"
+                  fill="none"
+                  stroke="var(--accent)"
+                  stroke-width="1.35"
+                  stroke-dasharray="280"
+                  stroke-dashoffset={(1 - transitionProgress) * 140}
+                />
+                <path
+                  d="M-10,138 C52,166 106,88 158,124 C182,140 198,124 212,130"
+                  fill="none"
+                  stroke="rgba(255, 240, 236, 0.52)"
+                  stroke-width="0.95"
+                  stroke-dasharray="280"
+                  stroke-dashoffset={(transitionProgress - 0.5) * 110}
+                />
+              </svg>
             {/if}
             {#if clipInfo?.streamUrl}
               <video
@@ -1925,19 +2354,16 @@
           {/if}
         </div>
 
-        {#key track.id}
+        {#key (displayTrack ?? track).id}
           <div
             class="artist-row"
             style={transitionActive ? `opacity: ${metaFadeOpacity}; will-change: opacity;` : ''}
           >
-            <button
-              type="button"
-              class="artist-link"
-              onclick={() => onOpenArtist((displayTrack ?? track).artist)}
-              title="Открыть треки артиста"
-            >
-              {(displayTrack ?? track).artist}
-            </button>
+            <ArtistLinks
+              artist={(displayTrack ?? track).artist}
+              {onOpenArtist}
+              className="artist-link"
+            />
             {#if enabledSources.length > 1 || (displayTrack ?? track).source === 'local'}
               <SourceBadge source={(displayTrack ?? track).source} showLabel={true} />
             {/if}
@@ -1946,90 +2372,94 @@
         {/key}
 
         <div class="meta-line">
-          {#if track.album}
+          {#if viewTrack && (viewTrack.explicit || (viewTrack.id === track.id && censorAvailable))}
+            <span class="explicit-badge" title="Explicit">E</span>
+          {/if}
+          {#if viewTrack?.album}
             <button
               type="button"
               class="inline-meta-link"
-              onclick={() => onOpenAlbum(track.artist, track.album)}
+              onclick={() => viewTrack && onOpenAlbum(viewTrack.artist, viewTrack.album)}
               title="Открыть альбом"
             >
-              {track.album}
+              {viewTrack.album}
             </button>
           {/if}
-          {#if track.releaseYear}
+          {#if viewTrack?.releaseYear}
             <span>·</span>
-            <span>{track.releaseYear}</span>
+            <span>{viewTrack.releaseYear}</span>
           {/if}
-          {#if track.genre}
+          <span>·</span>
+          <SourceBadge source={(viewTrack ?? track).source} showLabel={true} />
+          {#if viewTrack?.rating !== null && viewTrack?.rating !== undefined}
             <span>·</span>
-            <span>{formatGenre(track.genre)}</span>
-          {/if}
-          {#if track.rating !== null}
-            <span>·</span>
-            <span class="rating"><Star size={11} fill="currentColor" /> {track.rating.toFixed(1)}</span>
+            <span class="rating"><Star size={11} fill="currentColor" /> {viewTrack.rating.toFixed(1)}</span>
           {/if}
         </div>
 
-        <!-- Прогресс трека (MD3 Expressive) + компактные действия: Лайк | Прогресс | Громкость | Текст | Три точки -->
+        <!-- Waveform progress bar Silk + компактные действия -->
+        {@const viewLiked = viewTrack ? likedIds.has(viewTrack.id) : false}
         <div class="wave-pill-row">
-          <button
-            type="button"
-            class="circle-act like-btn"
-            class:liked={isLiked}
-            onclick={() => onToggleLike(track)}
-            title={isLiked ? 'Убрать из любимых' : 'Добавить в любимые'}
-            aria-label="Лайк"
-          >
-            <Heart size={14} fill={isLiked ? 'currentColor' : 'none'} />
-          </button>
+          <div class="wave-side-left">
+            <button
+              type="button"
+              class="circle-act like-btn"
+              class:liked={viewLiked}
+              onclick={() => viewTrack && onToggleLike(viewTrack)}
+              title={viewLiked ? 'Убрать из любимых' : 'Добавить в любимые'}
+              aria-label="Лайк"
+            >
+              <Heart size={16} fill={viewLiked ? 'currentColor' : 'none'} />
+            </button>
 
-          <button
-            type="button"
-            class="circle-act dislike-btn"
-            onclick={() => onDislikeTrack(track)}
-            title="Не нравится (пропустить и не включать)"
-            aria-label="Дизлайк"
-          >
-            <ThumbsDown size={13} />
-          </button>
+            <button
+              type="button"
+              class="circle-act dislike-btn"
+              onclick={() => viewTrack && onDislikeTrack(viewTrack)}
+              title="Не нравится (пропустить и не включать)"
+              aria-label="Дизлайк"
+            >
+              <ThumbsDown size={15} />
+            </button>
 
-          <ProgressBarMD3
+            <span class="wave-timecode">{formatDuration(positionSec)}</span>
+          </div>
+
+          <WaveformProgressBar
+            trackId={(viewTrack ?? track).id}
             {positionSec}
             durationSec={displayDurationSec}
             {isPlaying}
             {onSeek}
+            hideTimecodes={true}
             mixMarkerSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.plannedTriggerSec ?? null) : null}
+            mixDurationSec={showAutomixIndicator && mix?.enabled ? (hybridDiag?.mixingDurationSec ?? mix?.durationSec ?? 6) : null}
             mixActive={Boolean(showAutomixIndicator && hybridDiag?.mixingActive)}
+            mixProgressPct={mixingProgressPct}
+            mixEffect={formatMixEffectLabel(hybridDiag?.activeEffect || hybridDiag?.strategy)}
+            mixNextTrack={upNext[0] ? { title: upNext[0].title, artist: upNext[0].artist } : null}
           />
 
-          <button
-            type="button"
-            class="circle-act"
-            class:on={showLyrics}
-            onclick={() => (showLyrics = !showLyrics)}
-            title={showLyrics ? 'Показать обложку' : 'Текст песни (Apple Music стиль)'}
-            aria-label="Текст песни"
-          >
-            <Quote size={14} />
-          </button>
-
-          <div class="vol-pop-wrap">
-            <button
-              type="button"
-              class="circle-act"
-              class:on={showMoreMenu || showSamples}
-              onclick={() => {
-                if (showSamples) {
-                  showSamples = false;
-                } else {
-                  showMoreMenu = !showMoreMenu;
-                }
-              }}
-              title="Ещё"
-              aria-label="Ещё действия"
-            >
-              <MoreHorizontal size={15} />
-            </button>
+          <div class="wave-side-right">
+            <span class="wave-timecode">{formatDuration(displayDurationSec)}</span>
+            <div class="vol-pop-wrap">
+              <button
+                type="button"
+                class="circle-act"
+                class:on={showMoreMenu || showSamples}
+                bind:this={moreBtnEl}
+                onclick={() => {
+                  if (showSamples) {
+                    showSamples = false;
+                  } else {
+                    showMoreMenu = !showMoreMenu;
+                  }
+                }}
+                title="Ещё"
+                aria-label="Ещё действия"
+              >
+                <MoreHorizontal size={15} />
+              </button>
 
             {#if showSamples}
               <div class="samples-popover">
@@ -2074,165 +2504,87 @@
               </div>
             {/if}
 
-            {#if showMoreMenu}
+            <SilkContextMenu
+              open={showMoreMenu}
+              track={viewTrack ?? track}
+              anchorEl={moreBtnEl}
+              {localPlaylists}
+              {copied}
+              {shareCardStatus}
+              hasCensorOverride={hasOverride((viewTrack ?? track).id)}
+              onClose={() => (showMoreMenu = false)}
+              {onPlayNext}
+              onShareCard={() => void handleShareCard()}
+              onOpenSamples={toggleSamplesPopover}
+              onCopyLink={copyTrackLink}
+              onOpenExternal={() => api.openExternalUrl((viewTrack ?? track).externalUrl)}
+              onToggleCensorOverride={() => {
+                showMoreMenu = false;
+                showCensorOverride = !showCensorOverride;
+                overrideInput = getOverride((viewTrack ?? track).id)?.source ?? '';
+              }}
+              {onAddToPlaylist}
+            />
+
+            {#if showCensorOverride}
               <div class="more-popover">
-                {#if onPlayNext}
-                  <button
-                    type="button"
-                    class="pl-pop-item"
-                    onclick={() => {
-                      onPlayNext(track);
-                      showMoreMenu = false;
-                    }}
-                  >
-                    <ListPlus size={13} />
-                    <span>Играть следующим</span>
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class="pl-pop-item"
-                  onclick={() => {
-                    void handleShareCard();
-                  }}
-                >
-                  <ImageIcon size={13} />
-                  <span>{shareCardStatus || 'Карточка трека (PNG)'}</span>
-                </button>
-                <button
-                  type="button"
-                  class="pl-pop-item"
-                  onclick={toggleSamplesPopover}
-                >
-                  <GitBranch size={13} />
-                  <span>Сэмплы (WhoSampled)</span>
-                </button>
-                <button
-                  type="button"
-                  class="pl-pop-item"
-                  onclick={() => {
-                    copyTrackLink();
-                    showMoreMenu = false;
-                  }}
-                >
-                  {#if copied}
-                    <Check size={13} />
-                    <span>Ссылка скопирована</span>
-                  {:else}
-                    <Share2 size={13} />
-                    <span>Поделиться ссылкой</span>
-                  {/if}
-                </button>
-                <button
-                  type="button"
-                  class="pl-pop-item"
-                  onclick={() => {
-                    api.openExternalUrl(track.externalUrl);
-                    showMoreMenu = false;
-                  }}
-                >
-                  <ExternalLink size={13} />
-                  <span>Открыть в источнике</span>
-                </button>
-                {#if track.source === 'yandex'}
-                  <button
-                    type="button"
-                    class="pl-pop-item"
-                    class:on={showCensorOverride}
-                    onclick={() => {
-                      showCensorOverride = !showCensorOverride;
-                      overrideInput = getOverride(track.id)?.source ?? '';
-                    }}
-                  >
-                    <Music2 size={13} />
-                    <span>{hasOverride(track.id) ? 'Изменить свой звук' : 'Звук без цензуры…'}</span>
-                  </button>
-                  {#if showCensorOverride}
-                    <div class="censor-override-box">
-                      <input
-                        type="text"
-                        bind:value={overrideInput}
-                        placeholder="URL или путь к файлу (mp3/flac)"
-                        spellcheck="false"
-                      />
-                      <div class="override-actions">
-                        <button
-                          type="button"
-                          onclick={() => {
-                            setOverride(track.id, overrideInput, 'Свой звук');
-                            showCensorOverride = false;
-                          }}
-                        >
-                          Сохранить
-                        </button>
-                        <button
-                          type="button"
-                          onclick={() => {
-                            clearOverride(track.id);
-                            overrideInput = '';
-                            showCensorOverride = false;
-                          }}
-                        >
-                          Убрать замену
-                        </button>
-                      </div>
-                      <p class="override-hint">
-                        Свой звук играет вместо цензурной версии и имеет приоритет над базой. Применится при следующем воспроизведении трека.
-                      </p>
-                    </div>
-                  {/if}
-                {/if}
-                {#if localPlaylists.length > 0}
-                  <div class="more-sep"></div>
-                  <div class="pl-pop-title">В плейлист</div>
-                  {#each localPlaylists as pl (pl.id)}
+                <div class="censor-override-box">
+                  <input
+                    type="text"
+                    bind:value={overrideInput}
+                    placeholder="URL или путь к файлу (mp3/flac)"
+                    spellcheck="false"
+                  />
+                  <div class="override-actions">
                     <button
                       type="button"
-                      class="pl-pop-item"
                       onclick={() => {
-                        onAddToPlaylist(pl.id, track);
-                        showMoreMenu = false;
+                        setOverride(track.id, overrideInput, 'Свой звук');
+                        showCensorOverride = false;
                       }}
                     >
-                      <Plus size={13} />
-                      <span>{pl.title}</span>
+                      Сохранить
                     </button>
-                  {/each}
-                {/if}
+                    <button
+                      type="button"
+                      onclick={() => {
+                        clearOverride(track.id);
+                        overrideInput = '';
+                        showCensorOverride = false;
+                      }}
+                    >
+                      Убрать замену
+                    </button>
+                  </div>
+                  <p class="override-hint">
+                    Свой звук играет вместо цензурной версии и имеет приоритет над базой. Применится при следующем воспроизведении трека.
+                  </p>
+                </div>
               </div>
             {/if}
+            </div>
           </div>
         </div>
 
-        {#if showDebugHud && mix?.enabled && hybridDiag}
-          {@const remToMix =
-            hybridDiag.plannedTriggerSec !== null && !hybridDiag.mixingActive
-              ? Math.max(0, Math.round(hybridDiag.plannedTriggerSec - positionSec))
-              : null}
-          <div class="automix-diag-strip">
-            {#if hybridDiag.mixingActive}
-              <span class="am-badge mixing">MIXING {mixingProgressPct}%</span>
-            {:else if remToMix !== null}
-              <span class="am-badge">MIX −{remToMix}s</span>
-            {/if}
-            <span class="am-meta">{hybridDiag.strategy}{hybridDiag.activeEffect ? ` · ${hybridDiag.activeEffect}` : ''}</span>
-            <span class="am-meta">{hybridDiag.requestedPlanner}→{hybridDiag.executedPlanner}</span>
-            <span class="am-meta">A:{hybridDiag.analysisReadinessA} B:{hybridDiag.analysisReadinessB}</span>
-            {#if hybridDiag.timingErrorMs !== null}
-              <span class="am-meta">err {hybridDiag.timingErrorMs}ms</span>
-            {/if}
-            {#if hybridDiag.fallbackReason}
-              <span class="am-fallback" title={hybridDiag.fallbackReason}>{hybridDiag.fallbackReason}</span>
-            {/if}
-          </div>
-        {/if}
-
-        <!-- Центральное управление: идеально отцентрировано по обложке -->
+        <!-- Центральное управление: Повтор | Назад | Play/Pause | Вперёд | Перемешать -->
         <div class="transport">
-          <div class="transport-side left"></div>
           <div class="transport-core">
+            <button
+              type="button"
+              class="t-btn"
+              class:active={repeat !== 'off'}
+              onclick={onCycleRepeat}
+              title="Повтор"
+              aria-label="Повтор"
+            >
+              {#if repeat === 'one'}
+                <Repeat1 size={17} />
+              {:else}
+                <Repeat size={17} />
+              {/if}
+            </button>
             <button type="button" class="t-btn" onclick={onPrev} aria-label="Предыдущий трек">
-              <SkipBack size={18} />
+              <SkipBack size={19} fill="currentColor" />
             </button>
             <button
               type="button"
@@ -2241,32 +2593,26 @@
               aria-label={isPlaying ? 'Пауза' : 'Воспроизвести'}
             >
               {#if isPlaying}
-                <Pause size={20} fill="currentColor" />
+                <Pause size={22} fill="currentColor" />
               {:else}
-                <Play size={20} fill="currentColor" />
+                <Play size={22} fill="currentColor" />
               {/if}
             </button>
             <button type="button" class="t-btn" onclick={onNext} aria-label="Следующий трек">
-              <SkipForward size={18} />
+              <SkipForward size={19} fill="currentColor" />
             </button>
-          </div>
-          <div class="transport-side right">
             <button
               type="button"
               class="t-btn"
-              class:active={playbackModeInfo.active}
+              class:active={playbackModeInfo.active || shuffle}
               onclick={onCyclePlaybackMode}
               title="Режим воспроизведения: {playbackModeInfo.label} (нажмите для смены)"
               aria-label="Режим воспроизведения"
             >
               {#if orderMode === 'smartMix'}
-                <Sparkles size={15} />
-              {:else if shuffle || orderMode === 'shuffle'}
-                <Shuffle size={15} />
-              {:else if repeat === 'one'}
-                <Repeat1 size={15} />
+                <Sparkles size={17} />
               {:else}
-                <Repeat size={15} />
+                <Shuffle size={17} />
               {/if}
             </button>
           </div>
@@ -2275,9 +2621,9 @@
         <div class="stage-volume">
           <button type="button" class="vol-mute" onclick={toggleMute} aria-label="Mute">
             {#if volume === 0}
-              <VolumeX size={14} />
+              <VolumeX size={15} />
             {:else}
-              <Volume2 size={14} />
+              <Volume2 size={15} />
             {/if}
           </button>
           <input
@@ -2290,17 +2636,6 @@
           />
           <span class="vol-pct">{volume}%</span>
         </div>
-
-        {#if showLyrics}
-          <div class="inline-lyrics-slot">
-            <LyricsPanel
-              {track}
-              {positionSec}
-              {isPlaying}
-              {onSeek}
-            />
-          </div>
-        {/if}
 
         {#if currentAuth && !currentAuth.connected}
           <button type="button" class="connect-hint" onclick={onGoSettings}>
@@ -2316,106 +2651,289 @@
       {/if}
     </div>
 
-    <!-- Правая колонка: Далее + Настройки звука -->
-    <aside class="side-panel side-right" class:analog-right={layoutStyle === 'modern-analog'} aria-hidden={focusMode}>
+    <!-- Правая колонка: Далее + Быстрые действия Silk -->
+    <aside class="side-panel side-right silk-right" class:analog-right={layoutStyle === 'modern-analog'} aria-hidden={focusMode}>
       <div class="panel-head">
         <span>{waveActive ? 'Далее в волне' : 'Далее'}</span>
-        {#if camelotTransition}
-          <MicroBadge
-            tone={camelotTransition.tone}
-            size="sm"
-            dot
-            tabular
-            title={camelotTransition.title}
-          >
-            {camelotTransition.from} → {camelotTransition.to}
-          </MicroBadge>
-        {/if}
-      </div>
-      <div class="track-stack">
-        {#each (layoutStyle === 'modern-analog' ? upNext.slice(0, 3) : upNext.slice(0, queueVisibleLimit)) as item (item.id)}
-          <div
-            class="stack-item"
-            class:dragging={dragQueueId === item.id}
-            class:drag-over={dragOverQueueId === item.id && dragQueueId !== null && dragQueueId !== item.id}
-            data-qid={item.id}
-            role="listitem"
-          >
-            {#if onReorderQueue && !waveActive}
-              <button
-                type="button"
-                class="stack-grip"
-                title="Потяните, чтобы изменить порядок"
-                aria-label="Перетащить трек"
-                onpointerdown={(e) => startQueuePointerDrag(e, item.id)}
-              >
-                <GripVertical size={12} />
-              </button>
-            {/if}
+        <div class="panel-head-right">
+          {#if camelotTransition}
+            <MicroBadge
+              tone={camelotTransition.tone}
+              size="sm"
+              dot
+              tabular
+              title={camelotTransition.title}
+            >
+              {camelotTransition.from} → {camelotTransition.to}
+            </MicroBadge>
+          {/if}
+          {#if upNext.length > 0}
             <button
               type="button"
-              class="stack-cover-btn"
-              onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
-              aria-label={`Воспроизвести ${item.title}`}
+              class="silk-queue-link"
+              class:active={rightPanelMode === 'queue'}
+              onclick={() => toggleRightMode('queue')}
+              title={rightPanelMode === 'queue' ? 'Свернуть очередь' : 'Открыть полную очередь'}
             >
-              <img src={item.artwork} alt={item.title} loading="lazy" decoding="async" draggable="false" />
+              {rightPanelMode === 'queue' ? 'Свернуть' : `Очередь (${upNext.length})`}
             </button>
-            <div class="s-meta">
+          {/if}
+        </div>
+      </div>
+
+      <!-- Компактная карточка «Далее» с центрированным веером перекрывающихся обложек -->
+      {#if upNext.length > 0}
+        {@const nextTr = upNext[0]}
+        <div class="silk-next-hero">
+          <button
+            type="button"
+            class="silk-cover-stack"
+            onclick={() => onPlayTrack(nextTr, undefined, 'Из очереди')}
+            title={`Включить: ${nextTr.title}`}
+            aria-label={`Включить следующий трек ${nextTr.title}`}
+          >
+            {#each stackCards as card (card.entryId)}
+              {#if card.track.artwork}
+                <img
+                  class="silk-stack-img {card.role}"
+                  class:entering-back={card.entering && card.role === 'pos-2'}
+                  class:entering-front={card.entering && card.role === 'pos-0'}
+                  src={card.track.artwork}
+                  alt={card.track.title}
+                  decoding="async"
+                />
+              {:else}
+                <span class="silk-stack-img silk-stack-empty {card.role}"><Music2 size={16} /></span>
+              {/if}
+            {/each}
+          </button>
+          {#key nextTr.id}
+            <div class="silk-next-meta" class:dir-rev={stackDir === 'rev'}>
               <button
                 type="button"
                 class="s-title-btn"
-                onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
+                onclick={() => onPlayTrack(nextTr, undefined, 'Из очереди')}
               >
-                {item.title}
+                {formatTrackTitle(nextTr)}
               </button>
-              <div class="s-artist">
-                <button
-                  type="button"
-                  class="s-link"
-                  onclick={() => onOpenArtist(item.artist)}
-                >
-                  {item.artist}
-                </button>
-                {#if item.album && onOpenAlbum}
-                  <span class="s-sep">·</span>
+              <ArtistLinks
+                artist={nextTr.artist}
+                {onOpenArtist}
+                className="s-link"
+              />
+            </div>
+          {/key}
+        </div>
+      {:else}
+        <div class="silk-next-empty">Очередь пуста — включите «Мою волну» или трек из библиотеки</div>
+      {/if}
+
+      <!-- Быстрые действия: Текст, Звук, Таймер, Артист -->
+      <div class="silk-quick-actions" role="group" aria-label="Быстрые действия">
+        <button
+          type="button"
+          class="silk-qa-btn"
+          class:active={rightPanelMode === 'lyrics'}
+          onclick={() => toggleRightMode('lyrics')}
+          title="Текст песни"
+        >
+          <Quote size={14} />
+          <span>Текст</span>
+        </button>
+        <button
+          type="button"
+          class="silk-qa-btn"
+          class:active={rightPanelMode === 'sound'}
+          onclick={() => toggleRightMode('sound')}
+          title="Звук, EQ и AutoMix"
+        >
+          <Sliders size={14} />
+          <span>Звук</span>
+        </button>
+        <button
+          type="button"
+          class="silk-qa-btn"
+          class:active={rightPanelMode === 'timer' || sleepTimerSec !== null || sleepOnTrackEnd}
+          onclick={() => toggleRightMode('timer')}
+          title="Таймер сна"
+        >
+          <Moon size={14} />
+          <span>
+            {#if sleepTimerSec !== null}
+              {Math.ceil(sleepTimerSec / 60)}м
+            {:else if sleepOnTrackEnd}
+              1 тр.
+            {:else}
+              Таймер
+            {/if}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="silk-qa-btn"
+          class:active={rightPanelMode === 'artist'}
+          disabled={!track || !primaryArtistName}
+          onclick={() => toggleRightMode('artist')}
+          title="Об исполнителе"
+        >
+          <User size={14} />
+          <span>Артист</span>
+        </button>
+      </div>
+
+      <!-- Раскрывающийся блок внутри правой колонки -->
+      {#if rightPanelMode === 'queue'}
+        <div class="silk-right-drawer">
+          <div class="track-stack">
+            {#each upNext.slice(0, queueVisibleLimit) as item (item.id)}
+              <div
+                class="stack-item"
+                class:dragging={dragQueueId === item.id}
+                class:drag-over={dragOverQueueId === item.id && dragQueueId !== null && dragQueueId !== item.id}
+                data-qid={item.id}
+                role="listitem"
+              >
+                {#if onReorderQueue && !waveActive}
                   <button
                     type="button"
-                    class="s-link"
-                    onclick={() => onOpenAlbum(item.artist, item.album!)}
-                    title={`Открыть альбом «${item.album}»`}
+                    class="stack-grip"
+                    title="Потяните, чтобы изменить порядок"
+                    aria-label="Перетащить трек"
+                    onpointerdown={(e) => startQueuePointerDrag(e, item.id)}
                   >
-                    {item.album}
+                    <GripVertical size={12} />
                   </button>
                 {/if}
-                <AiBadge show={behavior.aiLabels && isAiTrack(item.id)} />
+                <button
+                  type="button"
+                  class="stack-cover-btn"
+                  onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
+                  aria-label={`Воспроизвести ${item.title}`}
+                >
+                  <img src={item.artwork} alt={item.title} loading="lazy" decoding="async" draggable="false" />
+                </button>
+                <div class="s-meta">
+                  <button
+                    type="button"
+                    class="s-title-btn"
+                    onclick={() => onPlayTrack(item, undefined, 'Из очереди')}
+                  >
+                    {formatTrackTitle(item)}
+                  </button>
+                  <div class="s-artist">
+                    <ArtistLinks
+                      artist={item.artist}
+                      {onOpenArtist}
+                      className="s-link"
+                    />
+                    {#if item.album && onOpenAlbum}
+                      <span class="s-sep">·</span>
+                      <button
+                        type="button"
+                        class="s-link"
+                        onclick={() => onOpenAlbum(item.artist, item.album!)}
+                        title={`Открыть альбом «${item.album}»`}
+                      >
+                        {item.album}
+                      </button>
+                    {/if}
+                    <AiBadge show={behavior.aiLabels && isAiTrack(item.id)} />
+                  </div>
+                </div>
+                <span class="s-dur">{formatDuration(item.duration)}</span>
+                {#if onRemoveFromQueue && !waveActive}
+                  <button
+                    type="button"
+                    class="stack-del-btn"
+                    onclick={() => onRemoveFromQueue(item.id)}
+                    title="Убрать из очереди"
+                    aria-label="Убрать из очереди"
+                  >
+                    <X size={12} />
+                  </button>
+                {/if}
               </div>
-            </div>
-            <span class="s-dur">{formatDuration(item.duration)}</span>
-            {#if onRemoveFromQueue && !waveActive}
+            {/each}
+            {#if upNext.length > queueVisibleLimit}
               <button
                 type="button"
-                class="stack-del-btn"
-                onclick={() => onRemoveFromQueue(item.id)}
-                title="Убрать из очереди"
-                aria-label="Убрать из очереди"
+                class="queue-more-btn"
+                onclick={() => (queueVisibleLimit += 60)}
               >
-                <X size={12} />
+                Показать ещё (+{Math.min(60, upNext.length - queueVisibleLimit)} из {upNext.length - queueVisibleLimit})
               </button>
             {/if}
           </div>
-        {/each}
-        {#if layoutStyle !== 'modern-analog' && upNext.length > queueVisibleLimit}
-          <button
-            type="button"
-            class="queue-more-btn"
-            onclick={() => (queueVisibleLimit += 60)}
-          >
-            Показать ещё (+{Math.min(60, upNext.length - queueVisibleLimit)} из {upNext.length - queueVisibleLimit})
+          {#if recentTracks.length > 0}
+            <div class="silk-history-head">Недавно играли</div>
+            <div class="track-stack">
+              {#each recentTracks.slice(0, 6) as hist (hist.id)}
+                <div class="stack-item">
+                  <button
+                    type="button"
+                    class="stack-cover-btn"
+                    onclick={() => onPlayTrack(hist, undefined, 'Из истории')}
+                    aria-label={`Воспроизвести ${hist.title}`}
+                  >
+                    <img src={hist.artwork} alt={hist.title} loading="lazy" decoding="async" />
+                  </button>
+                  <div class="s-meta">
+                    <button type="button" class="s-title-btn" onclick={() => onPlayTrack(hist, undefined, 'Из истории')}>
+                      {formatTrackTitle(hist)}
+                    </button>
+                    <div class="s-artist">
+                      <ArtistLinks
+                        artist={hist.artist}
+                        {onOpenArtist}
+                        className="s-link"
+                      />
+                    </div>
+                  </div>
+                  <span class="s-dur">{formatDuration(hist.duration)}</span>
+                </div>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else if rightPanelMode === 'lyrics' && (viewTrack ?? track) && lyricsAvailable !== false}
+        {@const lyricsTrack = (viewTrack ?? track)!}
+        <div class="silk-right-drawer silk-lyrics-drawer">
+          <LyricsPanel
+            track={lyricsTrack}
+            {positionSec}
+            {isPlaying}
+            {onSeek}
+            onAvailabilityChange={(avail) => {
+              lyricsAvailable = avail;
+            }}
+          />
+        </div>
+      {:else if rightPanelMode === 'timer'}
+        <div class="silk-right-drawer silk-timer-box">
+          <div class="silk-timer-head">
+            <span class="silk-timer-title"><Moon size={13} /><span>Таймер сна</span></span>
+            <div class="silk-timer-head-r">
+              {#if sleepTimerSec !== null}
+                <span class="silk-timer-rem">{Math.floor(sleepTimerSec / 60)}:{String(sleepTimerSec % 60).padStart(2, '0')}</span>
+              {:else if sleepOnTrackEnd}
+                <span class="silk-timer-rem">После трека</span>
+              {/if}
+              <button type="button" class="silk-timer-close" onclick={() => toggleRightMode('timer')} aria-label="Закрыть таймер">
+                <X size={12} />
+              </button>
+            </div>
+          </div>
+          <div class="silk-timer-pills">
+            <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec <= 15 * 60 && sleepTimerSec > 0} onclick={() => onSetSleepTimer(15)}>15 мин</button>
+            <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec > 15 * 60 && sleepTimerSec <= 30 * 60} onclick={() => onSetSleepTimer(30)}>30 мин</button>
+            <button type="button" class="seg-btn" class:active={sleepTimerSec !== null && sleepTimerSec > 30 * 60} onclick={() => onSetSleepTimer(60)}>1 час</button>
+          </div>
+          <button type="button" class="silk-timer-end-row" class:active={sleepOnTrackEnd} onclick={() => onSetSleepTimer(sleepOnTrackEnd ? null : 'track-end')}>
+            <span>До конца трека</span>
+            <span>→</span>
           </button>
-        {/if}
-      </div>
-
-      {#if track && primaryArtistName}
+        </div>
+      {:else if rightPanelMode === 'artist' && track && primaryArtistName}
         <div class="artist-info-box">
           <div class="artist-info-head">
             <span>Об исполнителе</span>
@@ -2501,108 +3019,145 @@
             </div>
           {/if}
         </div>
-      {/if}
-
-      <div class="dsp-box">
-        <div class="dsp-head">
-          <span>Настройки звука</span>
-          <button type="button" class="dsp-open-btn" onclick={onOpenEqTab}>
-            Эквалайзер →
-          </button>
-        </div>
-        <div class="dsp-grid">
-          <button type="button" class="dsp-tile" class:on={effects.eq_enabled} onclick={onToggleEq}>
-            <span class="dsp-tile-ico"><Sliders size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">EQ</span>
-              <span class="dsp-tile-val">{effects.eq_enabled ? effects.preset : 'Выкл'}</span>
-            </span>
-          </button>
-          <button type="button" class="dsp-tile" class:on={effects.normalize_volume} onclick={onToggleNormalize}>
-            <span class="dsp-tile-ico"><Volume2 size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">Баланс</span>
-              <span class="dsp-tile-val">{effects.normalize_volume ? 'Вкл' : 'Выкл'}</span>
-            </span>
-          </button>
-          <button type="button" class="dsp-tile" class:on={effects.spatial_audio} onclick={onToggleSpatial}>
-            <span class="dsp-tile-ico"><Sparkles size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">3D-сцена</span>
-              <span class="dsp-tile-val">{effects.spatial_audio ? 'Вкл' : 'Выкл'}</span>
-            </span>
-          </button>
-          <button type="button" class="dsp-tile" class:on={mix.enabled} onclick={onToggleMix}>
-            <span class="dsp-tile-ico"><Shuffle size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">Mix</span>
-              <span class="dsp-tile-val">
-                {mix.enabled ? (djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]) : 'Выкл'}
-              </span>
-            </span>
-          </button>
-          <button
-            type="button"
-            class="dsp-tile dsp-tile-wide"
-            class:on={vibeMode !== 'off' || showSpeedPitchPop}
-            onclick={() => (showSpeedPitchPop = !showSpeedPitchPop)}
-          >
-            <span class="dsp-tile-ico"><Gauge size={13} /></span>
-            <span class="dsp-tile-meta">
-              <span class="dsp-tile-name">Темп / Vibe</span>
-              <span class="dsp-tile-val">
-                {#if vibeMode === 'off'}
-                  Обычный
-                {:else if vibeMode === 'auto'}
-                  Авто → {vibeEffective === 'slowed' ? 'Slowed' : 'Nightcore'} {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
-                {:else if vibeMode === 'slowed'}
-                  Slowed + Reverb · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
-                {:else}
-                  Nightcore · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
-                {/if}
-              </span>
-            </span>
-          </button>
-        </div>
-        {#if showSpeedPitchPop}
-          {@const semi = vibeEffective === 'off' ? 0 : Math.round(12 * Math.log2(vibeRate) * 10) / 10}
-          <div class="dsp-vibe-pop">
-            <div class="dsp-vibe-seg">
-              {#each [
-                { id: 'off', lbl: 'Обычный' },
-                { id: 'slowed', lbl: 'Slowed' },
-                { id: 'nightcore', lbl: 'Nightcore' },
-                { id: 'auto', lbl: 'Авто' },
-              ] as opt (opt.id)}
-                <button
-                  type="button"
-                  class="dsp-vibe-opt"
-                  class:active={vibeMode === opt.id}
-                  onclick={() => onVibeChange(opt.id as VibePreset)}
-                >
-                  {opt.lbl}
-                </button>
-              {/each}
-            </div>
-
-            {#if vibeEffective !== 'off'}
-              {@const isSlow = vibeEffective === 'slowed'}
-              <div class="dsp-vibe-slider-head">
-                <span>{isSlow ? 'Slowed + Reverb' : 'Nightcore (скорость ↔ тон)'}</span>
-                <b>{vibeRate.toFixed(2).replace(/\.?0+$/, '')}X · {semi > 0 ? `+${semi}` : semi} ст</b>
-              </div>
-              <RadixSlider
-                value={vibeRate}
-                min={isSlow ? 0.72 : 1.06}
-                max={isSlow ? 0.95 : 1.38}
-                step={0.01}
-                ariaLabel="Сила эффекта"
-                onValueChange={(v) => onVibeChange(vibeMode, v)}
-              />
-            {/if}
+      {:else if rightPanelMode === 'sound'}
+        <div class="dsp-box">
+          <div class="dsp-head">
+            <span>Настройки звука</span>
+            <button type="button" class="dsp-open-btn" onclick={onOpenEqTab}>
+              Эквалайзер →
+            </button>
           </div>
-        {/if}
-      </div>
+          <div class="dsp-grid">
+            <button type="button" class="dsp-tile" class:on={effects.eq_enabled} onclick={onToggleEq}>
+              <span class="dsp-tile-ico"><Sliders size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">EQ</span>
+                <span class="dsp-tile-val">{effects.eq_enabled ? effects.preset : 'Выкл'}</span>
+              </span>
+            </button>
+            <button type="button" class="dsp-tile" class:on={effects.normalize_volume} onclick={onToggleNormalize}>
+              <span class="dsp-tile-ico"><Volume2 size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">Баланс</span>
+                <span class="dsp-tile-val">{effects.normalize_volume ? 'Вкл' : 'Выкл'}</span>
+              </span>
+            </button>
+            <button type="button" class="dsp-tile" class:on={effects.spatial_audio} onclick={onToggleSpatial}>
+              <span class="dsp-tile-ico"><Sparkles size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">3D-сцена</span>
+                <span class="dsp-tile-val">{effects.spatial_audio ? 'Вкл' : 'Выкл'}</span>
+              </span>
+            </button>
+            <button type="button" class="dsp-tile" class:on={mix.enabled} onclick={onToggleMix}>
+              <span class="dsp-tile-ico"><Shuffle size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">Mix</span>
+                <span class="dsp-tile-val">
+                  {mix.enabled ? (djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]) : 'Выкл'}
+                </span>
+              </span>
+            </button>
+            <button
+              type="button"
+              class="dsp-tile dsp-tile-wide"
+              class:on={vibeMode !== 'off' || showSpeedPitchPop}
+              onclick={() => (showSpeedPitchPop = !showSpeedPitchPop)}
+            >
+              <span class="dsp-tile-ico"><Gauge size={13} /></span>
+              <span class="dsp-tile-meta">
+                <span class="dsp-tile-name">Темп / Vibe</span>
+                <span class="dsp-tile-val">
+                  {#if vibeMode === 'off'}
+                    Обычный
+                  {:else if vibeMode === 'auto'}
+                    Авто → {vibeEffective === 'slowed' ? 'Slowed' : 'Nightcore'} {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                  {:else if vibeMode === 'slowed'}
+                    Slowed + Reverb · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                  {:else}
+                    Nightcore · {vibeRate.toFixed(2).replace(/\.?0+$/, '')}X
+                  {/if}
+                </span>
+              </span>
+            </button>
+          </div>
+          {#if showSpeedPitchPop}
+            {@const semi = vibeEffective === 'off' ? 0 : Math.round(12 * Math.log2(vibeRate) * 10) / 10}
+            <div class="dsp-vibe-pop">
+              <div class="dsp-vibe-seg">
+                {#each [
+                  { id: 'off', lbl: 'Обычный' },
+                  { id: 'slowed', lbl: 'Slowed' },
+                  { id: 'nightcore', lbl: 'Nightcore' },
+                  { id: 'auto', lbl: 'Авто' },
+                ] as opt (opt.id)}
+                  <button
+                    type="button"
+                    class="dsp-vibe-opt"
+                    class:active={vibeMode === opt.id}
+                    onclick={() => onVibeChange(opt.id as VibePreset)}
+                  >
+                    {opt.lbl}
+                  </button>
+                {/each}
+              </div>
+
+              {#if vibeEffective !== 'off'}
+                {@const isSlow = vibeEffective === 'slowed'}
+                <div class="dsp-vibe-slider-head">
+                  <span>{isSlow ? 'Slowed + Reverb' : 'Nightcore (скорость ↔ тон)'}</span>
+                  <b>{vibeRate.toFixed(2).replace(/\.?0+$/, '')}X · {semi > 0 ? `+${semi}` : semi} ст</b>
+                </div>
+                <RadixSlider
+                  value={vibeRate}
+                  min={isSlow ? 0.72 : 1.06}
+                  max={isSlow ? 0.95 : 1.38}
+                  step={0.01}
+                  ariaLabel="Сила эффекта"
+                  onValueChange={(v) => onVibeChange(vibeMode, v)}
+                />
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {:else}
+        <!-- Now Playing Overview: редакционный Song DNA и информация о предстоящем AutoMix -->
+        <div class="silk-overview-editorial">
+          {#if track && trackDna}
+            <div class="silk-dna-editorial" aria-label="Song DNA">
+              <div class="dna-col">
+                <span class="dna-val">{Math.round(trackDna.bpm)}</span>
+                <span class="dna-key">BPM</span>
+              </div>
+              <div class="dna-sep" aria-hidden="true"></div>
+              <div class="dna-col">
+                <span class="dna-val">{trackDna.keyName}</span>
+                <span class="dna-key">{trackDna.camelot}</span>
+              </div>
+              {#if trackQualityParts}
+                <div class="dna-sep" aria-hidden="true"></div>
+                <div class="dna-col">
+                  <span class="dna-val">{trackQualityParts.codec}</span>
+                  <span class="dna-key">{trackQualityParts.detail}</span>
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          {#if mix?.enabled && hybridDiag && (hybridDiag.activeEffect || hybridDiag.strategy)}
+            <div class="silk-automix-editorial">
+              <div class="am-ed-head">
+                <span class="am-ed-title">AutoMix</span>
+                <span class="am-ed-mode">{djPresetLabels[mix.preset] ?? djPresetLabels[activeDjPreset]}</span>
+              </div>
+              <div class="am-ed-body">
+                <span class="am-ed-effect">{formatMixEffectLabel(hybridDiag.activeEffect || hybridDiag.strategy)}</span>
+                <span class="am-ed-dur">{Math.round(hybridDiag.mixingDurationSec ?? mix.durationSec)}с</span>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
     </aside>
   </section>
 
@@ -2671,9 +3226,10 @@
     min-height: 0;
     overflow: hidden;
     display: grid;
-    grid-template-columns: 248px 1fr 258px;
-    gap: 18px;
-    padding: 14px 20px 10px;
+    grid-template-columns: clamp(244px, 18.5vw, 316px) minmax(0, 1fr) clamp(244px, 18.5vw, 316px);
+    grid-template-rows: minmax(0, 1fr);
+    gap: clamp(18px, 2.2vw, 40px);
+    padding: clamp(12px, 1.6vh, 20px) clamp(24px, 3vw, 48px) 84px;
     align-items: stretch;
     transition:
       grid-template-columns 380ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -2763,33 +3319,6 @@
   .wave-sources {
     display: flex;
     gap: 4px;
-  }
-
-  .wave-sources button {
-    flex: 1;
-    padding: 4px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--glass-border);
-    background: var(--glass-pill-bg);
-    box-shadow: var(--glass-highlight);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    color: var(--text-secondary);
-    font-size: 10px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-  }
-
-  .wave-sources button:hover:not(.active) {
-    background: var(--glass-pill-hover);
-    color: var(--text-primary);
-  }
-
-  .wave-sources button.active {
-    background: color-mix(in srgb, var(--accent) 24%, rgba(255, 255, 255, 0.06));
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    color: #fff;
   }
 
   .track-stack {
@@ -3399,25 +3928,21 @@
   .np-greeting {
     display: inline-flex;
     align-items: center;
-    gap: 8px;
-    padding: 4px 10px;
+    gap: 4px;
+    padding: 2px 6px;
     border: none;
-    border-radius: 999px;
     background: transparent;
-    font-size: clamp(20px, 2.1vw, 27px);
-    font-weight: 600;
-    color: rgba(255, 255, 255, 0.92);
-    letter-spacing: -0.02em;
-    margin-bottom: 18px;
+    font-size: clamp(14px, 1.1vw, 20px);
+    font-weight: 500;
+    color: var(--text-secondary);
+    letter-spacing: -0.01em;
+    margin-bottom: clamp(2px, 0.5vh, 6px);
     cursor: pointer;
-    text-shadow: 0 3px 20px rgba(0, 0, 0, 0.85), 0 1px 4px rgba(0, 0, 0, 0.9);
-    animation: greetIn 0.35s ease;
-    transition: transform 0.15s ease, opacity 0.15s ease;
+    transition: opacity 0.15s ease;
   }
 
   .np-greeting:hover {
-    opacity: 0.95;
-    transform: translateY(-1px);
+    opacity: 0.9;
   }
 
   .np-greeting-ico {
@@ -3469,14 +3994,39 @@
   }
 
   .np-heading {
-    font-size: clamp(24px, 2.8vw, 34px);
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(22px, 2.5vw, 42px);
     font-weight: 700;
     letter-spacing: -0.025em;
     text-align: center;
-    max-width: 520px;
-    line-height: 1.12;
-    margin-bottom: 6px;
-    text-shadow: 0 2px 18px rgba(0, 0, 0, 0.88), 0 1px 4px rgba(0, 0, 0, 0.92);
+    max-width: min(640px, 100%);
+    line-height: 1.14;
+    margin-top: 0;
+    margin-bottom: clamp(8px, 1.2vh, 14px);
+    overflow-wrap: anywhere;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    color: var(--text-primary);
+    text-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
+    animation: trackTextIn 220ms cubic-bezier(0.25, 1, 0.5, 1) both;
+  }
+
+  .np-version {
+    font-size: clamp(12.5px, 1.05vw, 15px);
+    font-weight: 500;
+    color: var(--text-muted);
+    text-align: center;
+    letter-spacing: 0.01em;
+    line-height: 1.15;
+    margin-top: clamp(-10px, -0.9vh, -6px);
+    margin-bottom: clamp(8px, 1vh, 12px);
+    max-width: min(560px, 100%);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
     animation: trackTextIn 220ms cubic-bezier(0.25, 1, 0.5, 1) both;
   }
 
@@ -3508,8 +4058,8 @@
 
   .artwork-wrap {
     position: relative;
-    width: 260px;
-    height: 260px;
+    width: clamp(232px, 35vh, 386px);
+    height: clamp(232px, 35vh, 386px);
     display: grid;
     place-items: center;
     transition:
@@ -3520,24 +4070,23 @@
   }
 
   .artwork-wrap.lyrics-art {
-    width: 196px;
-    height: 196px;
+    width: clamp(190px, 26vh, 250px);
+    height: clamp(190px, 26vh, 250px);
   }
 
   .artwork-glow {
     position: absolute;
-    inset: -14px;
+    inset: -10px;
     border-radius: 24px;
-    background: radial-gradient(circle, color-mix(in srgb, var(--accent) 34%, transparent), transparent 70%);
-    filter: blur(22px);
-    opacity: 0.65;
+    background: radial-gradient(circle, color-mix(in srgb, var(--accent) 20%, transparent), transparent 72%);
+    filter: blur(18px);
+    opacity: 0.38;
     pointer-events: none;
     transition: opacity 0.4s ease, transform 0.4s ease;
   }
 
   .artwork-wrap.playing .artwork-glow {
-    opacity: 1;
-    animation: art-glow-pulse 2.8s ease-in-out infinite alternate;
+    opacity: 0.52;
   }
 
   @keyframes art-glow-pulse {
@@ -3560,15 +4109,18 @@
     object-fit: cover;
     border: 1px solid var(--border-strong);
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.58);
-    transform: scale(0.94);
-    opacity: 0.86;
-    transition: transform 0.42s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s ease, box-shadow 0.4s ease;
-    animation: cover-enter 0.42s cubic-bezier(0.22, 1, 0.36, 1);
+    transform: scale(0.97);
+    opacity: 0.92;
+    transition: transform 0.32s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.24s ease, box-shadow 0.35s ease;
+  }
+
+  .artwork-img.no-enter {
+    transition: box-shadow 0.35s ease;
   }
 
   .artwork-img.artwork-prev {
-    z-index: 0;
-    animation: cover-exit 0.42s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+    z-index: 2;
+    animation: cover-exit 0.32s cubic-bezier(0.16, 1, 0.3, 1) forwards;
     pointer-events: none;
   }
 
@@ -3616,20 +4168,20 @@
     }
   }
 
-  .artist-link {
+  :global(.artist-link) {
     border: none;
     background: transparent;
-    font-size: 14px;
+    font-size: clamp(15px, 1.25vw, 23px);
     font-weight: 600;
-    color: rgba(255, 255, 255, 0.92);
-    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.88), 0 1px 3px rgba(0, 0, 0, 0.92);
+    color: rgba(255, 250, 248, 0.94);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.72);
     cursor: pointer;
     padding: 0;
     transition: color 0.14s ease;
   }
 
-  .artist-link:hover {
-    color: var(--text-primary);
+  :global(.artist-link:hover) {
+    color: #ffffff;
     text-decoration: underline;
     text-underline-offset: 3px;
   }
@@ -4094,11 +4646,36 @@
 
   /* Pill Waveform */
   .wave-pill-row {
+    display: grid;
+    grid-template-columns: minmax(108px, 1fr) minmax(0, clamp(236px, 23vw, 390px)) minmax(108px, 1fr);
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    max-width: clamp(472px, 40vw, 680px);
+  }
+
+  .wave-side-left {
     display: flex;
     align-items: center;
-    gap: 8px;
-    width: 100%;
-    max-width: 500px;
+    justify-content: flex-end;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .wave-side-right {
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .wave-timecode {
+    font-size: 12px;
+    font-weight: 600;
+    color: rgba(255, 246, 242, 0.74);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
   }
 
   .circle-act {
@@ -4127,11 +4704,10 @@
   }
 
   .transport {
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;
+    display: flex;
     align-items: center;
+    justify-content: center;
     width: 100%;
-    max-width: 440px;
     gap: 12px;
   }
 
@@ -4139,7 +4715,7 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 14px;
+    gap: clamp(14px, 1.4vw, 22px);
   }
 
   .transport-side {
@@ -4177,8 +4753,7 @@
 
   .t-btn.active {
     color: var(--accent-text, var(--accent));
-    background: color-mix(in srgb, var(--accent) 16%, transparent);
-    box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 28%, transparent);
+    background: transparent;
   }
 
   .more-popover {
@@ -4198,8 +4773,8 @@
   }
 
   .t-play {
-    width: 48px;
-    height: 48px;
+    width: clamp(46px, 3.1vw, 58px);
+    height: clamp(46px, 3.1vw, 58px);
     border-radius: 50%;
     border: none;
     background: #fff;
@@ -4221,12 +4796,11 @@
   .stage-volume {
     display: flex;
     align-items: center;
-    gap: 9px;
-    width: 214px;
-    padding: 5px 12px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.03);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    gap: 8px;
+    width: 176px;
+    padding: 2px 0;
+    background: transparent;
+    border: none;
   }
 
   .vol-mute {
@@ -4798,6 +5372,7 @@
     height: 100%;
     border-radius: 18px;
     overflow: hidden;
+    background: var(--bg-surface, #151214);
     border: 1px solid var(--border-strong);
     box-shadow: 0 18px 40px rgba(0, 0, 0, 0.58);
     transition: box-shadow 0.42s ease;
@@ -4809,23 +5384,35 @@
       0 8px 28px color-mix(in srgb, var(--accent) 24%, transparent);
   }
 
+  .silk-automix-weave {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 2;
+    pointer-events: none;
+    mix-blend-mode: screen;
+  }
+
   .artwork-media-box .artwork-img {
     position: absolute;
     inset: 0;
     border: none;
     box-shadow: none;
-    border-radius: 11px;
-    transform: scale(0.94);
-    transition:
-      transform 0.44s cubic-bezier(0.22, 1, 0.36, 1),
-      border-radius 0.44s cubic-bezier(0.22, 1, 0.36, 1),
-      opacity 0.36s cubic-bezier(0.22, 1, 0.36, 1);
+    border-radius: 18px;
+    transform: scale(1);
+    opacity: 1;
+    transition: box-shadow 0.35s ease;
   }
 
   .artwork-wrap.playing .artwork-media-box .artwork-img {
     transform: scale(1);
     border-radius: 18px;
     box-shadow: none;
+  }
+
+  .artwork-media-box .artwork-img.no-enter {
+    transition: none;
   }
 
   .artwork-media-box .artwork-img.media-out {
@@ -5044,5 +5631,1059 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* ── Silk Redesign Additions ─────────────────────────────── */
+  .silk-left {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    gap: 10px;
+    justify-content: flex-start;
+    overflow-y: auto;
+    scrollbar-width: none;
+  }
+
+  .silk-left::-webkit-scrollbar {
+    display: none;
+  }
+
+  .silk-wave-header {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 28px;
+    padding: 2px 54px 0;
+    flex-shrink: 0;
+  }
+
+  .silk-wave-title-wrap {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    min-width: 0;
+  }
+
+  .silk-wave-header .wave-head-acts {
+    position: absolute;
+    right: 0;
+    top: 50%;
+    transform: translateY(-50%);
+  }
+
+  .silk-wave-title {
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(15px, 1.2vw, 22px);
+    font-weight: 600;
+    color: var(--text-primary);
+    letter-spacing: -0.01em;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-wave-settings-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    flex: 0 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    padding: 4px 0 0;
+    background: transparent;
+    border: none;
+    animation: silkWavePanelIn var(--dur-silk-base, 220ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  @keyframes silkWavePanelIn {
+    from {
+      opacity: 0;
+      transform: translateY(6px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  .silk-wave-settings-scroll {
+    flex: 0 1 auto;
+    min-width: 0;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-x: hidden;
+    scrollbar-width: none;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding-right: 2px;
+  }
+
+  .silk-wave-settings-scroll::-webkit-scrollbar {
+    display: none;
+  }
+
+  .silk-source-row {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+
+  .silk-src-pill,
+  .silk-source-single {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+  }
+
+  .silk-src-pill {
+    cursor: pointer;
+  }
+
+  .silk-src-pill.active {
+    color: var(--text-primary);
+    background: rgba(255, 245, 242, 0.06);
+  }
+
+  .silk-src-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #f5c542;
+    flex-shrink: 0;
+  }
+
+  .silk-src-dot.sc {
+    background: #ff7733;
+  }
+
+  .silk-wave-cta {
+    width: 100%;
+    height: 38px;
+    border-radius: 999px;
+    border: none;
+    background: var(--accent, #ffb1a3);
+    color: #161112;
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    cursor: pointer;
+    flex-shrink: 0;
+    box-shadow: none;
+    transition: transform 0.14s ease, filter 0.14s ease;
+  }
+
+  .silk-wave-cta:hover:not(:disabled) {
+    filter: brightness(1.06);
+    transform: translateY(-1px);
+  }
+
+  .silk-wave-cta:disabled {
+    opacity: 0.6;
+    cursor: default;
+  }
+
+  .silk-left-subhead {
+    text-align: center;
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(13px, 0.98vw, 16px);
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--text-primary);
+  }
+
+  .silk-continue-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 14px;
+    padding-top: 15px;
+    padding-bottom: 14px;
+    border-top: 1px solid rgba(255, 240, 236, 0.08);
+    flex-shrink: 0;
+  }
+
+  .silk-continue-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .silk-continue-card {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    text-align: center;
+    cursor: pointer;
+    min-width: 0;
+  }
+
+  .silk-continue-art {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    border-radius: 11px;
+    overflow: hidden;
+    background: rgba(255, 240, 236, 0.05);
+    border: 1px solid rgba(255, 240, 236, 0.07);
+  }
+
+  .silk-continue-art img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 220ms var(--silk-ease, ease);
+  }
+
+  .silk-continue-card:hover .silk-continue-art img {
+    transform: scale(1.05);
+  }
+
+  .silk-continue-title {
+    width: 100%;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-continue-sub {
+    width: 100%;
+    font-size: 10.5px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-lib-section {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin-top: 2px;
+    padding-top: 14px;
+    border-top: 1px solid rgba(255, 240, 236, 0.08);
+    flex-shrink: 0;
+  }
+
+  .silk-lib-shortcuts {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 6px;
+  }
+
+  .silk-lib-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 4px;
+    padding: 8px 4px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text-secondary);
+    cursor: pointer;
+    min-width: 0;
+    transition: color 140ms ease, transform 140ms ease;
+  }
+
+  .silk-lib-tile:hover:not(:disabled) {
+    color: var(--text-primary);
+    transform: translateY(-1px);
+  }
+
+  .silk-lib-tile:hover:not(:disabled) .silk-lib-ico {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-lib-tile:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .silk-lib-ico {
+    display: grid;
+    place-items: center;
+    color: var(--text-secondary);
+    transition: color 140ms ease;
+  }
+
+  .silk-lib-lbl {
+    font-size: 13.5px;
+    font-weight: 600;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .silk-friends-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-top: 2px;
+    padding-top: 14px;
+    border-top: 1px solid rgba(255, 240, 236, 0.08);
+    flex-shrink: 0;
+  }
+
+  .silk-friends-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .silk-friend-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: 10px;
+    transition: background-color 140ms ease;
+  }
+
+  .silk-friend-row:hover {
+    background: rgba(255, 245, 242, 0.045);
+  }
+
+  .silk-friend-ava {
+    position: relative;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 240, 236, 0.16);
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--text-primary);
+    font-size: 13px;
+    font-weight: 700;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    flex-shrink: 0;
+    cursor: pointer;
+    overflow: visible;
+  }
+
+  .silk-friend-ava.live {
+    border-color: color-mix(in srgb, var(--accent) 65%, transparent);
+  }
+
+  .silk-friend-ava img {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    object-fit: cover;
+  }
+
+  .silk-friend-dot {
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--accent);
+    border: 1.5px solid #131014;
+  }
+
+  .silk-friend-track-btn {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0;
+    border: none;
+    background: transparent;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .silk-friend-track-btn:disabled {
+    cursor: default;
+  }
+
+  .silk-friend-meta {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .silk-friend-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+
+  .silk-friend-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: rgba(255, 250, 248, 0.94);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-friend-time {
+    font-size: 10px;
+    color: var(--text-muted);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .silk-friend-live-eq {
+    display: inline-flex;
+    align-items: flex-end;
+    gap: 1.5px;
+    height: 9px;
+    flex-shrink: 0;
+  }
+
+  .silk-friend-live-eq i {
+    width: 2px;
+    height: 100%;
+    border-radius: 1px;
+    background: var(--accent);
+    transform-origin: bottom;
+    animation: eqPulse 0.9s ease-in-out infinite alternate;
+  }
+
+  .silk-friend-live-eq i:nth-child(2) {
+    animation-delay: 0.2s;
+  }
+
+  .silk-friend-live-eq i:nth-child(3) {
+    animation-delay: 0.4s;
+  }
+
+  @keyframes eqPulse {
+    0% {
+      transform: scaleY(0.32);
+    }
+    100% {
+      transform: scaleY(1);
+    }
+  }
+
+  .silk-friend-song {
+    font-size: 11.5px;
+    color: rgba(255, 242, 238, 0.72);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .silk-friend-song.muted {
+    color: var(--text-muted);
+  }
+
+  .silk-friend-art {
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
+    object-fit: cover;
+    flex-shrink: 0;
+    background: rgba(255, 245, 242, 0.06);
+  }
+
+  .silk-friends-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 4px 6px;
+    text-align: center;
+    font-size: 11.5px;
+    line-height: 1.35;
+    color: var(--text-muted);
+  }
+
+  .silk-friends-all-btn {
+    align-self: center;
+    padding: 2px 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: color 140ms ease;
+  }
+
+  .silk-friends-all-btn:hover {
+    color: var(--accent-text, var(--accent));
+    text-decoration: underline;
+    text-underline-offset: 3px;
+  }
+
+  .silk-lib-cnt {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .silk-lib-count {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .explicit-badge {
+    display: inline-grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    background: rgba(255, 240, 236, 0.14);
+    border: 1px solid rgba(255, 240, 236, 0.22);
+    color: var(--text-primary);
+    font-size: 9.5px;
+    font-weight: 700;
+    line-height: 1;
+    flex-shrink: 0;
+  }
+
+  .artwork-placeholder {
+    display: grid;
+    place-items: center;
+    background: radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--accent) 18%, var(--bg-elevated)), var(--bg-surface));
+    color: var(--text-muted);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .panel-head-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .silk-queue-link {
+    border: none;
+    background: transparent;
+    color: var(--accent-text, var(--accent));
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  .silk-queue-link:hover,
+  .silk-queue-link.active {
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+  }
+
+  .wave-pill-row .circle-act {
+    background: transparent;
+    border: none;
+    box-shadow: none;
+    width: 32px;
+    height: 32px;
+    color: rgba(255, 246, 242, 0.78);
+  }
+
+  .wave-pill-row .circle-act:hover {
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--text-primary);
+  }
+
+  .wave-pill-row .circle-act.liked,
+  .wave-pill-row .circle-act.on {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-next-hero {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+    padding: 4px 0 6px;
+  }
+
+  .silk-cover-stack {
+    position: relative;
+    width: clamp(190px, 16vw, 290px);
+    height: clamp(114px, 10vw, 182px);
+    flex-shrink: 0;
+    border: none;
+    background: transparent;
+    padding: 0;
+    cursor: pointer;
+  }
+
+  .silk-stack-img {
+    position: absolute;
+    top: 4px;
+    left: 50%;
+    width: clamp(106px, 9.2vw, 172px);
+    height: clamp(106px, 9.2vw, 172px);
+    border-radius: 16px;
+    object-fit: cover;
+    background: var(--bg-surface, #151214);
+    border: 1px solid rgba(255, 240, 236, 0.16);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.55);
+    will-change: transform, opacity;
+    transition:
+      transform 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)),
+      opacity 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .silk-stack-img.pos-0 {
+    z-index: 3;
+    transform: translateX(-50%) scale(1) rotate(0deg);
+    opacity: 1;
+  }
+
+  .silk-stack-img.pos-1 {
+    z-index: 2;
+    transform: translateX(calc(-50% - clamp(34px, 3vw, 56px))) translateY(6px) scale(0.84) rotate(-8deg);
+    opacity: 0.78;
+  }
+
+  .silk-stack-img.pos-2 {
+    z-index: 1;
+    transform: translateX(calc(-50% + clamp(34px, 3vw, 56px))) translateY(6px) scale(0.84) rotate(8deg);
+    opacity: 0.78;
+  }
+
+  .silk-stack-img.exit-fwd {
+    z-index: 4;
+    pointer-events: none;
+    animation: silkCardExitFwd 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) forwards;
+  }
+
+  .silk-stack-img.exit-rev {
+    z-index: 0;
+    pointer-events: none;
+    animation: silkCardExitRev 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) forwards;
+  }
+
+  .silk-stack-img.entering-back {
+    animation: silkCardEnterBack 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  .silk-stack-img.entering-front {
+    animation: silkCardEnterFront 420ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  @keyframes silkCardExitFwd {
+    from {
+      opacity: 1;
+      transform: translateX(-50%) scale(1) rotate(0deg);
+    }
+    to {
+      opacity: 0;
+      transform: translateX(calc(-50% - clamp(64px, 5vw, 96px))) scale(0.82) rotate(-11deg);
+    }
+  }
+
+  @keyframes silkCardExitRev {
+    from {
+      opacity: 0.78;
+      transform: translateX(calc(-50% + clamp(34px, 3vw, 56px))) translateY(6px) scale(0.84) rotate(8deg);
+    }
+    to {
+      opacity: 0;
+      transform: translateX(calc(-50% + clamp(58px, 4.5vw, 86px))) translateY(10px) scale(0.76) rotate(12deg);
+    }
+  }
+
+  @keyframes silkCardEnterBack {
+    from {
+      opacity: 0;
+      transform: translateX(calc(-50% + clamp(52px, 4vw, 76px))) translateY(10px) scale(0.76) rotate(11deg);
+    }
+    to {
+      opacity: 0.78;
+      transform: translateX(calc(-50% + clamp(34px, 3vw, 56px))) translateY(6px) scale(0.84) rotate(8deg);
+    }
+  }
+
+  @keyframes silkCardEnterFront {
+    from {
+      opacity: 0;
+      transform: translateX(calc(-50% - clamp(52px, 4vw, 76px))) scale(0.86) rotate(-9deg);
+    }
+    to {
+      opacity: 1;
+      transform: translateX(-50%) scale(1) rotate(0deg);
+    }
+  }
+
+  .silk-cover-stack:hover .silk-stack-img.pos-0 {
+    transform: translateX(-50%) translateY(-2px) scale(1) rotate(0deg);
+  }
+
+  .silk-stack-empty {
+    display: grid;
+    place-items: center;
+    background: var(--bg-elevated);
+    color: var(--text-muted);
+  }
+
+  .silk-next-meta {
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 2px;
+    animation: silkMetaSlideFwd 400ms var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)) both;
+  }
+
+  .silk-next-meta.dir-rev {
+    animation-name: silkMetaSlideRev;
+  }
+
+  @keyframes silkMetaSlideFwd {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @keyframes silkMetaSlideRev {
+    from {
+      opacity: 0;
+      transform: translateY(-8px);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0);
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .silk-stack-img,
+    .silk-next-meta {
+      animation: none !important;
+      transition: none !important;
+    }
+  }
+
+  .silk-next-meta .s-title-btn {
+    text-align: center;
+    font-size: clamp(14.5px, 1.05vw, 19px);
+    font-weight: 700;
+  }
+
+  .meta-line :global(.micro-badge),
+  .meta-line :global(.src-badge),
+  .meta-line :global(.source-badge) {
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+    color: var(--text-secondary) !important;
+    font-size: inherit !important;
+    font-weight: 500 !important;
+  }
+
+  .silk-next-empty {
+    padding: 12px;
+    border-radius: 14px;
+    background: rgba(255, 245, 242, 0.03);
+    border: 1px solid var(--border-subtle);
+    font-size: 11.5px;
+    color: var(--text-muted);
+    line-height: 1.4;
+  }
+
+  .silk-quick-actions {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    gap: 2px;
+    padding: 4px;
+    border-radius: 16px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 245, 242, 0.045);
+  }
+
+  .silk-qa-btn {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    padding: 8px 4px;
+    border-radius: 12px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+  }
+
+  .silk-qa-btn:hover:not(:disabled) {
+    background: rgba(255, 245, 242, 0.07);
+    color: var(--text-primary);
+  }
+
+  .silk-qa-btn.active {
+    background: color-mix(in srgb, var(--accent) 14%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-qa-btn:disabled {
+    opacity: 0.4;
+    cursor: default;
+  }
+
+  .silk-right-drawer {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .silk-lyrics-drawer {
+    padding: 4px 0;
+    border-radius: 0;
+    background: transparent;
+    border: none;
+  }
+
+  .silk-timer-box {
+    flex: 0 0 auto;
+    padding: 12px 14px;
+    border-radius: 16px;
+    background: var(--glass-bg);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    border: 1px solid var(--border-subtle);
+    gap: 10px;
+  }
+
+  .silk-timer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .silk-timer-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
+  .silk-timer-head-r {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .silk-timer-close {
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+  }
+
+  .silk-timer-close:hover {
+    color: var(--text-primary);
+    border-color: var(--border-strong);
+  }
+
+  .silk-timer-rem {
+    font-size: 11px;
+    font-weight: 700;
+    color: var(--accent-text, var(--accent));
+    font-variant-numeric: tabular-nums;
+  }
+
+  .silk-timer-pills {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+  }
+
+  .silk-timer-pills .seg-btn {
+    padding: 7px 6px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 245, 242, 0.05);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .silk-timer-pills .seg-btn.active {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 52%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-timer-end-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 10px;
+    border-radius: 10px;
+    border: 1px solid var(--border-subtle);
+    background: rgba(255, 245, 242, 0.03);
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .silk-timer-end-row.active {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 48%, transparent);
+    color: var(--accent-text, var(--accent));
+  }
+
+  .silk-history-head {
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+    margin-top: 6px;
+  }
+
+  .silk-overview-editorial {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin-top: 6px;
+  }
+
+  .silk-dna-editorial {
+    display: flex;
+    align-items: stretch;
+    justify-content: space-between;
+    padding: 10px 4px;
+    border-top: 1px solid var(--border-subtle);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .dna-col {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    min-width: 0;
+    padding: 0 6px;
+  }
+
+  .dna-val {
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(14px, 1.05vw, 18px);
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 100%;
+  }
+
+  .dna-key {
+    font-size: 10px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--text-muted);
+  }
+
+  .dna-sep {
+    width: 1px;
+    background: var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .silk-automix-editorial {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 2px 4px;
+  }
+
+  .am-ed-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 10.5px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--text-muted);
+  }
+
+  .am-ed-mode {
+    color: var(--accent-text, var(--accent));
+  }
+
+  .am-ed-body {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .am-ed-effect {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .am-ed-dur {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+    flex-shrink: 0;
   }
 </style>

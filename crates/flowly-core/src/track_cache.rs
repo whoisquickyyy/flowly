@@ -60,7 +60,7 @@ pub struct AudioCacheV2 {
     dir: PathBuf,
     limit_mb: AtomicU64,
     tmp_seq: AtomicU64,
-    inflight: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    inflight: tokio::sync::Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
     evict_lock: std::sync::Mutex<()>,
     protected_recent: std::sync::Mutex<Vec<PathBuf>>,
     protected_explicit: std::sync::Mutex<HashMap<PathBuf, usize>>,
@@ -152,11 +152,14 @@ impl AudioCacheV2 {
     /// Acquires a per-key mutex so concurrent requests for the same `cache_key` deduplicate.
     pub async fn key_lock(&self, cache_key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut map = self.inflight.lock().await;
-        if let Some(lock) = map.get(cache_key) {
-            return Arc::clone(lock);
+        if let Some(lock) = map.get(cache_key).and_then(|w| w.upgrade()) {
+            return lock;
+        }
+        if map.len() > 256 {
+            map.retain(|_, w| w.strong_count() > 0);
         }
         let lock = Arc::new(tokio::sync::Mutex::new(()));
-        map.insert(cache_key.to_string(), Arc::clone(&lock));
+        map.insert(cache_key.to_string(), Arc::downgrade(&lock));
         lock
     }
 

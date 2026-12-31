@@ -217,74 +217,6 @@
       .catch(() => {});
   });
 
-  $effect(() => {
-    if (mode !== 'dynamic-lyrics' || !isPlaying || !track) return;
-
-    const hasSynced = lyricLines.some((l) => l.timeMs !== null && l.text.trim());
-    if (hasSynced) {
-      const ms = positionSec * 1000 + 350 + syncOffsetMs;
-      let idx = -1;
-      for (let i = 0; i < lyricLines.length; i++) {
-        const tm = lyricLines[i].timeMs;
-        if (tm !== null && tm <= ms && lyricLines[i].text.trim()) {
-          idx = i;
-        }
-      }
-      if (idx >= 0 && idx !== lastTriggeredLineIdx) {
-        lastTriggeredLineIdx = idx;
-        const words = lyricLines[idx].text.trim().split(/\s+/).filter(Boolean);
-        let longestIdx = 0;
-        words.forEach((w, i) => {
-          if (w.length > words[longestIdx].length) longestIdx = i;
-        });
-        const nextMs = lyricLines[idx + 1]?.timeMs ?? ms + 2200;
-        const lineSpan = Math.max(800, Math.min(3500, nextMs - ms));
-        const step = Math.min(340, Math.max(140, lineSpan / Math.max(1, words.length)));
-        words.forEach((w, wi) => {
-          const t = setTimeout(() => {
-            if (mode === 'dynamic-lyrics' && isPlaying) {
-              spawnKineticWord(w, wi === longestIdx);
-            }
-          }, wi * step);
-          wordTimers.push(t);
-        });
-      }
-    } else if (lyricLines.length > 0) {
-      const secBucket = Math.floor(positionSec / 2);
-      if (secBucket !== lastTriggeredLineIdx) {
-        lastTriggeredLineIdx = secBucket;
-        const nonEmpty = lyricLines.filter((l) => l.text.trim());
-        const line = nonEmpty[secBucket % Math.max(1, nonEmpty.length)];
-        if (line) {
-          const words = line.text.trim().split(/\s+/).filter(Boolean).slice(0, 3);
-          let longestIdx = 0;
-          words.forEach((w, i) => {
-            if (w.length > words[longestIdx].length) longestIdx = i;
-          });
-          words.forEach((w, wi) => {
-            const t = setTimeout(() => {
-              if (mode === 'dynamic-lyrics' && isPlaying) spawnKineticWord(w, wi === longestIdx);
-            }, wi * 260);
-            wordTimers.push(t);
-          });
-        }
-      }
-    } else {
-      // Если текста нет — всплывают слова из названия и артиста
-      const secBucket = Math.floor(positionSec / 2);
-      if (secBucket !== lastTriggeredLineIdx) {
-        lastTriggeredLineIdx = secBucket;
-        const pool = [
-          ...track.title.split(/\s+/),
-          ...track.artist.split(/[,&\s]+/),
-          track.genre ?? '',
-        ].filter((w) => w.length > 1);
-        const pick = pool[secBucket % Math.max(1, pool.length)];
-        if (pick) spawnKineticWord(pick, secBucket % 3 === 0);
-      }
-    }
-  });
-
   onDestroy(() => {
     clearWordTimers();
   });
@@ -394,10 +326,9 @@
   .rb-lyrics-ambient {
     inset: -12%;
     background:
-      radial-gradient(circle at 24% 30%, color-mix(in srgb, var(--amb-1, #ef4444) 36%, transparent), transparent 56%),
-      radial-gradient(circle at 76% 68%, color-mix(in srgb, var(--amb-2, #8b5cf6) 30%, transparent), transparent 58%),
-      radial-gradient(circle at 52% 48%, color-mix(in srgb, var(--amb-1, #ef4444) 16%, transparent), transparent 68%);
-    filter: blur(34px) saturate(1.25);
+      radial-gradient(circle at 24% 30%, color-mix(in srgb, var(--amb-1, #ef4444) 34%, transparent), transparent 62%),
+      radial-gradient(circle at 76% 68%, color-mix(in srgb, var(--amb-2, #8b5cf6) 28%, transparent), transparent 64%),
+      radial-gradient(circle at 52% 48%, color-mix(in srgb, var(--amb-1, #ef4444) 15%, transparent), transparent 72%);
     opacity: 0.72;
     transition: background 0.9s ease, opacity 0.6s ease;
     animation: rb-fog-drift 18s ease-in-out infinite alternate;

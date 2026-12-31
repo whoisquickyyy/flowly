@@ -106,6 +106,9 @@ export interface Track {
   audioQuality: string | null;
   rating: number | null;
   accentColor: string;
+  explicit?: boolean;
+  version?: string | null;
+  disc?: number | null;
 }
 
 export interface Playlist {
@@ -118,10 +121,51 @@ export interface Playlist {
   tracks: Track[];
 }
 
+export interface SearchArtistItem {
+  id: string;
+  name: string;
+  artwork: string | null;
+  available: boolean;
+  source: SourceKind;
+}
+
+export interface SearchAlbumItem {
+  id: string;
+  title: string;
+  artist: string;
+  artwork: string | null;
+  year: number | null;
+  trackCount: number | null;
+  releaseType: string | null;
+  available: boolean;
+  source: SourceKind;
+}
+
+export interface SearchPlaylistItem {
+  id: string;
+  title: string;
+  owner: string | null;
+  artwork: string | null;
+  trackCount: number | null;
+  source: SourceKind;
+}
+
+export interface SearchBestResult {
+  kind: string;
+  track: Track | null;
+  artist: SearchArtistItem | null;
+  album: SearchAlbumItem | null;
+  playlist: SearchPlaylistItem | null;
+}
+
 export interface GroupedSearchResult {
   source: SourceKind;
   sourceName: string;
   tracks: Track[];
+  best?: SearchBestResult | null;
+  artists?: SearchArtistItem[];
+  albums?: SearchAlbumItem[];
+  playlists?: SearchPlaylistItem[];
   error: string | null;
 }
 

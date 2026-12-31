@@ -1883,6 +1883,8 @@ mod tests {
             rating: None,
             accent_color: "#a855f7".to_string(),
             background_video_url: None,
+            version: None,
+            disc: None,
         }
     }
 
@@ -1941,13 +1943,14 @@ mod tests {
         coord.cancel_track("local:2");
 
         // Wait briefly for worker to finish t1 and commit to MusicIndex
+        let k1 = AnalysisCoordinator::effective_analysis_key(&t1, "public", 0);
         for _ in 0..40 {
-            if coord.get_cached("local:1").is_some() && coord.stats().indexed_tracks >= 1 {
+            if coord.get_cached(&k1).is_some() && coord.stats().indexed_tracks >= 1 {
                 break;
             }
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        assert!(coord.get_cached("local:1").is_some());
+        assert!(coord.get_cached(&k1).is_some());
         let st = coord.stats();
         assert!(st.indexed_tracks >= 1);
         assert_eq!(st.diagnostics.extra_downloads_count, 0);
@@ -2032,10 +2035,10 @@ mod tests {
         let t_d_half = dummy_local_track("ym:h4", Path::new("d.mp3"), 180);
         let t_e_missing = dummy_local_track("ym:h5", Path::new("e.mp3"), 180);
 
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:h1", 124.0, "8A"));
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:h2", 126.0, "8A"));
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:h3", 82.0, "2B"));
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:h4", 62.0, "9A"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&t_a, "local", 0), 124.0, "8A"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&t_b_compat, "local", 0), 126.0, "8A"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&t_c_incompat, "local", 0), 82.0, "2B"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&t_d_half, "local", 0), 62.0, "9A"));
 
         // 1. Compatible BPM + Camelot -> musical beat/phrase/bass strategy, non-zero confidence
         let compat = coord.plan_hybrid(&t_a, &t_b_compat, 5.0, 150.0, -14.0, "local", 0, 1, 1, None, Some("native"));
@@ -2080,9 +2083,9 @@ mod tests {
         let b_bass = dummy_local_track("ym:s_bass", Path::new("c.mp3"), 180);
         let b_energy = dummy_local_track("ym:s_energy", Path::new("d.mp3"), 180);
 
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:s_a", 124.0, "8A"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&a, "local", 0), 124.0, "8A"));
         // 1. Compatible BPM + harmonic Camelot -> BeatBlend or PhraseMix
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:s_beat", 125.0, "8A"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&b_beat, "local", 0), 125.0, "8A"));
         let beat_plan = coord.plan_hybrid(&a, &b_beat, 6.0, 155.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert!(
             beat_plan.strategy == "BeatBlend" || beat_plan.strategy == "PhraseMix",
@@ -2091,12 +2094,12 @@ mod tests {
         );
 
         // 2. Compatible BPM + key clash (8A vs 3B) -> BassSwap
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:s_bass", 124.0, "3B"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&b_bass, "local", 0), 124.0, "3B"));
         let bass_plan = coord.plan_hybrid(&a, &b_bass, 6.0, 155.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert_eq!(bass_plan.strategy, "BassSwap");
 
         // 3. Incompatible BPM (124 vs 92) -> EnergyMatch
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:s_energy", 92.0, "8A"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&b_energy, "local", 0), 92.0, "8A"));
         let energy_plan = coord.plan_hybrid(&a, &b_energy, 6.0, 155.0, -14.0, "local", 0, 1, 1, None, Some("native"));
         assert_eq!(energy_plan.strategy, "EnergyMatch");
 
@@ -2204,7 +2207,7 @@ mod tests {
         let mut v3 = make_hybrid_analysis(&key_a, 124.0, "8A");
         v3.schema_version = 3;
         coord.insert_test_analysis(&v3);
-        coord.insert_test_analysis(&make_hybrid_analysis("ym:v4_b", 124.0, "8A"));
+        coord.insert_test_analysis(&make_hybrid_analysis(&AnalysisCoordinator::effective_analysis_key(&t_b, "acc", 1), 124.0, "8A"));
 
         let plan = coord.plan_hybrid(&t_a, &t_b, 5.0, 150.0, -14.0, "acc", 1, 1, 1, Some("DjMix"), Some("native"));
         assert!(!plan.from_analysis_ready, "schema_version=3 must NOT be treated as full v4 ready");

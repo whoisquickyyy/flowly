@@ -1,14 +1,45 @@
 <script lang="ts">
-  import { ChevronDown, ChevronRight, Clock, Folder, Heart, LayoutGrid, Link2, List, ListMusic, Play, Plus, Search, Shuffle, Trash2, X } from 'lucide-svelte';
+  import { untrack } from 'svelte';
+  import {
+    ChevronDown,
+    ChevronRight,
+    Clock,
+    Folder,
+    Heart,
+    LayoutGrid,
+    Link2,
+    List,
+    ListMusic,
+    MoreHorizontal,
+    Play,
+    Plus,
+    Search,
+    Shuffle,
+    Trash2,
+    X,
+  } from 'lucide-svelte';
   import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
   import * as api from '../api';
   import type { Playlist, SourceKind, Track } from '../types';
+  import { splitTrackTitle } from '../trackTitle';
+  import {
+    extractCoverPalette,
+    normalizeAccentHex,
+    getOnAccentColor,
+    getAccentTextColor,
+  } from '../colorExtract';
+  import ArtistLinks from './ArtistLinks.svelte';
+  import SilkContextMenu from './SilkContextMenu.svelte';
 
   interface Props {
     playlists: Playlist[];
+    localPlaylists?: Playlist[];
     currentTrackId?: string | null;
     isPlaying?: boolean;
     likedIds?: Set<string>;
+    audioProxyPort?: number | null;
+    initialPlaylistId?: string | null;
+    onSelectPlaylist?: (id: string) => void;
     onCreatePlaylist: (title: string) => Promise<void>;
     onPlayTrack: (
       track: Track,
@@ -16,6 +47,8 @@
       source?: string,
       orderMode?: 'original' | 'shuffle' | 'smartMix',
     ) => void;
+    onPlayNext?: (track: Track) => void;
+    onAddToPlaylist?: (playlistId: string, track: Track) => void;
     onRemoveTrack: (playlistId: string, trackId: string) => Promise<void>;
     onToggleLike?: (track: Track) => void;
     onOpenArtist?: (artist: string) => void;
@@ -25,11 +58,17 @@
 
   let {
     playlists,
+    localPlaylists = [],
     currentTrackId = null,
     isPlaying = false,
     likedIds = new Set(),
+    audioProxyPort = null,
+    initialPlaylistId = null,
+    onSelectPlaylist,
     onCreatePlaylist,
     onPlayTrack,
+    onPlayNext,
+    onAddToPlaylist,
     onRemoveTrack,
     onToggleLike,
     onOpenArtist,
@@ -38,6 +77,7 @@
   }: Props = $props();
 
   type PlaylistFilter = 'all' | 'local' | 'yandex' | 'soundcloud';
+  type TrackSort = 'default' | 'title' | 'artist' | 'duration';
 
   let newTitle = $state('');
   let showCreate = $state(false);
@@ -48,6 +88,29 @@
   let playlistQuery = $state('');
   let playlistFilter = $state<PlaylistFilter>('all');
   let trackQuery = $state('');
+  let trackSort = $state<TrackSort>('default');
+  let selectedId = $state<string | null>(untrack(() => initialPlaylistId));
+  let sidebarMode = $state<'list' | 'grid'>('list');
+  let showStickyBar = $state(false);
+
+  // Isolated dynamic palette for active playlist
+  let plAccent = $state('#ffb1a3');
+  let plAccentText = $state('#ffd2c9');
+  let plOnAccent = $state('#181316');
+  let plAmb1 = $state('#ffb1a3');
+  let plAmb2 = $state('#8c626e');
+  let plAmb3 = $state('#352a38');
+
+  // Context menu state
+  let menuOpen = $state(false);
+  let menuAnchorEl = $state<HTMLElement | null>(null);
+  let menuTrack = $state<Track | null>(null);
+
+  function openTrackMenu(track: Track, anchor: HTMLElement | null) {
+    menuTrack = track;
+    menuAnchorEl = anchor;
+    menuOpen = true;
+  }
 
   async function handleImportByUrl(e: Event) {
     e.preventDefault();
@@ -83,13 +146,26 @@
       importBusy = false;
     }
   }
-  let selectedId = $state<string | null>(null);
 
+  let lastInitialPlaylistId = untrack(() => initialPlaylistId);
   $effect(() => {
-    if (!selectedId && playlists.length > 0) {
+    if (initialPlaylistId && initialPlaylistId !== lastInitialPlaylistId) {
+      lastInitialPlaylistId = initialPlaylistId;
+      selectedId = initialPlaylistId;
+    } else if (!selectedId && playlists.length > 0) {
       selectedId = playlists[0].id;
     }
   });
+
+  $effect(() => {
+    if (selectedId) {
+      onSelectPlaylist?.(selectedId);
+    }
+  });
+
+  const hasSoundCloud = $derived(
+    playlists.some((p) => !p.isLocal && p.source === 'soundcloud')
+  );
 
   const filteredPlaylists = $derived.by(() => {
     const q = playlistQuery.trim().toLowerCase();
@@ -106,13 +182,64 @@
     playlists.find((p) => p.id === selectedId) ?? filteredPlaylists[0] ?? playlists[0] ?? null
   );
 
+  const heroCovers = $derived(activePlaylist ? getCollageCovers(activePlaylist) : []);
+
+  let paletteSeq = 0;
+  $effect(() => {
+    const cover = heroCovers[0] ?? '';
+    const seq = ++paletteSeq;
+    if (!cover) {
+      plAccent = '#ffb1a3';
+      plAccentText = '#ffd2c9';
+      plOnAccent = '#181316';
+      plAmb1 = '#ffb1a3';
+      plAmb2 = '#8c626e';
+      plAmb3 = '#352a38';
+      return;
+    }
+    void extractCoverPalette(cover, '#ffb1a3', audioProxyPort ?? 0).then((pal) => {
+      if (seq !== paletteSeq) return;
+      if (!pal) return;
+      const accent = normalizeAccentHex(pal.primary || '#ffb1a3');
+      plAccent = accent;
+      plAccentText = getAccentTextColor(accent);
+      plOnAccent = getOnAccentColor(accent);
+      plAmb1 = pal.primary || accent;
+      plAmb2 = pal.secondary || '#8c626e';
+      plAmb3 = pal.secondary || '#352a38';
+    });
+  });
+
+  $effect(() => {
+    const color = plAmb1;
+    const color2 = plAmb2;
+    const color3 = plAmb3;
+    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'playlists', color, color2, color3 } }));
+    return () => {
+      window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'playlists', color: null } }));
+    };
+  });
+
   const visibleTracks = $derived.by(() => {
     if (!activePlaylist) return [];
     const q = trackQuery.trim().toLowerCase();
-    if (!q) return activePlaylist.tracks;
-    return activePlaylist.tracks.filter(
-      (t) => t.title.toLowerCase().includes(q) || t.artist.toLowerCase().includes(q)
-    );
+    let list = q
+      ? activePlaylist.tracks.filter(
+          (t) =>
+            t.title.toLowerCase().includes(q) ||
+            t.artist.toLowerCase().includes(q) ||
+            (t.album && t.album.toLowerCase().includes(q))
+        )
+      : activePlaylist.tracks;
+
+    if (trackSort === 'title') {
+      list = [...list].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
+    } else if (trackSort === 'artist') {
+      list = [...list].sort((a, b) => a.artist.localeCompare(b.artist, 'ru'));
+    } else if (trackSort === 'duration') {
+      list = [...list].sort((a, b) => (b.duration || 0) - (a.duration || 0));
+    }
+    return list;
   });
 
   const totalDurationLabel = $derived.by(() => {
@@ -125,9 +252,6 @@
     const rem = mins % 60;
     return rem > 0 ? `${hrs} ч ${rem} мин` : `${hrs} ч`;
   });
-
-  let sidebarMode = $state<'list' | 'grid'>('list');
-  let showStickyBar = $state(false);
 
   function handleContentScroll(e: Event) {
     const el = e.currentTarget as HTMLElement;
@@ -222,7 +346,7 @@
   }
 
   function sourceDotColor(src: SourceKind | null, isLocal: boolean): string {
-    if (isLocal) return 'var(--accent)';
+    if (isLocal) return 'var(--pl-accent)';
     if (src === 'yandex') return '#fcca00';
     if (src === 'soundcloud') return '#f97316';
     return '#a855f7';
@@ -240,9 +364,30 @@
     if (!activePlaylist || activePlaylist.tracks.length === 0) return;
     onPlayTrack(activePlaylist.tracks[0], activePlaylist.tracks, 'Из плейлиста', 'shuffle');
   }
+
+  function cycleSort() {
+    trackSort =
+      trackSort === 'default'
+        ? 'title'
+        : trackSort === 'title'
+          ? 'artist'
+          : trackSort === 'artist'
+            ? 'duration'
+            : 'default';
+  }
 </script>
 
-<section class="playlists-view tab-enter">
+<section
+  class="playlists-view tab-enter"
+  style="
+    --pl-accent: {plAccent};
+    --pl-accent-text: {plAccentText};
+    --pl-on-accent: {plOnAccent};
+    --pl-amb-1: {plAmb1};
+    --pl-amb-2: {plAmb2};
+    --pl-amb-3: {plAmb3};
+  "
+>
   <aside class="pl-sidebar">
     <div class="pl-side-head">
       <div class="pl-side-title-row">
@@ -322,6 +467,9 @@
         <button type="button" class:active={playlistFilter === 'all'} onclick={() => (playlistFilter = 'all')}>Все</button>
         <button type="button" class:active={playlistFilter === 'local'} onclick={() => (playlistFilter = 'local')}>Мои</button>
         <button type="button" class:active={playlistFilter === 'yandex'} onclick={() => (playlistFilter = 'yandex')}>Яндекс</button>
+        {#if hasSoundCloud}
+          <button type="button" class:active={playlistFilter === 'soundcloud'} onclick={() => (playlistFilter = 'soundcloud')}>SC</button>
+        {/if}
       </div>
     </div>
 
@@ -355,15 +503,16 @@
                   onclick={() => {
                     selectedId = pl.id;
                     trackQuery = '';
+                    trackSort = 'default';
                   }}
                 >
                   <div class="pl-thumb" class:quad={covers.length === 4}>
                     {#if covers.length === 4}
                       {#each covers as c}
-                        <img src={c} alt="" />
+                        <img src={c} alt="" loading="lazy" decoding="async" />
                       {/each}
                     {:else if covers.length > 0}
-                      <img src={covers[0]} alt="" />
+                      <img src={covers[0]} alt="" loading="lazy" decoding="async" />
                     {:else}
                       <div class="pl-thumb-empty">
                         <ListMusic size={16} />
@@ -393,15 +542,16 @@
           onclick={() => {
             selectedId = pl.id;
             trackQuery = '';
+            trackSort = 'default';
           }}
         >
           <div class="pl-thumb" class:quad={covers.length === 4}>
             {#if covers.length === 4}
               {#each covers as c}
-                <img src={c} alt="" />
+                <img src={c} alt="" loading="lazy" decoding="async" />
               {/each}
             {:else if covers.length > 0}
-              <img src={covers[0]} alt="" />
+              <img src={covers[0]} alt="" loading="lazy" decoding="async" />
             {:else}
               <div class="pl-thumb-empty">
                 <ListMusic size={16} />
@@ -424,260 +574,306 @@
   </aside>
 
   <div class="pl-content" onscroll={handleContentScroll}>
-    {#if activePlaylist}
-      {#if showStickyBar}
-        <div class="pl-sticky-bar">
-          <span class="pl-sticky-title">{activePlaylist.title}</span>
-          {#if activePlaylist.tracks.length > 0}
-            <button
-              type="button"
-              class="btn-hero-play btn-sticky-play"
-              onclick={() => onPlayTrack(activePlaylist.tracks[0], activePlaylist.tracks, 'Из плейлиста')}
-            >
-              <Play size={13} fill="currentColor" />
-              <span>Слушать</span>
-            </button>
-          {/if}
-          <div class="pl-track-search pl-sticky-search">
-            <Search size={12} />
-            <input type="text" bind:value={trackQuery} placeholder="Поиск..." />
-          </div>
-        </div>
-      {/if}
-      {@const heroCovers = getCollageCovers(activePlaylist)}
-      <div class="pl-hero">
-        {#if heroCovers.length > 0}
-          <div class="pl-hero-glow" style="background-image: url({heroCovers[0]})"></div>
-        {/if}
-
-        <div class="pl-hero-cover" class:quad={heroCovers.length === 4}>
-          {#if heroCovers.length === 4}
-            {#each heroCovers as c}
-              <img src={c} alt="" />
-            {/each}
-          {:else if heroCovers.length > 0}
-            <img src={heroCovers[0]} alt={activePlaylist.title} />
-          {:else}
-            <div class="pl-hero-empty">
-              <ListMusic size={44} />
-            </div>
-          {/if}
-        </div>
-
-        <div class="pl-hero-info">
-          <div class="pl-hero-kicker">
-            <i class="pl-dot" style="background: {sourceDotColor(activePlaylist.source, activePlaylist.isLocal)}"></i>
-            <span>{sourceLabel(activePlaylist.source, activePlaylist.isLocal)}</span>
-          </div>
-          <h2>{activePlaylist.title}</h2>
-          <p class="pl-hero-desc">
-            {activePlaylist.description ||
-              (activePlaylist.isLocal
-                ? 'Локальная подборка треков'
-                : 'Плейлист подключённого стримингового сервиса')}
-          </p>
-          <div class="pl-hero-stats">
-            <span>{pluralTracks(activePlaylist.tracks.length)}</span>
-            {#if totalDurationLabel}
-              <span>·</span>
-              <span>{totalDurationLabel}</span>
-            {/if}
-          </div>
-
-          <div class="pl-hero-actions">
+    <div class="pl-shell">
+      {#if activePlaylist}
+        {#if showStickyBar}
+          <div class="pl-sticky-bar">
+            <span class="pl-sticky-title">{activePlaylist.title}</span>
             {#if activePlaylist.tracks.length > 0}
               <button
                 type="button"
-                class="btn-hero-play"
+                class="btn-hero-play btn-sticky-play"
                 onclick={() => onPlayTrack(activePlaylist.tracks[0], activePlaylist.tracks, 'Из плейлиста')}
               >
-                <Play size={14} fill="currentColor" />
+                <Play size={13} fill="currentColor" />
                 <span>Слушать</span>
               </button>
-              <button
-                type="button"
-                class="btn-hero-ghost"
-                onclick={handleShufflePlay}
-                title="Перемешать и запустить"
-              >
-                <Shuffle size={14} />
-                <span>Перемешать</span>
-              </button>
             {/if}
+            <div class="pl-track-search pl-sticky-search">
+              <Search size={12} />
+              <input type="text" bind:value={trackQuery} placeholder="Поиск..." />
+            </div>
+          </div>
+        {/if}
 
-            <div class="pl-track-search">
-              <Search size={13} />
-              <input type="text" bind:value={trackQuery} placeholder="Поиск в плейлисте..." />
-              {#if trackQuery}
-                <button type="button" class="clear-x" onclick={() => (trackQuery = '')} aria-label="Очистить">
-                  <X size={12} />
+        <div class="pl-hero">
+          <div class="pl-hero-cover" class:quad={heroCovers.length === 4}>
+            {#if heroCovers.length === 4}
+              {#each heroCovers as c}
+                <img src={c} alt="" decoding="async" />
+              {/each}
+            {:else if heroCovers.length > 0}
+              <img src={heroCovers[0]} alt={activePlaylist.title} decoding="async" />
+            {:else}
+              <div class="pl-hero-empty">
+                <ListMusic size={44} />
+              </div>
+            {/if}
+          </div>
+
+          <div class="pl-hero-info">
+            <div class="pl-hero-kicker">
+              <i class="pl-dot" style="background: {sourceDotColor(activePlaylist.source, activePlaylist.isLocal)}"></i>
+              <span>{sourceLabel(activePlaylist.source, activePlaylist.isLocal)}</span>
+            </div>
+            <h2 title={activePlaylist.title}>{activePlaylist.title}</h2>
+            {#if activePlaylist.description || activePlaylist.isLocal}
+              <p class="pl-hero-desc">
+                {activePlaylist.description || 'Локальная подборка треков'}
+              </p>
+            {/if}
+            <div class="pl-hero-stats">
+              <span>{pluralTracks(activePlaylist.tracks.length)}</span>
+              {#if totalDurationLabel}
+                <span>·</span>
+                <span>{totalDurationLabel}</span>
+              {/if}
+            </div>
+
+            <div class="pl-hero-actions">
+              {#if activePlaylist.tracks.length > 0}
+                <button
+                  type="button"
+                  class="btn-hero-play"
+                  onclick={() => onPlayTrack(activePlaylist.tracks[0], activePlaylist.tracks, 'Из плейлиста')}
+                >
+                  <Play size={14} fill="currentColor" />
+                  <span>Слушать</span>
+                </button>
+                <button
+                  type="button"
+                  class="btn-hero-ghost"
+                  onclick={handleShufflePlay}
+                  title="Перемешать и запустить"
+                >
+                  <Shuffle size={14} />
+                  <span>Перемешать</span>
+                </button>
+              {/if}
+
+              <div class="pl-track-search">
+                <Search size={13} />
+                <input type="text" bind:value={trackQuery} placeholder="Поиск в плейлисте..." />
+                {#if trackQuery}
+                  <button type="button" class="clear-x" onclick={() => (trackQuery = '')} aria-label="Очистить">
+                    <X size={12} />
+                  </button>
+                {/if}
+              </div>
+
+              {#if activePlaylist.tracks.length > 1}
+                <button
+                  type="button"
+                  class="btn-sort-pill"
+                  class:active={trackSort !== 'default'}
+                  onclick={cycleSort}
+                  title="Сортировка треков"
+                >
+                  {trackSort === 'default'
+                    ? 'Порядок'
+                    : trackSort === 'title'
+                      ? 'А–Я'
+                      : trackSort === 'artist'
+                        ? 'Исполнитель'
+                        : 'Длительность'}
                 </button>
               {/if}
             </div>
           </div>
         </div>
-      </div>
 
-      {#if activePlaylist.tracks.length === 0}
-        <div class="pl-empty">
-          В этом плейлисте пока нет треков. Добавляйте треки из Библиотеки или Главного экрана с помощью кнопки «+».
-        </div>
-      {:else if visibleTracks.length === 0}
-        <div class="pl-empty">По запросу «{trackQuery}» треки не найдены.</div>
-      {:else}
-        <div class="pl-table-head">
-          <span class="col-num">#</span>
-          <span class="col-title">Трек</span>
-          <span class="col-alb-head">Альбом</span>
-          <span class="col-dur" title="Длительность"><Clock size={13} /></span>
-          <span class="col-act"></span>
-        </div>
+        {#if activePlaylist.tracks.length === 0}
+          <div class="pl-empty">
+            В этом плейлисте пока нет треков. Добавляйте треки из Библиотеки или Главного экрана с помощью кнопки «+».
+          </div>
+        {:else if visibleTracks.length === 0}
+          <div class="pl-empty">По запросу «{trackQuery}» треки не найдены.</div>
+        {:else}
+          <div class="pl-table-head">
+            <span class="col-num">#</span>
+            <span class="col-title">Трек</span>
+            <span class="col-alb-head">Альбом</span>
+            <span class="col-dur" title="Длительность"><Clock size={13} /></span>
+            <span class="col-act"></span>
+          </div>
 
-        <div class="pl-tracks">
-          {#each visibleTracks as track, tIdx (`${track.id}-${tIdx}`)}
-            {@const isCurrent = currentTrackId === track.id}
-            {@const isLiked = likedIds.has(track.id)}
-            <div
-              class="pl-row"
-              class:current={isCurrent}
-              onmouseenter={() => scheduleHoverPreload(track)}
-              onmouseleave={cancelHoverPreload}
-            >
-              <button
-                type="button"
-                class="col-num-btn"
-                onclick={() => onPlayTrack(track, visibleTracks, 'Из плейлиста')}
-                aria-label={`Воспроизвести ${track.title}`}
+          <div class="pl-tracks">
+            {#each visibleTracks as track, tIdx (`${track.id}-${tIdx}`)}
+              {@const isCurrent = currentTrackId === track.id}
+              {@const isLiked = likedIds.has(track.id)}
+              {@const parts = splitTrackTitle(track)}
+              <div
+                class="pl-row"
+                class:current={isCurrent}
+                role="button"
+                tabindex="0"
+                onmouseenter={() => scheduleHoverPreload(track)}
+                onmouseleave={cancelHoverPreload}
+                onclick={(e) => {
+                  if ((e.target as HTMLElement)?.closest('button, a')) return;
+                  onPlayTrack(track, visibleTracks, 'Из плейлиста');
+                }}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onPlayTrack(track, visibleTracks, 'Из плейлиста');
+                  }
+                }}
+                oncontextmenu={(e) => {
+                  e.preventDefault();
+                  openTrackMenu(track, e.currentTarget as HTMLElement);
+                }}
               >
-                {#if isCurrent && isPlaying}
-                  <span class="eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
-                {:else}
-                  <span class="num-txt">{tIdx + 1}</span>
-                  <span class="num-play"><Play size={13} fill="currentColor" /></span>
-                {/if}
-              </button>
-
-              <div class="col-track">
                 <button
                   type="button"
-                  class="pl-cover-btn"
+                  class="col-num-btn"
                   onclick={() => onPlayTrack(track, visibleTracks, 'Из плейлиста')}
+                  aria-label={`Воспроизвести ${track.title}`}
                 >
-                  <img src={track.artwork} alt={track.title} loading="lazy" />
+                  {#if isCurrent}
+                    <span class="eq-bars" class:paused={!isPlaying} aria-hidden="true"><i></i><i></i><i></i></span>
+                  {:else}
+                    <span class="num-txt">{tIdx + 1}</span>
+                    <span class="num-play"><Play size={13} fill="currentColor" /></span>
+                  {/if}
                 </button>
-                <div class="pl-meta">
+
+                <div class="col-track">
                   <button
                     type="button"
-                    class="pl-t"
-                    onclick={() => {
-                      if (onOpenTrack) onOpenTrack(track);
-                      else onPlayTrack(track, visibleTracks, 'Из плейлиста');
-                    }}
+                    class="pl-cover-btn"
+                    onclick={() => onPlayTrack(track, visibleTracks, 'Из плейлиста')}
                   >
-                    {track.title}
+                    {#if track.artwork}
+                      <img src={track.artwork} alt={track.title} loading="lazy" decoding="async" />
+                    {:else}
+                      <div class="pl-cover-empty"><ListMusic size={15} /></div>
+                    {/if}
                   </button>
-                  <div class="pl-sub-row">
-                    <button
-                      type="button"
-                      class="pl-a"
-                      onclick={() => onOpenArtist?.(track.artist)}
-                    >
-                      {track.artist}
-                    </button>
-                    {#if track.album && onOpenAlbum}
-                      <span class="pl-sep">·</span>
+                  <div class="pl-meta">
+                    <div class="pl-title-line">
                       <button
                         type="button"
-                        class="pl-a"
-                        onclick={() => onOpenAlbum(track.artist, track.album!)}
-                        title={`Открыть альбом «${track.album}»`}
+                        class="pl-t"
+                        onclick={() => {
+                          if (onOpenTrack) onOpenTrack(track);
+                          else onPlayTrack(track, visibleTracks, 'Из плейлиста');
+                        }}
                       >
-                        {track.album}
+                        {parts.title}
                       </button>
-                    {/if}
+                      {#if parts.version}
+                        <span class="pl-ver">{parts.version}</span>
+                      {/if}
+                      {#if track.explicit}
+                        <span class="pl-exp" title="Explicit">E</span>
+                      {/if}
+                    </div>
+                    <div class="pl-sub-row">
+                      {#if onOpenArtist}
+                        <ArtistLinks
+                          artist={track.artist}
+                          onOpenArtist={(name) => onOpenArtist(name)}
+                        />
+                      {:else}
+                        <span class="pl-a">{track.artist}</span>
+                      {/if}
+                    </div>
                   </div>
                 </div>
-              </div>
 
-              <div class="col-alb">
-                {#if track.album && onOpenAlbum}
-                  <button
-                    type="button"
-                    class="pl-alb-btn"
-                    onclick={() => onOpenAlbum(track.artist, track.album!)}
-                    title={`Открыть альбом «${track.album}»`}
-                  >
-                    {track.album}
-                  </button>
-                {:else}
-                  <span class="pl-alb-empty">{track.album || (track.releaseYear ? String(track.releaseYear) : '—')}</span>
-                {/if}
-              </div>
+                <div class="col-alb">
+                  {#if track.album && onOpenAlbum}
+                    <button
+                      type="button"
+                      class="pl-alb-btn"
+                      onclick={() => onOpenAlbum(track.artist, track.album!)}
+                      title={`Открыть альбом «${track.album}»`}
+                    >
+                      {track.album}
+                    </button>
+                  {:else}
+                    <span class="pl-alb-empty">{track.album || (track.releaseYear ? String(track.releaseYear) : '—')}</span>
+                  {/if}
+                </div>
 
-              <div class="col-dur">{formatDuration(track.duration)}</div>
+                <div class="col-dur">{formatDuration(track.duration)}</div>
 
-              <div class="col-act">
-                {#if onToggleLike}
+                <div class="col-act">
+                  {#if onToggleLike}
+                    <button
+                      type="button"
+                      class="row-icon-btn"
+                      class:liked={isLiked}
+                      onclick={() => onToggleLike(track)}
+                      title={isLiked ? 'Убрать из избранного' : 'Нравится'}
+                      aria-label="Лайк"
+                    >
+                      <Heart size={14} fill={isLiked ? 'currentColor' : 'none'} />
+                    </button>
+                  {/if}
+                  {#if activePlaylist.isLocal}
+                    <button
+                      type="button"
+                      class="row-icon-btn del"
+                      title="Удалить из подборки"
+                      onclick={() => onRemoveTrack(activePlaylist.id, track.id)}
+                      aria-label="Удалить из подборки"
+                    >
+                      <Trash2 size={14} />
+                    </button>
+                  {/if}
                   <button
                     type="button"
                     class="row-icon-btn"
-                    class:liked={isLiked}
-                    onclick={() => onToggleLike(track)}
-                    title={isLiked ? 'Убрать из избранного' : 'Нравится'}
-                    aria-label="Лайк"
+                    title="Ещё"
+                    aria-label="Действия с треком"
+                    onclick={(e) => {
+                      openTrackMenu(track, e.currentTarget as HTMLElement);
+                    }}
                   >
-                    <Heart size={14} fill={isLiked ? 'currentColor' : 'none'} />
+                    <MoreHorizontal size={14} />
                   </button>
-                {/if}
-                {#if activePlaylist.isLocal}
-                  <button
-                    type="button"
-                    class="row-icon-btn del"
-                    title="Удалить из подборки"
-                    onclick={() => onRemoveTrack(activePlaylist.id, track.id)}
-                    aria-label="Удалить из подборки"
-                  >
-                    <Trash2 size={14} />
-                  </button>
-                {/if}
+                </div>
               </div>
-            </div>
-          {/each}
-        </div>
+            {/each}
+          </div>
+        {/if}
+      {:else}
+        <div class="pl-empty">Создайте первый локальный плейлист слева или подключите сервис в Настройках.</div>
       {/if}
-    {:else}
-      <div class="pl-empty">Создайте первый локальный плейлист слева или подключите сервис в Настройках.</div>
-    {/if}
+    </div>
   </div>
+
+  {#if menuOpen && menuTrack}
+    <SilkContextMenu
+      open={menuOpen}
+      track={menuTrack}
+      anchorEl={menuAnchorEl}
+      localPlaylists={localPlaylists.length > 0 ? localPlaylists : playlists.filter((p) => p.isLocal)}
+      onClose={() => (menuOpen = false)}
+      onPlayNext={onPlayNext ? (t) => onPlayNext(t) : undefined}
+      onAddToPlaylist={onAddToPlaylist ? (pid, t) => onAddToPlaylist(pid, t) : undefined}
+    />
+  {/if}
 </section>
 
 <style>
-  .pl-head-btns {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-  }
-
-  .pl-import-err {
-    font-size: 11px;
-    color: #fb7185;
-    line-height: 1.3;
-  }
-
   .playlists-view {
     height: 100%;
     display: grid;
-    grid-template-columns: clamp(276px, 21vw, 336px) 1fr;
+    grid-template-columns: clamp(264px, 20vw, 316px) 1fr;
+    grid-template-rows: minmax(0, 1fr);
     gap: 0;
+    overflow: hidden;
   }
 
   .pl-sidebar {
-    border-right: 1px solid var(--border-subtle);
-    padding: 16px 12px;
+    padding: 16px 14px 0 20px;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    background: rgba(12, 12, 16, 0.45);
+    background: transparent;
     min-height: 0;
   }
 
@@ -696,29 +892,42 @@
 
   .pl-side-title-row h3 {
     margin: 0;
-    font-size: 14px;
+    font-family: var(--font-display, 'Unbounded', sans-serif);
+    font-size: 13.5px;
     font-weight: 700;
-    color: var(--text-primary);
+    letter-spacing: -0.02em;
+    color: var(--silk-text-primary, var(--text-primary));
+  }
+
+  .pl-head-btns {
+    display: flex;
+    align-items: center;
+    gap: 5px;
   }
 
   .pl-add-toggle {
     width: 28px;
     height: 28px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--text-secondary);
+    border-radius: 999px;
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+    background: rgba(255, 245, 242, 0.04);
+    color: var(--silk-text-secondary, var(--text-secondary));
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: all 0.14s ease;
+    outline: none;
+    transition: background-color 150ms var(--silk-ease, ease), color 150ms var(--silk-ease, ease), border-color 150ms var(--silk-ease, ease);
   }
 
-  .pl-add-toggle:hover,
+  .pl-add-toggle:hover {
+    background: rgba(255, 245, 242, 0.1);
+    color: var(--silk-text-primary, var(--text-primary));
+  }
+
   .pl-add-toggle.active {
-    background: var(--accent);
-    border-color: var(--accent);
-    color: var(--on-accent, #ffffff);
+    background: var(--pl-accent);
+    border-color: var(--pl-accent);
+    color: var(--pl-on-accent);
   }
 
   .create-form {
@@ -730,51 +939,61 @@
     flex: 1;
     min-width: 0;
     height: 32px;
-    border-radius: 8px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--text-primary);
+    border-radius: 10px;
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+    background: rgba(255, 245, 242, 0.04);
+    color: var(--silk-text-primary, var(--text-primary));
     padding: 0 10px;
     font-size: 12px;
     outline: none;
   }
 
   .create-form input:focus {
-    border-color: var(--accent);
+    border-color: color-mix(in srgb, var(--pl-accent) 48%, transparent);
   }
 
   .create-form button {
     height: 32px;
-    padding: 0 11px;
-    border-radius: 8px;
+    padding: 0 12px;
+    border-radius: 10px;
     border: none;
-    background: var(--accent);
-    color: var(--on-accent, #ffffff);
-    font-size: 11.5px;
+    background: var(--pl-accent);
+    color: var(--pl-on-accent);
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+    outline: none;
   }
 
-  .pl-side-search,
-  .pl-track-search {
+  .pl-import-err {
+    font-size: 11px;
+    color: #fb7185;
+    line-height: 1.3;
+  }
+
+  .pl-side-search {
     display: flex;
     align-items: center;
     gap: 7px;
     height: 32px;
     padding: 0 10px;
-    border-radius: 9px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.04);
-    color: var(--text-muted);
+    border-radius: 10px;
+    background: rgba(255, 245, 242, 0.04);
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.07));
+    color: var(--silk-text-muted, var(--text-muted));
   }
 
-  .pl-side-search input,
-  .pl-track-search input {
+  .pl-side-search:focus-within {
+    border-color: color-mix(in srgb, var(--pl-accent) 42%, transparent);
+    color: var(--silk-text-primary, var(--text-primary));
+  }
+
+  .pl-side-search input {
     flex: 1;
     min-width: 0;
     border: none;
     background: transparent;
-    color: var(--text-primary);
+    color: var(--silk-text-primary, var(--text-primary));
     font-size: 12px;
     outline: none;
   }
@@ -782,81 +1001,156 @@
   .clear-x {
     border: none;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--silk-text-muted, var(--text-muted));
     display: grid;
     place-items: center;
-    cursor: pointer;
     padding: 2px;
-  }
-
-  .clear-x:hover {
-    color: var(--text-primary);
+    cursor: pointer;
+    outline: none;
   }
 
   .pl-filter-pills {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
+    display: flex;
     gap: 4px;
   }
 
   .pl-filter-pills button {
+    flex: 1;
     height: 26px;
-    border-radius: 7px;
+    border-radius: 999px;
     border: 1px solid transparent;
-    background: rgba(255, 255, 255, 0.04);
-    color: var(--text-secondary);
-    font-size: 11px;
-    font-weight: 600;
+    background: rgba(255, 245, 242, 0.035);
+    color: var(--silk-text-secondary, var(--text-secondary));
+    font-size: 11.5px;
+    font-weight: 500;
     cursor: pointer;
+    outline: none;
+    transition: background-color 140ms var(--silk-ease, ease), color 140ms var(--silk-ease, ease);
+  }
+
+  .pl-filter-pills button:hover {
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--silk-text-primary, var(--text-primary));
   }
 
   .pl-filter-pills button.active {
-    background: color-mix(in srgb, var(--accent) 20%, transparent);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-    color: var(--text-primary);
+    background: color-mix(in srgb, var(--pl-accent) 18%, transparent);
+    color: var(--pl-accent-text);
+    border-color: color-mix(in srgb, var(--pl-accent) 28%, transparent);
+    font-weight: 600;
   }
 
   .pl-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    overflow-y: auto;
-    padding-right: 2px;
+    gap: 3px;
+    padding: 0 2px 96px 0;
+  }
+
+  .pl-list.grid-view {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    align-content: start;
+  }
+
+  .pl-folder-group {
+    grid-column: 1 / -1;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+
+  .pl-folder-head {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 9px;
+    border: none;
+    background: transparent;
+    color: var(--silk-text-secondary, var(--text-secondary));
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    outline: none;
+    text-align: left;
+  }
+
+  .pl-folder-head:hover {
+    background: rgba(255, 245, 242, 0.045);
+    color: var(--silk-text-primary, var(--text-primary));
+  }
+
+  .pl-folder-name {
     flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .pl-folder-count {
+    font-size: 11px;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
+  .pl-folder-items {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding-left: 10px;
   }
 
   .pl-item {
-    border: 1px solid transparent;
-    background: transparent;
-    color: var(--text-secondary);
-    border-radius: 10px;
-    padding: 6px 8px;
     display: flex;
     align-items: center;
     gap: 10px;
-    cursor: pointer;
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: 11px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: inherit;
     text-align: left;
-    transition: background 0.14s ease, border-color 0.14s ease;
+    cursor: pointer;
+    outline: none;
+    transition: background-color 140ms var(--silk-ease, ease), border-color 140ms var(--silk-ease, ease);
+  }
+
+  .pl-list.grid-view .pl-item {
+    flex-direction: column;
+    align-items: stretch;
+    padding: 6px;
+    gap: 6px;
   }
 
   .pl-item:hover {
-    background: rgba(255, 255, 255, 0.05);
-    color: var(--text-primary);
+    background: rgba(255, 245, 242, 0.045);
   }
 
   .pl-item.active {
-    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 255, 255, 0.04));
-    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-    color: var(--text-primary);
+    background: color-mix(in srgb, var(--pl-accent) 16%, transparent);
+    border-color: transparent;
   }
 
   .pl-thumb {
-    width: 38px;
-    height: 38px;
-    border-radius: 8px;
+    width: 40px;
+    height: 40px;
+    border-radius: 9px;
     overflow: hidden;
     flex-shrink: 0;
-    background: rgba(255, 255, 255, 0.06);
+    background: rgba(255, 245, 242, 0.04);
+  }
+
+  .pl-list.grid-view .pl-thumb {
+    width: 100%;
+    height: auto;
+    aspect-ratio: 1;
+    border-radius: 10px;
   }
 
   .pl-thumb.quad {
@@ -877,8 +1171,7 @@
     height: 100%;
     display: grid;
     place-items: center;
-    background: linear-gradient(135deg, rgba(255, 255, 255, 0.07), rgba(255, 255, 255, 0.02));
-    color: var(--text-muted);
+    color: var(--silk-text-muted, var(--text-muted));
   }
 
   .pl-item-meta {
@@ -890,11 +1183,17 @@
   }
 
   .pl-name {
-    font-size: 12.5px;
-    font-weight: 600;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--silk-text-primary, var(--text-primary));
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  .pl-item.active .pl-name {
+    color: var(--pl-accent-text);
+    font-weight: 600;
   }
 
   .pl-sub {
@@ -902,7 +1201,7 @@
     align-items: center;
     gap: 5px;
     font-size: 11px;
-    color: var(--text-muted);
+    color: var(--silk-text-muted, var(--text-muted));
   }
 
   .pl-dot {
@@ -914,52 +1213,87 @@
 
   .pl-side-empty {
     padding: 20px 10px;
+    font-size: 12.5px;
+    color: var(--silk-text-muted, var(--text-muted));
     text-align: center;
-    font-size: 12px;
-    color: var(--text-muted);
   }
 
   .pl-content {
-    padding: 20px 26px 32px;
+    position: relative;
+    min-width: 0;
+    min-height: 0;
+    height: 100%;
+    overflow-y: auto;
+    overflow-x: clip;
+    padding: 20px 32px 0 20px;
+  }
+
+  .pl-shell {
+    position: relative;
+    z-index: 1;
+    max-width: 1240px;
+    margin: 0;
+    padding-bottom: 124px;
     display: flex;
     flex-direction: column;
-    gap: 14px;
-    min-width: 0;
+    gap: 18px;
+  }
+
+  .pl-sticky-bar {
+    position: sticky;
+    top: -10px;
+    z-index: 12;
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 10px 16px;
+    margin: -10px -8px 4px;
+    border-radius: 14px;
+    background: rgba(18, 15, 20, 0.9);
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.36);
+  }
+
+  .pl-sticky-title {
+    font-family: var(--font-display, 'Unbounded', sans-serif);
+    font-size: 14px;
+    font-weight: 700;
+    color: var(--silk-text-primary, var(--text-primary));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-right: auto;
+  }
+
+  .btn-sticky-play {
+    height: 32px !important;
+    padding: 0 14px !important;
+    font-size: 12px !important;
+  }
+
+  .pl-sticky-search {
+    width: 180px !important;
+    height: 32px !important;
   }
 
   .pl-hero {
     position: relative;
-    overflow: hidden;
-    border-radius: 16px;
-    padding: 20px;
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.028);
     display: flex;
     align-items: center;
-    gap: 20px;
-  }
-
-  .pl-hero-glow {
-    position: absolute;
-    inset: -20%;
-    background-size: cover;
-    background-position: center;
-    filter: blur(55px) saturate(1.4);
-    opacity: 0.22;
-    pointer-events: none;
+    gap: 24px;
+    flex-wrap: wrap;
+    padding: 6px 0 4px;
   }
 
   .pl-hero-cover {
-    position: relative;
-    z-index: 1;
-    width: clamp(140px, 11vw, 176px);
-    height: clamp(140px, 11vw, 176px);
-    border-radius: 14px;
+    width: clamp(148px, 14.5vw, 196px);
+    aspect-ratio: 1;
+    border-radius: 18px;
     overflow: hidden;
     flex-shrink: 0;
-    box-shadow: 0 14px 32px rgba(0, 0, 0, 0.45);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--silk-bg-surface, var(--bg-surface));
+    border: 1px solid rgba(255, 240, 236, 0.1);
+    box-shadow: 0 22px 48px rgba(0, 0, 0, 0.45);
   }
 
   .pl-hero-cover.quad {
@@ -980,215 +1314,256 @@
     height: 100%;
     display: grid;
     place-items: center;
-    color: var(--text-muted);
-    background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 18%, transparent), rgba(255, 255, 255, 0.04));
+    color: var(--silk-text-muted, var(--text-muted));
   }
 
   .pl-hero-info {
-    position: relative;
-    z-index: 1;
     flex: 1;
-    min-width: 0;
+    min-width: 260px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 8px;
   }
 
   .pl-hero-kicker {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    font-weight: 700;
-    text-transform: uppercase;
+    gap: 7px;
+    font-size: 11.5px;
+    font-weight: 600;
     letter-spacing: 0.05em;
-    color: var(--text-secondary);
+    text-transform: uppercase;
+    color: var(--silk-text-secondary, var(--text-secondary));
   }
 
   .pl-hero-info h2 {
     margin: 0;
-    font-size: clamp(24px, 2.1vw, 34px);
-    font-weight: 800;
-    color: var(--text-primary);
-    line-height: 1.15;
-    white-space: nowrap;
+    font-family: var(--font-display, 'Unbounded', sans-serif);
+    font-size: clamp(22px, 2.8vw, 34px);
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    line-height: 1.12;
+    color: var(--silk-text-primary, var(--text-primary));
     overflow: hidden;
-    text-overflow: ellipsis;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
   }
 
   .pl-hero-desc {
     margin: 0;
-    font-size: 12.5px;
-    color: var(--text-secondary);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    font-size: 13px;
+    color: var(--silk-text-secondary, var(--text-secondary));
+    line-height: 1.45;
+    max-width: 60ch;
   }
 
   .pl-hero-stats {
     display: flex;
     align-items: center;
-    gap: 6px;
-    font-size: 12px;
-    color: var(--text-muted);
+    gap: 8px;
+    font-size: 12.5px;
+    color: var(--silk-text-muted, var(--text-muted));
   }
 
   .pl-hero-actions {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 10px;
     flex-wrap: wrap;
     margin-top: 6px;
   }
 
   .btn-hero-play,
-  .btn-hero-ghost {
-    height: 34px;
-    border-radius: 999px;
-    padding: 0 16px;
+  .btn-hero-ghost,
+  .btn-sort-pill {
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    font-size: 12.5px;
-    font-weight: 700;
+    height: 36px;
+    padding: 0 18px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
-    border: 1px solid transparent;
+    outline: none;
+    transition: transform 140ms var(--silk-ease, ease), background-color 150ms var(--silk-ease, ease), filter 150ms var(--silk-ease, ease);
   }
 
   .btn-hero-play {
-    background: var(--accent);
-    color: var(--on-accent, #ffffff);
-    box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 35%, transparent);
+    border: none;
+    background: var(--pl-accent);
+    color: var(--pl-on-accent);
   }
 
   .btn-hero-play:hover {
-    filter: brightness(1.08);
+    filter: brightness(1.06);
+    transform: translateY(-1px);
   }
 
-  .btn-hero-ghost {
-    background: rgba(255, 255, 255, 0.07);
-    border-color: rgba(255, 255, 255, 0.1);
-    color: var(--text-primary);
+  .btn-hero-ghost,
+  .btn-sort-pill {
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.1));
+    background: rgba(255, 245, 242, 0.05);
+    color: var(--silk-text-primary, var(--text-primary));
   }
 
-  .btn-hero-ghost:hover {
-    background: rgba(255, 255, 255, 0.12);
+  .btn-hero-ghost:hover,
+  .btn-sort-pill:hover {
+    background: rgba(255, 245, 242, 0.1);
+  }
+
+  .btn-sort-pill {
+    height: 34px;
+    padding: 0 13px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--silk-text-secondary, var(--text-secondary));
+  }
+
+  .btn-sort-pill.active {
+    background: color-mix(in srgb, var(--pl-accent) 16%, transparent);
+    border-color: color-mix(in srgb, var(--pl-accent) 28%, transparent);
+    color: var(--pl-accent-text);
   }
 
   .pl-track-search {
-    margin-left: auto;
-    width: 210px;
+    display: flex;
+    align-items: center;
+    gap: 7px;
     height: 34px;
+    width: 210px;
+    padding: 0 12px;
     border-radius: 999px;
+    background: rgba(255, 245, 242, 0.045);
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
+  .pl-track-search:focus-within {
+    border-color: color-mix(in srgb, var(--pl-accent) 44%, transparent);
+    color: var(--silk-text-primary, var(--text-primary));
+  }
+
+  .pl-track-search input {
+    flex: 1;
+    min-width: 0;
+    border: none;
+    background: transparent;
+    color: var(--silk-text-primary, var(--text-primary));
+    font-size: 12.5px;
+    outline: none;
+  }
+
+  .pl-empty {
+    padding: 28px 16px;
+    font-size: 13.5px;
+    color: var(--silk-text-muted, var(--text-muted));
+    text-align: center;
   }
 
   .pl-table-head {
     display: grid;
-    grid-template-columns: 36px 1fr minmax(120px, 200px) 56px 64px;
+    grid-template-columns: 32px minmax(0, 1.75fr) minmax(0, 0.85fr) 48px 72px;
     align-items: center;
-    gap: 10px;
-    padding: 4px 12px 6px;
-    border-bottom: 1px solid var(--border-subtle);
+    gap: 12px;
+    padding: 0 10px 7px;
+    border-bottom: 1px solid rgba(255, 240, 236, 0.055);
     font-size: 11px;
     font-weight: 600;
+    letter-spacing: 0.06em;
     text-transform: uppercase;
-    letter-spacing: 0.04em;
-    color: var(--text-muted);
-  }
-
-  .col-num,
-  .col-dur {
-    text-align: center;
-    display: flex;
-    justify-content: center;
-    align-items: center;
+    color: var(--silk-text-muted, var(--text-muted));
   }
 
   .pl-tracks {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
   }
 
   .pl-row {
     display: grid;
-    grid-template-columns: 36px 1fr minmax(120px, 200px) 56px 64px;
+    grid-template-columns: 32px minmax(0, 1.75fr) minmax(0, 0.85fr) 48px 72px;
     align-items: center;
-    gap: 10px;
-    padding: 6px 12px;
-    border-radius: 10px;
-    transition: background 0.13s ease;
+    gap: 12px;
+    padding: 5px 10px;
+    border-radius: 12px;
+    cursor: pointer;
+    outline: none;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 52px;
+    transition: background-color 140ms var(--silk-ease, ease);
   }
 
   .pl-row:hover {
-    background: rgba(255, 255, 255, 0.05);
+    background: rgba(255, 245, 242, 0.05);
   }
 
   .pl-row.current {
-    background: color-mix(in srgb, var(--accent) 12%, rgba(255, 255, 255, 0.03));
+    background: color-mix(in srgb, var(--pl-accent) 15%, transparent);
   }
 
   .col-num-btn {
+    width: 32px;
+    height: 32px;
     border: none;
     background: transparent;
-    color: var(--text-muted);
-    height: 32px;
+    color: var(--silk-text-muted, var(--text-muted));
     display: grid;
     place-items: center;
     cursor: pointer;
-    padding: 0;
+    outline: none;
+    font-size: 12.5px;
+    font-variant-numeric: tabular-nums;
   }
 
-  .num-play {
+  .col-num-btn .num-play {
     display: none;
-    color: var(--text-primary);
+    color: var(--silk-text-primary, var(--text-primary));
   }
 
-  .pl-row:hover .num-txt {
+  .pl-row:hover .col-num-btn .num-txt {
     display: none;
   }
 
-  .pl-row:hover .num-play {
+  .pl-row:hover .col-num-btn .num-play {
     display: grid;
-    place-items: center;
-  }
-
-  .pl-row.current .num-txt {
-    color: var(--accent-text, var(--accent));
-    font-weight: 700;
   }
 
   .eq-bars {
-    display: inline-flex;
+    display: flex;
     align-items: flex-end;
     gap: 2px;
-    height: 12px;
+    height: 14px;
   }
 
   .eq-bars i {
+    display: block;
     width: 2.5px;
-    border-radius: 999px;
-    background: var(--accent);
-    animation: pl-eq 0.75s ease-in-out infinite alternate;
-  }
-
-  .eq-bars i:nth-child(1) {
-    height: 6px;
+    height: 12px;
+    border-radius: 2px;
+    background: var(--pl-accent);
+    animation: pl-eq 0.9s ease-in-out infinite alternate;
   }
 
   .eq-bars i:nth-child(2) {
-    height: 12px;
-    animation-delay: 0.2s;
+    animation-delay: 0.25s;
   }
 
   .eq-bars i:nth-child(3) {
-    height: 8px;
-    animation-delay: 0.4s;
+    animation-delay: 0.45s;
+  }
+
+  .eq-bars.paused i {
+    animation: none;
+    transform: scaleY(0.45);
   }
 
   @keyframes pl-eq {
     from {
-      transform: scaleY(0.35);
+      transform: scaleY(0.32);
     }
     to {
       transform: scaleY(1);
@@ -1203,15 +1578,16 @@
   }
 
   .pl-cover-btn {
-    width: clamp(40px, 3.1vw, 48px);
-    height: clamp(40px, 3.1vw, 48px);
+    width: 40px;
+    height: 40px;
     border-radius: 8px;
+    overflow: hidden;
     border: none;
     padding: 0;
-    overflow: hidden;
+    background: rgba(255, 245, 242, 0.04);
     flex-shrink: 0;
     cursor: pointer;
-    background: rgba(255, 255, 255, 0.06);
+    outline: none;
   }
 
   .pl-cover-btn img {
@@ -1221,73 +1597,138 @@
     display: block;
   }
 
+  .pl-cover-empty {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
   .pl-meta {
-    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
-    align-items: flex-start;
     gap: 2px;
   }
 
-  .pl-t,
-  .pl-a {
+  .pl-title-line {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .pl-t {
     border: none;
     background: transparent;
     padding: 0;
     text-align: left;
-    max-width: 100%;
+    font-size: 13.5px;
+    font-weight: 500;
+    color: var(--silk-text-primary, var(--text-primary));
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
     cursor: pointer;
-  }
-
-  .pl-t {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--text-primary);
+    outline: none;
   }
 
   .pl-row.current .pl-t {
-    color: var(--accent-text, var(--accent));
+    color: var(--pl-accent-text);
+    font-weight: 600;
   }
 
-  .pl-a {
+  .pl-t:hover {
+    text-decoration: underline;
+  }
+
+  .pl-ver {
     font-size: 11.5px;
-    color: var(--text-muted);
+    color: var(--silk-text-muted, var(--text-muted));
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .pl-exp {
+    display: inline-grid;
+    place-items: center;
+    width: 15px;
+    height: 15px;
+    border-radius: 4px;
+    font-size: 9.5px;
+    font-weight: 700;
+    background: rgba(255, 245, 242, 0.12);
+    color: var(--silk-text-secondary, var(--text-secondary));
+    flex-shrink: 0;
   }
 
   .pl-sub-row {
     display: flex;
     align-items: center;
     gap: 5px;
-    max-width: 100%;
+    font-size: 12px;
+    color: var(--silk-text-secondary, var(--text-secondary));
     min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
   }
 
-  .pl-sep {
-    font-size: 11px;
-    color: var(--text-muted);
-    opacity: 0.6;
-    flex-shrink: 0;
+  .pl-a {
+    border: none;
+    background: transparent;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    cursor: pointer;
+    outline: none;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
-  .pl-a:hover,
-  .pl-t:hover {
-    color: var(--text-primary);
+  .pl-a:hover {
+    color: var(--pl-accent-text);
     text-decoration: underline;
   }
 
-  .col-src {
-    display: flex;
-    align-items: center;
+  .col-alb {
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .pl-alb-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    max-width: 100%;
+    text-align: left;
+    font-size: 12.5px;
+    color: var(--silk-text-secondary, var(--text-secondary));
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .pl-alb-btn:hover {
+    color: var(--pl-accent-text);
+    text-decoration: underline;
+  }
+
+  .pl-alb-empty {
+    font-size: 12.5px;
+    color: var(--silk-text-secondary, var(--text-secondary));
+    opacity: 0.65;
   }
 
   .col-dur {
-    font-size: 12px;
-    color: var(--text-muted);
+    font-size: 12.5px;
+    color: var(--silk-text-secondary, var(--text-secondary));
+    opacity: 0.78;
     font-variant-numeric: tabular-nums;
+    text-align: right;
   }
 
   .col-act {
@@ -1300,194 +1741,57 @@
   .row-icon-btn {
     width: 28px;
     height: 28px;
-    border-radius: 8px;
+    border-radius: 50%;
     border: none;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--silk-text-muted, var(--text-muted));
     display: grid;
     place-items: center;
     cursor: pointer;
+    outline: none;
     opacity: 0;
-    transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+    transition: opacity 120ms ease, background-color 140ms var(--silk-ease, ease), color 140ms var(--silk-ease, ease);
   }
 
   .pl-row:hover .row-icon-btn,
+  .pl-row:focus-within .row-icon-btn,
   .row-icon-btn.liked {
     opacity: 1;
   }
 
   .row-icon-btn:hover {
-    background: rgba(255, 255, 255, 0.08);
-    color: var(--text-primary);
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--silk-text-primary, var(--text-primary));
   }
 
   .row-icon-btn.liked {
-    color: #fb7185;
+    color: var(--pl-accent);
   }
 
   .row-icon-btn.del:hover {
     color: #fb7185;
   }
 
-  .pl-empty {
-    padding: 32px 24px;
-    border: 1px dashed var(--border-subtle);
-    border-radius: 14px;
-    color: var(--text-secondary);
-    text-align: center;
-    font-size: 13px;
-  }
+  @media (max-width: 900px) {
+    .playlists-view {
+      grid-template-columns: 1fr;
+    }
 
-  .pl-folder-group {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    margin-bottom: 4px;
-  }
+    .pl-sidebar {
+      border-right: none;
+      border-bottom: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+      max-height: 280px;
+      padding-bottom: 16px;
+    }
 
-  .pl-folder-head {
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    width: 100%;
-    padding: 7px 10px;
-    border: none;
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.035);
-    color: var(--text-secondary);
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-    text-align: left;
-    transition: background-color 0.14s, color 0.14s;
-  }
+    .pl-table-head,
+    .pl-row {
+      grid-template-columns: 32px minmax(0, 1fr) 50px 76px;
+    }
 
-  .pl-folder-head:hover {
-    background: rgba(255, 255, 255, 0.07);
-    color: var(--text-primary);
-  }
-
-  .pl-folder-name {
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .pl-folder-count {
-    font-size: 10.5px;
-    padding: 1px 6px;
-    border-radius: 999px;
-    background: rgba(255, 255, 255, 0.07);
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .pl-folder-items {
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-    padding-left: 10px;
-    border-left: 1px solid rgba(255, 255, 255, 0.08);
-    margin-left: 10px;
-    animation: fadeDown 180ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .pl-item.in-folder {
-    padding-left: 8px;
-  }
-
-  .pl-list.grid-view {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 8px;
-    align-content: start;
-  }
-
-  .pl-list.grid-view .pl-folder-group {
-    grid-column: 1 / -1;
-  }
-
-  .pl-list.grid-view .pl-item {
-    flex-direction: column;
-    align-items: stretch;
-    padding: 8px;
-    gap: 7px;
-  }
-
-  .pl-list.grid-view .pl-thumb {
-    width: 100%;
-    height: auto;
-    aspect-ratio: 1;
-    border-radius: 10px;
-  }
-
-  .pl-sticky-bar {
-    position: sticky;
-    top: -16px;
-    z-index: 15;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 10px 14px;
-    margin: -16px -16px 10px;
-    background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
-    backdrop-filter: blur(16px);
-    -webkit-backdrop-filter: blur(16px);
-    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
-    animation: fadeDown 160ms ease-out;
-  }
-
-  .pl-sticky-title {
-    font-size: 14px;
-    font-weight: 700;
-    color: var(--text-primary);
-    flex: 1;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .btn-sticky-play {
-    height: 28px;
-    padding: 0 12px;
-    font-size: 11.5px;
-  }
-
-  .pl-sticky-search {
-    width: 160px;
-    height: 28px;
-    margin-left: 0;
-  }
-
-  .col-alb {
-    min-width: 0;
-    overflow: hidden;
-  }
-
-  .pl-alb-btn,
-  .pl-alb-empty {
-    font-size: 12px;
-    color: var(--text-muted);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 100%;
-    display: block;
-    text-align: left;
-  }
-
-  .pl-alb-btn {
-    background: none;
-    border: none;
-    padding: 0;
-    cursor: pointer;
-  }
-
-  .pl-alb-btn:hover {
-    color: var(--text-primary);
-    text-decoration: underline;
+    .col-alb,
+    .col-alb-head {
+      display: none;
+    }
   }
 </style>

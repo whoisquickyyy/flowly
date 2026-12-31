@@ -202,38 +202,91 @@ impl ProviderRegistry {
         };
 
         for src in targets {
-            let res = match src {
-                SourceKind::Yandex => self.yandex.search_page(q, page).await,
-                SourceKind::SoundCloud => {
-                    if page == 0 {
-                        self.soundcloud.search(q).await
-                    } else {
-                        Ok(Vec::new())
+            match src {
+                SourceKind::Yandex => match self.yandex.search_all_page(q, page).await {
+                    Ok((tracks, best, artists, albums, playlists)) => out.push(GroupedSearchResult {
+                        source: src,
+                        source_name: src.display_name().to_string(),
+                        tracks,
+                        best,
+                        artists,
+                        albums,
+                        playlists,
+                        error: None,
+                    }),
+                    Err(ProviderError::Unauthorized) => {
+                        out.push(GroupedSearchResult {
+                            source: src,
+                            source_name: src.display_name().to_string(),
+                            tracks: Vec::new(),
+                            best: None,
+                            artists: Vec::new(),
+                            albums: Vec::new(),
+                            playlists: Vec::new(),
+                            error: Some("Вы не авторизованы".into()),
+                        });
                     }
-                }
-                SourceKind::Local => Ok(Vec::new()),
-            };
-
-            match res {
-                Ok(tracks) => out.push(GroupedSearchResult {
-                    source: src,
-                    source_name: src.display_name().to_string(),
-                    tracks,
-                    error: None,
-                }),
-                Err(ProviderError::Unauthorized) => {
-                    out.push(GroupedSearchResult {
+                    Err(e) => out.push(GroupedSearchResult {
                         source: src,
                         source_name: src.display_name().to_string(),
                         tracks: Vec::new(),
-                        error: Some("Вы не авторизованы".into()),
-                    });
+                        best: None,
+                        artists: Vec::new(),
+                        albums: Vec::new(),
+                        playlists: Vec::new(),
+                        error: Some(e.to_string()),
+                    }),
+                },
+                SourceKind::SoundCloud => {
+                    let res = if page == 0 {
+                        self.soundcloud.search(q).await
+                    } else {
+                        Ok(Vec::new())
+                    };
+                    match res {
+                        Ok(tracks) => out.push(GroupedSearchResult {
+                            source: src,
+                            source_name: src.display_name().to_string(),
+                            tracks,
+                            best: None,
+                            artists: Vec::new(),
+                            albums: Vec::new(),
+                            playlists: Vec::new(),
+                            error: None,
+                        }),
+                        Err(ProviderError::Unauthorized) => {
+                            out.push(GroupedSearchResult {
+                                source: src,
+                                source_name: src.display_name().to_string(),
+                                tracks: Vec::new(),
+                                best: None,
+                                artists: Vec::new(),
+                                albums: Vec::new(),
+                                playlists: Vec::new(),
+                                error: Some("Вы не авторизованы".into()),
+                            });
+                        }
+                        Err(e) => out.push(GroupedSearchResult {
+                            source: src,
+                            source_name: src.display_name().to_string(),
+                            tracks: Vec::new(),
+                            best: None,
+                            artists: Vec::new(),
+                            albums: Vec::new(),
+                            playlists: Vec::new(),
+                            error: Some(e.to_string()),
+                        }),
+                    }
                 }
-                Err(e) => out.push(GroupedSearchResult {
+                SourceKind::Local => out.push(GroupedSearchResult {
                     source: src,
                     source_name: src.display_name().to_string(),
                     tracks: Vec::new(),
-                    error: Some(e.to_string()),
+                    best: None,
+                    artists: Vec::new(),
+                    albums: Vec::new(),
+                    playlists: Vec::new(),
+                    error: None,
                 }),
             }
         }

@@ -114,6 +114,8 @@ impl FfiTrack {
             rating: None,
             accent_color: self.accent_color.clone(),
             background_video_url: self.background_video_url.clone(),
+            version: None,
+            disc: None,
         }
     }
 }

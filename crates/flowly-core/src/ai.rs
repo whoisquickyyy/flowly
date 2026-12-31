@@ -100,6 +100,9 @@ pub async fn ai_check_tracks(ids: Vec<String>) -> Result<Vec<AiTrackResult>, Str
             handles.push(tokio::spawn(async move {
                 let res = fetch_track(&client, &id).await;
                 if let Ok(mut c) = track_cache().lock() {
+                    if c.len() >= 1500 {
+                        c.clear();
+                    }
                     c.insert(id.clone(), res.clone());
                 }
                 res

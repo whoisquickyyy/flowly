@@ -1,0 +1,39 @@
+/* Flowly Desktop 2.0 — Silk Design System Tokens */
+:root {
+  /* Core Warm Dark Surfaces */
+  --silk-bg-deep: #0d0b0c;
+  --silk-bg-surface: #151214;
+  --silk-bg-elevated: #1e191c;
+  --silk-bg-hover: #282125;
+
+  /* Translucent Glass Surfaces */
+  --silk-glass: rgba(22, 18, 20, 0.56);
+  --silk-glass-strong: rgba(22, 18, 20, 0.78);
+  --silk-glass-pill: rgba(255, 245, 242, 0.06);
+  --silk-glass-pill-hover: rgba(255, 245, 242, 0.11);
+
+  /* Delicate Dividers */
+  --silk-divider: rgba(255, 240, 236, 0.08);
+  --silk-divider-strong: rgba(255, 240, 236, 0.16);
+
+  /* Soft Milky-White Typography */
+  --silk-text-primary: #f6f0ed;
+  --silk-text-secondary: #c8bdb9;
+  --silk-text-muted: #8e827f;
+
+  /* Silk Peach Accent */
+  --silk-accent: #ffb1a3;
+  --silk-accent-soft: rgba(255, 177, 163, 0.14);
+  --silk-accent-glow: rgba(255, 177, 163, 0.28);
+
+  /* Typography Families */
+  --font-ui-silk: 'Expressway', 'Manrope', 'Segoe UI', system-ui, -apple-system, sans-serif;
+  --font-display: 'Unbounded', 'Expressway', 'Manrope', sans-serif;
+
+  /* Radii & Motion */
+  --silk-radius-sm: 10px;
+  --silk-radius-md: 14px;
+  --silk-radius-lg: 20px;
+  --silk-radius-xl: 24px;
+  --silk-ease: cubic-bezier(0.22, 1, 0.36, 1);
+}

@@ -1,7 +1,9 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { Loader2, Music } from 'lucide-svelte';
   import * as api from '../api';
   import { audioEngine } from '../audioEngine';
+  import { groupLyricsWordSegments } from '../lyricsWords';
   import type { LyricsLine, LyricsResponse, Track } from '../types';
 
   interface Props {
@@ -9,6 +11,7 @@
     positionSec: number;
     isPlaying: boolean;
     onSeek: (sec: number) => void;
+    onAvailabilityChange?: (hasLyrics: boolean | null) => void;
   }
 
   let {
@@ -16,6 +19,7 @@
     positionSec,
     isPlaying,
     onSeek,
+    onAvailabilityChange = () => {},
   }: Props = $props();
 
   let lyrics = $state<LyricsResponse | null>(null);
@@ -46,30 +50,71 @@
     return Math.min(1, Math.max(0, (dotsFill / 100) * 3 - n));
   }
 
-  // Плавное обновление времени: RAF крутится ТОЛЬКО для играющего синхронного текста
-  // (как tickOn в yamusic-client) — иначе пустой цикл жжет CPU впустую
+  let lastSyncBaseMs = 0;
+  let lastSyncPerf = 0;
+
   $effect(() => {
     const offsetMs = (lyrics?.providerOffsetMs ?? 0) + (lyrics?.userOffsetMs ?? 0);
-    const baseMs = Math.max(0, positionSec * 1000 + offsetMs);
-    smoothMs = baseMs;
+    const nextBase = Math.max(0, positionSec * 1000 + offsetMs);
+    if (!isPlaying || lyrics?.syncType !== 'wordSynced') {
+      smoothMs = nextBase;
+      lastSyncBaseMs = nextBase;
+      return;
+    }
+    // Only snap smoothMs when seek/track jump exceeds 1.5s; avoid tearing down rAF every 1s
+    if (Math.abs(nextBase - smoothMs) > 1500) {
+      smoothMs = nextBase;
+      lastSyncBaseMs = nextBase;
+      lastSyncPerf = performance.now();
+    }
+  });
+
+  // Плавное обновление времени: RAF крутится ТОЛЬКО для играющего пословного текста
+  $effect(() => {
     if (!isPlaying) return;
     const synced = !!lyrics?.synced && lyrics.lines.length > 0;
     if (!synced) return;
+    const needsRaf = lyrics?.syncType === 'wordSynced';
+    if (!needsRaf) {
+      updateDots();
+      return;
+    }
 
-    const startPerf = performance.now();
-    let lastPush = startPerf;
+    const offsetMs = (lyrics?.providerOffsetMs ?? 0) + (lyrics?.userOffsetMs ?? 0);
+    lastSyncBaseMs = Math.max(0, untrack(() => positionSec) * 1000 + offsetMs);
+    lastSyncPerf = performance.now();
+    smoothMs = lastSyncBaseMs;
+    let lastPush = lastSyncPerf;
     let raf = 0;
     function tick(now: number) {
-      if (now - lastPush >= 16) {
+      if (typeof document !== 'undefined' && document.hidden) {
+        raf = 0;
+        return;
+      }
+      if (now - lastPush >= 33) {
         lastPush = now;
         const speed = audioEngine.getPlaybackSpeed();
-        smoothMs = baseMs + Math.min(980 * speed, (now - startPerf) * speed);
+        smoothMs = lastSyncBaseMs + (now - lastSyncPerf) * speed;
         updateDots();
       }
       raf = requestAnimationFrame(tick);
     }
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
+    const onVis = () => {
+      cancelAnimationFrame(raf);
+      if (typeof document !== 'undefined' && !document.hidden) {
+        lastSyncBaseMs = Math.max(0, untrack(() => positionSec) * 1000 + offsetMs);
+        lastSyncPerf = performance.now();
+        raf = requestAnimationFrame(tick);
+      }
+    };
+    if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVis);
+    if (typeof document === 'undefined' || !document.hidden) {
+      raf = requestAnimationFrame(tick);
+    }
+    return () => {
+      cancelAnimationFrame(raf);
+      if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVis);
+    };
   });
 
   function updateDots() {
@@ -108,6 +153,7 @@
     let cancelled = false;
     loading = true;
     lyrics = null;
+    onAvailabilityChange(null);
 
     const withTimeout = <T,>(p: Promise<T>, fallback: T, ms = 10000) =>
       Promise.race([
@@ -124,8 +170,12 @@
         );
         if (cancelled) return;
         lyrics = autoRes;
+        onAvailabilityChange(autoRes.lines.length > 0);
       } catch {
-        if (!cancelled) lyrics = { synced: false, source: 'Ошибка', lines: [] };
+        if (!cancelled) {
+          lyrics = { synced: false, source: 'Ошибка', lines: [] };
+          onAvailabilityChange(false);
+        }
       } finally {
         if (!cancelled) loading = false;
       }
@@ -193,9 +243,12 @@
     return 100;
   }
 
+  let userScrollUntil = 0;
+
   $effect(() => {
     const idx = activeIdx;
     if (idx < 0 || !scrollEl) return;
+    if (Date.now() < userScrollUntil) return;
     const el = lineEls[idx];
     if (el) {
       const targetTop = el.offsetTop - scrollEl.clientHeight / 2 + el.clientHeight / 2;
@@ -222,7 +275,13 @@
     </div>
   {:else}
     <div class="l-fade">
-      <div class="l-scroll" bind:this={scrollEl}>
+      <div
+        class="l-scroll"
+        role="presentation"
+        bind:this={scrollEl}
+        onwheel={() => { userScrollUntil = Date.now() + 2800; }}
+        ontouchstart={() => { userScrollUntil = Date.now() + 2800; }}
+      >
         <div class="l-spacer"></div>
         {#if introDots}
           <div class="l-line l-dots-row intro">
@@ -236,7 +295,6 @@
         {#each lyrics.lines as line, idx (idx)}
           {@const isActive = lyrics.synced && idx === activeIdx}
           {@const dist = activeIdx >= 0 ? Math.abs(idx - activeIdx) : 0}
-          {@const words = line.text.split(' ')}
           <button
             type="button"
             bind:this={lineEls[idx]}
@@ -247,6 +305,7 @@
             class:clickable={line.timeMs !== null}
             onclick={() => {
               if (line.timeMs !== null) {
+                userScrollUntil = 0;
                 onSeek(Math.floor(line.timeMs / 1000));
               }
             }}
@@ -257,16 +316,15 @@
                 <i style="--f: {isActive ? dotLevel(1) : 0}"></i>
                 <i style="--f: {isActive ? dotLevel(2) : 0}"></i>
               </span>
-            {:else if isActive && words.length > 0}
+            {:else if isActive && lyrics.syncType === 'wordSynced' && line.words && line.words.length > 0}
+              {@const wordGroups = groupLyricsWordSegments(line.text, line.words)}
+              {@const flatWords = line.words.map((w) => w.text)}
               {@const nextLineMs = lyrics.lines[idx + 1]?.timeMs ?? null}
-              {#each words as word, wIdx (wIdx)}
-                {@const wFill = calcWordFill(line, words, wIdx, nextLineMs)}
-                <span
-                  class="l-word"
-                  class:lit={wFill > 18}
-                  style="--wfill: {wFill.toFixed(1)}%"
-                >{word}{wIdx < words.length - 1 ? ' ' : ''}</span>
-              {/each}
+              {#each wordGroups as group, gIdx (gIdx)}<span class="l-word-group">{#each group.segments as seg (seg.wordIdx)}{@const wFill = calcWordFill(line, flatWords, seg.wordIdx, nextLineMs)}<span
+                      class="l-word"
+                      class:lit={wFill > 18}
+                      style="--wfill: {wFill.toFixed(1)}%"
+                    >{seg.text}</span>{/each}</span>{#if gIdx < wordGroups.length - 1}{' '}{/if}{/each}
             {:else if line.text !== ''}
               {line.text}
             {/if}
@@ -324,22 +382,24 @@
   }
 
   .l-line {
-    font-family: 'SF Pro Display', 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+    font-family: var(--font-display, var(--ui-font, 'Expressway', 'Manrope', sans-serif));
     border: none;
     background: transparent;
     text-align: center;
-    font-size: 20px;
+    font-size: clamp(16px, 1.22vw, 20px);
     font-weight: 700;
-    line-height: 1.32;
-    letter-spacing: -0.025em;
-    color: rgba(255, 255, 255, 0.52);
+    line-height: 1.38;
+    letter-spacing: -0.015em;
+    word-break: normal;
+    overflow-wrap: break-word;
+    color: rgba(246, 240, 237, 0.42);
     transform-origin: center center;
-    transform: scale(0.94);
+    transform: scale(0.92);
     transition:
-      transform 0.35s cubic-bezier(0.22, 1, 0.36, 1),
-      color 0.25s ease,
-      opacity 0.25s ease;
-    padding: 2px 6px;
+      transform var(--dur-silk-slow, 320ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)),
+      color var(--dur-silk-base, 240ms) ease,
+      opacity var(--dur-silk-base, 240ms) ease;
+    padding: 4px 6px;
   }
 
   .l-line.clickable {
@@ -359,23 +419,9 @@
   }
 
   .l-line.active {
-    font-size: 25px;
-    font-weight: 800;
     transform: scale(1.04);
     opacity: 1;
-    color: rgba(255, 255, 255, 0.96);
-    animation: lyric-focus 0.56s cubic-bezier(0.2, 0.8, 0.2, 1);
-  }
-
-  @keyframes lyric-focus {
-    from {
-      opacity: 0.5;
-      transform: translateY(7px) scale(0.99);
-    }
-    to {
-      opacity: 1;
-      transform: translateY(0) scale(1.04);
-    }
+    color: var(--text-primary, #f6f0ed);
   }
 
   /* Точки в инструментальных паузах (как в Apple Music / yamusic-client) */
@@ -443,10 +489,15 @@
     }
   }
 
+  .l-word-group {
+    display: inline-block;
+    white-space: nowrap;
+  }
+
   .l-word {
     --sweep: calc(var(--wfill, 0%) * 1.28 - 14%);
-    display: inline-block;
-    white-space: pre;
+    display: inline;
+    white-space: normal;
     background: linear-gradient(
       90deg,
       #ffffff calc(var(--sweep) - 14%),

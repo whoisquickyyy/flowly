@@ -1,9 +1,8 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, onDestroy, untrack } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { LogicalSize } from '@tauri-apps/api/dpi';
   import { listen } from '@tauri-apps/api/event';
-  import MarqueeText from './lib/components/MarqueeText.svelte';
   import ChangelogContent from './lib/components/ChangelogContent.svelte';
   import {
     detectDefaultUiLang,
@@ -58,6 +57,12 @@
   } from 'lucide-svelte';
 
   import DetailsView from './lib/components/DetailsView.svelte';
+  import SilkFloatingDock, { type DockTab } from './lib/components/SilkFloatingDock.svelte';
+  import {
+    FriendsActivityManager,
+    type FriendActivityItem,
+    type FriendsPrivacySettings,
+  } from './lib/friendsActivity';
   import LibraryView from './lib/components/LibraryView.svelte';
   import SearchView from './lib/components/SearchView.svelte';
   import PlaylistsView from './lib/components/PlaylistsView.svelte';
@@ -67,7 +72,6 @@
   import FlowlyLogo from './lib/components/FlowlyLogo.svelte';
   import ArtistView from './lib/components/ArtistView.svelte';
   import AccountModal from './lib/components/AccountModal.svelte';
-  import WrappedStoryModal from './lib/components/WrappedStoryModal.svelte';
   import ReactiveBackground from './lib/components/ReactiveBackground.svelte';
   import RadixSlider from './lib/components/ui/RadixSlider.svelte';
   import RadixDialog from './lib/components/ui/RadixDialog.svelte';
@@ -97,8 +101,19 @@
     resolveSafeHybridStartSec,
     setPendingHybridPlan,
     shouldAcceptNativeClockSample,
+    shouldSkipHybridReplan,
   } from './lib/hybridTransitionAdapter';
   import { withFxPlanTiming } from './lib/transitionFxPlan';
+  import { formatTrackTitle } from './lib/trackTitle';
+  import { decidePrevAction } from './lib/prevDecision';
+  import { ListeningTracker } from './lib/listeningTracker';
+  import {
+    CloudStatsSync,
+    getOrCreateDeviceId,
+    type CloudListeningStats,
+    type CloudSyncStatus,
+  } from './lib/cloudStatsSync';
+  import { computeCollectionStats } from './lib/badges';
   import type {
     AudioEngineBackend,
     AutoMixHybridDiagnostics,
@@ -113,7 +128,6 @@
     BackgroundMode,
     CustomBgConfig,
     LayoutStyle,
-    ListeningRecap,
     MixConfig,
     CrossfadeCurve,
     MixPreset,
@@ -127,7 +141,7 @@
     ActivityConfig,
   } from './lib/types';
 
-  type TabId = 'details' | 'trends' | 'snippets' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'settings';
+  type TabId = 'details' | 'trends' | 'snippets' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'profile' | 'settings';
 
   const ALL_SOURCES: import('./lib/types').SourceKind[] = ['yandex'];
 
@@ -160,7 +174,22 @@
   }
 
   let activeTab = $state<TabId>('details');
+  let collectionAmbient = $state<string | null>(null);
+  let collectionAmbient2 = $state<string | null>(null);
+  let collectionAmbient3 = $state<string | null>(null);
+  let collectionAmbientSource: string | null = null;
   let quickSearch = $state('');
+  let searchTypeFilter = $state<'all' | 'tracks' | 'albums' | 'artists' | 'playlists'>('all');
+  let searchSourceFilter = $state<import('./lib/types').SourceKind | null>(null);
+  let activePlaylistId = $state<string | null>(null);
+  interface NavEntry {
+    activeTab: TabId;
+    activeArtist: string | null;
+    activeAlbumTarget: { artist: string; albumTitle: string } | null;
+    activePlaylistId: string | null;
+    scrollTop: number;
+  }
+  let navBackStack: NavEntry[] = [];
   let sources = $state<SourceStatus[]>([]);
   let playlists = $state<Playlist[]>([]);
   let effects = $state<AudioEffectsConfig>(
@@ -262,18 +291,24 @@
     img.decoding = 'async';
     img.src = art;
   }
+  const inFlightPalettes = new Set<string>();
   function prefetchTrackPalette(tr?: Track | null) {
-    if (!tr?.artwork || prefetchedPalettes.has(tr.id)) return;
-    const fallback = tr.accentColor ?? '#ff3b5c';
-    void extractCoverPalette(tr.artwork, fallback, audioProxyPort).then((res) => {
-      if (prefetchedPalettes.has(tr.id)) prefetchedPalettes.delete(tr.id);
-      while (prefetchedPalettes.size >= MAX_PREFETCHED_PALETTES) {
-        const oldest = prefetchedPalettes.keys().next().value;
-        if (oldest !== undefined) prefetchedPalettes.delete(oldest);
-        else break;
-      }
-      prefetchedPalettes.set(tr.id, res);
-    });
+    if (!tr?.artwork || prefetchedPalettes.has(tr.id) || inFlightPalettes.has(tr.id)) return;
+    inFlightPalettes.add(tr.id);
+    const fallback = tr.accentColor ?? '#ffb1a3';
+    void extractCoverPalette(tr.artwork, fallback, audioProxyPort)
+      .then((res) => {
+        if (prefetchedPalettes.has(tr.id)) prefetchedPalettes.delete(tr.id);
+        while (prefetchedPalettes.size >= MAX_PREFETCHED_PALETTES) {
+          const oldest = prefetchedPalettes.keys().next().value;
+          if (oldest !== undefined) prefetchedPalettes.delete(oldest);
+          else break;
+        }
+        prefetchedPalettes.set(tr.id, res);
+      })
+      .finally(() => {
+        inFlightPalettes.delete(tr.id);
+      });
   }
 
   let visualTransition = $state<{
@@ -548,10 +583,23 @@
       });
   }
 
-  function scheduleHybridPlanForPair(curTr: Track, nextTr: Track, forceReplan = false, posOverrideSec?: number) {
+  let seekReplanPending = false;
+
+  function scheduleHybridPlanForPair(
+    curTr: Track,
+    nextTr: Track,
+    forceReplan = false,
+    posOverrideSec?: number,
+    replanReason: 'auto' | 'analysis' | 'preload' | 'queue' | 'mode' | 'seek-replan' = 'auto',
+  ) {
     if (automixPlannerMode !== 'hybrid' || !mixConfig.enabled || curTr.id === nextTr.id) return;
     const pairKey = `${curTr.id}::${nextTr.id}`;
-    const sig = `${pairKey}::${player.queue_revision ?? 0}`;
+    const sig = `${pairKey}::${player.queue_revision ?? 0}::${automixTimelineMode}::${mixConfig.durationSec}::${mixConfig.preset}`;
+    if (shouldSkipHybridReplan(hybridPlanSlots, sig, replanReason)) {
+      hybridDiag = { ...hybridDiag, dedupHitsCount: hybridDiag.dedupHitsCount + 1 };
+      syncHybridDiagWindow();
+      return;
+    }
     const isSamePairReplan = Boolean(
       hybridPlanSlots.pendingPlan &&
         hybridPlanSlots.pendingPlan.fromTrackId === curTr.id &&
@@ -624,10 +672,30 @@
       .planHybridTransition(effCurTr, effNextTr, baseXf, posNow, automixTimelineMode, audioEngineBackend)
       .then((hp) => {
         if (hybridPlanInFlightKey === pairKey) hybridPlanInFlightKey = '';
-        if (!hp || player.current_track?.id !== curTr.id || automixPlannerMode !== 'hybrid') return;
+        if (!hp || player.current_track?.id !== curTr.id || automixPlannerMode !== 'hybrid') {
+          seekReplanPending = false;
+          return;
+        }
 
         const planQueueRev = player.queue_revision ?? 0;
-        hybridPlanSlots = setPendingHybridPlan(hybridPlanSlots, hp, pairTransitionId, planQueueRev);
+        const lockedPlanned =
+          Math.round(
+            resolveSafeHybridStartSec(
+              hp.outStartSourceSec,
+              posNow,
+              curTr.duration || 180,
+              effectiveCrossfadeSec(nextTr) + (mixConfig.preset === 'auto' ? 2.5 : 0),
+            ).plannedStartSec * 100,
+          ) / 100;
+        hybridPlanSlots = setPendingHybridPlan(
+          hybridPlanSlots,
+          hp,
+          pairTransitionId,
+          planQueueRev,
+          sig,
+          lockedPlanned,
+        );
+        seekReplanPending = false;
         pendingHybridPlan = hp;
         activePlannedQueueRev = planQueueRev;
         clearHybridTriggerTimer();
@@ -637,6 +705,16 @@
         if (readA === 'ready' && readB === 'ready') {
           maybeStartPrerenderForPair(curTr, nextTr, baseXf, posNow);
         }
+        console.debug('[automix-timeline]', {
+          planId: pairTransitionId,
+          generation: planQueueRev,
+          phase: readA === 'ready' && readB === 'ready' ? 'confirmed' : 'preliminary',
+          fromTrackId: curTr.id,
+          toTrackId: nextTr.id,
+          startSec: lockedPlanned,
+          durationSec: hp.durationSec,
+          trigger: replanReason,
+        });
         hybridDiag = {
           ...hybridDiag,
           requestedPlanner: 'hybrid',
@@ -653,12 +731,7 @@
           confidence: hp.confidence,
           inStartSec: hp.inStartSourceSec,
           outStartSec: hp.outStartSourceSec,
-          plannedTriggerSec: resolveSafeHybridStartSec(
-            hp.outStartSourceSec,
-            getActiveAudio()?.currentTime ?? player.position_sec,
-            curTr.duration || 180,
-            baseXf,
-          ).plannedStartSec,
+          plannedTriggerSec: lockedPlanned,
           plannedDurationSec: hp.durationSec,
           activeEffect: hp.executedRecipe ?? execMapped.preset,
           tempoStretchRatio: hp.targetTempoRatio,
@@ -736,6 +809,7 @@
         }
       })
       .catch((err) => {
+        seekReplanPending = false;
         if (hybridPlanInFlightKey === pairKey) hybridPlanInFlightKey = '';
         hybridDiag = {
           ...hybridDiag,
@@ -868,6 +942,22 @@
             player.position_sec = sec;
           }
         }
+        // Feed ListeningTracker directly from real Rust audio engine position (works even when minimized/hidden)
+        listeningTracker.update({
+          track: player.current_track,
+          positionSec: nativeClockAnchorPosSec,
+          isPlaying: Boolean(diagPlaying && player.is_playing),
+          isBuffering: diag.state === 'Buffering',
+          nowMs: Date.now(),
+        });
+      } else if (diag.state === 'Buffering' && player.current_track) {
+        listeningTracker.update({
+          track: player.current_track,
+          positionSec: nativeClockAnchorPosSec,
+          isPlaying: Boolean(player.is_playing),
+          isBuffering: true,
+          nowMs: Date.now(),
+        });
       }
       const diagTid = diag.transitionId ?? 0;
       if (
@@ -900,14 +990,17 @@
       lastDiagRemainingSec = dur > 1 ? Math.max(0, dur - posSec) : 999;
       const xf = effectiveCrossfadeSec() + (mixConfig.preset === 'auto' ? 2.5 : 0);
       const hasPlan = Boolean(pendingHybridPlan && pendingHybridPlan.fromTrackId === trackId);
-      const safeStart = hasPlan && pendingHybridPlan
-        ? resolveSafeHybridStartSec(pendingHybridPlan.outStartSourceSec, posSec, dur, xf)
-        : null;
-      if (dur > 4 && mixConfig.enabled && !inNativeTransition) {
+      const lockedStart =
+        hybridPlanSlots.executingPlan?.fromTrackId === trackId && hybridPlanSlots.executingPlan.plannedStartSec !== null
+          ? hybridPlanSlots.executingPlan.plannedStartSec
+          : hasPlan && hybridPlanSlots.lockedPlannedTriggerSec !== null
+            ? hybridPlanSlots.lockedPlannedTriggerSec
+            : null;
+      if (dur > 4 && mixConfig.enabled && !inNativeTransition && !seekReplanPending) {
         const plannedStartAt =
-          automixPlannerMode === 'hybrid' && safeStart
-            ? safeStart.plannedStartSec
-            : Math.max(posSec + 0.15, dur - xf);
+          automixPlannerMode === 'hybrid' && lockedStart !== null
+            ? lockedStart
+            : Math.max(0, dur - xf);
         const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
         if (hybridDiag.plannedTriggerSec === null || Math.abs(hybridDiag.plannedTriggerSec - roundedPlanned) >= 0.05) {
           hybridDiag = { ...hybridDiag, plannedTriggerSec: roundedPlanned };
@@ -915,9 +1008,9 @@
         }
       }
       const plannedStartForPreload =
-        automixPlannerMode === 'hybrid' && safeStart
-          ? safeStart.plannedStartSec
-          : Math.max(posSec + 0.15, dur - xf);
+        automixPlannerMode === 'hybrid' && lockedStart !== null
+          ? lockedStart
+          : Math.max(0, dur - xf);
       // Safety-net preload ONLY when no transition is actively Scheduled or Mixing
       if (
         !inNativeTransition &&
@@ -994,12 +1087,12 @@
         (nativePreloadedForTrackId === trackId || Boolean(diag.standbyDeckReady))
       ) {
         const plannedStartAt =
-          automixPlannerMode === 'hybrid' && safeStart
-            ? safeStart.plannedStartSec
+          automixPlannerMode === 'hybrid' && lockedStart !== null
+            ? lockedStart
             : Math.max(0, dur - xf);
         const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
         const shouldFire =
-          automixPlannerMode === 'hybrid' && safeStart && !safeStart.isLatePlan
+          automixPlannerMode === 'hybrid' && lockedStart !== null
             ? posSec >= plannedStartAt - 0.15
             : dur - posSec <= xf;
         if (shouldFire) {
@@ -1132,7 +1225,7 @@
           visualTransition.progress,
           Math.min(1, nativeTransAnchorProgress + transElapsed / nativeTransDurationSec),
         );
-        if (Math.abs(nextP - visualTransition.progress) >= 0.004 || (visualTransition.progress < 0.5 && nextP >= 0.5)) {
+        if (Math.abs(nextP - visualTransition.progress) >= 0.015 || (visualTransition.progress < 0.5 && nextP >= 0.5)) {
           visualTransition.progress = nextP;
         }
         if (!nativeMidpointClockApplied && nextP >= 0.5) {
@@ -1393,6 +1486,7 @@
         });
     }
 
+    let disposed = false;
     let unlistenAnalysis: (() => void) | null = null;
     if (api.isTauri()) {
       void listen<string>('analysis-v2-ready', (ev) => {
@@ -1407,16 +1501,19 @@
         ) {
           requestedAnalysisKeys.delete(`A:${curTr.id}`);
           requestedAnalysisKeys.delete(`B:${nextTr.id}`);
-          scheduleHybridPlanForPair(curTr, nextTr, true);
+          scheduleHybridPlanForPair(curTr, nextTr, true, undefined, 'analysis');
         }
       }).then((fn) => {
-        unlistenAnalysis = fn;
+        if (disposed) fn();
+        else unlistenAnalysis = fn;
       });
     }
 
     return () => {
+      disposed = true;
       window.removeEventListener('flowly:automix-mode-changed', onModeChange);
       window.removeEventListener('flowly:automix-timeline-changed', onTimelineChange);
+      window.removeEventListener('flowly:hybrid-prerender-changed', onPrerenderToggle);
       window.removeEventListener('flowly:audio-engine-backend-changed', onBackendChange);
       unlistenAnalysis?.();
     };
@@ -1440,6 +1537,7 @@
     return activeDeck === 'A' ? audioA : audioB;
   }
   let showToolsMenu = $state(false);
+  let showTbVolume = $state(false);
   let focusMode = $state(false);
   let showCommandPalette = $state(false);
   let sleepTimerSec = $state<number | null>(null);
@@ -1653,28 +1751,98 @@
   const searchLocalLibrary = $derived([...likedTracks, ...recentTracks, ...localTracks]);
   let settingsInitialTab = $state<'services' | 'appearance' | 'sound' | 'network' | 'integrations' | 'account' | 'general' | 'about'>('services');
 
-  let lastPresenceTrackId = '';
+  let friendsActivityList = $state<FriendActivityItem[]>([]);
+  let friendsPrivacy = $state<FriendsPrivacySettings>({ shareNowPlaying: false, shareLastTrack: false });
+  const friendsActivityMgr = new FriendsActivityManager({
+    supabaseUrl: sb.SUPABASE_URL,
+    supabaseAnonKey: sb.SUPABASE_ANON_KEY,
+    realtimeWsUrl: sb.getSupabaseRealtimeWsUrl(),
+    fallbackFetchFriends: sb.fetchFriendships,
+    clearLegacyNowPlaying: async (s) => {
+      await sb.updateProfileSocial(s, { now_playing: null, now_playing_at: null });
+    },
+    onFriendsChange: (list) => {
+      friendsActivityList = list;
+    },
+    onPrivacyChange: (next) => {
+      friendsPrivacy = next;
+    },
+  });
+  friendsPrivacy = friendsActivityMgr.getPrivacy();
+
+  let profileInitialTab = $state<'overview' | 'friends' | 'top'>('overview');
+  let profileInitialFriendId = $state<string | null>(null);
+
+  function openFriendsTab() {
+    profileInitialTab = 'friends';
+    profileInitialFriendId = null;
+    goTab('profile');
+  }
+
+  function openFriendProfile(userId: string) {
+    profileInitialTab = 'friends';
+    profileInitialFriendId = userId;
+    goTab('profile');
+  }
+
+  function playFriendTrack(item: FriendActivityItem) {
+    if (!item.trackId || !item.title || !item.artist) return;
+    const src = (item.source || 'yandex') as Track['source'];
+    if (src === 'local' || !enabledSources.includes(src)) return;
+    const status = sources.find((s) => s.source === src);
+    if (src === 'yandex' && status && !status.auth?.connected) {
+      settingsInitialTab = 'account';
+      goTab('settings');
+      return;
+    }
+    const track: Track = {
+      id: item.trackId,
+      title: item.title,
+      artist: item.artist,
+      album: '',
+      duration: 0,
+      source: src,
+      artwork: item.artwork || '',
+      genre: null,
+      releaseYear: null,
+      playbackUrl: null,
+      externalUrl: '',
+      audioQuality: null,
+      rating: null,
+      accentColor: '#ffb1a3',
+      explicit: false,
+    };
+    void handlePlayTrack(track, [track], `Слушает ${item.username}`);
+  }
+
+  let lastActivityTrackId = '';
+  let lastActivityPlaying = false;
   $effect(() => {
-    const sess = sbSession;
     const tr = player.current_track;
-    if (!sess || !tr || tr.id === lastPresenceTrackId) return;
-    if (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_share_listening') === '0') return;
-    lastPresenceTrackId = tr.id;
-    const timer = setTimeout(() => {
-      void sb.updateProfileSocial(sess, {
-        now_playing: {
-          id: tr.id,
-          title: tr.title,
-          artist: tr.artist,
-          artwork: tr.artwork,
-          duration: tr.duration,
-          source: tr.source,
-          external_url: tr.externalUrl,
-        },
-        now_playing_at: new Date().toISOString(),
-      });
-    }, 1500);
-    return () => clearTimeout(timer);
+    const playing = Boolean(player.is_playing && tr);
+    const tid = tr?.id ?? '';
+    if (tid === lastActivityTrackId && playing === lastActivityPlaying) return;
+    const reason =
+      !tr
+        ? 'stop'
+        : tid !== lastActivityTrackId
+          ? isNaturalEndTransition
+            ? 'automix_handoff'
+            : 'track_change'
+          : playing
+            ? 'resume'
+            : 'pause';
+    lastActivityTrackId = tid;
+    lastActivityPlaying = playing;
+    void friendsActivityMgr.notifyPlaybackEvent({
+      reason,
+      track: tr,
+      isPlaying: playing,
+    });
+  });
+
+  $effect(() => {
+    void friendsActivityMgr.setSession(sbSession);
   });
   let availableUpdateVersion = $state<string | null>(null);
   let availableUpdateNotes = $state<string>('');
@@ -1746,6 +1914,117 @@
   let sbSession = $state<SupabaseSession | null>(null);
   let sbProfile = $state<FlowlyProfile | null>(sb.getCachedProfile());
   let showAccountModal = $state(false);
+  let cloudStatsState = $state<CloudListeningStats | null>(null);
+  let cloudSyncStatus = $state<CloudSyncStatus>('idle');
+  let cloudPendingCount = $state(0);
+  let cloudPendingSeconds = $state(0);
+  let cloudPendingDaySeconds = $state(0);
+  let cloudPendingWeekSeconds = $state(0);
+  let cloudPendingMonthSeconds = $state(0);
+  const flowlyDeviceId = getOrCreateDeviceId();
+  let activeCloudSync: CloudStatsSync | null = null;
+
+  function refreshCloudSyncReactive() {
+    if (!activeCloudSync) {
+      cloudStatsState = null;
+      cloudSyncStatus = 'idle';
+      cloudPendingCount = 0;
+      cloudPendingSeconds = 0;
+      cloudPendingDaySeconds = 0;
+      cloudPendingWeekSeconds = 0;
+      cloudPendingMonthSeconds = 0;
+      return;
+    }
+    const tz = -new Date().getTimezoneOffset();
+    const b = activeCloudSync.getPendingBreakdown(tz);
+    cloudStatsState = activeCloudSync.getCachedStats();
+    cloudSyncStatus = activeCloudSync.getStatus();
+    cloudPendingCount = activeCloudSync.getPendingCount();
+    cloudPendingSeconds = b.totalPending;
+    cloudPendingDaySeconds = b.dayPending;
+    cloudPendingWeekSeconds = b.weekPending;
+    cloudPendingMonthSeconds = b.monthPending;
+  }
+
+  const listeningTracker = new ListeningTracker({
+    deviceId: flowlyDeviceId,
+    onSegmentReady: (ev) => {
+      activeCloudSync?.enqueue(ev);
+    },
+    onLocalRecordReady: (tr, creditedSec) => {
+      api.recordListen(tr, creditedSec).catch(() => {});
+    },
+  });
+
+  $effect(() => {
+    const uid = sbSession?.user?.id ?? '';
+    if (!uid) {
+      activeCloudSync = null;
+      refreshCloudSyncReactive();
+      return;
+    }
+    const sync = new CloudStatsSync({
+      userId: uid,
+      deviceId: flowlyDeviceId,
+      transport: sb.createSupabaseStatsTransport(() => sbSession),
+      onStateChange: refreshCloudSyncReactive,
+    });
+    activeCloudSync = sync;
+    refreshCloudSyncReactive();
+
+    // Safe one-time legacy migration preserving existing 238h+ baseline
+    // Snapshot legacy baseline once before new Phase 5.2 plays can be added to RecapStore
+    void (async () => {
+      try {
+        const snapKey = `flowly_legacy_snapshot_v1:${uid}`;
+        let legacySec = 0;
+        let legacyPlays = 0;
+        const savedSnap = typeof localStorage !== 'undefined' ? localStorage.getItem(snapKey) : null;
+        if (savedSnap) {
+          const parsed = JSON.parse(savedSnap);
+          legacySec = Number(parsed?.legacySec ?? 0) || 0;
+          legacyPlays = Number(parsed?.legacyPlays ?? 0) || 0;
+        } else {
+          const [recap, liked] = await Promise.all([
+            api.getListeningRecap('all').catch(() => null),
+            api.getLibrarySection('likedSongs', null).catch(() => []),
+          ]);
+          const col = computeCollectionStats(liked);
+          legacySec = (recap?.totalSec ?? 0) + col.collectionMinutes * 60;
+          legacyPlays = (recap?.totalPlays ?? 0) + col.likedCount;
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(snapKey, JSON.stringify({ legacySec, legacyPlays }));
+          }
+        }
+        await sync.ensureLegacyMigration(legacySec, legacyPlays);
+        await sync.flushNow();
+        await sync.refreshStats(-new Date().getTimezoneOffset());
+      } catch {
+        // Non-blocking
+      }
+    })();
+
+    // Batch flush every 5 minutes (no per-second polling)
+    const batchTimer = setInterval(() => {
+      void sync.flushNow();
+    }, 5 * 60 * 1000);
+
+    const onOnline = () => {
+      void sync.flushNow({ force: true });
+    };
+    const onBeforeUnload = () => {
+      listeningTracker.flush();
+      void sync.flushNow({ force: true });
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    return () => {
+      clearInterval(batchTimer);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  });
   let railExpanded = $state(
     typeof localStorage !== 'undefined' && localStorage.getItem('flowly_rail_expanded') === '1'
   );
@@ -1978,10 +2257,10 @@
     if (Number.isFinite(savedScale) && savedScale >= 0.8 && savedScale <= 1.3) {
       document.documentElement.style.zoom = String(savedScale);
     }
-    const savedFont = localStorage.getItem('flowly_ui_font');
-    if (savedFont) {
-      document.documentElement.style.setProperty('--ui-font', savedFont);
+    if (localStorage.getItem('flowly_ui_font')) {
+      localStorage.removeItem('flowly_ui_font');
     }
+    document.documentElement.style.removeProperty('--ui-font');
     let styleEl = document.getElementById('flowly-custom-theme') as HTMLStyleElement | null;
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -2253,25 +2532,7 @@
 
 
 
-  let coverAccent = $state<string | null>(null);
-  let coverAccentFor = '';
-  $effect(() => {
-    const art = behavior.adaptiveCoverAccent ? player.current_track?.artwork : undefined;
-    if (!art) {
-      coverAccent = null;
-      coverAccentFor = '';
-      return;
-    }
-    if (coverAccentFor === art) return;
-    coverAccentFor = art;
-    let cancelled = false;
-    void extractCoverAccent(art).then((hex) => {
-      if (!cancelled) coverAccent = hex;
-    });
-    return () => {
-      cancelled = true;
-    };
-  });
+  // Unified dynamic palette is driven by effectivePalette / extractCoverPalette
 
   const effectivePalette = $derived(
     visualTransition.active && visualTransition.toPalette
@@ -2282,18 +2543,49 @@
   const rawAccentColor = $derived(
     bgMode === 'custom-image' && customBgConfig.accentFromBg && customBgAccent
       ? customBgAccent
-      : behavior.adaptiveCoverAccent && coverAccent
-        ? coverAccent
-        : effectivePalette.primary || player.current_track?.accentColor || '#ff3b5c'
+      : effectivePalette.primary || player.current_track?.accentColor || '#ffb1a3'
   );
   const accentColor = $derived(normalizeAccentHex(rawAccentColor));
   const onAccentColor = $derived(getOnAccentColor(accentColor));
   const accentTextColor = $derived(getAccentTextColor(accentColor));
+  let shellPalette = $state(untrack(() => palette));
+  let shellAccent = $state('#ffb1a3');
+  let shellOnAccent = $state('#181316');
+  let shellAccentText = $state('#ffd2c9');
+  let lastRootAccent = '';
+  let lastRootAccentUpdateAt = 0;
+  $effect(() => {
+    if (typeof document === 'undefined') return;
+    const nextAccent = accentColor;
+    const nextOn = onAccentColor;
+    const nextText = accentTextColor;
+    const nextPal = effectivePalette;
+    if (nextAccent === lastRootAccent && !visualTransition.active) return;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    // During active visual transitions, throttle :root & .shell CSS var updates to ~12fps to avoid 60fps full-DOM style recalcs
+    if (visualTransition.active && visualTransition.progress > 0.02 && visualTransition.progress < 0.98 && now - lastRootAccentUpdateAt < 80) {
+      return;
+    }
+    lastRootAccent = nextAccent;
+    lastRootAccentUpdateAt = now;
+    shellPalette = nextPal;
+    shellAccent = nextAccent;
+    shellOnAccent = nextOn;
+    shellAccentText = nextText;
+    const rootStyle = document.documentElement.style;
+    rootStyle.setProperty('--accent', nextAccent);
+    rootStyle.setProperty('--on-accent', nextOn);
+    rootStyle.setProperty('--accent-text', nextText);
+  });
   const authStatuses = $derived(sources.map((s) => s.auth));
   const anyEnabledServiceConnected = $derived(
     sources.some((s) => enabledSources.includes(s.source) && s.auth.connected),
   );
   const localPlaylists = $derived(playlists.filter((p) => p.isLocal));
+  const showCompactTbPlayer = $derived(
+    (activeTab !== 'details' || !!activeArtist || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist)) &&
+      !!player.current_track
+  );
 
   let cloudHydrating = false;
   let cloudSyncTimer: ReturnType<typeof setTimeout> | null = null;
@@ -2371,19 +2663,21 @@
     const tr = player.current_track;
     const playing = player.is_playing;
     if (!tr) return;
+    const formattedTitle = formatTrackTitle(tr);
+    const posSec = untrack(() => player.position_sec || 0);
     api.updateSmtcState({
-      title: tr.title,
+      title: formattedTitle,
       artist: tr.artist,
       album: tr.album || 'Flowly',
       coverUrl: tr.artwork?.startsWith('http') ? tr.artwork : null,
       durationSec: tr.duration || 0,
       playing,
-      positionSec: player.position_sec || 0,
+      positionSec: posSec,
     });
     if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
       try {
         navigator.mediaSession.metadata = new MediaMetadata({
-          title: tr.title,
+          title: formattedTitle,
           artist: tr.artist,
           album: tr.album || 'Flowly',
           artwork: tr.artwork ? [{ src: tr.artwork, sizes: '512x512', type: 'image/jpeg' }] : [],
@@ -2395,8 +2689,44 @@
     }
   });
 
+  let mountDisposed = false;
+  let unlistenWebRemote: (() => void) | null = null;
+  let mountStallWatchdog: ReturnType<typeof setInterval> | null = null;
+  let mountAnalyzeTimer: ReturnType<typeof setInterval> | null = null;
+  let mountActTimer: ReturnType<typeof setInterval> | null = null;
+  let mountOnOnline: (() => void) | null = null;
+  let mountOnOffline: (() => void) | null = null;
+  let mountOnCollectionPalette: ((e: Event) => void) | null = null;
+
+  onDestroy(() => {
+    mountDisposed = true;
+    unlistenWebRemote?.();
+    unlistenWebRemote = null;
+    if (mountStallWatchdog) clearInterval(mountStallWatchdog);
+    if (mountAnalyzeTimer) clearInterval(mountAnalyzeTimer);
+    if (mountActTimer) clearInterval(mountActTimer);
+    if (mountOnOnline) window.removeEventListener('online', mountOnOnline);
+    if (mountOnOffline) window.removeEventListener('offline', mountOnOffline);
+    if (mountOnCollectionPalette) window.removeEventListener('flowly:collection-palette', mountOnCollectionPalette);
+    friendsActivityMgr.dispose();
+  });
+
   onMount(async () => {
-    jam.bindListeners();
+    mountOnCollectionPalette = (e: Event) => {
+      const detail = (e as CustomEvent<{ source?: string; color?: string | null; color2?: string | null; color3?: string | null }>).detail;
+      if (detail?.color) {
+        collectionAmbient = detail.color;
+        collectionAmbient2 = detail.color2 ?? null;
+        collectionAmbient3 = detail.color3 ?? null;
+        collectionAmbientSource = detail.source ?? null;
+      } else if (!detail?.source || collectionAmbientSource === detail.source) {
+        collectionAmbient = null;
+        collectionAmbient2 = null;
+        collectionAmbient3 = null;
+        collectionAmbientSource = null;
+      }
+    };
+    window.addEventListener('flowly:collection-palette', mountOnCollectionPalette);
     if (api.isTauri()) {
       getCurrentWindow().show().catch(() => {});
       void listen<{ cmd: string; val: number }>('web-remote-cmd', ({ payload }) => {
@@ -2413,6 +2743,9 @@
           const t = player.queue[Math.floor(val)];
           if (t) void handlePlayTrack(t, player.queue, 'С телефона');
         }
+      }).then((fn) => {
+        if (mountDisposed) fn();
+        else unlistenWebRemote = fn;
       });
     }
 
@@ -2606,25 +2939,6 @@
       }
     }, 2000);
 
-    setTimeout(async () => {
-      if (typeof localStorage === 'undefined') return;
-      const startKey = 'flowly_wrapped_event_2026_start';
-      const seenKey = 'flowly_wrapped_seen_2026';
-      let startTs = Number(localStorage.getItem(startKey) || 0);
-      if (!startTs) {
-        startTs = Date.now();
-        localStorage.setItem(startKey, String(startTs));
-      }
-      const withinWeek = Date.now() - startTs <= 7 * 86_400_000;
-      wrappedEventActive = withinWeek;
-      if (!withinWeek || localStorage.getItem(seenKey) === '1') return;
-      const yrRecap = await api.getListeningRecap('year').catch(() => null);
-      if (yrRecap && yrRecap.totalPlays >= 5) {
-        globalWrappedRecap = yrRecap;
-        showWrappedInvite = true;
-      }
-    }, 2600);
-
     if (api.isTauri()) {
       void listen('media:toggle', () => {
         handleToggle();
@@ -2745,18 +3059,21 @@
     }, 2000);
     void otaTimer;
 
-    const onOnline = () => {
+    mountStallWatchdog = stallWatchdog;
+    mountAnalyzeTimer = analyzeTimer;
+
+    mountOnOnline = () => {
       isOffline = false;
     };
-    const onOffline = () => {
+    mountOnOffline = () => {
       isOffline = true;
     };
-    window.addEventListener('online', onOnline);
-    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', mountOnOnline);
+    window.addEventListener('offline', mountOnOffline);
 
     // Детектор активности (опрос раз в 2 сек с debounce 2 тика = ~4 сек)
     const actTimer = setInterval(async () => {
-      if (!activityConfig.enabled) return;
+      if (!activityConfig.enabled || (typeof document !== 'undefined' && document.hidden)) return;
       try {
         const customList = activityConfig.customGames
           .split(',')
@@ -2818,16 +3135,6 @@
           syncDeckLoudness(activeDeck, player.current_track);
         })
         .catch(() => {});
-      void jam.restoreSession(liked, async () => {
-        if (!api.isTauri()) return null;
-        const isLocal = typeof localStorage !== 'undefined' && localStorage.getItem('flowly_jam_host_mode') === 'local';
-        if (!isLocal) return null;
-        const running = await api.getLocalRelayRunning().catch(() => null);
-        if (running) return `ws://127.0.0.1:${running}/ws`;
-        const savedPort = typeof localStorage !== 'undefined' ? Number(localStorage.getItem('flowly_jam_local_port')) || 8787 : 8787;
-        const info = await api.startLocalRelayServer(savedPort, true);
-        return `ws://127.0.0.1:${info.port}/ws`;
-      });
     }).catch(() => {});
 
     void api.getLibrarySection('recentlyPlayed', null).then((recent) => {
@@ -2947,7 +3254,7 @@
   });
   $effect(() => {
     const tr = player.current_track;
-    const fallback = tr?.accentColor ?? '#ff3b5c';
+    const fallback = tr?.accentColor ?? '#ffb1a3';
     if (!tr?.artwork) {
       palette = {
         primary: fallback,
@@ -2958,8 +3265,20 @@
       };
       return;
     }
+    const cached = prefetchedPalettes.get(tr.id);
+    if (cached) {
+      palette = cached;
+      return;
+    }
     let cancelled = false;
     extractCoverPalette(tr.artwork, fallback, audioProxyPort).then((res) => {
+      if (prefetchedPalettes.has(tr.id)) prefetchedPalettes.delete(tr.id);
+      while (prefetchedPalettes.size >= MAX_PREFETCHED_PALETTES) {
+        const oldest = prefetchedPalettes.keys().next().value;
+        if (oldest !== undefined) prefetchedPalettes.delete(oldest);
+        else break;
+      }
+      prefetchedPalettes.set(tr.id, res);
       if (!cancelled) {
         palette = res;
         if (typeof localStorage !== 'undefined') {
@@ -3138,7 +3457,7 @@
                 injectV2AnalysisSnapshot(snap);
                 const nextTr = resolveUpcomingTrackForPlan();
                 if (automixPlannerMode === 'hybrid' && nextTr && player.current_track?.id === curTr.id) {
-                  scheduleHybridPlanForPair(curTr, nextTr, true);
+                  scheduleHybridPlanForPair(curTr, nextTr, true, undefined, 'analysis');
                 }
               } else {
                 void analyzeTrackAudio(curTr.id, url);
@@ -3163,7 +3482,7 @@
               preloadArtworkUrl(nextTr.artwork);
               hybridPreloadedNextTrack = nextTr;
               if (automixPlannerMode === 'hybrid' && mixConfig.enabled) {
-                scheduleHybridPlanForPair(player.current_track, nextTr, true);
+                scheduleHybridPlanForPair(player.current_track, nextTr, true, undefined, 'preload');
               }
               if (preloadedForTrackId === preloadTrackId) return;
               const nextReplacement = censorSourceFor(nextTr);
@@ -3380,7 +3699,10 @@
                   stretchRatio: hp.targetTempoRatio,
                   plannedStartSec: hybridDiag.plannedStartSec,
                   actualStartSec: hybridDiag.actualStartSec,
-                  timingErrorMs: hybridDiag.timingErrorMs,
+                  timingErrorMs:
+                    hybridDiag.plannedStartSec !== null && hybridDiag.actualStartSec !== null
+                      ? computeTimingErrorMs(hybridDiag.plannedStartSec, hybridDiag.actualStartSec)
+                      : hybridDiag.timingErrorMs,
                   fallbackReason: hp.fallbackReason,
                   cancelReason: null,
                   replanReason: null,
@@ -3427,7 +3749,10 @@
                   stretchRatio: hybridDiag.tempoStretchRatio,
                   plannedStartSec: hybridDiag.plannedStartSec,
                   actualStartSec: hybridDiag.actualStartSec,
-                  timingErrorMs: hybridDiag.timingErrorMs,
+                  timingErrorMs:
+                    hybridDiag.plannedStartSec !== null && hybridDiag.actualStartSec !== null
+                      ? computeTimingErrorMs(hybridDiag.plannedStartSec, hybridDiag.actualStartSec)
+                      : hybridDiag.timingErrorMs,
                   fallbackReason: hybridDiag.fallbackReason,
                   cancelReason: null,
                   replanReason: null,
@@ -3444,27 +3769,42 @@
             }
             return;
           }
-          nativeActiveDeck = 'A';
-          nativeTransitionPhase = 'Idle';
           const resumeAt = resumeSeekArmed ? Number(player.position_sec ?? 0) : 0;
           resumeSeekArmed = false;
+          const isNativeManualSkip =
+            !naturalEnd &&
+            pendingManualSkipAt > 0 &&
+            mixConfig.enabled &&
+            Boolean(lastLoadedUrl) &&
+            Boolean(url) &&
+            nativeClockPlaying &&
+            player.is_playing &&
+            resumeAt <= 3;
+          pendingManualSkipAt = 0;
+          const targetDeck: 'A' | 'B' = isNativeManualSkip
+            ? (nativeActiveDeck === 'A' ? 'B' : 'A')
+            : 'A';
+          nativeActiveDeck = targetDeck;
+          nativeTransitionPhase = 'Idle';
           nativeEofAdvanceTrackId = '';
           nativeClockTrackId = trackId;
-          nativeClockDeck = 'A';
+          nativeClockDeck = targetDeck;
           nativeClockAnchorPosSec = resumeAt > 3 ? resumeAt : 0;
           nativeClockAnchorPerfMs = performance.now();
           nativeClockPlaying = player.is_playing;
           nativeLastSentPlaying = player.is_playing;
           nativeSeekInFlightCount += 1;
           syncNativeEffects(effects);
-          syncDeckLoudness('A', player.current_track);
-          void api
-            .nativeAudioLoadAndPlay(url, player.volume, player.is_playing)
+          syncDeckLoudness(targetDeck, player.current_track);
+          const loadPromise = isNativeManualSkip
+            ? api.nativeAudioManualSkipLoad(url, player.volume, 'filter-cut')
+            : api.nativeAudioLoadAndPlay(url, player.volume, player.is_playing);
+          void loadPromise
             .then((d) => {
               if (d) nativeConfirmedSeekSeq = d.seekSeq;
               if (seq !== nativeLoadSeq || audioEngineBackend !== 'native') return;
               syncNativeEffects(effects);
-              syncDeckLoudness('A', player.current_track);
+              syncDeckLoudness(targetDeck, player.current_track);
               if (resumeAt > 3) {
                 return api.nativeAudioSeek(resumeAt).then((sd) => {
                   if (sd) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, sd.seekSeq);
@@ -3757,7 +4097,10 @@
                   stretchRatio: 1.0,
                   plannedStartSec: hybridDiag.plannedStartSec,
                   actualStartSec: hybridDiag.actualStartSec,
-                  timingErrorMs: hybridDiag.timingErrorMs,
+                  timingErrorMs:
+                    hybridDiag.plannedStartSec !== null && hybridDiag.actualStartSec !== null
+                      ? computeTimingErrorMs(hybridDiag.plannedStartSec, hybridDiag.actualStartSec)
+                      : hybridDiag.timingErrorMs,
                   fallbackReason: hybridDiag.fallbackReason ?? 'Hybrid plan not ready before transition',
                   cancelReason: null,
                   replanReason: null,
@@ -4130,6 +4473,9 @@
     }
     if (source !== undefined) playSource = source;
     const token = ++switchToken;
+    advanceInFlight = false;
+    if (audioEngineBackend === 'native') clearNativeArmedTransition();
+    else resetVisualTransition();
     await audioEngine.resume();
     crossfadeTriggeredForId = null;
     if (queue !== undefined) {
@@ -4332,7 +4678,12 @@
       pendingDuckAt = 0;
       pendingSkipIntent = true;
       if (audioEngineBackend === 'native') {
+        const wasTransitionActive =
+          nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing';
         clearNativeArmedTransition();
+        if (wasTransitionActive) {
+          void api.nativeAudioCancelTransition();
+        }
       }
     }
     const token = ++switchToken;
@@ -4345,11 +4696,6 @@
         skipTelemetry.urlResolveMs = Math.round(performance.now() - ipcStart);
       }
       if (token !== switchToken) {
-        if (manual) {
-          pendingManualSkipAt = 0;
-          pendingDuckAt = 0;
-          audioEngine.restoreDeck(activeDeck);
-        }
         console.info(`[advance] результат ${token} отброшен — пришёл более новый запрос`);
         return;
       }
@@ -4368,7 +4714,10 @@
         }
       }
       pendingSkipIntent = false;
-      if (!isFreshSnapshot(resolvedNext)) return;
+      if (!isFreshSnapshot(resolvedNext)) {
+        advanceInFlight = false;
+        return;
+      }
       console.info(
         `[advance] применён: "${resolvedNext.current_track?.title}" (manual=${manual}, pos=${resolvedNext.position_sec}s)`
       );
@@ -4480,22 +4829,98 @@
     return { icon: 'repeat-linear', label: 'По порядку (Sequential)', active: false };
   });
 
+  let lastPrevClickAt = 0;
+
+  async function restartCurrentTrackFromPrev() {
+    pendingManualSkipAt = 0;
+    pendingDuckAt = 0;
+    if (audioEngineBackend === 'native') {
+      const wasTransitionActive =
+        nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing';
+      clearNativeArmedTransition();
+      clearHybridTriggerTimer('seek');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'seek');
+      if (wasTransitionActive) {
+        void api.nativeAudioCancelTransition();
+      }
+      nativeClockAnchorPosSec = 0;
+      nativeClockAnchorPerfMs = performance.now();
+      player.position_sec = 0;
+      nativeSeekInFlightCount += 1;
+      try {
+        const d = await api.nativeAudioSeek(0);
+        if (d) {
+          nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+          nativeClockAnchorPosSec = Number.isFinite(d.positionSec) ? Math.max(0, d.positionSec) : 0;
+          nativeClockAnchorPerfMs = performance.now();
+        }
+      } finally {
+        nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+      }
+      void api.seekTo(0);
+    } else {
+      resetVisualTransition();
+      clearHybridTriggerTimer('seek');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'seek');
+      const cur = getActiveAudio();
+      if (cur) cur.currentTime = 0;
+      player.position_sec = 0;
+      void api.seekTo(0);
+    }
+  }
+
   async function handlePrev() {
     if (jamRoom.connected && !jamRoom.isHost) {
       jamRoom.statusText = 'В Jam-комнате переключением управляет хост';
       return;
     }
+    if (!player.current_track) return;
+
+    const nowMs = performance.now();
+    const hasPreviousTrack = waveActive || player.queue.length > 1;
+    const action = decidePrevAction({
+      positionSec: player.position_sec,
+      lastPrevPressAtMs: lastPrevClickAt,
+      nowMs,
+      hasPreviousTrack,
+    });
+
+    if (action === 'restart') {
+      lastPrevClickAt = nowMs;
+      await restartCurrentTrackFromPrev();
+      return;
+    }
+
+    lastPrevClickAt = 0;
+    const prevTrackId = player.current_track.id;
     // Ручное «Назад»: синхронизированный handoff при готовности входящей деки без преждевременного приглушения
-    pendingManualSkipAt = performance.now();
+    pendingManualSkipAt = nowMs;
     pendingDuckAt = 0;
-    if (audioEngineBackend === 'native') clearNativeArmedTransition();
+    if (audioEngineBackend === 'native') {
+      const wasTransitionActive =
+        nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing';
+      clearNativeArmedTransition();
+      clearHybridTriggerTimer('skip');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'skip');
+      if (wasTransitionActive) {
+        void api.nativeAudioCancelTransition();
+      }
+    } else {
+      resetVisualTransition();
+      clearHybridTriggerTimer('skip');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'skip');
+    }
+    advanceInFlight = false;
     const token = ++switchToken;
     try {
       const next = await api.prevTrack();
       if (token !== switchToken) {
+        return;
+      }
+      if (!isFreshSnapshot(next)) return;
+      if (next.current_track?.id === prevTrackId) {
         pendingManualSkipAt = 0;
-        pendingDuckAt = 0;
-        audioEngine.restoreDeck(activeDeck);
+        await restartCurrentTrackFromPrev();
         return;
       }
       player = next;
@@ -4692,8 +5117,14 @@
       player.position_sec = nextSec;
     }
 
-    // Трекинг честных прослушиваний для вкладки «Итоги»
+    // Трекинг фактического времени прослушивания и локальных прослушиваний
     const curTrack = player.current_track;
+    listeningTracker.update({
+      track: curTrack,
+      positionSec: el.currentTime,
+      isPlaying: Boolean(curTrack && player.is_playing && !el.paused),
+      nowMs: Date.now(),
+    });
     if (curTrack && player.is_playing && !el.paused) {
       const now = Date.now();
       if (recapSession.trackId !== curTrack.id) {
@@ -4702,12 +5133,6 @@
         const dt = Math.min(2, Math.max(0, (now - recapSession.lastTickMs) / 1000));
         recapSession.lastTickMs = now;
         recapSession.listenedSec += dt;
-        const threshold = Math.min(25, Math.max(8, Math.floor((curTrack.duration || 60) * 0.35)));
-        if (!recapSession.recorded && recapSession.listenedSec >= threshold) {
-          recapSession.recorded = true;
-          const creditedSec = curTrack.duration > 0 ? curTrack.duration : Math.round(recapSession.listenedSec);
-          api.recordListen(curTrack, creditedSec).catch(() => {});
-        }
       }
     }
 
@@ -4840,23 +5265,20 @@
       pendingHybridPlan &&
       pendingHybridPlan.fromTrackId === trackId &&
       Number.isFinite(el.duration) &&
-      pendingHybridPlan.outStartSourceSec > 0;
-
-    const safePlanStart = hasMatchingPlan && pendingHybridPlan
-      ? resolveSafeHybridStartSec(pendingHybridPlan.outStartSourceSec, el.currentTime, el.duration, xf)
-      : null;
+      hybridPlanSlots.lockedPlannedTriggerSec !== null;
 
     const plannedStartAt =
       activeScheduledTransitionId > 0
         ? activePlannedSourceSec
-        : safePlanStart
-          ? safePlanStart.plannedStartSec
+        : hasMatchingPlan && hybridPlanSlots.lockedPlannedTriggerSec !== null
+          ? hybridPlanSlots.lockedPlannedTriggerSec
           : Number.isFinite(el.duration)
             ? Math.max(0, el.duration - xf)
             : 0;
 
     const roundedPlanned = Math.round(plannedStartAt * 100) / 100;
     if (
+      !seekReplanPending &&
       Number.isFinite(el.duration) &&
       el.duration > 4 &&
       (hybridDiag.plannedTriggerSec === null || Math.abs(hybridDiag.plannedTriggerSec - roundedPlanned) >= 0.05)
@@ -4871,7 +5293,7 @@
     }
 
     const shouldTriggerAutoMix =
-      safePlanStart !== null && !safePlanStart.isLatePlan
+      hasMatchingPlan
         ? el.currentTime >= plannedStartAt
         : el.duration - el.currentTime <= xf;
 
@@ -4956,7 +5378,30 @@
   async function handleSeekVal(val: number) {
     const wasArmed = activeScheduledTransitionId > 0 || hybridTriggerTimer !== null;
     clearHybridTriggerTimer();
-    if (hybridPlanSlots.pendingPlan) {
+    const curTr = player.current_track;
+    const curPlan = hybridPlanSlots.pendingPlan;
+    const curXf = effectiveCrossfadeSec() + (mixConfig.preset === 'auto' ? 2.5 : 0);
+    const curLockedStart =
+      curPlan && curTr && curPlan.fromTrackId === curTr.id
+        ? hybridPlanSlots.lockedPlannedTriggerSec
+        : null;
+    const seekingIntoOrPastTrigger =
+      Boolean(hybridPlanSlots.executingPlan) ||
+      !curPlan ||
+      curLockedStart === null ||
+      val >= curLockedStart - 1.5;
+
+    if (curPlan && seekingIntoOrPastTrigger) {
+      seekReplanPending = true;
+      console.debug('[automix-timeline]', {
+        planId: hybridPlanSlots.pendingTransitionId,
+        generation: hybridPlanSlots.pendingQueueGeneration,
+        fromTrackId: curTr?.id,
+        toTrackId: curPlan.toTrackId,
+        seekVal: val,
+        lockedStart: curLockedStart,
+        reason: 'seek-into-or-past-trigger',
+      });
       hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'seek');
       pendingHybridPlan = null;
       if (wasArmed) {
@@ -4969,9 +5414,15 @@
       }
     }
     if (audioEngineBackend === 'native') {
-      resetVisualTransition();
+      if (seekingIntoOrPastTrigger || visualTransition.active) {
+        resetVisualTransition();
+      }
       if (!readyPrerenderForPair || val >= readyPrerenderForPair.res.outStartSec - 1.0) {
         clearHybridPrerenderState();
+      }
+      if (curTr && val < (curLockedStart ?? Number.POSITIVE_INFINITY) - 1.5) {
+        if (nativeScheduledFromTrackId === curTr.id) nativeScheduledFromTrackId = '';
+        if (crossfadeTriggeredForId === curTr.id) crossfadeTriggeredForId = null;
       }
       nativeClockAnchorPosSec = val;
       nativeClockAnchorPerfMs = performance.now();
@@ -4999,12 +5450,27 @@
                 nativeClockAnchorPerfMs = performance.now();
                 if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track) {
                   const nextTr = hybridPreloadedNextTrack ?? resolveUpcomingTrackForPlan();
-                  if (nextTr) {
-                    scheduleHybridPlanForPair(player.current_track, nextTr, true, nativeClockAnchorPosSec);
+                  if (nextTr && (!hybridPlanSlots.pendingPlan || seekingIntoOrPastTrigger)) {
+                    scheduleHybridPlanForPair(
+                      player.current_track,
+                      nextTr,
+                      seekingIntoOrPastTrigger,
+                      nativeClockAnchorPosSec,
+                      'seek-replan',
+                    );
+                  } else {
+                    seekReplanPending = false;
                   }
+                } else {
+                  seekReplanPending = false;
                 }
               }
+            } else {
+              seekReplanPending = false;
             }
+          })
+          .catch(() => {
+            seekReplanPending = false;
           })
           .finally(() => {
             nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
@@ -5019,13 +5485,23 @@
       if (player.position_sec !== sec) {
         player.position_sec = sec;
       }
+      if (automixPlannerMode === 'hybrid' && mixConfig.enabled && player.current_track && seekingIntoOrPastTrigger) {
+        const nextTr = hybridPreloadedNextTrack ?? resolveUpcomingTrackForPlan();
+        if (nextTr) {
+          scheduleHybridPlanForPair(player.current_track, nextTr, true, val, 'seek-replan');
+        } else {
+          seekReplanPending = false;
+        }
+      } else {
+        seekReplanPending = false;
+      }
     }
     if (seekSaveTimer) clearTimeout(seekSaveTimer);
     seekSaveTimer = setTimeout(async () => {
       try {
-        const next = await api.seekTo(val);
+        const nextPos = await api.seekTo(val);
         if (audioEngineBackend !== 'native') {
-          player.position_sec = next.position_sec;
+          player.position_sec = nextPos;
         }
         if (jamRoom.connected && jamRoom.isHost) {
           jam.pushState(false);
@@ -5065,59 +5541,6 @@
     playlists = await api.createLocalPlaylist(title, null);
   }
 
-  let wrappedPausedMain = false;
-  let wrappedEventActive = $state(false);
-  let showWrappedInvite = $state(false);
-  let showGlobalWrapped = $state(false);
-  let globalWrappedRecap = $state<ListeningRecap | null>(null);
-
-  function handleEnterWrapped() {
-    if (player.is_playing) {
-      wrappedPausedMain = true;
-      void handleToggle();
-    }
-  }
-
-  function handleExitWrapped() {
-    if (wrappedPausedMain) {
-      wrappedPausedMain = false;
-      if (!player.is_playing && player.current_track) {
-        void handleToggle();
-      }
-    }
-  }
-
-  async function saveWrappedPlaylist(recap: ListeningRecap) {
-    const yr = new Date().getFullYear();
-    const title = `Мой Топ-${yr}`;
-    const updated = await api.createLocalPlaylist(title, null);
-    playlists = updated;
-    const created = [...updated].reverse().find((pl) => pl.isLocal && pl.title === title) ?? updated[updated.length - 1];
-    if (!created) return;
-    for (const item of recap.topTracks.slice(0, 25)) {
-      playlists = await api.addTrackToPlaylist(created.id, item.track);
-    }
-  }
-
-  function markWrappedSeen() {
-    if (typeof localStorage !== 'undefined') {
-      localStorage.setItem('flowly_wrapped_seen_2026', '1');
-    }
-  }
-
-  async function openGlobalWrapped() {
-    showWrappedInvite = false;
-    markWrappedSeen();
-    if (!globalWrappedRecap) {
-      globalWrappedRecap = await api.getListeningRecap('year').catch(() => null);
-    }
-    if (globalWrappedRecap) {
-      showGlobalWrapped = true;
-    } else {
-      goTab('recap');
-    }
-  }
-
   async function handleAddToPlaylist(playlistId: string, track: Track) {
     playlists = await api.addTrackToPlaylist(playlistId, track);
   }
@@ -5126,8 +5549,12 @@
     playlists = await api.removeTrackFromPlaylist(playlistId, trackId);
   }
 
+  const likeSeqByTrack = new Map<string, number>();
+
   async function handleToggleLike(track: Track) {
     const nextLiked = !likedIds.has(track.id);
+    const seq = (likeSeqByTrack.get(track.id) ?? 0) + 1;
+    likeSeqByTrack.set(track.id, seq);
     const nextSet = new Set(likedIds);
     if (nextLiked) {
       nextSet.add(track.id);
@@ -5142,6 +5569,7 @@
     likedIds = nextSet;
     try {
       const ids = await api.toggleLikeTrack(track, nextLiked);
+      if (likeSeqByTrack.get(track.id) !== seq) return;
       const updated = new Set(ids);
       for (const t of likedTracks) updated.add(t.id);
       if (!nextLiked) updated.delete(track.id);
@@ -5168,7 +5596,13 @@
     });
   }
 
-  const TAB_ORDER: TabId[] = ['details', 'trends', 'snippets', 'library', 'playlists', 'search', 'recap', 'room', 'equalizer', 'settings'];
+  const TAB_ORDER: TabId[] = ['details', 'library', 'playlists', 'trends', 'search', 'equalizer', 'profile', 'settings'];
+
+  $effect(() => {
+    if (activeTab === 'snippets' || activeTab === 'recap' || activeTab === 'room') {
+      activeTab = 'details';
+    }
+  });
 
   // AI-проверка текущего трека (для бейджа в плеере) + автодизлайк и скип ИИ-треков
   const aiSkippedIds = new Set<string>();
@@ -5197,12 +5631,46 @@
     document.documentElement.style.setProperty('--tab-dir', String(dir));
   }
 
+  function pushNavSnapshot() {
+    navBackStack = [
+      ...navBackStack.slice(-19),
+      {
+        activeTab,
+        activeArtist,
+        activeAlbumTarget,
+        activePlaylistId,
+        scrollTop: mainAreaEl?.scrollTop ?? 0,
+      },
+    ];
+  }
+
+  function handleNavBack() {
+    setTabDirection(-1);
+    saveCurrentScroll();
+    const prev = navBackStack.pop();
+    if (prev) {
+      activeTab = prev.activeTab;
+      activeArtist = prev.activeArtist;
+      activeAlbumTarget = prev.activeAlbumTarget;
+      activePlaylistId = prev.activePlaylistId;
+      requestAnimationFrame(() => {
+        if (mainAreaEl) mainAreaEl.scrollTop = prev.scrollTop;
+      });
+      return;
+    }
+    activeArtist = null;
+    activeAlbumTarget = null;
+    restoreScroll(activeTab);
+  }
+
   function goTab(tab: TabId) {
     const from = TAB_ORDER.indexOf(activeTab);
     const to = TAB_ORDER.indexOf(tab);
     setTabDirection(to >= from ? 1 : -1);
     saveCurrentScroll();
+    navBackStack = [];
     activeArtist = null;
+    activeAlbumTarget = null;
     activeTab = tab;
     restoreScroll(tab);
     if (tab === 'playlists' && playlists.length === 0) {
@@ -5213,6 +5681,8 @@
   }
 
   function handleOpenArtist(artist: string) {
+    if (activeArtist === artist && !activeAlbumTarget) return;
+    pushNavSnapshot();
     activeAlbumTarget = null;
     setTabDirection(1);
     saveCurrentScroll();
@@ -5224,11 +5694,28 @@
     const cleanArtist = artist.trim();
     const cleanAlbum = albumTitle.trim();
     if (!cleanArtist || !cleanAlbum) return;
+    pushNavSnapshot();
     activeAlbumTarget = { artist: cleanArtist, albumTitle: cleanAlbum };
     setTabDirection(1);
     saveCurrentScroll();
     activeArtist = cleanArtist;
     restoreScroll(`artist:${cleanArtist}`);
+  }
+
+  function handleOpenPlaylist(playlistId: string) {
+    pushNavSnapshot();
+    setTabDirection(1);
+    saveCurrentScroll();
+    activeArtist = null;
+    activeAlbumTarget = null;
+    activePlaylistId = playlistId;
+    activeTab = 'playlists';
+    if (playlists.length === 0) {
+      api.getAllPlaylists().then((pls) => {
+        if (pls.length > 0) playlists = pls;
+      }).catch(() => {});
+    }
+    restoreScroll('playlists');
   }
 
   function handleOpenTrack(track?: Track) {
@@ -5384,6 +5871,11 @@
       showCommandPalette = !showCommandPalette;
       return;
     }
+    if (e.key === 'Escape' && focusMode && !activeArtist && activeTab === 'details' && !showCommandPalette && !showUpdateModal) {
+      e.preventDefault();
+      focusMode = false;
+      return;
+    }
     const el = e.target as HTMLElement | null;
     const tag = el?.tagName;
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el?.isContentEditable) return;
@@ -5461,7 +5953,7 @@
 <div
   class="shell"
   class:list-tab={!bgFullView}
-  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --ambient-1: {effectivePalette.primary}; --ambient-2: {effectivePalette.secondary}; --ambient-3: {effectivePalette.tertiary}; --ambient-4: {effectivePalette.quaternary}; --ambient-5: {effectivePalette.quinary}"
+  style="--accent: {shellAccent}; --on-accent: {shellOnAccent}; --accent-text: {shellAccentText}; --tb-ambient: {collectionAmbient ?? shellAccent}; --tb-ambient-2: {collectionAmbient2 ?? shellPalette.secondary}; --tb-ambient-3: {collectionAmbient3 ?? shellPalette.tertiary}; --ambient-1: {shellPalette.primary}; --ambient-2: {shellPalette.secondary}; --ambient-3: {shellPalette.tertiary}; --ambient-4: {shellPalette.quaternary}; --ambient-5: {shellPalette.quinary}"
 >
   {#if bgMode === 'custom-image' && customBgUrl && (!customBgConfig.detailsOnly || bgFullView)}
     <div class="bg-layer bg-custom-wrap">
@@ -5506,8 +5998,9 @@
   {:else if bgMode === 'ambient'}
     <div class="bg-layer bg-ambient" class:playing={player.is_playing}></div>
     <div class="bg-layer bg-ambient-orb" class:playing={player.is_playing}></div>
-  {:else if bgMode === 'dynamic-lyrics' && !bgFullView}
-    <!-- На вкладках-списках «Живая типографика» превращается в палитровую подсветку -->
+  {:else if bgMode === 'dynamic-lyrics' && (!bgFullView || !focusMode)}
+    <!-- На вкладках-списках и в обычном 3-колоночном Silk (где открыт LyricsPanel)
+         «Живая типографика» не дублирует текст поверх интерфейса, а работает в фокус-режиме -->
     <div class="bg-layer bg-ambient" class:playing={player.is_playing}></div>
     <div class="bg-layer bg-ambient-orb" class:playing={player.is_playing}></div>
   {:else if bgMode !== 'graphite' && !ecoMode && !ramSaverEnabled}
@@ -5525,67 +6018,132 @@
   {/if}
 
 
+  {#if !bgFullView && collectionAmbient}
+    <div class="bg-layer bg-collection-atmo" aria-hidden="true"></div>
+  {/if}
+
   <!-- Верхняя панель -->
   <header class="topbar" class:jam-lock={jamRoom.connected} class:mini-hidden={miniMode} data-tauri-drag-region>
-    <div class="brand" data-tauri-drag-region>
-      <FlowlyLogo size={20} />
-      <span class="brand-name">Flowly</span>
-      {#if wrappedEventActive && !jamRoom.connected}
-        <button
-          type="button"
-          class="wrapped-pill"
-          onclick={() => void openGlobalWrapped()}
-          title="Пересмотреть твои Итоги года"
-        >
-          <Sparkles size={11} />
-          <span>Итоги {new Date().getFullYear()}</span>
-        </button>
+    <div class="topbar-left" data-tauri-drag-region>
+      <div class="brand" data-tauri-drag-region>
+        <FlowlyLogo size={20} />
+        <span class="brand-name">Flowly</span>
+        {#if availableUpdateVersion}
+          <button
+            type="button"
+            class="ota-pill"
+            onclick={() => (showUpdateModal = true)}
+            title="Посмотреть список изменений и установить обновление"
+          >
+            {installingOta ? 'Обновление...' : `Обновить до v${availableUpdateVersion}`}
+          </button>
+        {/if}
+      </div>
+
+      {#if showCompactTbPlayer && player.current_track}
+        {@const tbTrack = visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 ? visualTransition.toTrack : player.current_track}
+        {@const tbDur = tbTrack.duration || 1}
+        {@const tbPct = Math.max(0, Math.min(100, (player.position_sec / tbDur) * 100))}
+        <div class="tb-mini-player" role="region" aria-label="Компактный плеер">
+          <button
+            type="button"
+            class="tb-mini-track"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={() => {
+              activeArtist = null;
+              goTab('details');
+            }}
+            title="Перейти на экран «Сейчас играет»"
+          >
+            {#if tbTrack.artwork}
+              <img class="tb-mini-art" src={tbTrack.artwork} alt={tbTrack.title} decoding="async" />
+            {:else}
+              <span class="tb-mini-art tb-mini-art-empty"><Disc3 size={14} /></span>
+            {/if}
+            <span class="tb-mini-title">{formatTrackTitle(tbTrack)}</span>
+          </button>
+
+          <div class="tb-mini-controls">
+            <button type="button" class="tb-c-btn" onmousedown={(e) => e.preventDefault()} onclick={handlePrev} aria-label="Предыдущий трек" title="Назад">
+              <SkipBack size={13} fill="currentColor" />
+            </button>
+            <button type="button" class="tb-play-btn" onmousedown={(e) => e.preventDefault()} onclick={handleToggle} aria-label={player.is_playing ? 'Пауза' : 'Воспроизвести'}>
+              {#if player.is_playing}
+                <Pause size={14} fill="currentColor" />
+              {:else}
+                <Play size={14} fill="currentColor" />
+              {/if}
+            </button>
+            <button type="button" class="tb-c-btn" onmousedown={(e) => e.preventDefault()} onclick={() => handleNext(true)} aria-label="Следующий трек" title="Вперёд">
+              <SkipForward size={13} fill="currentColor" />
+            </button>
+            <div class="tb-vol-wrap">
+              <button
+                type="button"
+                class="tb-c-btn"
+                class:active={showTbVolume}
+                onmousedown={(e) => e.preventDefault()}
+                onclick={() => (showTbVolume = !showTbVolume)}
+                aria-label="Громкость"
+                title="Громкость ({player.volume}%)"
+              >
+                {#if player.volume === 0}
+                  <VolumeX size={13} />
+                {:else}
+                  <Volume2 size={13} />
+                {/if}
+              </button>
+              {#if showTbVolume}
+                <div class="tb-vol-popover">
+                  <RadixSlider
+                    value={player.volume}
+                    min={0}
+                    max={100}
+                    step={1}
+                    ariaLabel="Громкость"
+                    onValueChange={handleVolumeVal}
+                  />
+                  <span class="tb-vol-pct">{player.volume}%</span>
+                </div>
+              {/if}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            class="tb-mini-progress"
+            aria-label="Прогресс воспроизведения"
+            title="Нажмите для перемотки"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={(e) => {
+              const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+              const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+              handleSeekVal(Math.round(ratio * tbDur));
+            }}
+          >
+            <span class="tb-mini-progress-fill" style={`width: ${tbPct}%`}></span>
+          </button>
+        </div>
       {/if}
-      {#if availableUpdateVersion}
-        <button
-          type="button"
-          class="ota-pill"
-          onclick={() => (showUpdateModal = true)}
-          title="Посмотреть список изменений и установить обновление"
-        >
-          {installingOta ? 'Обновление...' : `Обновить до v${availableUpdateVersion}`}
-        </button>
-      {/if}
-</div>
+    </div>
 
     {#if !jamRoom.connected}
-      <form
+      <button
+        type="button"
         class="top-search"
-        onsubmit={(e) => {
-          e.preventDefault();
-          activeTab = 'search';
-        }}
+        onclick={() => (showCommandPalette = true)}
+        aria-label="Быстрый поиск (Ctrl+K)"
       >
         <Search size={14} />
-        <input
-          type="text"
-          bind:value={quickSearch}
-          placeholder="Что хочешь послушать?"
-          onfocus={() => {
-            if (quickSearch.trim()) {
-              activeArtist = null;
-              activeTab = 'search';
-            }
-          }}
-          oninput={() => {
-            if (quickSearch.trim()) {
-              activeArtist = null;
-              if (activeTab !== 'search') activeTab = 'search';
-            }
-          }}
-        />
-        {#if !quickSearch.trim()}
-          <kbd class="search-kbd">Ctrl K</kbd>
-        {/if}
-      </form>
+        <span class="top-search-text" class:has-query={activeTab === 'search' && quickSearch.trim().length > 0}>
+          {activeTab === 'search' && quickSearch.trim() ? quickSearch.trim() : 'Что хочешь послушать?'}
+        </span>
+        <kbd class="search-kbd">Ctrl K</kbd>
+      </button>
     {/if}
 
-    <div class="win-controls">
+    <div class="topbar-right">
+      <div class="win-controls">
       <button
         type="button"
         class="win-btn"
@@ -5708,159 +6266,13 @@
       <button class="win-btn close" onclick={() => api.isTauri() && getCurrentWindow().close()} aria-label="Закрыть">
         <X size={14} />
       </button>
-</div>
+    </div>
+    </div>
   </header>
 
-  <!-- Тело: узкий icon-rail слева + основная область -->
+  <!-- Тело: основная область + плавающий Silk Dock -->
   <div class="body-frame" class:mini-hidden={miniMode}>
-    <nav class="icon-rail" class:expanded={railExpanded} aria-label="Основная навигация">
-      <button
-        type="button"
-        class="rail-btn rail-toggle"
-        onclick={toggleRail}
-        data-tip={railExpanded ? 'Свернуть меню' : 'Развернуть меню'}
-        aria-label={railExpanded ? 'Свернуть меню' : 'Развернуть меню'}
-      >
-        <span class="rail-icon">
-          {#if railExpanded}
-            <PanelLeftClose size={17} />
-          {:else}
-            <PanelLeftOpen size={17} />
-          {/if}
-        </span>
-        <span class="rail-label">Свернуть</span>
-      </button>
-
-      <div class="rail-divider"></div>
-
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'details'}
-        onclick={() => goTab('details')}
-        data-tip="Сейчас играет"
-      >
-        <span class="rail-icon"><Disc3 size={18} /></span>
-        <span class="rail-label">Сейчас играет</span>
-      </button>
-      {#if !jamRoom.connected}
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'trends'}
-          onclick={() => goTab('trends')}
-          data-tip="Тренды и новинки"
-        >
-          <span class="rail-icon"><Flame size={18} /></span>
-          <span class="rail-label">Тренды</span>
-        </button>
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'snippets'}
-          onclick={() => goTab('snippets')}
-          data-tip="Сниппеты · превью"
-        >
-          <span class="rail-icon"><Zap size={18} /></span>
-          <span class="rail-label">Сниппеты</span>
-        </button>
-      {/if}
-      {#if !jamRoom.connected}
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'library'}
-          onclick={() => goTab('library')}
-          data-tip="Библиотека"
-        >
-          <span class="rail-icon"><Library size={18} /></span>
-          <span class="rail-label">Библиотека</span>
-        </button>
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'playlists'}
-          onclick={() => goTab('playlists')}
-          data-tip="Плейлисты"
-        >
-          <span class="rail-icon"><ListMusic size={18} /></span>
-          <span class="rail-label">Плейлисты</span>
-        </button>
-
-      {/if}
-
-      <div class="rail-divider"></div>
-
-      {#if !jamRoom.connected}
-        <button
-          type="button"
-          class="rail-btn"
-          class:active={!activeArtist && activeTab === 'recap'}
-          onclick={() => goTab('recap')}
-          data-tip="Итоги прослушивания"
-        >
-          <span class="rail-icon"><BarChart3 size={18} /></span>
-          <span class="rail-label">Итоги</span>
-        </button>
-      {/if}
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'room'}
-        onclick={() => goTab('room')}
-        data-tip="Общая комната (Jam)"
-      >
-        <span class="rail-icon">
-          <Radio size={18} />
-          {#if jamRoom.connected}
-            <span class="rail-dot"></span>
-          {/if}
-        </span>
-        <span class="rail-label">Jam-комната</span>
-      </button>
-
-
-      <div class="rail-spacer"></div>
-      <div class="rail-divider"></div>
-
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'settings' && settingsInitialTab === 'account'}
-        onclick={() => {
-          settingsInitialTab = 'account';
-          goTab('settings');
-        }}
-        data-tip={sbProfile ? `${sbProfile.username}#${sbProfile.tag}` : 'Профиль Flowly'}
-      >
-        <span class="rail-icon">
-          {#if sbProfile?.avatar_url}
-            <img class="rail-avatar" src={sbProfile.avatar_url} alt={sbProfile.username} />
-          {:else if sbProfile}
-            <span class="rail-initial">{sbProfile.username.slice(0, 1).toUpperCase()}</span>
-          {:else}
-            <User size={18} />
-          {/if}
-        </span>
-        <span class="rail-label">{sbProfile ? sbProfile.username : 'Профиль'}</span>
-      </button>
-
-      <button
-        type="button"
-        class="rail-btn"
-        class:active={!activeArtist && activeTab === 'settings' && settingsInitialTab !== 'account'}
-        onclick={() => {
-          if (settingsInitialTab === 'account') settingsInitialTab = 'services';
-          goTab('settings');
-        }}
-        data-tip="Настройки и сервисы"
-      >
-        <span class="rail-icon"><Settings size={18} /></span>
-        <span class="rail-label">Настройки</span>
-      </button>
-    </nav>
-
-    <main class="main-area" class:has-floating-bar={activeTab !== 'details' || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist)} bind:this={mainAreaEl}>
+    <main class="main-area" class:dock-pad={(activeTab !== 'details' && activeTab !== 'playlists') || !!activeArtist || !!activeAlbumTarget} bind:this={mainAreaEl}>
       {#if sources.length > 0 && !anyEnabledServiceConnected && activeTab !== 'settings'}
         <div class="global-unauth-banner">
           <div class="global-unauth-copy">
@@ -5885,17 +6297,17 @@
           artistName={activeArtist}
           initialAlbum={activeAlbumTarget?.artist === activeArtist ? activeAlbumTarget.albumTitle : null}
           currentTrackId={player.current_track?.id ?? null}
+          isPlaying={player.is_playing}
           {likedIds}
           {enabledSources}
-          onBack={() => {
-            setTabDirection(-1);
-            saveCurrentScroll();
-            activeArtist = null;
-            restoreScroll(activeTab);
-          }}
+          {localPlaylists}
+          {audioProxyPort}
+          onBack={handleNavBack}
           onPlayTrack={handlePlayTrack}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
+          onPlayNext={handlePlayNext}
+          onAddToPlaylist={handleAddToPlaylist}
           onStartWave={(seed) => void handleStartWave(null, [seed])}
         />
       {/if}
@@ -5903,16 +6315,19 @@
       {#if !jamRoom.connected && !activeArtist && activeTab === 'library'}
         <LibraryView
           currentTrackId={player.current_track?.id ?? null}
+          isPlaying={player.is_playing}
           {localPlaylists}
           {likedIds}
           {enabledSources}
           {authStatuses}
+          {audioProxyPort}
           onPlayTrack={handlePlayTrack}
           onAddToPlaylist={handleAddToPlaylist}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
           onOpenAlbum={handleOpenAlbum}
           onOpenTrack={handleOpenTrack}
+          onPlayNext={handlePlayNext}
           onOpenAuth={() => {
             settingsInitialTab = 'services';
             goTab('settings');
@@ -5923,15 +6338,29 @@
       {#if !jamRoom.connected && !activeArtist && activeTab === 'search'}
         <SearchView
           initialQuery={quickSearch}
+          initialTypeFilter={searchTypeFilter}
+          initialSourceFilter={searchSourceFilter}
           active={!activeArtist && activeTab === 'search'}
+          currentTrackId={player.current_track?.id ?? null}
+          isPlaying={player.is_playing}
           {enabledSources}
           {authStatuses}
           {likedIds}
           localLibrary={searchLocalLibrary}
+          playlists={playlists.filter((p) => !p.source || enabledSources.includes(p.source))}
+          {localPlaylists}
+          onStateChange={(st) => {
+            quickSearch = st.query;
+            searchTypeFilter = st.typeFilter;
+            searchSourceFilter = st.sourceFilter;
+          }}
           onPlayTrack={handlePlayTrack}
+          onPlayNext={handlePlayNext}
+          onAddToPlaylist={handleAddToPlaylist}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
           onOpenAlbum={handleOpenAlbum}
+          onOpenPlaylist={handleOpenPlaylist}
           onOpenTrack={handleOpenTrack}
           onOpenAuth={() => {
             settingsInitialTab = 'services';
@@ -6006,82 +6435,40 @@
           onGoSettings={() => goTab('settings')}
           {audioProxyPort}
           onDuckMainAudio={(duck) => setMusicDucking(duck, 0.15)}
+          {sleepTimerSec}
+          {sleepOnTrackEnd}
+          onSetSleepTimer={setSleepTimer}
+          {ramSaverEnabled}
+          onOpenLibrary={() => goTab('library')}
+          {friendsActivityList}
+          friendsSignedIn={Boolean(sbSession)}
+          onPlayFriendTrack={playFriendTrack}
+          onOpenFriendProfile={openFriendProfile}
+          onOpenFriendsTab={openFriendsTab}
+          onOpenPlaylists={() => goTab('playlists')}
+          playlists={playlists.filter((p) => !p.source || enabledSources.includes(p.source))}
+          onOpenPlaylist={handleOpenPlaylist}
         />
       {:else if !activeArtist && activeTab === 'playlists'}
         <PlaylistsView
           playlists={playlists.filter((p) => !p.source || enabledSources.includes(p.source))}
+          {localPlaylists}
+          initialPlaylistId={activePlaylistId}
+          onSelectPlaylist={(id) => (activePlaylistId = id)}
           currentTrackId={player.current_track?.id ?? null}
           isPlaying={player.is_playing}
           {likedIds}
+          {audioProxyPort}
           onCreatePlaylist={handleCreatePlaylist}
           onPlayTrack={handlePlayTrack}
+          onPlayNext={handlePlayNext}
+          onAddToPlaylist={handleAddToPlaylist}
           onRemoveTrack={handleRemoveFromPlaylist}
           onToggleLike={handleToggleLike}
           onOpenArtist={handleOpenArtist}
           onOpenAlbum={handleOpenAlbum}
           onOpenTrack={handleOpenTrack}
         />
-      {:else if !activeArtist && activeTab === 'snippets'}
-        {#await import('./lib/components/SnippetsView.svelte') then { default: SnippetsView }}
-          <SnippetsView
-            {enabledSources}
-            {likedIds}
-            {localPlaylists}
-            volume={player.volume}
-            {audioProxyPort}
-            mainIsPlaying={player.is_playing}
-            onPauseMain={() => {
-              if (player.is_playing) void handleToggle();
-            }}
-            onPlayFullTrack={(tr, q, src) => {
-              void handlePlayTrack(tr, q, src);
-              goTab('details');
-            }}
-            onToggleLike={handleToggleLike}
-            onAddToPlaylist={handleAddToPlaylist}
-            onOpenArtist={handleOpenArtist}
-          />
-        {/await}
-      {:else if !activeArtist && activeTab === 'recap'}
-        {#await import('./lib/components/RecapView.svelte') then { default: RecapView }}
-          <RecapView
-            currentTrackId={player.current_track?.id ?? null}
-            {likedIds}
-            volume={player.volume}
-            onPlayTrack={handlePlayTrack}
-            onToggleLike={handleToggleLike}
-            onOpenArtist={handleOpenArtist}
-            onOpenAlbum={handleOpenAlbum}
-            onOpenTrack={handleOpenTrack}
-            onSaveWrappedPlaylist={saveWrappedPlaylist}
-            onEnterWrapped={handleEnterWrapped}
-            onExitWrapped={handleExitWrapped}
-          />
-        {/await}
-      {:else if !activeArtist && activeTab === 'room'}
-        {#await import('./lib/components/RoomView.svelte') then { default: RoomView }}
-          <RoomView
-            room={jamRoom}
-            inviteHint={jam.invite}
-            serverAddr={jam.serverAddr}
-            {likedTracks}
-            playlists={playlists}
-            defaultName={sbProfile?.username || sources.find((s) => s.auth.connected)?.auth.account_name || ''}
-            onCreateRoom={handleCreateRoomJam}
-            onJoinRoom={handleJoinRoomJam}
-            onLeaveRoom={jam.leaveRoom}
-            onDeleteRoom={jam.deleteRoom}
-            onUpdateTaste={jam.updateTaste}
-            onPlayTrack={jam.playTrack}
-            onTogglePlay={jam.togglePlay}
-            onSkip={jam.skip}
-            onRebuildBlend={jam.rebuildBlend}
-            onSendChat={jam.sendChat}
-            onHandoff={jam.handoff}
-            onSendReaction={jam.sendReaction}
-            reactions={jam.reactions}
-          />
-        {/await}
       {:else if !activeArtist && activeTab === 'equalizer'}
         <div class="eq-wrap tab-enter">
           {#await import('./lib/components/EqualizerPanel.svelte') then { default: EqualizerPanel }}
@@ -6100,6 +6487,52 @@
             />
           {/await}
 </div>
+      {:else if !activeArtist && activeTab === 'profile'}
+        {#await import('./lib/components/ProfileView.svelte') then { default: ProfileView }}
+          <ProfileView
+            session={sbSession}
+            profile={sbProfile}
+            {playlists}
+            currentTrack={player.current_track}
+            cloudStats={cloudStatsState}
+            {cloudSyncStatus}
+            {cloudPendingCount}
+            {cloudPendingSeconds}
+            {cloudPendingDaySeconds}
+            {cloudPendingWeekSeconds}
+            {cloudPendingMonthSeconds}
+            onSyncStatsNow={() => {
+              listeningTracker.flush();
+              if (activeCloudSync) {
+                void activeCloudSync.flushNow({ force: true }).then(() =>
+                  activeCloudSync?.refreshStats(-new Date().getTimezoneOffset()),
+                );
+              }
+            }}
+            onPlayTrack={handlePlayTrack}
+            onAuthChange={async (s, p) => {
+              sbSession = s;
+              sbProfile = p;
+              if (s) {
+                const cloud = await sb.loadCloudSettings(s).catch(() => null);
+                await applyCloudSettings(cloud);
+              }
+            }}
+            onSyncCloudSettings={async () => {
+              if (sbSession) {
+                await sb.saveCloudSettings(sbSession, buildCloudSettingsPayload());
+              }
+            }}
+            onOpenSettings={() => goTab('settings')}
+            onOpenTrack={handleOpenTrack}
+            initialTab={profileInitialTab}
+            initialFriendId={profileInitialFriendId}
+            {friendsPrivacy}
+            onFriendsPrivacyChange={async (next) => {
+              await friendsActivityMgr.updatePrivacy(next);
+            }}
+          />
+        {/await}
       {:else if !activeArtist && activeTab === 'settings'}
         {#await import('./lib/components/SettingsView.svelte') then { default: SettingsView }}
           <SettingsView
@@ -6111,6 +6544,7 @@
             }}
             onOpenGuide={() => (showOnboarding = true)}
             onOpenWhatsNew={() => (showWhatsNewModal = true)}
+            onOpenProfile={() => goTab('profile')}
 
             {activityConfig}
             onActivityConfigChange={updateActivityConfig}
@@ -6136,6 +6570,10 @@
             onUseCustomBgMode={() => selectBgMode('custom-image')}
             {sbSession}
             {sbProfile}
+            {friendsPrivacy}
+            onFriendsPrivacyChange={async (next) => {
+              await friendsActivityMgr.updatePrivacy(next);
+            }}
             currentTrack={player.current_track}
             onPlayTrack={handlePlayTrack}
             onAuthChange={async (s, p) => {
@@ -6159,8 +6597,12 @@
         {#await import('./lib/components/TrendsView.svelte') then { default: TrendsView }}
           <TrendsView
             currentTrackId={player.current_track?.id ?? null}
+            isPlaying={player.is_playing}
             {likedIds}
+            {localPlaylists}
             onPlayTrack={handlePlayTrack}
+            onPlayNext={handlePlayNext}
+            onAddToPlaylist={handleAddToPlaylist}
             onOpenArtist={handleOpenArtist}
             onOpenAlbum={handleOpenAlbum}
             onToggleLike={handleToggleLike}
@@ -6347,163 +6789,27 @@
 </div>
 </div>
   </RadixDialog>
-
-  <!-- Парящий мини-плеер (скрыт на главном экране Details, чтобы не дублировать контролы) -->
-  {#if activeTab !== 'details' || (bgMode === 'dynamic-lyrics' && focusMode && !activeArtist)}
-    <footer class="player-bar">
-      <div class="pb-top">
-        <button type="button" class="np-left" onclick={() => (activeTab = 'details')}>
-          {#if player.current_track}
-            {@const barTrack = visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 ? visualTransition.toTrack : player.current_track}
-            {@const barTextOpacity = visualTransition.active && visualTransition.toTrack
-              ? (visualTransition.progress < 0.36 ? 1 : visualTransition.progress < 0.5 ? Math.max(0, 1 - (visualTransition.progress - 0.36) / 0.14) : visualTransition.progress < 0.64 ? Math.max(0, (visualTransition.progress - 0.5) / 0.14) : 1)
-              : 1}
-            <div style="position: relative; width: 40px; height: 40px; flex-shrink: 0;">
-              <img
-                src={player.current_track.artwork}
-                alt={player.current_track.title}
-                style={visualTransition.active && visualTransition.toTrack?.artwork
-                  ? `position: absolute; inset: 0; opacity: ${Math.max(0, 1 - visualTransition.progress)}; will-change: opacity;`
-                  : ''}
-              />
-              {#if visualTransition.active && visualTransition.toTrack?.artwork}
-                <img
-                  src={visualTransition.toTrack.artwork}
-                  alt={visualTransition.toTrack.title}
-                  style={`position: absolute; inset: 0; opacity: ${Math.max(0, Math.min(1, visualTransition.progress))}; will-change: opacity;`}
-                />
-              {/if}
-            </div>
-            <div class="np-text" style={`opacity: ${barTextOpacity}; will-change: opacity;`}>
-              <div class="np-title"><MarqueeText text={barTrack.title} paused={ramSaverEnabled} /></div>
-              <div class="np-sub">
-                <span>{barTrack.artist}</span>
-                {#if enabledSources.length > 1 || barTrack.source === 'local'}
-                  <SourceBadge source={barTrack.source} showLabel={false} />
-                {/if}
-                {#if behavior.censorBadge && censorReplacedNow}
-                  <MicroBadge
-                    tone="emerald"
-                    size="sm"
-                    dot
-                    title="Оригинал заменён на версию без цензуры из FckCensorData"
-                  >
-                    Без цензуры
-                  </MicroBadge>
-                {:else if behavior.censorBadge && censorAvailableNow}
-                  <MicroBadge
-                    size="sm"
-                    muted
-                    title="Играет версия с цензурой. Без цензуры доступна в базе FckCensorData — включи обход в настройках"
-                  >
-                    С цензурой
-                  </MicroBadge>
-                {/if}
-                <AiBadge show={behavior.aiLabels && isAiTrack(player.current_track.id)} />
-</div>
-</div>
-          {:else}
-            <div class="np-empty">Не выбрано</div>
-          {/if}
-        </button>
-
-        <div class="np-core">
-          {#if player.current_track}
-            {@const isLiked = likedIds.has(player.current_track.id)}
-            <button
-              type="button"
-              class="c-btn"
-              class:liked-btn={isLiked}
-              onclick={() => player.current_track && handleToggleLike(player.current_track)}
-              aria-label="Нравится"
-              title="Нравится"
-            >
-              <Heart size={15} fill={isLiked ? 'currentColor' : 'none'} />
-            </button>
-          {/if}
-          <button
-            type="button"
-            class="c-btn"
-            class:active={playbackModeInfo.active}
-            onclick={cyclePlaybackMode}
-            title="Режим: {playbackModeInfo.label}"
-            aria-label="Режим воспроизведения"
-          >
-            {#if player.order_mode === 'smartMix'}
-              <Sparkles size={14} />
-            {:else if player.shuffle || player.order_mode === 'shuffle'}
-              <Shuffle size={14} />
-            {:else if player.repeat === 'one'}
-              <Repeat1 size={14} />
-            {:else}
-              <Repeat size={14} />
-            {/if}
-          </button>
-          <button type="button" class="c-btn" onclick={handlePrev} aria-label="Previous">
-            <SkipBack size={16} />
-          </button>
-          <button type="button" class="play-btn" onclick={handleToggle} aria-label="Play / Pause">
-            {#if player.is_playing}
-              <Pause size={15} fill="currentColor" />
-            {:else}
-              <Play size={15} fill="currentColor" />
-            {/if}
-          </button>
-          <button type="button" class="c-btn" onclick={() => handleNext(true)} aria-label="Next">
-            <SkipForward size={16} />
-          </button>
-</div>
-
-        <div class="np-right">
-          <button
-            type="button"
-            class="c-btn"
-            onclick={() => goTab('equalizer')}
-            title="Эквалайзер"
-            aria-label="Эквалайзер"
-          >
-            <Sliders size={14} />
-          </button>
-          <div class="vol-wrap">
-            {#if player.volume === 0}
-              <VolumeX size={15} />
-            {:else}
-              <Volume2 size={15} />
-            {/if}
-            <RadixSlider
-              value={player.volume}
-              min={0}
-              max={100}
-              step={1}
-              ariaLabel="Громкость"
-              onValueChange={handleVolumeVal}
-            />
-            <span class="vol-pct">{player.volume}%</span>
-</div>
-</div>
-</div>
-
-      <div class="seek-row">
-        <span>{formatTime(Math.min(Math.floor(player.position_sec), (visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100))}</span>
-        <RadixSlider
-          value={Math.min(Math.floor(player.position_sec), (visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100)}
-          min={0}
-          max={(visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0)) || 100}
-          step={1}
-          disabled={!player.current_track}
-          ariaLabel="Позиция трека"
-          onValueChange={handleSeekVal}
-        />
-        <span>{formatTime(visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5 && visualTransition.toTrack.duration > 0 ? visualTransition.toTrack.duration : (player.current_track?.duration ?? 0))}</span>
-</div>
-    </footer>
-  {/if}
       </div>
+
+  <SilkFloatingDock
+    {activeTab}
+    {activeArtist}
+    jamConnected={jamRoom.connected}
+    profile={sbProfile}
+    hidden={miniMode || (focusMode && !activeArtist && activeTab === 'details')}
+    onSelectTab={(tab: DockTab) => {
+      if (tab === 'settings' && settingsInitialTab === 'account') {
+        settingsInitialTab = 'services';
+      }
+      goTab(tab);
+    }}
+  />
 
   <CommandPalette
     open={showCommandPalette}
     {likedTracks}
     {playlists}
+    {enabledSources}
     sleepActive={sleepTimerSec !== null || sleepOnTrackEnd}
     {ramSaverEnabled}
     onClose={() => (showCommandPalette = false)}
@@ -6513,60 +6819,14 @@
     onToggleMiniMode={() => void toggleMiniMode()}
     onSetSleepTimer={(m) => setSleepTimer(m)}
     onToggleRamSaver={() => updateRamSaver(!ramSaverEnabled)}
+    onOpenArtist={(artist) => handleOpenArtist(artist)}
+    onOpenAlbum={(artist, album) => handleOpenAlbum(artist, album)}
+    onOpenPlaylist={(plId) => handleOpenPlaylist(plId)}
     onSearchQuery={(q) => {
       quickSearch = q;
       goTab('search');
     }}
   />
-
-  {#if showWrappedInvite && globalWrappedRecap}
-    {@const wArt = globalWrappedRecap.topTracks[0]?.track.artwork || globalWrappedRecap.topArtists[0]?.artwork}
-    <div class="wrapped-invite-backdrop" role="dialog" aria-modal="true" aria-label="Итоги года">
-      <div class="wrapped-invite-card">
-        <div class="wi-aura"></div>
-        {#if wArt}
-          <img class="wi-cover" src={wArt} alt="" />
-        {/if}
-        <div class="wi-badge"><Sparkles size={12} /> ИТОГИ {new Date().getFullYear()} ГОДА</div>
-        <h3>Твой музыкальный год готов!</h3>
-        <p>{Math.max(1, Math.round(globalWrappedRecap.totalSec / 60)).toLocaleString('ru-RU')} минут музыки и твои главные треки уже собраны в историю.</p>
-        <div class="wi-actions">
-          <button type="button" class="wi-btn-primary" onclick={() => void openGlobalWrapped()}>Смотреть Wrapped</button>
-          <button
-            type="button"
-            class="wi-btn-ghost"
-            onclick={() => {
-              showWrappedInvite = false;
-              markWrappedSeen();
-            }}
-          >
-            Позже
-          </button>
-        </div>
-      </div>
-    </div>
-  {/if}
-
-  {#if globalWrappedRecap}
-    <WrappedStoryModal
-      open={showGlobalWrapped}
-      recap={globalWrappedRecap}
-      period="year"
-      volume={player.volume}
-      onClose={() => {
-        showGlobalWrapped = false;
-        markWrappedSeen();
-      }}
-      onPlayTrack={(t) => void handlePlayTrack(t)}
-      onOpenShareCard={() => {
-        showGlobalWrapped = false;
-        goTab('recap');
-      }}
-      onSavePlaylist={() => saveWrappedPlaylist(globalWrappedRecap!)}
-      onEnterStory={handleEnterWrapped}
-      onExitStory={handleExitWrapped}
-    />
-  {/if}
 
   {#if miniMode}
     {@const mTrack = player.current_track}
@@ -6576,8 +6836,7 @@
     <div
       class="mini-player-shell"
       data-tauri-drag-region
-      role="region"
-      aria-label="Мини-плеер"
+      role="presentation"
       onmousedown={(e) => {
         if (e.button === 0 && api.isTauri() && !(e.target as HTMLElement)?.closest('button, a, input')) {
           void getCurrentWindow().startDragging();
@@ -6592,7 +6851,7 @@
         {/if}
       </div>
       <div class="mini-info" data-tauri-drag-region>
-        <div class="mini-title">{mTrack?.title || 'Ничего не играет'}</div>
+        <div class="mini-title">{mTrack ? formatTrackTitle(mTrack) : 'Ничего не играет'}</div>
         <div class="mini-artist">{mTrack?.artist || 'Flowly'}</div>
         {#if miniLyricLine}
           <div class="mini-lyric">{miniLyricLine}</div>
@@ -6627,7 +6886,20 @@
           <Maximize2 size={13} />
         </button>
       </div>
-      <div class="mini-progress"><i style={`width: ${mPct}%`}></i></div>
+      <button
+        type="button"
+        class="mini-progress"
+        aria-label="Прогресс воспроизведения"
+        title="Нажмите для перемотки"
+        onmousedown={(e) => e.preventDefault()}
+        onclick={(e) => {
+          const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+          const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+          handleSeekVal(Math.round(ratio * mDur));
+        }}
+      >
+        <i style={`width: ${mPct}%`}></i>
+      </button>
     </div>
   {/if}
 
@@ -6644,8 +6916,13 @@
     align-items: center;
     gap: 12px;
     padding: 12px 14px 16px;
-    background: rgba(14, 14, 20, 0.94);
-    backdrop-filter: blur(22px);
+    background:
+      radial-gradient(circle at 12% 20%, color-mix(in srgb, var(--accent) 13%, transparent), transparent 60%),
+      var(--glass-bg-strong);
+    border: 1px solid var(--glass-border);
+    box-shadow: var(--glass-highlight);
+    -webkit-backdrop-filter: var(--glass-blur-heavy);
+    backdrop-filter: var(--glass-blur-heavy);
     -webkit-app-region: drag;
     user-select: none;
   }
@@ -6657,7 +6934,7 @@
   .mini-art {
     width: 56px;
     height: 56px;
-    border-radius: 10px;
+    border-radius: var(--radius-sm);
     object-fit: cover;
     box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
   }
@@ -6665,7 +6942,7 @@
   .mini-art-empty {
     display: grid;
     place-items: center;
-    background: rgba(255, 255, 255, 0.06);
+    background: var(--glass-pill-bg);
     color: var(--text-muted);
   }
 
@@ -6717,7 +6994,7 @@
     display: grid;
     place-items: center;
     cursor: pointer;
-    transition: transform 0.12s, background 0.15s, color 0.15s;
+    transition: transform var(--dur-silk-fast) var(--silk-ease), background-color var(--dur-silk-fast) var(--silk-ease), color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .mini-btn {
@@ -6728,7 +7005,7 @@
   }
 
   .mini-btn:hover {
-    background: rgba(255, 255, 255, 0.1);
+    background: var(--glass-pill-hover);
     color: var(--text-primary);
   }
 
@@ -6740,7 +7017,7 @@
     width: 32px;
     height: 32px;
     background: var(--accent);
-    color: var(--on-accent, #ffffff);
+    color: var(--on-accent, #151214);
   }
 
   .mini-play-btn:hover {
@@ -6752,8 +7029,12 @@
     left: 0;
     right: 0;
     bottom: 0;
-    height: 3px;
-    background: rgba(255, 255, 255, 0.1);
+    height: 4px;
+    border: none;
+    padding: 0;
+    cursor: pointer;
+    -webkit-app-region: no-drag;
+    background: rgba(255, 240, 236, 0.1);
   }
 
   .mini-progress i {
@@ -6823,13 +7104,12 @@
   .bg-ambient {
     inset: -60px;
     background:
-      radial-gradient(circle 420px at 50% 42%, color-mix(in srgb, var(--ambient-1) 70%, transparent) 0%, color-mix(in srgb, var(--ambient-1) 28%, transparent) 46%, transparent 76%),
-      radial-gradient(ellipse 560px 420px at 26% 28%, color-mix(in srgb, var(--ambient-2) 58%, transparent) 0%, transparent 72%),
-      radial-gradient(ellipse 520px 460px at 74% 64%, color-mix(in srgb, var(--ambient-3) 54%, transparent) 0%, transparent 74%),
-      radial-gradient(ellipse 480px 380px at 78% 24%, color-mix(in srgb, var(--ambient-4) 48%, transparent) 0%, transparent 70%),
-      radial-gradient(ellipse 460px 400px at 22% 76%, color-mix(in srgb, var(--ambient-5) 46%, transparent) 0%, transparent 72%),
+      radial-gradient(circle 480px at 50% 42%, color-mix(in srgb, var(--ambient-1) 66%, transparent) 0%, color-mix(in srgb, var(--ambient-1) 24%, transparent) 52%, transparent 82%),
+      radial-gradient(ellipse 620px 480px at 26% 28%, color-mix(in srgb, var(--ambient-2) 54%, transparent) 0%, transparent 78%),
+      radial-gradient(ellipse 580px 520px at 74% 64%, color-mix(in srgb, var(--ambient-3) 50%, transparent) 0%, transparent 80%),
+      radial-gradient(ellipse 540px 440px at 78% 24%, color-mix(in srgb, var(--ambient-4) 44%, transparent) 0%, transparent 76%),
+      radial-gradient(ellipse 520px 460px at 22% 76%, color-mix(in srgb, var(--ambient-5) 42%, transparent) 0%, transparent 78%),
       radial-gradient(circle at 50% 48%, rgba(6, 6, 9, 0) 32%, rgba(6, 6, 9, 0.82) 100%);
-    filter: blur(28px) saturate(1.85) brightness(1.18);
     opacity: 0.94;
   }
 
@@ -6841,17 +7121,15 @@
   .bg-ambient-orb {
     inset: -80px;
     background:
-      radial-gradient(circle 340px at 64% 32%, color-mix(in srgb, var(--ambient-2) 50%, transparent) 0%, transparent 70%),
-      radial-gradient(circle 320px at 34% 68%, color-mix(in srgb, var(--ambient-4) 46%, transparent) 0%, transparent 70%),
-      radial-gradient(circle 280px at 76% 72%, color-mix(in srgb, var(--ambient-5) 42%, transparent) 0%, transparent 72%),
-      radial-gradient(circle 300px at 28% 32%, color-mix(in srgb, var(--ambient-1) 44%, transparent) 0%, transparent 70%);
-    filter: blur(24px) saturate(1.9) brightness(1.2);
-    opacity: 0.6;
-    mix-blend-mode: screen;
+      radial-gradient(circle 380px at 64% 32%, color-mix(in srgb, var(--ambient-2) 48%, transparent) 0%, transparent 76%),
+      radial-gradient(circle 360px at 34% 68%, color-mix(in srgb, var(--ambient-4) 44%, transparent) 0%, transparent 76%),
+      radial-gradient(circle 320px at 76% 72%, color-mix(in srgb, var(--ambient-5) 40%, transparent) 0%, transparent 78%),
+      radial-gradient(circle 340px at 28% 32%, color-mix(in srgb, var(--ambient-1) 42%, transparent) 0%, transparent 76%);
+    opacity: 0.45;
   }
 
   .bg-ambient-orb.playing {
-    opacity: 0.85;
+    opacity: 0.62;
     animation: ambient-drift-b 15s ease-in-out infinite alternate;
   }
 
@@ -6883,27 +7161,35 @@
 
   .bg-vibe-wrap {
     overflow: hidden;
+    background: var(--bg-graphite, #0d0b0c);
   }
 
   .bg-vibe-img {
     position: absolute;
-    inset: -24px;
-    width: calc(100% + 48px);
-    height: calc(100% + 48px);
+    inset: -40px;
+    width: calc(100% + 80px);
+    height: calc(100% + 80px);
     object-fit: cover;
-    filter: blur(18px) saturate(1.18) brightness(0.58);
-    opacity: 0.64;
-    transform: scale(1.04);
+    filter: blur(30px) saturate(1.22) brightness(0.62);
+    opacity: 0.78;
+    transform: scale(1.06);
   }
 
   .bg-vibe-scrim {
     position: absolute;
     inset: 0;
-    background: radial-gradient(circle at 50% 44%, rgba(7, 8, 13, 0.24) 0%, rgba(7, 8, 13, 0.58) 72%, rgba(7, 8, 13, 0.78) 100%);
+    background: radial-gradient(
+      ellipse 85% 80% at 50% 42%,
+      rgba(13, 11, 12, 0.12) 0%,
+      rgba(13, 11, 12, 0.42) 65%,
+      rgba(13, 11, 12, 0.68) 100%
+    );
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .bg-ambient.playing {
+    .bg-ambient.playing,
+    .bg-ambient-orb.playing,
+    .bg-custom-img.motion {
       animation: none;
     }
   }
@@ -6956,166 +7242,61 @@
     position: relative;
     z-index: 20;
     flex-shrink: 0;
-    height: clamp(50px, 5.4vh, 60px);
-    padding: 0 16px 0 18px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: rgba(11, 11, 14, 0.88);
+    height: clamp(50px, 5.4vh, 56px);
+    padding: 0 14px 0 18px;
+    border-bottom: none;
+    background: linear-gradient(180deg, rgba(13, 11, 12, 0.42) 0%, rgba(13, 11, 12, 0.12) 72%, transparent 100%);
     display: grid;
-    grid-template-columns: clamp(190px, 18vw, 270px) 1fr clamp(190px, 18vw, 270px);
+    grid-template-columns: 1fr auto 1fr;
     align-items: center;
-    gap: 14px;
+    gap: 12px;
+    transition: background-color var(--dur-silk-base) var(--silk-ease);
+  }
+
+  .shell.list-tab .topbar {
+    background: linear-gradient(180deg, rgba(13, 11, 12, 0.34) 0%, rgba(13, 11, 12, 0.08) 72%, transparent 100%);
+  }
+
+  .bg-collection-atmo {
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 490px;
+    pointer-events: none;
+    z-index: 0;
+    background:
+      radial-gradient(ellipse 68% 76% at 24% 16%, color-mix(in srgb, var(--tb-ambient, var(--accent)) 36%, transparent), transparent 72%),
+      radial-gradient(ellipse 56% 68% at 64% 12%, color-mix(in srgb, var(--tb-ambient-2, var(--ambient-2)) 24%, transparent), transparent 70%),
+      radial-gradient(ellipse 52% 60% at 88% 30%, color-mix(in srgb, var(--tb-ambient-3, var(--ambient-3)) 16%, transparent), transparent 72%);
+    mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.98) 0%, rgba(0, 0, 0, 0) 100%);
+    -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.98) 0%, rgba(0, 0, 0, 0) 100%);
   }
 
   /* В Jam-комнате поиск скрыт — окно контролов прижимается к правому краю */
   .topbar.jam-lock {
-    grid-template-columns: clamp(190px, 18vw, 270px) 1fr;
+    grid-template-columns: 1fr auto;
+  }
+
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 14px;
+    min-width: 0;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 10px;
-    font-size: clamp(14.5px, 1.1vw, 17px);
+    gap: 9px;
+    font-family: var(--font-display, var(--ui-font));
+    font-size: clamp(14px, 1.05vw, 15.5px);
     font-weight: 700;
     letter-spacing: -0.02em;
     color: var(--text-primary);
+    flex-shrink: 0;
   }
 
   .brand-name {
-    background: linear-gradient(135deg, #ffffff 30%, color-mix(in srgb, var(--accent) 65%, #ffffff));
-    -webkit-background-clip: text;
-    -webkit-background-clip: text;
-    background-clip: text;
-    color: transparent;
-  }
-
-  .wrapped-pill {
-    margin-left: 4px;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(244, 168, 150, 0.42);
-    background: linear-gradient(135deg, rgba(52, 211, 153, 0.16), rgba(244, 168, 150, 0.18));
-    color: #f4a896;
-    font-size: 11px;
-    font-weight: 700;
-    cursor: pointer;
-    transition: transform 140ms ease, filter 140ms ease;
-  }
-
-  .wrapped-pill:hover {
-    transform: translateY(-1px);
-    filter: brightness(1.12);
-  }
-
-  .wrapped-invite-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 92;
-    background: rgba(6, 7, 11, 0.76);
-    backdrop-filter: blur(14px);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
-    animation: popover-in 200ms cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .wrapped-invite-card {
-    position: relative;
-    overflow: hidden;
-    width: min(380px, 92vw);
-    padding: 26px 24px 22px;
-    border-radius: 22px;
-    background: #15161c;
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    box-shadow: 0 28px 80px rgba(0, 0, 0, 0.72);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-    gap: 10px;
-  }
-
-  .wi-aura {
-    position: absolute;
-    inset: -30%;
-    pointer-events: none;
-    background:
-      radial-gradient(circle at 25% 20%, rgba(52, 211, 153, 0.32), transparent 55%),
-      radial-gradient(circle at 80% 75%, rgba(244, 168, 150, 0.28), transparent 55%);
-    filter: blur(28px);
-  }
-
-  .wi-cover {
-    position: relative;
-    width: 108px;
-    height: 108px;
-    border-radius: 16px;
-    object-fit: cover;
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.5);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-  }
-
-  .wi-badge {
-    position: relative;
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 10.5px;
-    font-weight: 800;
-    letter-spacing: 0.08em;
-    color: #f4a896;
-    margin-top: 4px;
-  }
-
-  .wrapped-invite-card h3 {
-    position: relative;
-    margin: 0;
-    font-size: 21px;
-    font-weight: 800;
-    color: #fff;
-  }
-
-  .wrapped-invite-card p {
-    position: relative;
-    margin: 0;
-    font-size: 13px;
-    line-height: 1.45;
-    color: var(--text-secondary);
-  }
-
-  .wi-actions {
-    position: relative;
-    display: flex;
-    gap: 8px;
-    margin-top: 6px;
-    width: 100%;
-  }
-
-  .wi-btn-primary {
-    flex: 1;
-    padding: 10px 14px;
-    border-radius: 999px;
-    border: none;
-    background: #f4a896;
-    color: #141418;
-    font-size: 13px;
-    font-weight: 800;
-    cursor: pointer;
-  }
-
-  .wi-btn-ghost {
-    padding: 10px 14px;
-    border-radius: 999px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-secondary);
-    font-size: 13px;
-    font-weight: 600;
-    cursor: pointer;
+    color: var(--text-primary);
   }
 
   .ota-pill {
@@ -7133,21 +7314,39 @@
   .top-search {
     justify-self: center;
     width: 100%;
-    max-width: clamp(360px, 32vw, 520px);
+    max-width: clamp(300px, 26vw, 400px);
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: 9px;
     padding: 6px 12px;
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--accent) 4%, rgba(255, 245, 242, 0.036));
+    border: 1px solid color-mix(in srgb, var(--accent) 10%, rgba(255, 240, 236, 0.05));
     color: var(--text-secondary);
-    transition: border-color 140ms ease, background-color 140ms ease;
+    cursor: pointer;
+    text-align: left;
+    transition: border-color var(--dur-silk-fast) var(--silk-ease), background-color var(--dur-silk-fast) var(--silk-ease);
   }
 
-  .top-search:focus-within {
-    background: rgba(255, 255, 255, 0.065);
-    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+  .top-search:hover,
+  :global(html[data-input-modality='keyboard']) .top-search:focus-visible {
+    background: color-mix(in srgb, var(--accent) 8%, rgba(255, 245, 242, 0.055));
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+
+  .top-search-text {
+    flex: 1;
+    min-width: 0;
+    font-size: clamp(12.5px, 0.92vw, 14px);
+    color: var(--text-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .top-search-text.has-query {
+    color: var(--text-primary);
   }
 
   .search-kbd {
@@ -7156,9 +7355,9 @@
     font-size: 10px;
     font-weight: 600;
     color: var(--text-muted);
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 5px;
+    background: rgba(255, 245, 242, 0.045);
+    border: 1px solid rgba(255, 240, 236, 0.065);
+    border-radius: 6px;
     padding: 1px 6px;
     pointer-events: none;
   }
@@ -7368,15 +7567,6 @@
     color: var(--text-primary);
   }
 
-  .top-search input {
-    width: 100%;
-    border: none;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: clamp(12.5px, 0.92vw, 14px);
-    outline: none;
-  }
-
   .win-btn.sleep-btn.active {
     color: var(--text-primary);
     background: rgba(255, 255, 255, 0.09);
@@ -7405,11 +7595,17 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .win-controls {
+  .topbar-right {
     justify-self: end;
     display: flex;
     align-items: center;
-    gap: 5px;
+    gap: 10px;
+  }
+
+  .win-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .win-btn {
@@ -7442,177 +7638,15 @@
     display: flex;
   }
 
-  .icon-rail {
-    position: relative;
-    z-index: 20;
-    width: clamp(60px, 4.5vw, 68px);
-    flex-shrink: 0;
-    border-right: 1px solid var(--glass-border);
-    background: var(--glass-bg-strong);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    padding: 10px 9px;
-    display: flex;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 5px;
-    transition: width 0.2s cubic-bezier(0.22, 1, 0.36, 1);
-  }
-
-  .icon-rail.expanded {
-    width: clamp(196px, 14.5vw, 226px);
-  }
-
-  .rail-divider {
-    height: 1px;
-    margin: 4px 6px;
-    background: rgba(255, 255, 255, 0.07);
-    flex-shrink: 0;
-  }
-
-  .rail-btn {
-    position: relative;
-    width: 100%;
-    height: clamp(38px, 3vw, 42px);
-    border-radius: 10px;
-    border: none;
-    outline: none;
-    background: transparent;
-    color: var(--text-secondary);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 0;
-    padding: 0;
-    cursor: pointer;
-    transition: background 0.14s ease, color 0.14s ease, transform 0.12s ease;
-  }
-
-  .icon-rail.expanded .rail-btn {
-    justify-content: flex-start;
-    gap: 11px;
-    padding: 0 11px;
-  }
-
-  .rail-btn:focus {
-    outline: none;
-  }
-
-  .rail-btn:focus-visible {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
-  }
-
-  .rail-btn:hover {
-    background: rgba(255, 255, 255, 0.07);
-    color: var(--text-primary);
-  }
-
-  .rail-btn:active {
-    transform: scale(0.97);
-  }
-
-  .rail-btn.active {
-    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.04));
-    color: var(--accent-text, var(--accent));
-  }
-
-  .rail-btn.active::before {
-    content: '';
-    position: absolute;
-    left: -9px;
-    top: 9px;
-    bottom: 9px;
-    width: 3px;
-    border-radius: 0 4px 4px 0;
-    background: var(--accent);
-    box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 70%, transparent);
-  }
-
-  .rail-toggle {
-    color: var(--text-muted);
-    height: 32px;
-  }
-
-  .rail-icon {
-    position: relative;
-    width: 20px;
-    height: 20px;
-    display: grid;
-    place-items: center;
-    flex-shrink: 0;
-  }
-
-  .rail-label {
-    display: none;
-    font-size: clamp(12.5px, 0.92vw, 13.5px);
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .icon-rail.expanded .rail-label {
-    display: block;
-  }
-
-  .icon-rail:not(.expanded) .rail-btn[data-tip]:hover::after {
-    content: attr(data-tip);
-    position: absolute;
-    left: calc(100% + 10px);
-    top: 50%;
-    transform: translateY(-50%);
-    padding: 5px 10px;
-    border-radius: 8px;
-    background: rgba(18, 18, 24, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.12);
-    color: var(--text-primary);
-    font-size: 11.5px;
-    font-weight: 600;
-    white-space: nowrap;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
-    pointer-events: none;
-    z-index: 60;
-  }
-
-  .rail-dot {
-    position: absolute;
-    top: -2px;
-    right: -3px;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: #10b981;
-    box-shadow: 0 0 8px #10b981;
-  }
-
-  .rail-avatar {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    object-fit: cover;
-  }
-
-  .rail-initial {
-    width: 24px;
-    height: 24px;
-    border-radius: 50%;
-    background: var(--accent);
-    color: #0b0b0e;
-    font-size: 11px;
-    font-weight: 800;
-    display: grid;
-    place-items: center;
-  }
-
-  .rail-spacer {
-    flex: 1;
-  }
-
   .main-area {
     flex: 1;
     min-width: 0;
     min-height: 0;
     overflow-y: auto;
+  }
+
+  .main-area.dock-pad {
+    padding-bottom: 104px;
   }
 
   .global-unauth-banner {
@@ -7668,165 +7702,171 @@
     padding: 20px 28px;
   }
 
-  .main-area.has-floating-bar {
-    padding-bottom: 108px;
+  .tb-mini-player {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    height: 34px;
+    width: clamp(236px, 21vw, 286px);
+    padding: 0 8px 2px 5px;
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--accent) 10%, rgba(255, 240, 236, 0.05));
+    background: color-mix(in srgb, var(--accent) 4%, rgba(255, 245, 242, 0.036));
+    overflow: visible;
+    flex-shrink: 0;
+    transition: border-color var(--dur-silk-fast) var(--silk-ease), background-color var(--dur-silk-fast) var(--silk-ease);
   }
 
-  .player-bar {
-    position: fixed;
-    left: calc(50% + 28px);
-    bottom: 16px;
-    transform: translateX(-50%);
-    z-index: 40;
-    width: min(clamp(820px, 64vw, 1080px), calc(100vw - 104px));
-    padding: 11px 18px 9px;
-    border-radius: 18px;
+  .tb-mini-track {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    padding: 0;
+    border-radius: 7px;
+    cursor: pointer;
+    text-align: left;
+    outline: none;
+  }
+
+  .tb-mini-track:focus,
+  .tb-c-btn:focus,
+  .tb-play-btn:focus,
+  .tb-mini-progress:focus {
+    outline: none;
+  }
+
+  .tb-mini-art {
+    width: 26px;
+    height: 26px;
+    border-radius: 6px;
+    object-fit: cover;
+    flex-shrink: 0;
+    display: grid;
+    place-items: center;
+    background: rgba(255, 245, 242, 0.06);
+    transition: opacity 180ms var(--silk-ease, ease);
+  }
+
+  .tb-mini-title {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+    flex: 1;
+    transition: opacity 180ms var(--silk-ease, ease), color 180ms var(--silk-ease, ease);
+  }
+
+  .tb-mini-controls {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+    flex-shrink: 0;
+  }
+
+  .tb-c-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    outline: none;
+    transition: background-color 140ms var(--silk-ease, ease), color 140ms var(--silk-ease, ease);
+  }
+
+  .tb-c-btn:hover,
+  .tb-c-btn.active {
+    background: rgba(255, 245, 242, 0.08);
+    color: var(--text-primary);
+  }
+
+  .tb-play-btn {
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    border: none;
+    background: transparent;
+    color: var(--accent-text, var(--accent));
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    outline: none;
+    transition: background-color 140ms var(--silk-ease, ease), transform 140ms var(--silk-ease, ease), filter 140ms var(--silk-ease, ease);
+  }
+
+  .tb-play-btn:hover {
+    background: rgba(255, 245, 242, 0.08);
+    filter: brightness(1.1);
+  }
+
+  .tb-vol-wrap {
+    position: relative;
+  }
+
+  .tb-vol-popover {
+    position: absolute;
+    top: calc(100% + 10px);
+    right: 0;
+    z-index: 60;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: var(--radius-md);
     border: 1px solid var(--glass-border);
     background: var(--glass-bg-strong);
     -webkit-backdrop-filter: var(--glass-blur-heavy);
     backdrop-filter: var(--glass-blur-heavy);
-    box-shadow:
-      0 18px 48px rgba(0, 0, 0, 0.58),
-      var(--glass-highlight);
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
+    box-shadow: var(--glass-highlight), 0 14px 36px rgba(0, 0, 0, 0.55);
+    width: 148px;
+    animation: popover-in var(--dur-silk-fast) var(--silk-ease);
   }
 
-  .pb-top {
-    display: grid;
-    grid-template-columns: 1fr auto 1fr;
-    align-items: center;
-    gap: 14px;
-  }
-
-  .np-left {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    min-width: 0;
-    cursor: pointer;
-    border: none;
-    background: transparent;
-    text-align: left;
-    color: inherit;
-    padding: 0;
-  }
-
-  .np-left img {
-    width: 40px;
-    height: 40px;
-    border-radius: 6px;
-    object-fit: cover;
-  }
-
-  .np-text {
-    min-width: 0;
-  }
-
-  .np-title {
-    font-size: 12px;
-    font-weight: 600;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .np-sub {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    font-size: 11px;
-    color: var(--text-secondary);
-  }
-
-  .np-empty {
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .np-core {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 10px;
-  }
-
-  .c-btn {
-    border: none;
-    background: transparent;
-    color: var(--text-secondary);
-    cursor: pointer;
-    display: grid;
-    place-items: center;
-    padding: 4px;
-    transition: color 130ms ease, transform 120ms ease;
-  }
-
-  .c-btn:hover,
-  .c-btn.active {
-    color: var(--accent-text, var(--accent));
-  }
-
-  .c-btn.liked-btn {
-    color: var(--accent-text, var(--accent));
-  }
-
-  .play-btn {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
-    border: none;
-    background: var(--text-primary);
-    color: var(--bg-graphite);
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-    transition: transform 120ms ease;
-  }
-
-  .play-btn:hover {
-    transform: scale(1.06);
-  }
-
-  .seek-row {
-    width: 100%;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    font-size: 10px;
-    color: var(--text-muted);
-    font-variant-numeric: tabular-nums;
-  }
-
-  .seek-row :global(.rx-slider-root) {
+  .tb-vol-popover :global(.rx-slider-root) {
     flex: 1;
   }
 
-  .np-right {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    gap: 8px;
-  }
-
-  .vol-wrap {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    color: var(--text-secondary);
-  }
-
-  .vol-pct {
-    font-size: 10.5px;
+  .tb-vol-pct {
+    font-size: 11px;
     color: var(--text-muted);
     font-variant-numeric: tabular-nums;
-    min-width: 28px;
+    min-width: 26px;
     text-align: right;
   }
 
-  .vol-wrap :global(.rx-slider-root) {
-    width: 78px;
+  .tb-mini-progress {
+    position: absolute;
+    left: 8px;
+    right: 8px;
+    bottom: 0;
+    height: 2px;
+    border: none;
+    padding: 0;
+    background: rgba(255, 245, 242, 0.1);
+    border-radius: 999px;
+    overflow: hidden;
+    cursor: pointer;
+    outline: none;
+  }
+
+  .tb-mini-progress-fill {
+    display: block;
+    height: 100%;
+    background: var(--accent-text, var(--accent));
+    border-radius: 999px;
+    transition: width 150ms linear;
   }
 
   .about-close {
@@ -7869,12 +7909,12 @@
   .update-icon-badge {
     width: 40px;
     height: 40px;
-    border-radius: 12px;
+    border-radius: var(--radius-md);
     display: grid;
     place-items: center;
-    background: linear-gradient(135deg, rgba(99, 102, 241, 0.28), rgba(168, 85, 247, 0.24));
-    border: 1px solid rgba(129, 140, 248, 0.35);
-    color: #c7d2fe;
+    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 240, 236, 0.04));
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, transparent);
+    color: var(--accent-text, var(--accent));
     flex-shrink: 0;
   }
 
@@ -7888,7 +7928,9 @@
 
   .update-head h3 {
     margin: 2px 0 0;
+    font-family: var(--font-display);
     font-size: 17px;
+    font-weight: 600;
     color: var(--text-primary);
   }
 
@@ -7994,15 +8036,6 @@
     color: var(--text-primary);
   }
 
-  .update-close-btn:focus-visible,
-  .update-lang-switch button:focus-visible,
-  .update-gh-link:focus-visible,
-  .update-later-btn:focus-visible,
-  .update-now-btn:focus-visible {
-    outline: 2px solid var(--accent, #818cf8);
-    outline-offset: 2px;
-  }
-
   .update-progress-wrap {
     display: flex;
     flex-direction: column;
@@ -8019,15 +8052,15 @@
   .update-progress-track {
     height: 6px;
     border-radius: 999px;
-    background: rgba(255, 255, 255, 0.08);
+    background: rgba(255, 240, 236, 0.08);
     overflow: hidden;
   }
 
   .update-progress-fill {
     height: 100%;
     border-radius: 999px;
-    background: linear-gradient(90deg, var(--accent, #6366f1), #a855f7);
-    transition: width 0.2s ease;
+    background: var(--accent);
+    transition: width var(--dur-silk-base) var(--silk-ease);
   }
 
   .update-progress-fill.indeterminate {
@@ -8066,28 +8099,29 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 14px;
-    border-radius: 9px;
+    padding: 8px 16px;
+    border-radius: 999px;
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
     border: 1px solid transparent;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), filter var(--dur-silk-fast) var(--silk-ease);
   }
 
   .update-later-btn {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--glass-pill-bg);
     border-color: var(--border-subtle);
     color: var(--text-secondary);
   }
 
   .update-later-btn:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--glass-pill-hover);
     color: var(--text-primary);
   }
 
   .update-now-btn {
-    background: var(--accent, #6366f1);
-    color: var(--on-accent, #ffffff);
+    background: var(--accent);
+    color: var(--on-accent, #151214);
   }
 
   .update-now-btn:hover:not(:disabled) {

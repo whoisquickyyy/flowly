@@ -13,9 +13,12 @@
 </script>
 
 <script lang="ts">
-  import { Play, Plus, ExternalLink, Heart, Search, FolderPlus, RefreshCw, X, LayoutGrid, List, Shuffle } from 'lucide-svelte';
+  import { Play, Plus, ExternalLink, Heart, Search, FolderPlus, RefreshCw, X, LayoutGrid, List, Shuffle, Disc3 } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import AiBadge from './AiBadge.svelte';
+  import ArtistLinks from './ArtistLinks.svelte';
+  import AlbumPage from './AlbumPage.svelte';
+  import { formatTrackTitle } from '../trackTitle';
   import { behavior } from '../behavior.svelte';
   import { scheduleHoverPreload, cancelHoverPreload } from '../hoverPreload';
   import { ensureAiTracks, isAiTrack } from '../aiTag.svelte';
@@ -25,10 +28,12 @@
 
   interface Props {
     currentTrackId: string | null;
+    isPlaying?: boolean;
     localPlaylists: Playlist[];
     likedIds?: Set<string>;
     enabledSources?: SourceKind[];
     authStatuses?: AuthStatus[];
+    audioProxyPort?: number;
     onPlayTrack: (
       track: Track,
       queue?: Track[],
@@ -40,31 +45,37 @@
     onOpenArtist?: (artist: string) => void;
     onOpenAlbum?: (artist: string, albumTitle: string) => void;
     onOpenTrack?: (track: Track) => void;
+    onPlayNext?: (track: Track) => void;
     onOpenAuth?: () => void;
   }
 
   let {
     currentTrackId,
+    isPlaying = true,
     localPlaylists,
     likedIds = new Set(),
     enabledSources = ['yandex', 'soundcloud'],
     authStatuses = [],
+    audioProxyPort = 0,
     onPlayTrack,
     onAddToPlaylist,
     onToggleLike,
     onOpenArtist,
     onOpenAlbum,
     onOpenTrack,
+    onPlayNext,
     onOpenAuth,
   }: Props = $props();
 
-  let section = $state<LibrarySection>('allTracks');
+  type LibTab = LibrarySection | 'playlists';
+  let section = $state<LibTab>('allTracks');
   let sourceFilter = $state<SourceKind | null>(null);
   let tracks = $state<Track[]>([]);
   let loading = $state(false);
   let selectedPlaylistId = $state<string>('');
   let sortMode = $state<'default' | 'title' | 'artist'>('default');
   let selectedAlbum = $state<string | null>(null);
+  let selectedPlaylist = $state<Playlist | null>(null);
   let libQuery = $state('');
   let localFolders = $state<string[]>([]);
   let scanningLocal = $state(false);
@@ -99,7 +110,17 @@
         });
       }
     }
-    return Array.from(map.values());
+    let list = Array.from(map.values());
+    const q = libQuery.trim().toLowerCase();
+    if (q) {
+      list = list.filter((a) => a.title.toLowerCase().includes(q) || a.artist.toLowerCase().includes(q));
+    }
+    if (sortMode === 'title') {
+      list = [...list].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
+    } else if (sortMode === 'artist') {
+      list = [...list].sort((a, b) => a.artist.localeCompare(b.artist, 'ru'));
+    }
+    return list;
   });
 
   const groupedArtists = $derived.by(() => {
@@ -117,15 +138,37 @@
         });
       }
     }
-    return Array.from(map.values());
+    let list = Array.from(map.values());
+    const q = libQuery.trim().toLowerCase();
+    if (q) {
+      list = list.filter((a) => a.name.toLowerCase().includes(q));
+    }
+    if (sortMode === 'title' || sortMode === 'artist') {
+      list = [...list].sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+    }
+    return list;
+  });
+
+  const filteredPlaylists = $derived.by(() => {
+    let list = localPlaylists;
+    const q = libQuery.trim().toLowerCase();
+    if (q) {
+      list = list.filter((p) => p.title.toLowerCase().includes(q));
+    }
+    if (sortMode === 'title' || sortMode === 'artist') {
+      list = [...list].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
+    }
+    return list;
   });
 
   const displayedTracks = $derived.by(() => {
     const base =
       section === 'albums' && selectedAlbum
         ? tracks.filter((t) => (t.album || 'Single') === selectedAlbum)
-        : tracks;
-    const searched = libQuery.trim() ? fuzzySearchTracks(libQuery, base, 120) : base;
+        : section === 'playlists' && selectedPlaylist
+          ? selectedPlaylist.tracks
+          : tracks;
+    const searched = libQuery.trim() ? fuzzySearchTracks(libQuery, base, 160) : base;
     if (sortMode === 'title') {
       return [...searched].sort((a, b) => a.title.localeCompare(b.title, 'ru'));
     }
@@ -138,12 +181,15 @@
   const renderedTracks = $derived(displayedTracks.slice(0, visibleLimit));
   const renderedAlbums = $derived(groupedAlbums.slice(0, visibleLimit));
   const renderedArtists = $derived(groupedArtists.slice(0, visibleLimit));
+  const renderedPlaylists = $derived(filteredPlaylists.slice(0, visibleLimit));
   const currentTotalCount = $derived(
     section === 'albums' && !selectedAlbum
       ? groupedAlbums.length
       : section === 'artists'
         ? groupedArtists.length
-        : displayedTracks.length,
+        : section === 'playlists' && !selectedPlaylist
+          ? filteredPlaylists.length
+          : displayedTracks.length,
   );
 
   function observeLoadMore(node: HTMLElement) {
@@ -169,16 +215,26 @@
     };
   }
 
-  // AI-проверка видимых треков (для меток AI)
+  // AI-проверка видимых треков (только инкрементально для новых элементов)
+  let lastAiSource: Track[] | null = null;
+  let lastAiEnd = 0;
   $effect(() => {
     if (!behavior.aiLabels) return;
-    ensureAiTracks(renderedTracks.map((t) => t.id));
+    if (displayedTracks !== lastAiSource) {
+      lastAiSource = displayedTracks;
+      lastAiEnd = 0;
+    }
+    if (renderedTracks.length <= lastAiEnd) return;
+    const slice = renderedTracks.slice(lastAiEnd);
+    lastAiEnd = renderedTracks.length;
+    ensureAiTracks(slice.map((t) => t.id));
   });
 
-  const sections: { id: LibrarySection; label: string }[] = [
+  const sections: { id: LibTab; label: string }[] = [
     { id: 'allTracks', label: 'Все треки' },
     { id: 'albums', label: 'Альбомы' },
     { id: 'artists', label: 'Исполнители' },
+    { id: 'playlists', label: 'Плейлисты' },
     { id: 'likedSongs', label: 'Любимые' },
     { id: 'recentlyPlayed', label: 'Недавние' },
     { id: 'localFiles', label: 'Локальные файлы' },
@@ -227,6 +283,10 @@
   async function load(force = false) {
     const token = ++loadToken;
     visibleLimit = 90;
+    if (section === 'playlists') {
+      loading = false;
+      return;
+    }
     if (section === 'localFiles') {
       loading = true;
       try {
@@ -262,7 +322,7 @@
           return;
         }
       }
-      if (section === 'artists') {
+      if (section === 'artists' || section === 'albums') {
         const allHit = sectionCache.get(`allTracks:${effectiveFilter ?? 'all'}`);
         if (allHit && now - allHit.ts < 180_000) {
           tracks = allHit.tracks.filter((t) => enabledSources.includes(t.source));
@@ -299,7 +359,7 @@
 
 <section class="library-view tab-enter">
   <div class="lib-header">
-    {#if section !== 'localFiles' && enabledSources.length > 1}
+    {#if section !== 'localFiles' && section !== 'playlists' && enabledSources.length > 1}
       <div class="source-filters">
         <button
           class="filter-chip"
@@ -337,6 +397,7 @@
           onclick={() => {
             section = sec.id;
             selectedAlbum = null;
+            selectedPlaylist = null;
           }}
         >
           {sec.label}
@@ -350,7 +411,7 @@
         <input
           type="text"
           bind:value={libQuery}
-          placeholder="Умный поиск (напр. дефт панк)..."
+          placeholder="Умный поиск"
         />
       </div>
       <button
@@ -437,7 +498,7 @@
     </div>
   {/if}
 
-  {#if localPlaylists.length > 0}
+  {#if viewMode === 'list' && localPlaylists.length > 0}
     <div class="playlist-target">
       <span>Быстрое добавление в подборку:</span>
       <select bind:value={selectedPlaylistId}>
@@ -484,7 +545,61 @@
         {/each}
       </div>
     {/if}
-  {:else if tracks.length === 0}
+  {:else if section === 'playlists' && !selectedPlaylist}
+    {#if renderedPlaylists.length === 0}
+      <div class="state-msg">Плейлисты не найдены.</div>
+    {:else if viewMode === 'grid'}
+      <div class="cards-grid">
+        {#each renderedPlaylists as pl (pl.id)}
+          {@const coverArt = pl.artwork || pl.tracks[0]?.artwork || ''}
+          <button type="button" class="lib-card" onclick={() => (selectedPlaylist = pl)}>
+            <div class="lc-media">
+              {#if coverArt}
+                <img src={coverArt} alt={pl.title} loading="lazy" decoding="async" />
+              {:else}
+                <span class="lc-empty"><Disc3 size={28} /></span>
+              {/if}
+              <span class="lc-play-pill" aria-hidden="true"><Play size={15} fill="currentColor" /></span>
+            </div>
+            <div class="lc-title">{pl.title}</div>
+            <div class="lc-sub">{pl.tracks.length} трек.</div>
+          </button>
+        {/each}
+      </div>
+    {:else}
+      <div class="tracks-table">
+        {#each renderedPlaylists as pl, idx (pl.id)}
+          {@const coverArt = pl.artwork || pl.tracks[0]?.artwork || ''}
+          <div
+            class="track-row"
+            role="button"
+            tabindex="0"
+            onclick={() => (selectedPlaylist = pl)}
+            onkeydown={(e) => {
+              if (e.key === 'Enter' || e.key === ' ') {
+                e.preventDefault();
+                selectedPlaylist = pl;
+              }
+            }}
+          >
+            <span class="idx">{idx + 1}</span>
+            <span class="play-row-btn">
+              {#if coverArt}
+                <img src={coverArt} alt={pl.title} loading="lazy" decoding="async" />
+              {:else}
+                <Disc3 size={18} />
+              {/if}
+            </span>
+            <div class="main-col">
+              <span class="title-btn">{pl.title}</span>
+              <span class="artist-btn">Плейлист</span>
+            </div>
+            <div class="album-col">{pl.tracks.length} трек.</div>
+          </div>
+        {/each}
+      </div>
+    {/if}
+  {:else if tracks.length === 0 && section !== 'playlists'}
     <div class="state-msg">
       {section === 'localFiles'
         ? 'Локальные треки не найдены — добавьте папку с музыкой выше.'
@@ -495,7 +610,14 @@
       <div class="cards-grid">
         {#each renderedAlbums as alb (alb.title)}
           <button type="button" class="lib-card" onclick={() => (selectedAlbum = alb.title)}>
-            <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
+            <div class="lc-media">
+              {#if alb.artwork}
+                <img src={alb.artwork} alt={alb.title} loading="lazy" decoding="async" />
+              {:else}
+                <span class="lc-empty"><Disc3 size={28} /></span>
+              {/if}
+              <span class="lc-play-pill" aria-hidden="true"><Play size={15} fill="currentColor" /></span>
+            </div>
             <div class="lc-title">{alb.title}</div>
             <div class="lc-sub">{alb.artist} · {alb.tracks.length} трек.</div>
           </button>
@@ -535,7 +657,14 @@
       <div class="cards-grid">
         {#each renderedArtists as art (art.name)}
           <button type="button" class="lib-card artist-card" onclick={() => onOpenArtist?.(art.name)}>
-            <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+            <div class="lc-media">
+              {#if art.artwork}
+                <img src={art.artwork} alt={art.name} loading="lazy" decoding="async" />
+              {:else}
+                <span class="lc-empty"><Disc3 size={28} /></span>
+              {/if}
+              <span class="lc-play-pill" aria-hidden="true"><Play size={15} fill="currentColor" /></span>
+            </div>
             <div class="lc-title">{art.name}</div>
             <div class="lc-sub">{art.tracks.length} трек.</div>
           </button>
@@ -569,13 +698,39 @@
         {/each}
       </div>
     {/if}
+  {:else if section === 'albums' && selectedAlbum}
+    {@const albTracks = displayedTracks}
+    {@const albArtist = albTracks[0]?.artist ?? ''}
+    {@const otherLibAlbums = groupedAlbums
+      .filter((a) => a.title !== selectedAlbum && (!albArtist || a.artist.split(/[,&]/)[0]?.trim() === albArtist.split(/[,&]/)[0]?.trim()))
+      .slice(0, 6)
+      .map((a) => ({ id: a.title, title: a.title, artwork: a.artwork, year: a.tracks[0]?.releaseYear ?? null, releaseType: 'album' }))}
+    <AlbumPage
+      title={selectedAlbum}
+      artist={albArtist}
+      artwork={albTracks[0]?.artwork ?? ''}
+      tracks={albTracks}
+      otherReleases={otherLibAlbums}
+      {currentTrackId}
+      {isPlaying}
+      {likedIds}
+      {localPlaylists}
+      {audioProxyPort}
+      onBack={() => (selectedAlbum = null)}
+      onOpenOtherRelease={(rel) => (selectedAlbum = rel.title)}
+      {onPlayTrack}
+      {onToggleLike}
+      {onOpenArtist}
+      {onPlayNext}
+      {onAddToPlaylist}
+    />
   {:else}
-    {#if section === 'albums' && selectedAlbum}
+    {#if section === 'playlists' && selectedPlaylist}
       <div class="album-bar">
-        <button type="button" class="filter-chip" onclick={() => (selectedAlbum = null)}>
-          ← Все альбомы
+        <button type="button" class="filter-chip" onclick={() => (selectedPlaylist = null)}>
+          ← Все плейлисты
         </button>
-        <span class="album-bar-title">{selectedAlbum}</span>
+        <span class="album-bar-title">{selectedPlaylist.title}</span>
       </div>
     {/if}
     {#if viewMode === 'grid'}
@@ -622,15 +777,15 @@
                 </button>
               {/if}
               {#if active}
-                <div class="bento-eq" aria-hidden="true"><i></i><i></i><i></i></div>
+                <div class="bento-eq" class:paused={!isPlaying} aria-hidden="true"><i></i><i></i><i></i></div>
               {:else}
                 <div class="bento-play-pill"><Play size={15} fill="currentColor" /></div>
               {/if}
             </div>
             <div class="bento-meta">
-              <div class="bento-title">{track.title}</div>
+              <div class="bento-title">{formatTrackTitle(track)}</div>
               <div class="bento-sub">
-                {track.artist}
+                <ArtistLinks artist={track.artist} {onOpenArtist} className="artist-btn" />
                 <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
               </div>
             </div>
@@ -682,21 +837,13 @@
                 }}
                 title="Открыть трек"
               >
-                {track.title}
+                {formatTrackTitle(track)}
               </button>
               <AiBadge show={behavior.aiLabels && isAiTrack(track.id)} />
             </div>
-            <button
-              type="button"
-              class="artist-btn"
-              onclick={(e) => {
-                e.stopPropagation();
-                onOpenArtist?.(track.artist);
-              }}
-              title="Открыть артиста"
-            >
-              {track.artist}
-            </button>
+            <div class="artist-btn" onclick={(e) => e.stopPropagation()} role="presentation">
+              <ArtistLinks artist={track.artist} {onOpenArtist} className="artist-btn" />
+            </div>
           </div>
 
           <button
@@ -779,8 +926,8 @@
   .library-view {
     display: flex;
     flex-direction: column;
-    gap: 16px;
-    padding: 20px 28px;
+    gap: 18px;
+    padding: 18px 28px 96px;
   }
 
   .lib-header {
@@ -789,8 +936,7 @@
     justify-content: space-between;
     gap: 12px;
     flex-wrap: wrap;
-    border-bottom: 1px solid var(--border-subtle);
-    padding-bottom: 12px;
+    padding-bottom: 4px;
   }
 
   .section-tabs,
@@ -803,27 +949,36 @@
 
   .tab-btn,
   .filter-chip {
-    padding: 6px 12px;
-    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: 10px;
     border: 1px solid transparent;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--silk-text-secondary, var(--text-secondary));
     font-size: 13px;
     font-weight: 500;
     cursor: pointer;
-    transition: background 0.14s ease, color 0.14s ease;
+    transition: background-color 160ms var(--silk-ease, ease), color 160ms var(--silk-ease, ease), border-color 160ms var(--silk-ease, ease);
+  }
+
+  .filter-chip {
+    background: var(--silk-glass-pill, rgba(255, 245, 242, 0.045));
+    border-color: var(--silk-divider, rgba(255, 240, 236, 0.08));
   }
 
   .tab-btn:hover,
   .filter-chip:hover {
-    background: var(--bg-surface);
-    color: var(--text-primary);
+    background: var(--silk-glass-pill-hover, rgba(255, 245, 242, 0.1));
+    color: var(--silk-text-primary, var(--text-primary));
   }
 
   .tab-btn.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    border-color: var(--border-subtle);
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent-text, var(--accent));
+    border-color: color-mix(in srgb, var(--accent) 26%, transparent);
+    font-weight: 600;
   }
 
   .filter-chip.active {
@@ -863,7 +1018,10 @@
     padding: clamp(8px, 0.7vw, 11px) 12px;
     border-radius: var(--radius-sm);
     border: 1px solid transparent;
+    outline: none;
     cursor: pointer;
+    content-visibility: auto;
+    contain-intrinsic-size: auto 56px;
     transition: background 0.12s ease;
   }
 
@@ -872,8 +1030,12 @@
   }
 
   .track-row.active {
-    background: var(--bg-elevated);
-    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent);
+    border-color: transparent;
+  }
+
+  .track-row.active .title-btn {
+    color: var(--accent-text, var(--accent));
   }
 
   .idx {
@@ -1017,52 +1179,111 @@
 
   .cards-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(clamp(160px, 13vw, 204px), 1fr));
-    gap: clamp(14px, 1.3vw, 20px);
+    grid-template-columns: repeat(auto-fill, minmax(clamp(168px, 13.5vw, 214px), 1fr));
+    gap: 18px 14px;
   }
 
   .lib-card {
-    border: 1px solid var(--border-subtle);
-    background: rgba(255, 255, 255, 0.025);
-    border-radius: 14px;
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+    background: rgba(255, 245, 242, 0.025);
+    border-radius: 16px;
     padding: 10px;
     text-align: left;
     display: flex;
     flex-direction: column;
-    gap: 7px;
+    gap: 8px;
+    outline: none;
     cursor: pointer;
-    transition: transform 0.14s ease, background-color 0.14s ease, border-color 0.14s ease;
+    content-visibility: auto;
+    contain-intrinsic-size: 180px 230px;
+    transition: transform 180ms var(--silk-ease, ease), background-color 180ms var(--silk-ease, ease), border-color 180ms var(--silk-ease, ease);
   }
 
   .lib-card:hover {
     transform: translateY(-2px);
-    background: rgba(255, 255, 255, 0.055);
-    border-color: var(--border-strong);
+    background: rgba(255, 245, 242, 0.055);
+    border-color: var(--silk-divider-strong, rgba(255, 240, 236, 0.16));
   }
 
-  .lib-card img {
+  .lc-media {
+    position: relative;
     width: 100%;
     aspect-ratio: 1;
-    border-radius: 10px;
-    object-fit: cover;
+    border-radius: 12px;
+    overflow: hidden;
+    background: var(--silk-bg-surface, var(--bg-surface));
   }
 
-  .lib-card.artist-card img {
+  .lib-card.artist-card .lc-media {
     border-radius: 50%;
   }
 
+  .lc-media img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    transition: transform 320ms var(--silk-ease, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .lib-card:hover .lc-media img {
+    transform: scale(1.045);
+  }
+
+  .lc-empty {
+    width: 100%;
+    height: 100%;
+    display: grid;
+    place-items: center;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
+  .lc-play-pill {
+    position: absolute;
+    right: 10px;
+    bottom: 10px;
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: var(--accent);
+    color: var(--on-accent, #0b0b0e);
+    display: grid;
+    place-items: center;
+    opacity: 0;
+    transform: translateY(4px) scale(0.92);
+    transition: opacity 160ms var(--silk-ease, ease), transform 160ms var(--silk-ease, ease);
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.42);
+  }
+
+  .lib-card:hover .lc-play-pill,
+  :global(html[data-input-modality='keyboard']) .lib-card:focus-visible .lc-play-pill {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+
+  .lib-card.artist-card .lc-play-pill {
+    right: 50%;
+    bottom: 12px;
+    transform: translateX(50%) translateY(4px) scale(0.92);
+  }
+
+  .lib-card.artist-card:hover .lc-play-pill,
+  :global(html[data-input-modality='keyboard']) .lib-card.artist-card:focus-visible .lc-play-pill {
+    transform: translateX(50%) translateY(0) scale(1);
+  }
+
   .lc-title {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--text-primary);
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--silk-text-primary, var(--text-primary));
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
 
   .lc-sub {
-    font-size: 11px;
-    color: var(--text-secondary);
+    font-size: 11.5px;
+    color: var(--silk-text-muted, var(--text-secondary));
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1227,25 +1448,26 @@
     display: inline-flex;
     padding: 3px;
     border-radius: 10px;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
+    background: var(--silk-glass-pill, rgba(255, 245, 242, 0.045));
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
     gap: 2px;
   }
 
   .view-toggle button {
     border: none;
     background: transparent;
-    color: var(--text-secondary);
+    color: var(--silk-text-secondary, var(--text-secondary));
     padding: 5px 8px;
     border-radius: 7px;
     display: grid;
     place-items: center;
     cursor: pointer;
+    transition: background-color 140ms ease, color 140ms ease;
   }
 
   .view-toggle button.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    color: var(--accent-text, var(--accent));
   }
 
   .lib-bento-grid {
@@ -1253,7 +1475,7 @@
     grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
     grid-auto-rows: auto;
     grid-auto-flow: dense;
-    gap: 16px 13px;
+    gap: 16px 14px;
   }
 
   .bento-tile {
@@ -1261,17 +1483,25 @@
     display: flex;
     flex-direction: column;
     min-width: 0;
+    outline: none;
     cursor: pointer;
+    content-visibility: auto;
+    contain-intrinsic-size: 160px 210px;
+  }
+
+  .bento-tile:focus,
+  .bento-tile:focus:not(:focus-visible) {
+    outline: none;
   }
 
   .bento-cover {
     position: relative;
     aspect-ratio: 1;
-    border-radius: 16px;
+    border-radius: 14px;
     overflow: hidden;
-    background: var(--bg-surface);
-    border: 1px solid var(--border-subtle);
-    transition: box-shadow 160ms ease, border-color 160ms ease;
+    background: var(--silk-bg-surface, var(--bg-surface));
+    border: 1px solid rgba(255, 240, 236, 0.06);
+    transition: box-shadow 180ms var(--silk-ease, ease), border-color 180ms var(--silk-ease, ease);
   }
 
   .bento-tile:hover .bento-cover {
@@ -1279,10 +1509,9 @@
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
   }
 
-  .bento-tile:focus-visible .bento-cover,
-  .bento-tile.active .bento-cover {
+  :global(html[data-input-modality='keyboard']) .bento-tile:focus-visible .bento-cover {
     border-color: transparent;
-    box-shadow: 0 0 0 2px var(--accent), 0 10px 28px rgba(0, 0, 0, 0.42);
+    box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 80%, white), 0 10px 28px rgba(0, 0, 0, 0.42);
   }
 
   .bento-cover img {
@@ -1318,7 +1547,7 @@
   }
 
   .bento-tile:hover .bento-hover-top,
-  .bento-tile:focus-visible .bento-hover-top {
+  :global(html[data-input-modality='keyboard']) .bento-tile:focus-visible .bento-hover-top {
     opacity: 1;
   }
 
@@ -1341,15 +1570,9 @@
   }
 
   .bento-tile:hover .bento-like,
-  .bento-tile:focus-visible .bento-like {
+  :global(html[data-input-modality='keyboard']) .bento-tile:focus-visible .bento-like {
     opacity: 1;
     visibility: visible;
-  }
-
-  .bento-tile.active .bento-cover {
-    box-shadow:
-      0 0 0 2px var(--accent),
-      0 10px 26px color-mix(in srgb, var(--accent) 30%, transparent);
   }
 
   .bento-like:hover {
@@ -1403,7 +1626,7 @@
   }
 
   .bento-tile:hover .bento-play-pill,
-  .bento-tile:focus-visible .bento-play-pill {
+  :global(html[data-input-modality='keyboard']) .bento-tile:focus-visible .bento-play-pill {
     opacity: 1;
     transform: translateY(0);
   }
@@ -1411,44 +1634,51 @@
   /* Индикатор «сейчас играет» */
   .bento-eq {
     position: absolute;
-    right: 10px;
-    bottom: 10px;
-    height: 26px;
-    padding: 0 7px;
-    border-radius: 8px;
-    background: rgba(10, 10, 14, 0.72);
+    right: 8px;
+    bottom: 8px;
+    height: 22px;
+    padding: 4px 6px;
+    border-radius: 7px;
+    background: rgba(13, 11, 12, 0.64);
     display: flex;
     align-items: flex-end;
     gap: 2.5px;
+    pointer-events: none;
   }
 
   .bento-eq i {
-    width: 3px;
-    border-radius: 1.5px;
-    background: var(--accent);
+    width: 2.5px;
+    border-radius: 2px;
+    background: var(--accent-text, var(--accent));
     transform-origin: bottom;
     animation: eqBounce 0.9s ease-in-out infinite;
+    transition: transform 180ms var(--silk-ease, ease);
+  }
+
+  .bento-eq.paused i {
+    animation-play-state: paused;
+    transform: scaleY(0.45);
   }
 
   .bento-eq i:nth-child(1) {
-    height: 10px;
+    height: 9px;
     animation-delay: 0s;
   }
 
   .bento-eq i:nth-child(2) {
-    height: 16px;
+    height: 14px;
     animation-delay: 0.22s;
   }
 
   .bento-eq i:nth-child(3) {
-    height: 12px;
+    height: 11px;
     animation-delay: 0.44s;
   }
 
   @keyframes eqBounce {
     0%,
     100% {
-      transform: scaleY(0.4);
+      transform: scaleY(0.38);
     }
     50% {
       transform: scaleY(1);
@@ -1470,6 +1700,11 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+    transition: color 180ms var(--silk-ease, ease);
+  }
+
+  .bento-tile.active .bento-title {
+    color: var(--accent-text, var(--accent));
   }
 
   .bento-sub {
@@ -1483,24 +1718,34 @@
   /* Плитка-герой: текст поверх с затемнением; на широких экранах — 2x2 */
   .bento-tile.featured .bento-grad {
     display: block;
+    background: linear-gradient(180deg, rgba(13, 11, 12, 0) 44%, rgba(13, 11, 12, 0.88) 100%);
   }
 
   .bento-tile.featured .bento-meta {
     position: absolute;
-    left: 14px;
-    right: 14px;
-    bottom: 12px;
+    left: 16px;
+    right: 16px;
+    bottom: 14px;
     padding: 0;
     z-index: 2;
   }
 
   .bento-tile.featured .bento-title {
-    font-size: 16px;
+    font-family: var(--font-display);
+    font-size: clamp(16px, 1.35vw, 20px);
+    font-weight: 700;
+    letter-spacing: -0.02em;
+    line-height: 1.15;
+    color: #fff;
+  }
+
+  .bento-tile.featured.active .bento-title {
+    color: var(--accent-text, var(--accent));
   }
 
   .bento-tile.featured .bento-sub {
-    font-size: 12px;
-    color: rgba(255, 255, 255, 0.82);
+    font-size: 12.5px;
+    color: rgba(246, 240, 237, 0.82);
   }
 
   /* Спаны включаем только когда колонок гарантированно ≥2,
@@ -1509,12 +1754,14 @@
     .bento-tile.featured {
       grid-column: span 2;
       grid-row: span 2;
+      contain-intrinsic-size: 330px 360px;
     }
 
     .bento-tile.featured .bento-cover {
       aspect-ratio: auto;
       flex: 1;
       min-height: 200px;
+      border-radius: 18px;
     }
   }
 

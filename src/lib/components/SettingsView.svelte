@@ -1,12 +1,11 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import QRCode from 'qrcode';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle, Heart, Crown, Bug, Copy, Check, ChevronDown } from 'lucide-svelte';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Gauge, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle, Heart, Crown, Bug, Copy, Check, ChevronDown } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import { detectDefaultUiLang } from '../changelogParser';
   import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
-  import AccountModal from './AccountModal.svelte';
   import RadixSelect from './ui/RadixSelect.svelte';
   import RadixSwitch from './ui/RadixSwitch.svelte';
   import RadixSlider from './ui/RadixSlider.svelte';
@@ -19,6 +18,7 @@
     setPreferredAudioEngineBackend,
   } from '../audioBackend.svelte';
   import { fetchHallOfFame, type FlowlyProfile, type HallOfFameEntry, type SupabaseSession } from '../supabase';
+  import type { FriendsPrivacySettings } from '../friendsActivity';
   import { planAutoTransition } from '../transitionPlanner';
   import type {
     ActivityConfig,
@@ -41,9 +41,8 @@
     WaveSessionSummary,
   } from '../types';
 
-  type SettingsTabId = 'general' | 'appearance' | 'sound' | 'account' | 'services' | 'advanced' | 'about';
-  type LegacyInitialTab = SettingsTabId | 'network' | 'integrations';
-  type AdvancedSubTab = 'network' | 'integrations' | 'data';
+  type SettingsTabId = 'account' | 'appearance' | 'playback' | 'sound' | 'performance' | 'storage' | 'system' | 'about' | 'advanced';
+  type LegacyInitialTab = SettingsTabId | 'general' | 'services' | 'network' | 'integrations' | 'data';
 
   interface Props {
     sources: SourceStatus[];
@@ -52,6 +51,7 @@
     onSourcesChanged: (next: SourceStatus[]) => void;
     onOpenGuide?: () => void;
     onOpenWhatsNew?: () => void;
+    onOpenProfile?: () => void;
     activityConfig?: ActivityConfig;
     onActivityConfigChange?: (next: ActivityConfig) => void;
     playlists?: Playlist[];
@@ -80,6 +80,8 @@
     onUseCustomBgMode?: () => void;
     currentTrack?: Track | null;
     onPlayTrack?: (track: Track, queue?: Track[]) => void;
+    friendsPrivacy?: FriendsPrivacySettings;
+    onFriendsPrivacyChange?: (next: FriendsPrivacySettings) => Promise<void> | void;
   }
 
   let {
@@ -89,6 +91,7 @@
     onSourcesChanged,
     onOpenGuide = () => {},
     onOpenWhatsNew = () => {},
+    onOpenProfile = () => {},
     activityConfig = {
       enabled: false,
       codingPlaylistId: '',
@@ -136,6 +139,8 @@
     onUseCustomBgMode = () => {},
     currentTrack = null,
     onPlayTrack = () => {},
+    friendsPrivacy = { shareNowPlaying: false, shareLastTrack: false },
+    onFriendsPrivacyChange = () => {},
   }: Props = $props();
 
   let customBgDragOver = $state(false);
@@ -309,7 +314,7 @@
   let labForceRecipe = $state('Auto');
   let labResult = $state<api.TransitionQualityLabResult | null>(null);
   let labError = $state('');
-  let labAudioEl: HTMLAudioElement | null = null;
+  let labAudioEl = $state<HTMLAudioElement | null>(null);
 
   async function runQualityLab(exportWav = false) {
     if (labBusy) return;
@@ -374,6 +379,28 @@
   async function refreshNativeAudioDiag() {
     nativeAudioDiag = await api.getNativeAudioDiagnostics();
   }
+
+  let perfLabRefreshing = $state(false);
+  async function refreshPerfSnapshot() {
+    perfLabRefreshing = true;
+    try {
+      await Promise.all([
+        audioEngineBackend === 'native' ? refreshNativeAudioDiag() : Promise.resolve(),
+        api.getHybridPrerenderStats().then((s) => {
+          if (s) prerenderStats = s;
+        }),
+        refreshCacheStats(),
+      ]);
+    } finally {
+      perfLabRefreshing = false;
+    }
+  }
+
+  $effect(() => {
+    if (settingsTab === 'performance') {
+      void refreshPerfSnapshot();
+    }
+  });
 
   $effect(() => {
     if (!devToolsOpen) return;
@@ -636,7 +663,7 @@
   let updateVersion = $state('');
   let updateNotes = $state('');
   let updateError = $state('');
-  let betaUpdatesEnabled = $state(api.isBetaUpdatesEnabled(sbProfile?.is_beta));
+  let betaUpdatesEnabled = $state(api.isBetaUpdatesEnabled(untrack(() => sbProfile?.is_beta)));
 
   $effect(() => {
     betaUpdatesEnabled = api.isBetaUpdatesEnabled(sbProfile?.is_beta);
@@ -698,15 +725,19 @@
     }
   }
 
-  let settingsTab = $state<SettingsTabId>('general');
-  let advancedTab = $state<AdvancedSubTab>('network');
+  let settingsTab = $state<SettingsTabId>('account');
+  let confirmClearCache = $state(false);
   $effect(() => {
-    if (initialTab === 'network') {
+    if (initialTab === 'services') {
+      settingsTab = 'account';
+    } else if (initialTab === 'general') {
+      settingsTab = 'playback';
+    } else if (initialTab === 'network') {
       settingsTab = 'advanced';
-      advancedTab = 'network';
     } else if (initialTab === 'integrations') {
-      settingsTab = 'advanced';
-      advancedTab = 'integrations';
+      settingsTab = 'system';
+    } else if (initialTab === 'data') {
+      settingsTab = 'storage';
     } else {
       settingsTab = initialTab;
     }
@@ -714,13 +745,15 @@
   let settingsQuery = $state('');
 
   const settingsTabs: { id: SettingsTabId; label: string; keywords: string; rare?: boolean }[] = [
-    { id: 'general', label: 'Общие', keywords: 'закрытие трей озу память автозапуск windows сессия восстановление горячие клавиши шорткаты' },
-    { id: 'appearance', label: 'Оформление', keywords: 'тема css стиль цвета масштаб шрифт погода динамическая тема фон обложка макет' },
-    { id: 'sound', label: 'Звук', keywords: 'flac качество ynison устройство вывод наушники нормализация lufs кроссфейд automix микс dj переход' },
-    { id: 'account', label: 'Профиль', keywords: 'аккаунт профиль flowly друзья вход авторизация достижения' },
-    { id: 'services', label: 'Подключения', keywords: 'яндекс токен сервисы площадки подключения музыка' },
-    { id: 'advanced', label: 'Дополнительно', keywords: 'сеть doh dns диагностика discord rpc obs пульт телефон remote qr оверлей виджет стрим цензура fckcensordata ии slopless интеграции кэш лимит папка резервная копия бэкап json', rare: true },
-    { id: 'about', label: 'О программе', keywords: 'о программе версия создатель telegram обновления ota помощь справка ошибки лог', rare: true },
+    { id: 'account', label: 'Аккаунт и источники', keywords: 'аккаунт профиль flowly друзья яндекс токен сервисы подключения музыка' },
+    { id: 'appearance', label: 'Внешний вид', keywords: 'тема css стиль цвета масштаб шрифт динамическая тема фон обложка макет' },
+    { id: 'playback', label: 'Воспроизведение', keywords: 'сессия восстановление горячие клавиши шорткаты цензура fckcensordata ии slopless' },
+    { id: 'sound', label: 'Звук и AutoMix', keywords: 'flac качество ynison устройство вывод наушники нормализация lufs кроссфейд automix микс dj переход' },
+    { id: 'performance', label: 'Производительность', keywords: 'озу память ресурсы экономия предзагрузка hover' },
+    { id: 'storage', label: 'Хранилище и кэш', keywords: 'кэш очистка лайки офлайн скачать лимит папка резервная копия бэкап json' },
+    { id: 'system', label: 'Система и интеграции', keywords: 'закрытие трей автозапуск windows discord rpc obs пульт телефон remote qr оверлей виджет стрим игры' },
+    { id: 'about', label: 'О приложении', keywords: 'о программе версия создатель telegram обновления ota помощь справка ошибки лог', rare: true },
+    { id: 'advanced', label: 'Расширенные настройки', keywords: 'сеть doh dns диагностика пинг разработчиков debug hud audio engine planner', rare: true },
   ];
 
   const filteredSettingsTabs = $derived.by(() => {
@@ -731,35 +764,38 @@
     );
   });
 
-  const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; sub?: AdvancedSubTab; devTools?: boolean; kw: string }[] = [
-    { title: 'Закрытие окна и трей', path: 'Общие', tab: 'general', kw: 'закрытие крестик трей сворачивать' },
-    { title: 'Автозапуск с Windows', path: 'Общие', tab: 'general', kw: 'автозапуск windows старт система' },
-    { title: 'Режим экономии ОЗУ', path: 'Общие', tab: 'general', kw: 'озу память ресурсы экономия' },
-    { title: 'Восстановление сессии', path: 'Общие', tab: 'general', kw: 'перезапуск сессия очередь автозапуск' },
-    { title: 'Горячие клавиши', path: 'Общие', tab: 'general', kw: 'горячие клавиши шорткаты бинды' },
-    { title: 'Масштаб и шрифт интерфейса', path: 'Оформление', tab: 'appearance', kw: 'масштаб zoom размер шрифт inter manrope jetbrains' },
-    { title: 'Акцентный цвет по обложке', path: 'Оформление', tab: 'appearance', kw: 'цвет акцент обложка адаптивный' },
-    { title: 'Свой фон приложения', path: 'Оформление', tab: 'appearance', kw: 'фон обои картинка gif размытие' },
-    { title: 'Макет и темы CSS', path: 'Оформление', tab: 'appearance', kw: 'макет студия кинозал тема css стиль' },
-    { title: 'Качество звука и Ynison', path: 'Звук', tab: 'sound', kw: 'flac качество 320 192 ynison синхронизация' },
-    { title: 'Устройство вывода звука', path: 'Звук', tab: 'sound', kw: 'устройство вывод наушники колонки звук' },
-    { title: 'Нормализация (EBU R128)', path: 'Звук', tab: 'sound', kw: 'баланс громкость lufs нормализация' },
-    { title: tr('Настройки микса (AutoMix)', 'Mix settings (AutoMix)'), path: tr('Звук', 'Sound'), tab: 'sound', kw: 'кроссфейд automix микс переход настройки микса mix settings classic intelligent dj mix индикатор indicator' },
-    { title: 'Профиль Flowly и друзья', path: 'Профиль', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
-    { title: 'Подключение Яндекс Музыки', path: 'Подключения', tab: 'services', kw: 'яндекс вход токен площадки сервисы подключения' },
-    { title: 'DNS-over-HTTPS и диагностика', path: 'Дополнительно · Сеть', tab: 'advanced', sub: 'network', kw: 'сеть doh dns диагностика пинг серверы' },
-    { title: 'Discord Rich Presence', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'discord rpc статус профиль кнопка' },
-    { title: 'OBS-виджет для стримов', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'obs оверлей виджет стрим браузер' },
-    { title: 'Пульт с телефона (Web Remote)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'пульт телефон remote qr wi-fi управление' },
-    { title: 'Обход цензуры (FckCensorData)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'цензура fckcensordata мат оригинал' },
-    { title: 'ИИ-музыка (Slopless)', path: 'Дополнительно · Интеграции', tab: 'advanced', sub: 'integrations', kw: 'ии ai slopless автопропуск' },
-    { title: 'Кэш и офлайн-лайки', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'кэш очистка лайки офлайн скачать предзагрузка наведение hover' },
-    { title: 'Лимиты и папка кэша', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'лимит папка хранилище диск' },
-    { title: 'Резервная копия JSON', path: 'Дополнительно · Данные', tab: 'advanced', sub: 'data', kw: 'бэкап экспорт импорт json плейлисты' },
-    { title: 'Обновления и помощь', path: 'О программе', tab: 'about', kw: 'версия обновления ota логи справка telegram' },
-    { title: 'Поддержать Flowly и VIP', path: 'О программе', tab: 'about', kw: 'поддержать донат бусти boosty donationalerts vip подписка' },
-    { title: 'Зал славы и баг-репорт', path: 'О программе', tab: 'about', kw: 'зал славы тестеры благодарности баг репорт ошибка логи диагностика' },
-    { title: tr('Для разработчиков', 'Developer tools'), path: tr('Дополнительно', 'Advanced'), tab: 'advanced', devTools: true, kw: 'для разработчиков developer debug hud audio engine planner hybrid pre-render audio quality lab smart mix analysisv2 логи logs wave' },
+  const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; devTools?: boolean; kw: string }[] = [
+    { title: 'Профиль Flowly и друзья', path: 'Аккаунт и источники', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
+    { title: 'Приватность активности друзей', path: 'Аккаунт и источники', tab: 'account', kw: 'приватность друзья показывать слушаю последний трек' },
+    { title: 'Подключение Яндекс Музыки', path: 'Аккаунт и источники', tab: 'account', kw: 'яндекс вход токен площадки сервисы подключения' },
+    { title: 'Масштаб интерфейса', path: 'Внешний вид', tab: 'appearance', kw: 'масштаб zoom размер интерфейс' },
+    { title: 'Акцентный цвет по обложке', path: 'Внешний вид', tab: 'appearance', kw: 'цвет акцент обложка адаптивный' },
+    { title: 'Свой фон приложения', path: 'Внешний вид', tab: 'appearance', kw: 'фон обои картинка gif размытие' },
+    { title: 'Макет и темы CSS', path: 'Внешний вид', tab: 'appearance', kw: 'макет студия кинозал тема css стиль' },
+    { title: 'Восстановление сессии', path: 'Воспроизведение', tab: 'playback', kw: 'перезапуск сессия очередь автозапуск' },
+    { title: 'Горячие клавиши', path: 'Воспроизведение', tab: 'playback', kw: 'горячие клавиши шорткаты бинды' },
+    { title: 'Цензура (FckCensorData)', path: 'Воспроизведение', tab: 'playback', kw: 'цензура fckcensordata мат оригинал' },
+    { title: 'ИИ-музыка (Slopless)', path: 'Воспроизведение', tab: 'playback', kw: 'ии ai slopless автопропуск' },
+    { title: 'Качество звука и Ynison', path: 'Звук и AutoMix', tab: 'sound', kw: 'flac качество 320 192 ynison синхронизация' },
+    { title: 'Устройство вывода звука', path: 'Звук и AutoMix', tab: 'sound', kw: 'устройство вывод наушники колонки звук' },
+    { title: 'Нормализация (EBU R128)', path: 'Звук и AutoMix', tab: 'sound', kw: 'баланс громкость lufs нормализация' },
+    { title: tr('Настройки микса (AutoMix)', 'Mix settings (AutoMix)'), path: tr('Звук и AutoMix', 'Sound & AutoMix'), tab: 'sound', kw: 'кроссфейд automix микс переход настройки микса mix settings classic intelligent dj mix индикатор indicator' },
+    { title: 'Режим экономии ОЗУ', path: 'Производительность', tab: 'performance', kw: 'озу память ресурсы экономия' },
+    { title: 'Performance Lab и телеметрия', path: 'Производительность', tab: 'performance', kw: 'performance lab телеметрия rss буфер underruns native rust prerender движок' },
+    { title: 'Предзагрузка при наведении', path: 'Производительность', tab: 'performance', kw: 'предзагрузка наведение hover' },
+    { title: 'Кэш и офлайн-лайки', path: 'Хранилище и кэш', tab: 'storage', kw: 'кэш очистка лайки офлайн скачать' },
+    { title: 'Лимиты и папка кэша', path: 'Хранилище и кэш', tab: 'storage', kw: 'лимит папка хранилище диск' },
+    { title: 'Резервная копия JSON', path: 'Хранилище и кэш', tab: 'storage', kw: 'бэкап экспорт импорт json плейлисты' },
+    { title: 'Закрытие окна и трей', path: 'Система и интеграции', tab: 'system', kw: 'закрытие крестик трей сворачивать' },
+    { title: 'Автозапуск с Windows', path: 'Система и интеграции', tab: 'system', kw: 'автозапуск windows старт система' },
+    { title: 'Discord Rich Presence', path: 'Система и интеграции', tab: 'system', kw: 'discord rpc статус профиль кнопка' },
+    { title: 'OBS-виджет для стримов', path: 'Система и интеграции', tab: 'system', kw: 'obs оверлей виджет стрим браузер' },
+    { title: 'Пульт с телефона (Web Remote)', path: 'Система и интеграции', tab: 'system', kw: 'пульт телефон remote qr wi-fi управление' },
+    { title: 'Обновления и помощь', path: 'О приложении', tab: 'about', kw: 'версия обновления ota логи справка telegram' },
+    { title: 'Поддержать Flowly и VIP', path: 'О приложении', tab: 'about', kw: 'поддержать донат бусти boosty donationalerts vip подписка' },
+    { title: 'Зал славы и баг-репорт', path: 'О приложении', tab: 'about', kw: 'зал славы тестеры благодарности баг репорт ошибка логи диагностика' },
+    { title: 'DNS-over-HTTPS и диагностика', path: 'Расширенные настройки', tab: 'advanced', kw: 'сеть doh dns диагностика пинг серверы' },
+    { title: tr('Для разработчиков', 'Developer tools'), path: tr('Расширенные настройки', 'Advanced'), tab: 'advanced', devTools: true, kw: 'для разработчиков developer debug hud audio engine planner hybrid pre-render audio quality lab smart mix analysisv2 логи logs wave' },
   ];
 
   // TODO: вставьте свои прямые ссылки на Boosty и DonationAlerts
@@ -830,7 +866,6 @@
 
   function jumpToSetting(item: (typeof SETTINGS_SEARCH_INDEX)[number]) {
     settingsTab = item.tab;
-    if (item.sub) advancedTab = item.sub;
     if (item.devTools) {
       devToolsOpen = true;
       settingsQuery = '';
@@ -987,6 +1022,7 @@
   }
 
   let yandexToken = $state('');
+  let yandexAuthExpanded = $state(false);
   let scToken = $state('');
   let scClientId = $state('');
   let scProfileInput = $state('');
@@ -1167,28 +1203,11 @@
   let uiScale = $state<number>(
     typeof localStorage !== 'undefined' ? Number(localStorage.getItem('flowly_ui_scale') || '1') || 1 : 1,
   );
-  const UI_FONTS = [
-    { id: 'inter', label: 'Inter (по умолчанию)', css: "'Inter', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'manrope', label: 'Manrope', css: "'Manrope', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'ibm', label: 'IBM Plex Sans', css: "'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'roboto', label: 'Roboto', css: "'Roboto', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'segoe', label: 'Segoe UI (Системный)', css: "'Segoe UI', system-ui, sans-serif" },
-    { id: 'mono', label: 'JetBrains Mono', css: "'JetBrains Mono', Consolas, monospace" },
-  ];
-  let uiFontCss = $state<string>(
-    (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_ui_font')) || UI_FONTS[0].css,
-  );
 
   function applyUiScale(val: number) {
     uiScale = val;
     if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_ui_scale', String(val));
     if (typeof document !== 'undefined') document.documentElement.style.zoom = String(val);
-  }
-
-  function applyUiFont(css: string) {
-    uiFontCss = css;
-    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_ui_font', css);
-    if (typeof document !== 'undefined') document.documentElement.style.setProperty('--ui-font', css);
   }
 
   let webRemote = $state<api.WebRemoteStatus>({ enabled: false, url: '', pin: '' });
@@ -1483,6 +1502,8 @@
   }
 </script>
 
+<svelte:window onkeydown={recordingHotkey ? handleHotkeyRecord : undefined} />
+
 <section class="settings-shell tab-enter">
   <aside class="settings-sidebar">
     <div class="settings-search-box">
@@ -1530,20 +1551,24 @@
           class:active={settingsTab === st.id}
           onclick={() => (settingsTab = st.id)}
         >
-          {#if st.id === 'general'}
-            <Globe size={15} />
+          {#if st.id === 'account'}
+            <User size={15} />
           {:else if st.id === 'appearance'}
             <Sparkles size={15} />
+          {:else if st.id === 'playback'}
+            <Play size={15} />
           {:else if st.id === 'sound'}
             <Headphones size={15} />
-          {:else if st.id === 'account'}
-            <User size={15} />
-          {:else if st.id === 'services'}
-            <KeyRound size={15} />
-          {:else if st.id === 'advanced'}
+          {:else if st.id === 'performance'}
             <Cpu size={15} />
-          {:else}
+          {:else if st.id === 'storage'}
+            <Layers size={15} />
+          {:else if st.id === 'system'}
+            <Globe size={15} />
+          {:else if st.id === 'about'}
             <Info size={15} />
+          {:else}
+            <Shield size={15} />
           {/if}
           <span>{st.label}</span>
         </button>
@@ -1562,83 +1587,53 @@
   <div class="settings-content">
     <div class="settings-content-head">
       <div class="settings-head-icon" aria-hidden="true">
-        {#if settingsTab === 'general'}
-          <Globe size={19} />
+        {#if settingsTab === 'account'}
+          <User size={19} />
         {:else if settingsTab === 'appearance'}
           <Sparkles size={19} />
+        {:else if settingsTab === 'playback'}
+          <Play size={19} />
         {:else if settingsTab === 'sound'}
           <Headphones size={19} />
-        {:else if settingsTab === 'account'}
-          <User size={19} />
-        {:else if settingsTab === 'services'}
-          <KeyRound size={19} />
-        {:else if settingsTab === 'advanced'}
+        {:else if settingsTab === 'performance'}
           <Cpu size={19} />
-        {:else}
+        {:else if settingsTab === 'storage'}
+          <Layers size={19} />
+        {:else if settingsTab === 'system'}
+          <Globe size={19} />
+        {:else if settingsTab === 'about'}
           <Info size={19} />
+        {:else}
+          <Shield size={19} />
         {/if}
       </div>
       <div>
         <h2>{settingsTabs.find((t) => t.id === settingsTab)?.label ?? 'Настройки'}</h2>
         <p class="settings-content-sub">
-          {#if settingsTab === 'general'}
-            Закрытие окна, автозапуск, горячие клавиши и экономия ОЗУ.
+          {#if settingsTab === 'account'}
+            Профиль Flowly, подключение Яндекс Музыки и активные источники.
           {:else if settingsTab === 'appearance'}
             Масштаб, шрифт, темы оформления, фон окна и CSS.
+          {:else if settingsTab === 'playback'}
+            Восстановление сессии, горячие клавиши, обход цензуры и фильтр ИИ.
           {:else if settingsTab === 'sound'}
-            Качество звука (FLAC), Ynison, кроссфейд и озвучка треков.
-          {:else if settingsTab === 'account'}
-            Профиль Flowly, друзья, значки и закреплённые плейлисты.
-          {:else if settingsTab === 'services'}
-            Подключение Яндекс Музыки и активные источники.
-          {:else if settingsTab === 'advanced'}
-            Сеть (DoH), интеграции (Discord RPC, игры) и хранилище данных.
+            Качество звука (FLAC), Ynison, кроссфейд и AutoMix.
+          {:else if settingsTab === 'performance'}
+            Экономия ОЗУ, фоновые эффекты и предзагрузка треков.
+          {:else if settingsTab === 'storage'}
+            Кэш треков, офлайн-лайки, лимиты хранения и резервные копии.
+          {:else if settingsTab === 'system'}
+            Закрытие окна, автозапуск, Discord RPC, OBS и Web Remote.
+          {:else if settingsTab === 'about'}
+            Версия, обновления, поддержка и сведения о приложении.
           {:else}
-            Версия, обновления, диагностика и сведения о приложении.
+            Сеть (DoH), диагностика и инструменты разработчика.
           {/if}
         </p>
       </div>
     </div>
 
-    {#if settingsTab === 'advanced'}
-      <div class="adv-subtabs" role="tablist" aria-label="Дополнительные настройки">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={advancedTab === 'network'}
-          class="adv-subtab"
-          class:active={advancedTab === 'network'}
-          onclick={() => (advancedTab = 'network')}
-        >
-          <Globe size={14} />
-          <span>Сеть</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={advancedTab === 'integrations'}
-          class="adv-subtab"
-          class:active={advancedTab === 'integrations'}
-          onclick={() => (advancedTab = 'integrations')}
-        >
-          <Sparkles size={14} />
-          <span>Интеграции</span>
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={advancedTab === 'data'}
-          class="adv-subtab"
-          class:active={advancedTab === 'data'}
-          onclick={() => (advancedTab = 'data')}
-        >
-          <History size={14} />
-          <span>Данные</span>
-        </button>
-      </div>
-    {/if}
-
-  {#if settingsTab === 'services'}
+  {#if settingsTab === 'account'}
   {#if sources.length > 1}
   <!-- Выбор активных источников музыки -->
   <div class="service-card">
@@ -1688,7 +1683,7 @@
   {/if}
   {/if}
 
-  {#if settingsTab === 'general'}
+  {#if settingsTab === 'system'}
   <!-- Поведение при закрытии окна и автозапуск -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
@@ -1696,7 +1691,7 @@
         <span class="sc-icon-box"><Shield size={15} /></span>
         <div>
           <div class="net-title">Система и запуск</div>
-          <div class="sc-sub-desc">Закрытие окна, автозапуск и режим работы</div>
+          <div class="sc-sub-desc">Закрытие окна и автозапуск с Windows</div>
         </div>
       </div>
     </div>
@@ -1737,7 +1732,22 @@
           onCheckedChange={toggleAutostart}
         />
       </div>
+    </div>
+  </div>
+  {/if}
 
+  {#if settingsTab === 'performance'}
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Cpu size={15} /></span>
+        <div>
+          <div class="net-title">Производительность и ресурсы</div>
+          <div class="sc-sub-desc">Экономия оперативной памяти и предзагрузка треков</div>
+        </div>
+      </div>
+    </div>
+    <div class="sc-card-body">
       <div class="sc-row">
         <div class="sc-row-info">
           <div class="sc-row-title">Режим экономии ОЗУ и ресурсов</div>
@@ -1749,8 +1759,134 @@
           onCheckedChange={(v) => onRamSaverChange(v)}
         />
       </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Предзагрузка при наведении</div>
+          <div class="sc-row-desc">
+            Прогревать ссылку и начало трека, когда курсор задерживается на нём, чтобы он включался сразу
+          </div>
+        </div>
+        <RadixSwitch
+          checked={behavior.hoverPreload}
+          ariaLabel="Предзагрузка при наведении"
+          onCheckedChange={(v) => updateBehavior({ hoverPreload: v })}
+        />
+      </div>
     </div>
   </div>
+
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Gauge size={15} /></span>
+        <div>
+          <div class="net-title">Performance Lab</div>
+          <div class="sc-sub-desc">Аудиодвижок, предрендер переходов и снимок телеметрии без фонового опроса</div>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="btn-sm"
+        disabled={perfLabRefreshing}
+        onclick={() => void refreshPerfSnapshot()}
+      >
+        <RefreshCw size={12} />
+        <span>{perfLabRefreshing ? 'Замер...' : 'Обновить'}</span>
+      </button>
+    </div>
+    <div class="sc-card-body">
+      <div class="perf-lab-grid">
+        <div class="perf-stat-card">
+          <span class="perf-stat-lbl">Аудиодвижок</span>
+          <strong class="perf-stat-val">{audioEngineBackend === 'native' ? 'Native Rust' : 'WebAudio'}</strong>
+          <span class="perf-stat-sub">
+            {#if audioEngineBackend === 'native' && nativeAudioDiag}
+              {nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz
+            {:else}
+              WebAudio DSP pipeline
+            {/if}
+          </span>
+        </div>
+        <div class="perf-stat-card">
+          <span class="perf-stat-lbl">Память и буфер</span>
+          <strong class="perf-stat-val">
+            {audioEngineBackend === 'native' && nativeAudioDiag ? `${nativeAudioDiag.processRssMb} MB` : '—'}
+          </strong>
+          <span class="perf-stat-sub">
+            {#if audioEngineBackend === 'native' && nativeAudioDiag}
+              Буфер {nativeAudioDiag.bufferFillPct}% · underruns {nativeAudioDiag.underrunCount}
+            {:else}
+              Доступно для Native Rust
+            {/if}
+          </span>
+        </div>
+        <div class="perf-stat-card">
+          <span class="perf-stat-lbl">Кэш и Pre-render</span>
+          <strong class="perf-stat-val">{formatBytes(cacheStats.audioBytes + cacheStats.loudnessBytes)}</strong>
+          <span class="perf-stat-sub">
+            {cacheStats.audioFiles} треков · {prerenderStats ? `${prerenderStats.entryCount}/${prerenderStats.maxEntries} миксов` : '0 миксов'}
+          </span>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Движок воспроизведения</div>
+          <div class="sc-row-desc">Native Rust снижает нагрузку на WebView2 и даёт точный AutoMix DSP</div>
+        </div>
+        <div class="sc-seg" role="radiogroup" aria-label="Движок воспроизведения">
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={audioEngineBackend === 'native' ? 'true' : 'false'}
+            onclick={() => {
+              setAudioEngineBackend('native');
+              void refreshPerfSnapshot();
+            }}
+          >
+            Native Rust
+          </button>
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={audioEngineBackend === 'webaudio' ? 'true' : 'false'}
+            onclick={() => setAudioEngineBackend('webaudio')}
+          >
+            WebAudio
+          </button>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Hybrid Pre-render (Эксперимент)</div>
+          <div class="sc-row-desc">
+            Предварительный рендер переходов AutoMix в фоне для мгновенного бесшовного старта
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          {#if prerenderStats && prerenderStats.entryCount > 0}
+            <button
+              type="button"
+              class="btn-sm"
+              onclick={() => void api.clearHybridPrerenderCache().then(() => refreshPerfSnapshot())}
+            >
+              Очистить
+            </button>
+          {/if}
+          <RadixSwitch
+            checked={hybridPrerenderEnabled}
+            ariaLabel="Hybrid Pre-render"
+            onCheckedChange={toggleHybridPrerender}
+          />
+        </div>
+      </div>
+    </div>
+  </div>
+  {/if}
+
+  {#if settingsTab === 'playback'}
 
   <!-- Восстановление после перезапуска -->
   <div class="service-card sc-card">
@@ -1790,7 +1926,7 @@
   </div>
 
   <!-- Горячие клавиши -->
-  <div class="service-card sc-card" role="group" aria-label="Настройка горячих клавиш" onkeydown={handleHotkeyRecord}>
+  <div class="service-card sc-card" role="group" aria-label="Настройка горячих клавиш">
     <div class="sc-card-head">
       <div class="about-card-head">
         <span class="sc-icon-box"><Headphones size={15} /></span>
@@ -1853,24 +1989,31 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'advanced' && advancedTab === 'integrations'}
-  <!-- Обход цензуры (FckCensorData) -->
+  {#if settingsTab === 'playback'}
+  <!-- Цензура -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
       <div class="about-card-head">
         <span class="sc-icon-box"><Ban size={15} /></span>
         <div>
-          <div class="net-title">Обход цензуры (FckCensorData)</div>
+          <div class="net-title">Цензура</div>
           <div class="sc-sub-desc">Автозамена цензурных треков Яндекса на версии без цензуры (обновление раз в сутки)</div>
         </div>
       </div>
-      <RadixSwitch
-        checked={behavior.censorBypass}
-        ariaLabel="Обход цензуры"
-        onCheckedChange={(v) => updateBehavior({ censorBypass: v })}
-      />
+      <span class="sc-source-tag">FckCensorData</span>
     </div>
     <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Обход цензуры</div>
+          <div class="sc-row-desc">Автоматически подменять цензурированные треки оригинальными версиями</div>
+        </div>
+        <RadixSwitch
+          checked={behavior.censorBypass}
+          ariaLabel="Обход цензуры"
+          onCheckedChange={(v) => updateBehavior({ censorBypass: v })}
+        />
+      </div>
       <div class="sc-row">
         <div class="sc-row-info">
           <div class="sc-row-title">Метка в плеере</div>
@@ -1885,23 +2028,30 @@
     </div>
   </div>
 
-  <!-- ИИ-музыка (Slopless) -->
+  <!-- ИИ-музыка -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
       <div class="about-card-head">
         <span class="sc-icon-box"><Bot size={15} /></span>
         <div>
-          <div class="net-title">ИИ-музыка (Slopless)</div>
-          <div class="sc-sub-desc">Помечает ИИ-артистов красной меткой AI (slopless.art)</div>
+          <div class="net-title">ИИ-музыка</div>
+          <div class="sc-sub-desc">Помечает ИИ-артистов и позволяет автоматически пропускать их треки</div>
         </div>
       </div>
-      <RadixSwitch
-        checked={behavior.aiLabels}
-        ariaLabel="Метки ИИ-музыки"
-        onCheckedChange={(v) => updateBehavior({ aiLabels: v })}
-      />
+      <span class="sc-source-tag">Slopless</span>
     </div>
     <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Распознавание ИИ-артистов</div>
+          <div class="sc-row-desc">Помечать ИИ-артистов красной меткой AI в плеере и списках</div>
+        </div>
+        <RadixSwitch
+          checked={behavior.aiLabels}
+          ariaLabel="Метки ИИ-музыки"
+          onCheckedChange={(v) => updateBehavior({ aiLabels: v })}
+        />
+      </div>
       <div class="sc-row">
         <div class="sc-row-info">
           <div class="sc-row-title">Автопропуск ИИ-треков</div>
@@ -1917,7 +2067,7 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'services'}
+  {#if settingsTab === 'account'}
   <div class="services-list">
     {#each sources as src (src.source)}
       <div class="service-card">
@@ -1965,56 +2115,68 @@
         <!-- Авторизация -->
         <div class="auth-block">
           {#if src.source === 'yandex'}
-            <div class="auth-row" style="margin-bottom: 10px;">
+            {#if src.auth.connected}
               <button
                 type="button"
-                class="btn-accent"
-                disabled={busy.yandex}
-                onclick={handleStartYandexDeviceAuth}
+                class="btn-sm"
+                onclick={() => (yandexAuthExpanded = !yandexAuthExpanded)}
               >
-                <KeyRound size={13} />
-                <span>{ymUserCode ? `Код: ${ymUserCode} (ожидание...)` : 'Войти по коду (ya.ru/device)'}</span>
+                <ChevronDown size={13} style={yandexAuthExpanded ? 'transform: rotate(180deg); transition: transform 150ms ease;' : 'transition: transform 150ms ease;'} />
+                <span>{yandexAuthExpanded ? 'Скрыть управление подключением' : 'Управление подключением'}</span>
               </button>
-              {#if ymUserCode}
+            {/if}
+            {#if !src.auth.connected || yandexAuthExpanded}
+              <div class="auth-row" style="margin-bottom: 10px; margin-top: {src.auth.connected ? '10px' : '0'};">
                 <button
                   type="button"
+                  class="btn-accent"
+                  disabled={busy.yandex}
+                  onclick={handleStartYandexDeviceAuth}
+                >
+                  <KeyRound size={13} />
+                  <span>{ymUserCode ? `Код: ${ymUserCode} (ожидание...)` : 'Войти по коду (ya.ru/device)'}</span>
+                </button>
+                {#if ymUserCode}
+                  <button
+                    type="button"
+                    class="btn-sm"
+                    onclick={() => api.openExternalUrl('https://ya.ru/device')}
+                  >
+                    <ExternalLink size={12} />
+                    <span>Открыть ya.ru/device</span>
+                  </button>
+                {/if}
+              </div>
+              <div class="guide-box">
+                <strong>Как подключить Яндекс Музыку:</strong>
+                <ol>
+                  <li>Нажмите <b>«Открыть вход Яндекс»</b> — в браузере откроется страница авторизации.</li>
+                  <li>Войдите в свой аккаунт Яндекса и разрешите доступ.</li>
+                  <li>Когда страница перенаправит вас, скопируйте <b>всю ссылку из адресной строки</b> (или только <code>access_token</code>) и вставьте ниже.</li>
+                </ol>
+              </div>
+              <div class="auth-row">
+                <input
+                  type="password"
+                  bind:value={yandexToken}
+                  placeholder="Вставьте скопированную ссылку или OAuth-токен..."
+                />
+                <button
                   class="btn-sm"
-                  onclick={() => api.openExternalUrl('https://ya.ru/device')}
+                  onclick={() =>
+                    api.openExternalUrl(
+                      'https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d'
+                    )}
                 >
                   <ExternalLink size={12} />
-                  <span>Открыть ya.ru/device</span>
+                  <span>Открыть вход Яндекс</span>
                 </button>
-              {/if}
-            </div>
-            <div class="guide-box">
-              <strong>Как подключить Яндекс Музыку:</strong>
-              <ol>
-                <li>Нажмите <b>«Открыть вход Яндекс»</b> — в браузере откроется страница авторизации.</li>
-                <li>Войдите в свой аккаунт Яндекса и разрешите доступ.</li>
-                <li>Когда страница перенаправит вас, скопируйте <b>всю ссылку из адресной строки</b> (или только <code>access_token</code>) и вставьте ниже.</li>
-              </ol>
-            </div>
-            <div class="auth-row">
-              <input
-                type="password"
-                bind:value={yandexToken}
-                placeholder="Вставьте скопированную ссылку или OAuth-токен..."
-              />
-              <button
-                class="btn-sm"
-                onclick={() =>
-                  api.openExternalUrl(
-                    'https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d'
-                  )}
-              >
-                <ExternalLink size={12} />
-                <span>Открыть вход Яндекс</span>
-              </button>
-              <button class="btn-accent" disabled={busy.yandex} onclick={handleConnectYandex}>
-                <KeyRound size={13} />
-                <span>{busy.yandex ? 'Проверка...' : 'Подключить'}</span>
-              </button>
-            </div>
+                <button class="btn-accent" disabled={busy.yandex} onclick={handleConnectYandex}>
+                  <KeyRound size={13} />
+                  <span>{busy.yandex ? 'Проверка...' : 'Подключить'}</span>
+                </button>
+              </div>
+            {/if}
           {:else}
             <div class="guide-box">
               <strong>Вход через SoundCloud OAuth:</strong>
@@ -2121,7 +2283,7 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'advanced' && advancedTab === 'network'}
+  {#if settingsTab === 'advanced'}
   <!-- Настройки DoH и Spicy Lyrics -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
@@ -2219,7 +2381,7 @@
   </div>
   {/if}
 
-  {#if settingsTab === 'advanced' && advancedTab === 'integrations'}
+  {#if settingsTab === 'system'}
   <!-- Discord Rich Presence (в стиле SoundCloud Desktop) -->
   {@const dcMode = netLyrics.discord_rpc_mode ?? 'track'}
   {@const dcStatus = dcMode === 'activity' ? 'app' : (dcMode === 'artist' && netLyrics.discord_rpc_status === 'track' ? 'artist' : (netLyrics.discord_rpc_status ?? 'app'))}
@@ -2459,14 +2621,14 @@
 
   {#if settingsTab === 'appearance'}
   <div class="themes-section">
-    <!-- Масштаб и шрифт интерфейса -->
+    <!-- Масштаб интерфейса -->
     <div class="service-card sc-card">
       <div class="sc-card-head">
         <div class="about-card-head">
           <span class="sc-icon-box"><Palette size={15} /></span>
           <div>
-            <div class="net-title">Шрифт и масштаб интерфейса</div>
-            <div class="sc-sub-desc">Настройте размер элементов и гарнитуру текста</div>
+            <div class="net-title">Масштаб интерфейса</div>
+            <div class="sc-sub-desc">Настройте размер элементов интерфейса под ваш экран</div>
           </div>
         </div>
         <span class="cache-total-pill">{Math.round(uiScale * 100)}%</span>
@@ -2474,7 +2636,7 @@
       <div class="sc-card-body">
         <div class="sc-row sc-row-stacked">
           <div class="sc-row-info">
-            <div class="sc-row-title">Масштаб интерфейса</div>
+            <div class="sc-row-title">Масштаб</div>
           </div>
           <div class="sc-seg sc-seg-full" role="radiogroup" aria-label="Масштаб интерфейса">
             {#each [0.85, 0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.25] as s (s)}
@@ -2485,25 +2647,6 @@
                 onclick={() => applyUiScale(s)}
               >
                 {Math.round(s * 100)}%
-              </button>
-            {/each}
-          </div>
-        </div>
-
-        <div class="sc-row sc-row-stacked">
-          <div class="sc-row-info">
-            <div class="sc-row-title">Шрифт интерфейса</div>
-          </div>
-          <div class="sc-seg sc-seg-wrap" role="radiogroup" aria-label="Шрифт интерфейса">
-            {#each UI_FONTS as f (f.id)}
-              <button
-                type="button"
-                class="sc-seg-item"
-                data-active={uiFontCss === f.css ? 'true' : 'false'}
-                style="font-family: {f.css}"
-                onclick={() => applyUiFont(f.css)}
-              >
-                {f.label}
               </button>
             {/each}
           </div>
@@ -3085,7 +3228,6 @@
         <div class="sc-seg" role="radiogroup" aria-label="Режим перехода">
           <button type="button" class="sc-seg-item" data-active={mix.preset === 'auto' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'auto' })}>Auto</button>
           <button type="button" class="sc-seg-item" data-active={mix.preset === 'fade' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'fade' })}>Fade</button>
-          <button type="button" class="sc-seg-item" data-active={mix.preset === 'rise' ? 'true' : 'false'} onclick={() => onMixChange({ ...mix, preset: 'rise' })}>Rise</button>
         </div>
       </div>
       <div class="sc-row" class:sc-row-disabled={!mix.enabled || mix.preset === 'auto'}>
@@ -3129,21 +3271,66 @@
   {/if}
 
   {#if settingsTab === 'account'}
-  <AccountModal
-    embedded={true}
-    open={true}
-    session={sbSession}
-    profile={sbProfile}
-    onClose={() => {}}
-    {onAuthChange}
-    {onSyncCloudSettings}
-    {playlists}
-    {currentTrack}
-    {onPlayTrack}
-  />
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><User size={15} /></span>
+        <div>
+          <div class="net-title">Аккаунт Flowly</div>
+          <div class="sc-sub-desc">
+            {#if sbSession && sbProfile}
+              Вошли как {sbProfile.username}{sbProfile.tag ? ` #${sbProfile.tag}` : ''}
+            {:else}
+              Облачная синхронизация настроек, друзья и достижения
+            {/if}
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {#if sbSession && onSyncCloudSettings}
+          <button type="button" class="btn-sm" onclick={() => void onSyncCloudSettings()}>
+            <RefreshCw size={12} />
+            <span>В облако</span>
+          </button>
+        {/if}
+        <button type="button" class="btn-accent" onclick={onOpenProfile}>
+          <User size={13} />
+          <span>{sbSession ? 'Открыть профиль' : 'Войти / Профиль'}</span>
+        </button>
+      </div>
+    </div>
+
+    {#if sbSession}
+      <div class="sc-card-body">
+        <div class="sc-row">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Показывать друзьям, что я слушаю</div>
+            <div class="sc-row-desc">Транслирует текущий трек и статус воспроизведения подтверждённым друзьям (без позиции и потоковых ссылок)</div>
+          </div>
+          <RadixSwitch
+            checked={friendsPrivacy.shareNowPlaying}
+            onCheckedChange={(v) => void onFriendsPrivacyChange({ ...friendsPrivacy, shareNowPlaying: v })}
+            ariaLabel="Показывать друзьям, что я слушаю"
+          />
+        </div>
+
+        <div class="sc-row">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Показывать последний прослушанный трек</div>
+            <div class="sc-row-desc">Позволяет друзьям видеть последний прослушанный трек, когда вы не в сети</div>
+          </div>
+          <RadixSwitch
+            checked={friendsPrivacy.shareLastTrack}
+            onCheckedChange={(v) => void onFriendsPrivacyChange({ ...friendsPrivacy, shareLastTrack: v })}
+            ariaLabel="Показывать последний прослушанный трек"
+          />
+        </div>
+      </div>
+    {/if}
+  </div>
   {/if}
 
-  {#if settingsTab === 'advanced' && advancedTab === 'data'}
+  {#if settingsTab === 'storage'}
   {@const totalCacheBytes = cacheStats.audioBytes + cacheStats.loudnessBytes}
   {@const limitBytes = cacheStats.limitMb > 0 && cacheStats.limitMb < 999999 ? cacheStats.limitMb * 1024 * 1024 : 0}
   {@const fillPct = limitBytes > 0 ? Math.min(100, Math.round((cacheStats.audioBytes / limitBytes) * 100)) : (cacheStats.audioBytes > 0 ? 18 : 0)}
@@ -3174,16 +3361,36 @@
         </div>
         <div class="cache-row-right">
           <span class="cache-size">{formatBytes(cacheStats.audioBytes)}</span>
-          <button
-            type="button"
-            class="cache-trash-btn"
-            disabled={cacheStats.audioBytes === 0}
-            onclick={handleClearAudioCache}
-            title="Очистить аудиокэш"
-            aria-label="Очистить аудиокэш"
-          >
-            <Trash2 size={14} />
-          </button>
+          {#if confirmClearCache}
+            <button
+              type="button"
+              class="btn-sm danger-confirm"
+              onclick={async () => {
+                confirmClearCache = false;
+                await handleClearAudioCache();
+              }}
+            >
+              Подтвердить
+            </button>
+            <button
+              type="button"
+              class="btn-sm"
+              onclick={() => (confirmClearCache = false)}
+            >
+              Отмена
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="cache-trash-btn"
+              disabled={cacheStats.audioBytes === 0}
+              onclick={() => (confirmClearCache = true)}
+              title="Очистить аудиокэш"
+              aria-label="Очистить аудиокэш"
+            >
+              <Trash2 size={14} />
+            </button>
+          {/if}
         </div>
       </div>
 
@@ -3209,20 +3416,6 @@
           <span>{cachingLikes ? 'Загрузка...' : 'Скачать'}</span>
         </button>
       </div>
-
-      <div class="sc-row">
-        <div class="sc-row-info">
-          <div class="sc-row-title">Предзагрузка при наведении</div>
-          <div class="sc-row-desc">
-            Прогревать ссылку и начало трека, когда курсор задерживается на нём, чтобы он включался сразу
-          </div>
-        </div>
-        <RadixSwitch
-          checked={behavior.hoverPreload}
-          ariaLabel="Предзагрузка при наведении"
-          onCheckedChange={(v) => updateBehavior({ hoverPreload: v })}
-        />
-      </div>
     </div>
   </div>
 
@@ -3245,14 +3438,13 @@
           <div class="sc-row-desc">Первыми удаляются треки, которые вы дольше всего не слушали</div>
         </div>
         <div class="cache-slider-wrap">
-          <input
-            type="range"
-            min="0"
-            max={CACHE_LIMIT_STEPS.length - 1}
-            step="1"
+          <RadixSlider
             value={cacheStepIdx}
-            aria-label="Лимит аудиокэша"
-            oninput={(e) => handleCacheLimitStep(Number((e.target as HTMLInputElement).value))}
+            min={0}
+            max={CACHE_LIMIT_STEPS.length - 1}
+            step={1}
+            ariaLabel="Лимит аудиокэша"
+            onValueChange={handleCacheLimitStep}
           />
           <div class="cache-slider-labels">
             <span>Выкл</span>
@@ -3414,7 +3606,6 @@
           class="btn-sm"
           onclick={() => {
             settingsTab = 'advanced';
-            advancedTab = 'network';
             void handleRunNetCheck();
           }}
         >
@@ -3841,15 +4032,21 @@
               <span class="setting-hint">Force Recipe, Preview/Replay, Export WAV, Loop &amp; LUFS</span>
             </div>
             <div class="cache-row-right" style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-              <select class="btn-sm" bind:value={labForceRecipe} aria-label="Force Recipe">
-                <option value="Auto">Auto</option>
-                <option value="SmoothFade">SmoothFade</option>
-                <option value="HarmonicBlend">HarmonicBlend</option>
-                <option value="PhraseBassSwap">PhraseBassSwap</option>
-                <option value="VocalPocketLoop">VocalPocketLoop</option>
-                <option value="DropSwap">DropSwap</option>
-                <option value="EchoOutWash">EchoOutWash</option>
-              </select>
+              <div style="min-width: 165px;">
+                <RadixSelect
+                  value={labForceRecipe}
+                  options={[
+                    { value: 'Auto', label: 'Auto' },
+                    { value: 'SmoothFade', label: 'SmoothFade' },
+                    { value: 'HarmonicBlend', label: 'HarmonicBlend' },
+                    { value: 'PhraseBassSwap', label: 'PhraseBassSwap' },
+                    { value: 'VocalPocketLoop', label: 'VocalPocketLoop' },
+                    { value: 'DropSwap', label: 'DropSwap' },
+                    { value: 'EchoOutWash', label: 'EchoOutWash' },
+                  ]}
+                  onValueChange={(v) => (labForceRecipe = v)}
+                />
+              </div>
               <button type="button" class="btn-sm" disabled={labBusy} onclick={() => void runQualityLab(false)}>
                 {labBusy ? tr('Рендер...', 'Rendering...') : 'Preview'}
               </button>
@@ -4326,12 +4523,22 @@
   }
 
   .settings-shell {
-    padding: clamp(20px, 2.2vw, 32px) clamp(24px, 3vw, 44px);
+    padding: clamp(20px, 2.2vw, 32px) clamp(24px, 3vw, 44px) 104px;
     display: grid;
     grid-template-columns: clamp(220px, 18vw, 260px) minmax(0, clamp(760px, 58vw, 1020px));
     gap: clamp(22px, 2.2vw, 34px);
     align-items: start;
     justify-content: center;
+  }
+
+  @media (max-width: 860px) {
+    .settings-shell {
+      grid-template-columns: 1fr;
+    }
+
+    .settings-sidebar {
+      position: static;
+    }
   }
 
   .settings-sidebar {
@@ -4346,12 +4553,12 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 8px 11px;
-    border-radius: 10px;
-    background: var(--bg-surface);
+    padding: 9px 12px;
+    border-radius: 12px;
+    background: rgba(255, 240, 236, 0.04);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
-    transition: border-color 140ms ease, box-shadow 140ms ease;
+    transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
   }
 
   .settings-search-box:focus-within {
@@ -4418,13 +4625,13 @@
   }
 
   .s-nav-btn.active {
-    background: rgba(255, 255, 255, 0.08);
-    border-color: rgba(255, 255, 255, 0.06);
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 240, 236, 0.04));
+    border-color: color-mix(in srgb, var(--accent) 28%, transparent);
     color: var(--text-primary);
   }
 
   .s-nav-btn.active :global(svg) {
-    color: var(--accent);
+    color: var(--accent-text, var(--accent));
   }
 
   .settings-content-head {
@@ -4435,12 +4642,12 @@
   }
 
   .settings-head-icon {
-    width: 40px;
-    height: 40px;
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.045);
-    border: 1px solid rgba(255, 255, 255, 0.09);
-    color: var(--accent);
+    width: 42px;
+    height: 42px;
+    border-radius: 13px;
+    background: color-mix(in srgb, var(--accent) 12%, rgba(255, 240, 236, 0.04));
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+    color: var(--accent-text, var(--accent));
     display: grid;
     place-items: center;
     flex-shrink: 0;
@@ -4462,6 +4669,17 @@
     display: grid;
     place-items: center;
     flex-shrink: 0;
+  }
+
+  .sc-source-tag {
+    flex-shrink: 0;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    background: rgba(255, 240, 236, 0.04);
+    border: 1px solid var(--border-subtle);
   }
 
   .sc-sub-desc {
@@ -4635,12 +4853,8 @@
   .cache-slider-wrap {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-  }
-
-  .cache-slider-wrap input[type='range'] {
-    width: 100%;
-    cursor: pointer;
+    gap: 8px;
+    padding-top: 4px;
   }
 
   .cache-slider-labels {
@@ -4656,41 +4870,10 @@
     background: var(--border-subtle);
   }
 
-  .adv-subtabs {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    padding: 4px;
-    border-radius: 12px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.07);
-    margin-bottom: 12px;
-    width: fit-content;
-  }
-
-  .adv-subtab {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    padding: 7px 14px;
-    border: none;
-    border-radius: 9px;
-    background: transparent;
+  .setting-hint {
+    font-size: 11px;
     color: var(--text-muted);
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
-  }
-
-  .adv-subtab:hover:not(.active) {
-    color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.05);
-  }
-
-  .adv-subtab.active {
-    background: rgba(255, 255, 255, 0.11);
-    color: var(--text-primary);
+    line-height: 1.35;
   }
 
   .settings-sec-note {
@@ -4725,9 +4908,10 @@
 
   .settings-content-head h2 {
     margin: 0;
-    font-size: 20px;
-    font-weight: 700;
-    letter-spacing: -0.01em;
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: clamp(20px, 1.8vw, 24px);
+    font-weight: 600;
+    letter-spacing: -0.02em;
   }
 
   .settings-content-sub {
@@ -4744,13 +4928,19 @@
   }
 
   .service-card {
-    background: rgba(255, 255, 255, 0.024);
-    border: 1px solid rgba(255, 255, 255, 0.075);
+    background: rgba(255, 240, 236, 0.02);
+    border: 1px solid rgba(255, 240, 236, 0.06);
     border-radius: 16px;
     padding: 18px 20px;
     display: flex;
     flex-direction: column;
     gap: 12px;
+  }
+
+  .danger-confirm {
+    border-color: color-mix(in srgb, #ef4444 55%, transparent);
+    background: color-mix(in srgb, #ef4444 18%, transparent);
+    color: #fca5a5;
   }
 
   .service-top {
@@ -4865,6 +5055,13 @@
     background: var(--bg-graphite);
     color: var(--text-primary);
     font-size: 12px;
+    transition: border-color var(--dur-silk-fast) var(--silk-ease), box-shadow var(--dur-silk-fast) var(--silk-ease);
+  }
+
+  .auth-row input:focus-visible {
+    outline: none;
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
   }
 
   .btn-accent {
@@ -4875,10 +5072,11 @@
     border-radius: var(--radius-sm);
     border: none;
     background: var(--accent);
-    color: #111215;
+    color: var(--on-accent, #151214);
     font-size: 12px;
     font-weight: 700;
     cursor: pointer;
+    transition: filter var(--dur-silk-fast) var(--silk-ease), transform var(--dur-silk-fast) var(--silk-ease);
   }
 
   .btn-sm {
@@ -4901,62 +5099,6 @@
   .btn-sm.danger:hover {
     border-color: rgba(244, 63, 94, 0.5);
     color: #fb7185;
-  }
-
-  .proxy-row {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    flex-wrap: wrap;
-    padding-top: 8px;
-    border-top: 1px solid var(--border-subtle);
-  }
-
-  .row-lbl {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    color: var(--text-secondary);
-  }
-
-  .mode-pills {
-    display: flex;
-    gap: 4px;
-  }
-
-  .mode-pills button {
-    padding: 4px 9px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: transparent;
-    color: var(--text-secondary);
-    font-size: 11px;
-    cursor: pointer;
-  }
-
-  .mode-pills button.active {
-    background: var(--bg-elevated);
-    color: var(--text-primary);
-    border-color: var(--border-strong);
-  }
-
-  .p-host,
-  .p-port {
-    padding: 5px 8px;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-subtle);
-    background: var(--bg-graphite);
-    color: var(--text-primary);
-    font-size: 12px;
-  }
-
-  .p-host {
-    width: 120px;
-  }
-
-  .p-port {
-    width: 72px;
   }
 
   .caps-row {
@@ -5030,6 +5172,55 @@
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 8px;
+  }
+
+  @media (max-width: 720px) {
+    .doh-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .perf-lab-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  @media (max-width: 760px) {
+    .perf-lab-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .perf-stat-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: rgba(255, 240, 236, 0.03);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .perf-stat-lbl {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .perf-stat-val {
+    font-family: var(--font-display);
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .perf-stat-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
   }
 
   .doh-card {
@@ -5115,13 +5306,11 @@
     border: 1px solid var(--glass-border);
     background: var(--glass-pill-bg);
     box-shadow: var(--glass-highlight);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
     color: var(--text-secondary);
     font-size: 12px;
     font-weight: 600;
     cursor: pointer;
-    transition: all 0.14s ease;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), border-color var(--dur-silk-fast) var(--silk-ease), color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .src-toggle-pill.on {
@@ -5553,12 +5742,6 @@
   }
 
   .sc-seg-full {
-    width: 100%;
-  }
-
-  .sc-seg-wrap {
-    display: flex;
-    flex-wrap: wrap;
     width: 100%;
   }
 

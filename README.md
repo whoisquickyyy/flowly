@@ -6,7 +6,7 @@
 
 десктоп-плеер: музыка, волна, клипы и локальные файлы в одном приложении
 
-[![версия](https://img.shields.io/badge/версия-0.1.19-fa2d48?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
+[![версия](https://img.shields.io/badge/версия-0.2.0--rc-fa2d48?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
 [![статус](https://img.shields.io/badge/статус-бета-orange?style=flat-square)](https://github.com/whoisquickyyy/flowly/releases)
 [![платформы](https://img.shields.io/badge/платформы-windows%20%7C%20macOS-lightgrey?style=flat-square)](#сборка)
 

@@ -164,12 +164,12 @@ export async function prevTrack(): Promise<PlayerState> {
   return invoke<PlayerState>('prev_track');
 }
 
-export async function seekTo(positionSec: number): Promise<PlayerState> {
-  return invoke<PlayerState>('seek_to', { positionSec });
+export async function seekTo(positionSec: number): Promise<number> {
+  return invoke<number>('seek_to', { positionSec });
 }
 
-export async function setVolume(volume: number): Promise<PlayerState> {
-  return invoke<PlayerState>('set_volume', { volume });
+export async function setVolume(volume: number): Promise<void> {
+  return invoke<void>('set_volume', { volume });
 }
 
 export async function toggleShuffle(): Promise<PlayerState> {
@@ -941,6 +941,19 @@ export async function nativeAudioLoadAndPlay(
   });
 }
 
+export async function nativeAudioManualSkipLoad(
+  url: string,
+  volume: number,
+  style: 'filter-cut' | 'vinyl-brake' | 'tape-whoosh' | 'clean-whip' | 'echo-tail' = 'filter-cut',
+): Promise<import('./types').NativeAudioDiagnostics | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').NativeAudioDiagnostics>('native_audio_manual_skip_load', {
+    url,
+    volume,
+    style,
+  });
+}
+
 export async function nativeAudioSetPlaying(
   playing: boolean,
 ): Promise<import('./types').NativeAudioDiagnostics | null> {
@@ -958,6 +971,11 @@ export async function nativeAudioSeek(
 export async function nativeAudioSetVolume(volume: number): Promise<void> {
   if (!isTauri()) return;
   return invoke<void>('native_audio_set_volume', { volume }).catch(() => {});
+}
+
+export async function nativeAudioCancelTransition(): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('native_audio_cancel_transition').catch(() => {});
 }
 
 export async function nativeAudioPreload(url: string, cueSec?: number): Promise<boolean> {

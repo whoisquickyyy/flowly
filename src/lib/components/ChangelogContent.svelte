@@ -177,10 +177,4 @@
   .cl-link:hover {
     opacity: 0.85;
   }
-
-  .cl-link:focus-visible {
-    outline: 2px solid var(--accent, #818cf8);
-    outline-offset: 2px;
-    border-radius: 3px;
-  }
 </style>

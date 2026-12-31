@@ -1,0 +1,11 @@
+{
+  "version": "0.2.0",
+  "notes": "Flowly 2.0 Silk (Public Beta): Silk UI, Native Rust Audio Engine, AutoMix 2.0, Friends Activity & Cloud Stats.",
+  "pub_date": "2026-12-31T20:00:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVRS3VlcitBcHdjOUJ1RFF1TTFWME9XSVNSY0NWVjRtQ1BpL2ZtaG5NbGZVNzRubDA1OG5ObnBuK053TmRodElDRnR1eDlpalBOTmk1cHJtbk5qYnZPU0phOHh0bUcybXdzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NzQzNzgxCWZpbGU6Rmxvd2x5XzAuMi4wX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjIuMApYdmFoT2k0czNKM1ZJdkFkQ1gzQzc2SnF0aG9SbXJ0K25PcUE1ajd4cWJpSVBWZE5nV3dPZVZUWXBURHZTSWJVWFNOWTlZQTJsUWo5Um1DYVpZQlBEZz09Cg==",
+      "url": "https://github.com/whoisquickyyy/flowly/releases/download/v0.2.0/Flowly_0.2.0_x64-setup.exe"
+    }
+  }
+}

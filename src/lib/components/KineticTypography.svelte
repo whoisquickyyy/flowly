@@ -3607,6 +3607,12 @@
 
   $effect(() => {
     S.playing = isPlaying;
+    if (isPlaying) {
+      startKineticRaf();
+    } else {
+      stopKineticRaf();
+      frameStep(performance.now());
+    }
   });
 
   $effect(() => {
@@ -3615,6 +3621,7 @@
     if (!S.playing || Math.abs(targetPos - cur) > 0.6) {
       S.basePos = targetPos;
       S.baseT = performance.now();
+      if (!S.playing) frameStep(performance.now());
     }
   });
 
@@ -3623,8 +3630,25 @@
   });
 
   let rafId = 0;
-  function frame(now: number) {
+  function startKineticRaf() {
+    if (rafId || !S.playing || (typeof document !== 'undefined' && document.hidden)) return;
     rafId = requestAnimationFrame(frame);
+  }
+  function stopKineticRaf() {
+    if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+    }
+  }
+  function frame(now: number) {
+    rafId = 0;
+    if (!S.playing || (typeof document !== 'undefined' && document.hidden)) return;
+    frameStep(now);
+    if (S.playing && (typeof document === 'undefined' || !document.hidden)) {
+      rafId = requestAnimationFrame(frame);
+    }
+  }
+  function frameStep(now: number) {
     S.beatS += (S.beat - S.beatS) * (S.beat > S.beatS ? 0.12 : 0.04);
 
     if (lightEl && S.playing) {
@@ -3710,9 +3734,16 @@
     drawLight();
     const ro = new ResizeObserver(updateSize);
     if (rootEl) ro.observe(rootEl);
-    rafId = requestAnimationFrame(frame);
+    const onVis = () => {
+      if (document.hidden) stopKineticRaf();
+      else startKineticRaf();
+    };
+    document.addEventListener('visibilitychange', onVis);
+    startKineticRaf();
     return () => {
       ro.disconnect();
+      document.removeEventListener('visibilitychange', onVis);
+      stopKineticRaf();
     };
   });
 

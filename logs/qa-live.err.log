@@ -1,0 +1,8 @@
+[window] restore_window_state: applying (-1880,40 1936x1048 max=true)
+[window] show_and_focus_main(setup-dev): unmin=Ok(()) show=Ok(()) focus=Ok(()) vis=Ok(true) min=Ok(false) pos=Ok(PhysicalPosition { x: -1928, y: -8 }) sz=Ok(PhysicalSize { width: 1936, height: 1048 })
+[window] show_and_focus_main(on_page_load): unmin=Ok(()) show=Ok(()) focus=Ok(()) vis=Ok(true) min=Ok(false) pos=Ok(PhysicalPosition { x: -1928, y: -8 }) sz=Ok(PhysicalSize { width: 1936, height: 1048 })
+[window] show_and_focus_main(on_page_load): unmin=Ok(()) show=Ok(()) focus=Ok(()) vis=Ok(true) min=Ok(false) pos=Ok(PhysicalPosition { x: -1928, y: -8 }) sz=Ok(PhysicalSize { width: 1936, height: 1048 })
+[native-audio] set_backend -> Native
+[native-audio] set_playing(true)
+[native-audio] load_prepared start_playing=true vol=0.30 normA=0.81 normB=1.00
+[native-trace] phase=Cancelled tid=0 deck=A gen=3 pos=0.01s seekSeq=0 vol=0.30 normA=0.81 normB=1.00 recipe=none

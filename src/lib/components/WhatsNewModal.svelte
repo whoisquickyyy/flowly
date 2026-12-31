@@ -179,20 +179,12 @@
     color: var(--text-primary);
   }
 
-  .wn-close:focus-visible,
-  .wn-btn:focus-visible,
-  .wn-lang-switch button:focus-visible,
-  .wn-gh-link:focus-visible {
-    outline: 2px solid var(--accent, #818cf8);
-    outline-offset: 2px;
-  }
-
   .wn-stage {
     padding: 16px;
-    border-radius: 14px;
+    border-radius: var(--radius-md);
     background:
-      radial-gradient(circle at 85% 20%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 55%),
-      linear-gradient(135deg, rgba(255, 255, 255, 0.045), rgba(255, 255, 255, 0.015));
+      radial-gradient(circle at 85% 20%, color-mix(in srgb, var(--accent) 20%, transparent), transparent 55%),
+      rgba(255, 240, 236, 0.025);
     border: 1px solid var(--border-subtle);
   }
 
@@ -205,18 +197,19 @@
   .wn-logo-wrap {
     width: 52px;
     height: 52px;
-    border-radius: 14px;
+    border-radius: var(--radius-md);
     display: grid;
     place-items: center;
-    background: rgba(255, 255, 255, 0.05);
-    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: var(--glass-pill-bg);
+    border: 1px solid var(--border-subtle);
     flex-shrink: 0;
   }
 
   .wn-hero-text h2 {
     margin: 0;
+    font-family: var(--font-display);
     font-size: 17px;
-    font-weight: 800;
+    font-weight: 700;
     color: var(--text-primary);
   }
 
@@ -322,28 +315,29 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 8px 14px;
-    border-radius: 9px;
+    padding: 8px 16px;
+    border-radius: 999px;
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
     border: 1px solid transparent;
+    transition: background-color var(--dur-silk-fast) var(--silk-ease), filter var(--dur-silk-fast) var(--silk-ease);
   }
 
   .wn-btn.ghost {
-    background: rgba(255, 255, 255, 0.05);
+    background: var(--glass-pill-bg);
     border-color: var(--border-subtle);
     color: var(--text-secondary);
   }
 
   .wn-btn.ghost:hover {
-    background: rgba(255, 255, 255, 0.09);
+    background: var(--glass-pill-hover);
     color: var(--text-primary);
   }
 
   .wn-btn.primary {
     background: var(--accent);
-    color: var(--on-accent, #ffffff);
+    color: var(--on-accent, #151214);
   }
 
   .wn-btn.primary:hover {
