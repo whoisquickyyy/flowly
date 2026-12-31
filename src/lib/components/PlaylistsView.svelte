@@ -862,13 +862,14 @@
   .playlists-view {
     height: 100%;
     display: grid;
-    grid-template-columns: clamp(276px, 21vw, 332px) 1fr;
+    grid-template-columns: clamp(264px, 20vw, 316px) 1fr;
+    grid-template-rows: minmax(0, 1fr);
     gap: 0;
     overflow: hidden;
   }
 
   .pl-sidebar {
-    padding: 16px 12px 0;
+    padding: 16px 14px 0 20px;
     display: flex;
     flex-direction: column;
     gap: 10px;
@@ -1220,10 +1221,11 @@
   .pl-content {
     position: relative;
     min-width: 0;
+    min-height: 0;
     height: 100%;
     overflow-y: auto;
     overflow-x: clip;
-    padding: 24px 32px 104px;
+    padding: 20px 32px 0 20px;
     mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
     -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
   }
@@ -1231,11 +1233,12 @@
   .pl-shell {
     position: relative;
     z-index: 1;
-    max-width: 1120px;
-    margin: 0 auto;
+    max-width: 1240px;
+    margin: 0;
+    padding-bottom: 124px;
     display: flex;
     flex-direction: column;
-    gap: 20px;
+    gap: 18px;
   }
 
   .pl-sticky-bar {
@@ -1278,10 +1281,10 @@
   .pl-hero {
     position: relative;
     display: flex;
-    align-items: flex-end;
-    gap: 26px;
+    align-items: center;
+    gap: 24px;
     flex-wrap: wrap;
-    padding: 8px 0 6px;
+    padding: 6px 0 4px;
   }
 
   .pl-hero-cover {
@@ -1464,10 +1467,10 @@
 
   .pl-table-head {
     display: grid;
-    grid-template-columns: 36px minmax(0, 1.65fr) minmax(0, 0.85fr) 52px 76px;
+    grid-template-columns: 32px minmax(0, 1.75fr) minmax(0, 0.85fr) 48px 72px;
     align-items: center;
-    gap: 14px;
-    padding: 0 10px 8px;
+    gap: 12px;
+    padding: 0 10px 7px;
     border-bottom: 1px solid rgba(255, 240, 236, 0.055);
     font-size: 11px;
     font-weight: 600;
@@ -1479,20 +1482,20 @@
   .pl-tracks {
     display: flex;
     flex-direction: column;
-    gap: 2px;
+    gap: 1px;
   }
 
   .pl-row {
     display: grid;
-    grid-template-columns: 36px minmax(0, 1.65fr) minmax(0, 0.85fr) 52px 76px;
+    grid-template-columns: 32px minmax(0, 1.75fr) minmax(0, 0.85fr) 48px 72px;
     align-items: center;
-    gap: 14px;
-    padding: 7px 10px;
+    gap: 12px;
+    padding: 5px 10px;
     border-radius: 12px;
     cursor: pointer;
     outline: none;
     content-visibility: auto;
-    contain-intrinsic-size: auto 56px;
+    contain-intrinsic-size: auto 52px;
     transition: background-color 140ms var(--silk-ease, ease);
   }
 
