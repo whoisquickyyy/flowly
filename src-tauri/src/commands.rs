@@ -5237,6 +5237,32 @@ pub async fn native_audio_load_and_play(
 }
 
 #[tauri::command]
+pub async fn native_audio_manual_skip_load(
+    state: State<'_, AppState>,
+    url: String,
+    volume: u8,
+    style: Option<String>,
+) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
+    let rt = tokio::runtime::Handle::current();
+    let prepared = crate::native_audio::prepare_native_source(&url, rt).await?;
+    let skip_style = match style.as_deref() {
+        Some("vinyl-brake") => flowly_audio::ManualSkipStyle::VinylBrake,
+        Some("tape-whoosh") => flowly_audio::ManualSkipStyle::TapeWhoosh,
+        Some("clean-whip") => flowly_audio::ManualSkipStyle::CleanWhip,
+        Some("echo-tail") => flowly_audio::ManualSkipStyle::EchoTail,
+        _ => flowly_audio::ManualSkipStyle::FilterCut,
+    };
+    let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
+    tokio::task::spawn_blocking(move || {
+        let mut ctrl = ctrl_arc.blocking_lock();
+        ctrl.load_and_manual_skip_prepared(prepared, volume, skip_style)?;
+        Ok(ctrl.diagnostics())
+    })
+    .await
+    .map_err(|e| format!("native audio manual skip join error: {e}"))?
+}
+
+#[tauri::command]
 pub async fn native_audio_set_playing(
     state: State<'_, AppState>,
     playing: bool,

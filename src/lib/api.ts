@@ -941,6 +941,19 @@ export async function nativeAudioLoadAndPlay(
   });
 }
 
+export async function nativeAudioManualSkipLoad(
+  url: string,
+  volume: number,
+  style: 'filter-cut' | 'vinyl-brake' | 'tape-whoosh' | 'clean-whip' | 'echo-tail' = 'filter-cut',
+): Promise<import('./types').NativeAudioDiagnostics | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').NativeAudioDiagnostics>('native_audio_manual_skip_load', {
+    url,
+    volume,
+    style,
+  });
+}
+
 export async function nativeAudioSetPlaying(
   playing: boolean,
 ): Promise<import('./types').NativeAudioDiagnostics | null> {

@@ -543,6 +543,7 @@ pub fn run() {
             commands::get_audio_engine_backend,
             commands::set_audio_engine_backend,
             commands::native_audio_load_and_play,
+            commands::native_audio_manual_skip_load,
             commands::native_audio_set_playing,
             commands::native_audio_seek,
             commands::native_audio_preload,

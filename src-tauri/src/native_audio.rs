@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use flowly_audio::{
-    AudioSourceKind, DeckId, EngineState, FxVolumeCurve, LegacyFxPreset, MasterEqSettings,
-    NativeAudioEngine, StreamReadiness, StreamingMediaSource, TransitionPhase,
+    AudioSourceKind, DeckId, EngineState, FxVolumeCurve, LegacyFxPreset, ManualSkipStyle,
+    MasterEqSettings, NativeAudioEngine, StreamReadiness, StreamingMediaSource, TransitionPhase,
 };
 use serde::{Deserialize, Serialize};
 use symphonia::core::io::MediaSource;
@@ -537,6 +537,89 @@ impl NativeAudioController {
             self.last_error = Some(e.clone());
         }
         res
+    }
+
+    pub fn load_and_manual_skip_prepared(
+        &mut self,
+        prepared: PreparedNativeSource,
+        volume: u8,
+        style: ManualSkipStyle,
+    ) -> Result<(), String> {
+        self.backend = AudioEngineBackend::Native;
+        self.last_error = None;
+        self.master_volume = volume;
+        let vol_lin = Self::volume_to_linear(volume);
+
+        let can_handoff = self
+            .engine
+            .as_ref()
+            .map(|e| e.snapshot().state == EngineState::Playing)
+            .unwrap_or(false);
+        if !can_handoff {
+            return self.load_prepared(prepared, volume, true);
+        }
+
+        self.source_kind = match &prepared {
+            PreparedNativeSource::Local(_) => "local".to_string(),
+            PreparedNativeSource::Http { ext_hint, .. } => format!(
+                "http-range({})",
+                ext_hint.as_deref().unwrap_or("probe")
+            ),
+        };
+
+        let eng = self.ensure_engine();
+        let snap = eng.snapshot();
+        let from = snap.active_deck;
+        let to = from.other();
+        eng.cancel_transition();
+        eng.set_master_volume(vol_lin);
+
+        let res = match prepared {
+            PreparedNativeSource::Local(path) => eng
+                .load_deck_file(to, &path, false)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            PreparedNativeSource::Http { source, ext_hint } => eng
+                .load_deck_source(
+                    to,
+                    AudioSourceKind::Custom {
+                        extension_hint: ext_hint,
+                        source: Box::new(source),
+                    },
+                    None,
+                    false,
+                )
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+        };
+
+        if let Err(e) = res {
+            self.last_error = Some(e.clone());
+            return Err(e);
+        }
+
+        let _ = eng.wait_deck_ready(to, 800);
+        if eng.is_deck_ready(to) {
+            if let Err(e) = eng.trigger_manual_skip_fx(from, to, style) {
+                let msg = format!("[native-audio] trigger_manual_skip_fx fallback: {e}");
+                eprintln!("{msg}");
+                trace_file_log(&msg);
+                eng.stop_deck(from);
+                eng.set_active_deck(to);
+                eng.resume();
+            } else {
+                self.executed_recipe = "ManualSkip".to_string();
+                self.executed_fx_style = format!("{style:?}");
+                self.executed_loop_mode = "None".to_string();
+                self.beat_sync_ratio = 1.0;
+                self.last_logged_phase = "Mixing".to_string();
+            }
+        } else {
+            eng.stop_deck(from);
+            eng.set_active_deck(to);
+            eng.resume();
+        }
+        Ok(())
     }
 
     pub fn set_playing(&mut self, playing: bool) {

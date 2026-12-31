@@ -3527,27 +3527,42 @@
             }
             return;
           }
-          nativeActiveDeck = 'A';
-          nativeTransitionPhase = 'Idle';
           const resumeAt = resumeSeekArmed ? Number(player.position_sec ?? 0) : 0;
           resumeSeekArmed = false;
+          const isNativeManualSkip =
+            !naturalEnd &&
+            pendingManualSkipAt > 0 &&
+            mixConfig.enabled &&
+            Boolean(lastLoadedUrl) &&
+            Boolean(url) &&
+            nativeClockPlaying &&
+            player.is_playing &&
+            resumeAt <= 3;
+          pendingManualSkipAt = 0;
+          const targetDeck: 'A' | 'B' = isNativeManualSkip
+            ? (nativeActiveDeck === 'A' ? 'B' : 'A')
+            : 'A';
+          nativeActiveDeck = targetDeck;
+          nativeTransitionPhase = 'Idle';
           nativeEofAdvanceTrackId = '';
           nativeClockTrackId = trackId;
-          nativeClockDeck = 'A';
+          nativeClockDeck = targetDeck;
           nativeClockAnchorPosSec = resumeAt > 3 ? resumeAt : 0;
           nativeClockAnchorPerfMs = performance.now();
           nativeClockPlaying = player.is_playing;
           nativeLastSentPlaying = player.is_playing;
           nativeSeekInFlightCount += 1;
           syncNativeEffects(effects);
-          syncDeckLoudness('A', player.current_track);
-          void api
-            .nativeAudioLoadAndPlay(url, player.volume, player.is_playing)
+          syncDeckLoudness(targetDeck, player.current_track);
+          const loadPromise = isNativeManualSkip
+            ? api.nativeAudioManualSkipLoad(url, player.volume, 'filter-cut')
+            : api.nativeAudioLoadAndPlay(url, player.volume, player.is_playing);
+          void loadPromise
             .then((d) => {
               if (d) nativeConfirmedSeekSeq = d.seekSeq;
               if (seq !== nativeLoadSeq || audioEngineBackend !== 'native') return;
               syncNativeEffects(effects);
-              syncDeckLoudness('A', player.current_track);
+              syncDeckLoudness(targetDeck, player.current_track);
               if (resumeAt > 3) {
                 return api.nativeAudioSeek(resumeAt).then((sd) => {
                   if (sd) nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, sd.seekSeq);
