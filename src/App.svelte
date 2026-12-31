@@ -169,6 +169,8 @@
   }
 
   let activeTab = $state<TabId>('details');
+  let collectionAmbient = $state<string | null>(null);
+  let collectionAmbientSource: string | null = null;
   let quickSearch = $state('');
   let searchTypeFilter = $state<'all' | 'tracks' | 'albums' | 'artists' | 'playlists'>('all');
   let searchSourceFilter = $state<import('./lib/types').SourceKind | null>(null);
@@ -2608,6 +2610,7 @@
   let mountActTimer: ReturnType<typeof setInterval> | null = null;
   let mountOnOnline: (() => void) | null = null;
   let mountOnOffline: (() => void) | null = null;
+  let mountOnCollectionPalette: ((e: Event) => void) | null = null;
 
   onDestroy(() => {
     mountDisposed = true;
@@ -2618,9 +2621,21 @@
     if (mountActTimer) clearInterval(mountActTimer);
     if (mountOnOnline) window.removeEventListener('online', mountOnOnline);
     if (mountOnOffline) window.removeEventListener('offline', mountOnOffline);
+    if (mountOnCollectionPalette) window.removeEventListener('flowly:collection-palette', mountOnCollectionPalette);
   });
 
   onMount(async () => {
+    mountOnCollectionPalette = (e: Event) => {
+      const detail = (e as CustomEvent<{ source?: string; color?: string | null }>).detail;
+      if (detail?.color) {
+        collectionAmbient = detail.color;
+        collectionAmbientSource = detail.source ?? null;
+      } else if (!detail?.source || collectionAmbientSource === detail.source) {
+        collectionAmbient = null;
+        collectionAmbientSource = null;
+      }
+    };
+    window.addEventListener('flowly:collection-palette', mountOnCollectionPalette);
     if (api.isTauri()) {
       getCurrentWindow().show().catch(() => {});
       void listen<{ cmd: string; val: number }>('web-remote-cmd', ({ payload }) => {
@@ -5850,7 +5865,7 @@
 <div
   class="shell"
   class:list-tab={!bgFullView}
-  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --ambient-1: {effectivePalette.primary}; --ambient-2: {effectivePalette.secondary}; --ambient-3: {effectivePalette.tertiary}; --ambient-4: {effectivePalette.quaternary}; --ambient-5: {effectivePalette.quinary}"
+  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --tb-ambient: {collectionAmbient ?? accentColor}; --ambient-1: {effectivePalette.primary}; --ambient-2: {effectivePalette.secondary}; --ambient-3: {effectivePalette.tertiary}; --ambient-4: {effectivePalette.quaternary}; --ambient-5: {effectivePalette.quinary}"
 >
   {#if bgMode === 'custom-image' && customBgUrl && (!customBgConfig.detailsOnly || bgFullView)}
     <div class="bg-layer bg-custom-wrap">
@@ -7131,7 +7146,8 @@
   }
 
   .shell.list-tab .topbar {
-    background: color-mix(in srgb, var(--accent) 3%, rgba(13, 11, 12, 0.84));
+    background-color: color-mix(in srgb, var(--tb-ambient, var(--accent)) 10%, rgba(13, 11, 12, 0.84));
+    background-image: linear-gradient(180deg, rgba(13, 11, 12, 0.24) 0%, rgba(13, 11, 12, 0.04) 100%);
   }
 
   /* В Jam-комнате поиск скрыт — окно контролов прижимается к правому краю */
@@ -7511,6 +7527,8 @@
 
   .main-area.dock-pad {
     padding-bottom: 104px;
+    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 72px), transparent 100%);
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 72px), transparent 100%);
   }
 
   .global-unauth-banner {

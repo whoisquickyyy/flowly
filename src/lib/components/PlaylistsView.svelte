@@ -210,6 +210,14 @@
     });
   });
 
+  $effect(() => {
+    const color = plAmb1;
+    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'playlists', color } }));
+    return () => {
+      window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'playlists', color: null } }));
+    };
+  });
+
   const visibleTracks = $derived.by(() => {
     if (!activePlaylist) return [];
     const q = trackQuery.trim().toLowerCase();
@@ -770,17 +778,6 @@
                       {:else}
                         <span class="pl-a">{track.artist}</span>
                       {/if}
-                      {#if track.album && onOpenAlbum}
-                        <span class="pl-sep">·</span>
-                        <button
-                          type="button"
-                          class="pl-a"
-                          onclick={() => onOpenAlbum(track.artist, track.album!)}
-                          title={`Открыть альбом «${track.album}»`}
-                        >
-                          {track.album}
-                        </button>
-                      {/if}
                     </div>
                   </div>
                 </div>
@@ -871,12 +868,12 @@
   }
 
   .pl-sidebar {
-    border-right: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+    border-right: 1px solid rgba(255, 240, 236, 0.045);
     padding: 16px 12px 96px;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    background: rgba(255, 245, 242, 0.018);
+    background: linear-gradient(180deg, rgba(255, 245, 242, 0.022) 0%, rgba(255, 245, 242, 0.006) 100%);
     min-height: 0;
   }
 
@@ -1227,21 +1224,23 @@
     height: 100%;
     overflow-y: auto;
     overflow-x: clip;
-    padding: 24px 32px 104px;
+    padding: 24px 32px 116px;
+    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 76px), transparent 100%);
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 76px), transparent 100%);
   }
 
   .pl-atmo {
     position: absolute;
     inset: -30px -20px auto -20px;
-    height: 360px;
+    height: 440px;
     pointer-events: none;
     z-index: 0;
     background:
-      radial-gradient(ellipse 64% 72% at 16% 20%, color-mix(in srgb, var(--pl-amb-1) 28%, transparent), transparent 72%),
-      radial-gradient(ellipse 52% 68% at 62% 14%, color-mix(in srgb, var(--pl-amb-2) 18%, transparent), transparent 70%),
-      radial-gradient(ellipse 48% 58% at 88% 36%, color-mix(in srgb, var(--pl-amb-3) 14%, transparent), transparent 72%);
-    mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
-    -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
+      radial-gradient(ellipse 68% 76% at 16% 20%, color-mix(in srgb, var(--pl-amb-1) 36%, transparent), transparent 72%),
+      radial-gradient(ellipse 56% 70% at 62% 14%, color-mix(in srgb, var(--pl-amb-2) 24%, transparent), transparent 70%),
+      radial-gradient(ellipse 52% 62% at 88% 36%, color-mix(in srgb, var(--pl-amb-3) 18%, transparent), transparent 72%);
+    mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0) 100%);
+    -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0) 100%);
   }
 
   .pl-shell {
@@ -1480,11 +1479,11 @@
 
   .pl-table-head {
     display: grid;
-    grid-template-columns: 36px minmax(0, 1.4fr) minmax(0, 0.9fr) 54px 86px;
+    grid-template-columns: 36px minmax(0, 1.65fr) minmax(0, 0.85fr) 52px 76px;
     align-items: center;
-    gap: 12px;
+    gap: 14px;
     padding: 0 10px 8px;
-    border-bottom: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.07));
+    border-bottom: 1px solid rgba(255, 240, 236, 0.055);
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.06em;
@@ -1500,9 +1499,9 @@
 
   .pl-row {
     display: grid;
-    grid-template-columns: 36px minmax(0, 1.4fr) minmax(0, 0.9fr) 54px 86px;
+    grid-template-columns: 36px minmax(0, 1.65fr) minmax(0, 0.85fr) 52px 76px;
     align-items: center;
-    gap: 12px;
+    gap: 14px;
     padding: 7px 10px;
     border-radius: 12px;
     cursor: pointer;
@@ -1707,10 +1706,6 @@
     text-decoration: underline;
   }
 
-  .pl-sep {
-    opacity: 0.5;
-  }
-
   .col-alb {
     min-width: 0;
     overflow: hidden;
@@ -1738,12 +1733,14 @@
 
   .pl-alb-empty {
     font-size: 12.5px;
-    color: var(--silk-text-muted, var(--text-muted));
+    color: var(--silk-text-secondary, var(--text-secondary));
+    opacity: 0.65;
   }
 
   .col-dur {
     font-size: 12.5px;
-    color: var(--silk-text-muted, var(--text-muted));
+    color: var(--silk-text-secondary, var(--text-secondary));
+    opacity: 0.78;
     font-variant-numeric: tabular-nums;
     text-align: right;
   }

@@ -189,6 +189,14 @@
   const artistOnAccent = $derived(getOnAccentColor(artistAccent));
   const artistAccentText = $derived(getAccentTextColor(artistAccent));
 
+  $effect(() => {
+    const color = artistAccent;
+    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'artist', color } }));
+    return () => {
+      window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'artist', color: null } }));
+    };
+  });
+
   // Подписка на артиста (локальное сохранение в коллекции)
   let followedArtists = $state<string[]>(
     (() => {

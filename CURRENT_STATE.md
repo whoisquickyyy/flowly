@@ -1,10 +1,15 @@
 # Flowly Desktop 2.0 — Silk (`desktop-silk`)
 
 ## Current State
-- **Branch**: `desktop-silk` (Phase 5.2 Cloud Listening Stats implemented locally; **production Supabase migration prepared in `supabase/migrations/` and awaiting user confirmation before apply**; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: **Flowly 2.0 Silk — Phase 5.2 Cloud Listening Stats Ready for Production Migration Review**
+- **Branch**: `desktop-silk` (Phase 5.2 Cloud Listening Stats + Trends hotfix + Collection Polish & Titlebar Integration verified locally; **production Supabase migration prepared in `supabase/migrations/` and awaiting user confirmation before apply**; `main`, OTA, installer, and mobile branches untouched)
+- **Phase**: **Flowly 2.0 Silk — Collection Polish & Titlebar Integration Complete (Phase 5.2 migration awaiting confirmation)**
 
 ## Implemented & Verified
+- **Hotfix — Trends Null/Empty Safety (`TrendsView.svelte`)**:
+  - Prevented caching `null` or empty `trendsSkeleton()` payloads and added a visible `{:else}` retry fallback so `Тренды` never renders a blank page.
+- **Collection Polish & Titlebar Integration (`PlaylistsView.svelte`, `AlbumPage.svelte`, `ArtistView.svelte`, `App.svelte`)**:
+  - Softened `.pl-sidebar` divider and surface gradient, enhanced `.pl-atmo` cover-derived glow, removed duplicate `· {track.album}` from `.pl-sub-row`, optimized track table column widths, improved secondary text readability, and added a soft bottom fade above the floating Dock on `.pl-content` and `.main-area.dock-pad`.
+  - Integrated `.topbar` (`--tb-ambient`) with the active collection palette across Playlists, Albums, and Artist pages without modifying the playing track's global `--accent`.
 - **Now Playing Final Polish (`DetailsView.svelte`)**:
   - Added 14–15px breathing room above and below «Продолжить слушать», increased Медиатека shortcut icons (`19px`) and labels (`13.5px` / `12px`) by ~18%, tightened `.np-version` under the track title, and eliminated residual mouse-click focus outlines on Wave Settings buttons while preserving `:focus-visible`.
 

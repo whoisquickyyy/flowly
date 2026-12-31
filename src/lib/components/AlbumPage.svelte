@@ -114,6 +114,14 @@
   const albumOnAccent = $derived(getOnAccentColor(albumAccent));
   const albumAccentText = $derived(getAccentTextColor(albumAccent));
 
+  $effect(() => {
+    const color = albumAccent;
+    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'album', color } }));
+    return () => {
+      window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'album', color: null } }));
+    };
+  });
+
   const resolvedArtist = $derived(artist || tracks[0]?.artist || '');
   const resolvedYear = $derived(year ?? tracks.find((t) => t.releaseYear)?.releaseYear ?? null);
   const resolvedGenre = $derived(formatGenre(genre ?? tracks.find((t) => t.genre)?.genre ?? null));
@@ -579,8 +587,8 @@
     gap: 20px;
     padding: 18px 20px;
     border-radius: 16px;
-    background: rgba(255, 245, 242, 0.028);
-    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+    background: rgba(255, 245, 242, 0.025);
+    border: 1px solid rgba(255, 240, 236, 0.055);
   }
 
   @media (min-width: 1080px) {
