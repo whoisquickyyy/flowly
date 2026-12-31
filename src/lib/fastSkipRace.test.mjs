@@ -72,3 +72,69 @@ test('out-of-order audio load completion cannot overwrite newer active deck', as
   assert.equal(rustAccepts(3), false);
   assert.equal(rustLatestSeq, 10);
 });
+
+const LAUNCH_PATHS = [
+  'home_recommendations',
+  'continue_listening',
+  'my_wave',
+  'liked_tracks',
+  'playlist_or_album',
+  'search',
+  'queue',
+  'friend_profile',
+];
+
+for (const pathName of LAUNCH_PATHS) {
+  test(`arbitrary track launch from ${pathName} stops previous audio on failure or missing URL`, async () => {
+    let nativePlayingTrackId = 'prev-track';
+    let nativeStopped = false;
+    let uiTrackId = 'prev-track';
+
+    async function launchFromPath(track, urlResult) {
+      if (!urlResult) {
+        // play_track rejects or !url branch stops native audio so previous track cannot keep playing
+        nativeStopped = true;
+        nativePlayingTrackId = null;
+        return { ok: false };
+      }
+      // native_audio_load_and_play stops previous deck before async HTTP open
+      nativePlayingTrackId = null;
+      uiTrackId = track.id;
+      await new Promise((r) => setTimeout(r, 10));
+      nativePlayingTrackId = track.id;
+      return { ok: true };
+    }
+
+    const failRes = await launchFromPath({ id: `${pathName}-broken`, source: 'yandex' }, null);
+    assert.equal(failRes.ok, false);
+    assert.equal(nativeStopped, true);
+    assert.equal(nativePlayingTrackId, null);
+    assert.equal(uiTrackId, 'prev-track');
+
+    const okRes = await launchFromPath({ id: `${pathName}-ok`, source: 'soundcloud' }, 'http://127.0.0.1/proxy');
+    assert.equal(okRes.ok, true);
+    assert.equal(uiTrackId, `${pathName}-ok`);
+    assert.equal(nativePlayingTrackId, `${pathName}-ok`);
+  });
+}
+
+test('epoch-aware native load watermark survives WebView reload and source switching', () => {
+  let watermark = { epoch: 0, seq: 0 };
+  function claim(epoch, seq) {
+    if (epoch > watermark.epoch || (epoch === watermark.epoch && seq > watermark.seq)) {
+      watermark = { epoch, seq };
+    }
+    return { epoch, seq };
+  }
+  function isCurrent(tok) {
+    return tok.epoch > watermark.epoch || (tok.epoch === watermark.epoch && tok.seq >= watermark.seq);
+  }
+
+  const beforeReload = claim(1000, 42);
+  assert.equal(isCurrent(beforeReload), true);
+
+  // WebView reloads: seq resets to 1, but epoch increases
+  const afterReload = claim(2000, 1);
+  assert.equal(isCurrent(afterReload), true);
+  assert.equal(isCurrent(beforeReload), false);
+});

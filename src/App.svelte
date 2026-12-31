@@ -248,6 +248,7 @@
   let activeAppliedBackend: AudioEngineBackend = getAudioEngineBackend();
   let nativePreloadInFlightForId = '';
   let nativeEofAdvanceTrackId = '';
+  const NATIVE_LOAD_EPOCH = Date.now();
   let nativeLoadSeq = 0;
   let nativeClockTrackId = '';
   let nativeClockDeck: 'A' | 'B' = 'A';
@@ -1451,7 +1452,7 @@
           nativeLastSentPlaying = player.is_playing;
           let loadOk = true;
           await api
-            .nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing)
+            .nativeAudioLoadAndPlay(proxied, player.volume, player.is_playing, NATIVE_LOAD_EPOCH, seq)
             .then((d) => {
               if (d) nativeConfirmedSeekSeq = d.seekSeq;
             })
@@ -3406,7 +3407,7 @@
       }
     }
 
-    if (url !== lastLoadedUrl) {
+    if (url !== lastLoadedUrl || (player.current_track?.id ?? null) !== lastLoadedTrackId) {
       const prevDeck = getActiveAudio();
       const naturalEnd = isNaturalEndTransition;
       isNaturalEndTransition = false;
@@ -3522,7 +3523,7 @@
                     ? pendingHybridPlan.inStartSourceSec
                     : 0;
                 const preloadSeq = nativeLoadSeq;
-                void api.nativeAudioPreload(nextProxy, cueSec, preloadSeq).then((ok) => {
+                void api.nativeAudioPreload(nextProxy, cueSec, NATIVE_LOAD_EPOCH, preloadSeq).then((ok) => {
                   if (ok && preloadSeq === nativeLoadSeq && player.current_track?.id === preloadTrackId) {
                     nativePreloadedForTrackId = preloadTrackId;
                     syncDeckLoudness(nativeActiveDeck === 'A' ? 'B' : 'A', nextTr);
@@ -3811,8 +3812,8 @@
           syncNativeEffects(effects);
           syncDeckLoudness(targetDeck, player.current_track);
           const loadPromise = isNativeManualSkip
-            ? api.nativeAudioManualSkipLoad(url, player.volume, 'filter-cut', seq)
-            : api.nativeAudioLoadAndPlay(url, player.volume, player.is_playing, seq);
+            ? api.nativeAudioManualSkipLoad(url, player.volume, 'filter-cut', NATIVE_LOAD_EPOCH, seq)
+            : api.nativeAudioLoadAndPlay(url, player.volume, player.is_playing, NATIVE_LOAD_EPOCH, seq);
           void loadPromise
             .then((d) => {
               if (d) nativeConfirmedSeekSeq = d.seekSeq;
@@ -3827,6 +3828,9 @@
             })
             .catch(() => {
               if (seq === nativeLoadSeq && audioEngineBackend === 'native') {
+                void api.nativeAudioStop();
+                nativeClockTrackId = '';
+                nativeClockPlaying = false;
                 rollbackToWebAudio('track_load_failed');
               }
             })
@@ -4398,6 +4402,11 @@
           }
         }
       } else {
+        if (audioEngineBackend === 'native') {
+          nativeClockTrackId = '';
+          nativeClockPlaying = false;
+          void api.nativeAudioStop();
+        }
         clearDeckTimers('A');
         clearDeckTimers('B');
         audioA.pause();
@@ -4497,8 +4506,10 @@
     if (source !== undefined) playSource = source;
     const token = ++switchToken;
     advanceInFlight = false;
-    if (audioEngineBackend === 'native') clearNativeArmedTransition();
-    else resetVisualTransition();
+    if (audioEngineBackend === 'native') {
+      clearNativeArmedTransition();
+      void api.nativeAudioCancelTransition();
+    } else resetVisualTransition();
     await audioEngine.resume();
     crossfadeTriggeredForId = null;
     if (queue !== undefined) {
@@ -4984,7 +4995,9 @@
       stallAttempts[tr.id] = attempts + 1;
       const nextLocal = player.queue.find((q) => q.id !== tr.id && q.source === 'local');
       if (nextLocal) {
-        player = await api.playTrack(nextLocal, player.queue);
+        const stallToken = ++switchToken;
+        const nextSnap = await api.playTrack(nextLocal, player.queue);
+        if (stallToken === switchToken) player = nextSnap;
       } else {
         try {
           player = await api.togglePlayback();
@@ -5005,7 +5018,9 @@
           const alt = res.flatMap((g) => g.tracks).find((c) => c.source === altSource && c.id !== tr.id);
           if (alt) {
             console.info(`[deck ${deck}] авто-фолбэк "${tr.title}" на ${altSource}`);
-            player = await api.playTrack(alt, player.queue);
+            const altToken = ++switchToken;
+            const nextSnap = await api.playTrack(alt, player.queue);
+            if (altToken === switchToken) player = nextSnap;
             return;
           }
         } catch {

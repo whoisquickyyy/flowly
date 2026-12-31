@@ -472,6 +472,9 @@ async fn play_track_inner_with_order(
     if req_seq != state.playback_request_seq.load(std::sync::atomic::Ordering::SeqCst) {
         return Ok(state.player.read().await.clone());
     }
+    if track.source != SourceKind::Local && track.playback_url.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        return Err("Не удалось получить аудиопоток трека".to_string());
+    }
     {
         let (a_scope, a_q, a_epoch) = match track.source {
             SourceKind::Yandex => {
@@ -5227,21 +5230,35 @@ pub async fn set_audio_engine_backend(
     Ok(ctrl.backend().as_str().to_string())
 }
 
-fn claim_native_load_seq(
-    seq_ref: &std::sync::atomic::AtomicU64,
+fn claim_native_load_token(
+    watermark: &std::sync::Mutex<(u64, u64)>,
+    client_epoch: Option<u64>,
     client_seq: Option<u64>,
-) -> u64 {
-    match client_seq {
-        Some(s) if s > 0 => {
-            seq_ref.fetch_max(s, std::sync::atomic::Ordering::SeqCst);
-            s
+) -> (u64, u64) {
+    let mut guard = watermark.lock().unwrap_or_else(|e| e.into_inner());
+    let epoch = client_epoch.unwrap_or(guard.0);
+    let seq = match client_seq {
+        Some(s) if s > 0 => s,
+        _ => {
+            if epoch > guard.0 {
+                1
+            } else {
+                guard.1.saturating_add(1)
+            }
         }
-        _ => seq_ref.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1,
+    };
+    if epoch > guard.0 || (epoch == guard.0 && seq > guard.1) {
+        *guard = (epoch, seq);
     }
+    (epoch, seq)
 }
 
-fn is_native_load_seq_current(seq_ref: &std::sync::atomic::AtomicU64, seq: u64) -> bool {
-    seq >= seq_ref.load(std::sync::atomic::Ordering::SeqCst)
+fn is_native_load_token_current(
+    watermark: &std::sync::Mutex<(u64, u64)>,
+    token: (u64, u64),
+) -> bool {
+    let guard = watermark.lock().unwrap_or_else(|e| e.into_inner());
+    token.0 > guard.0 || (token.0 == guard.0 && token.1 >= guard.1)
 }
 
 #[tauri::command]
@@ -5250,24 +5267,33 @@ pub async fn native_audio_load_and_play(
     url: String,
     volume: u8,
     start_playing: bool,
+    load_epoch: Option<u64>,
     load_seq: Option<u64>,
 ) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
-    let seq = claim_native_load_seq(&state.native_load_seq, load_seq);
-    if !is_native_load_seq_current(&state.native_load_seq, seq) {
+    let token = claim_native_load_token(&state.native_load_watermark, load_epoch, load_seq);
+    if !is_native_load_token_current(&state.native_load_watermark, token) {
         let mut ctrl = state.native_audio.lock().await;
         return Ok(ctrl.diagnostics());
     }
+    // Stop any previous track immediately before async HTTP open so UI and audio never desync on slow/failing loads.
+    {
+        let mut ctrl = state.native_audio.lock().await;
+        if !is_native_load_token_current(&state.native_load_watermark, token) {
+            return Ok(ctrl.diagnostics());
+        }
+        ctrl.stop();
+    }
     let rt = tokio::runtime::Handle::current();
     let prepared = crate::native_audio::prepare_native_source(&url, rt).await?;
-    if !is_native_load_seq_current(&state.native_load_seq, seq) {
+    if !is_native_load_token_current(&state.native_load_watermark, token) {
         let mut ctrl = state.native_audio.lock().await;
         return Ok(ctrl.diagnostics());
     }
     let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
-    let seq_arc = std::sync::Arc::clone(&state.native_load_seq);
+    let wm_arc = std::sync::Arc::clone(&state.native_load_watermark);
     tokio::task::spawn_blocking(move || {
         let mut ctrl = ctrl_arc.blocking_lock();
-        if !is_native_load_seq_current(&seq_arc, seq) {
+        if !is_native_load_token_current(&wm_arc, token) {
             return Ok(ctrl.diagnostics());
         }
         ctrl.load_prepared(prepared, volume, start_playing)?;
@@ -5283,16 +5309,26 @@ pub async fn native_audio_manual_skip_load(
     url: String,
     volume: u8,
     style: Option<String>,
+    load_epoch: Option<u64>,
     load_seq: Option<u64>,
 ) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
-    let seq = claim_native_load_seq(&state.native_load_seq, load_seq);
-    if !is_native_load_seq_current(&state.native_load_seq, seq) {
+    let token = claim_native_load_token(&state.native_load_watermark, load_epoch, load_seq);
+    if !is_native_load_token_current(&state.native_load_watermark, token) {
         let mut ctrl = state.native_audio.lock().await;
         return Ok(ctrl.diagnostics());
     }
     let rt = tokio::runtime::Handle::current();
-    let prepared = crate::native_audio::prepare_native_source(&url, rt).await?;
-    if !is_native_load_seq_current(&state.native_load_seq, seq) {
+    let prepared = match crate::native_audio::prepare_native_source(&url, rt).await {
+        Ok(p) => p,
+        Err(e) => {
+            if is_native_load_token_current(&state.native_load_watermark, token) {
+                let mut ctrl = state.native_audio.lock().await;
+                ctrl.stop();
+            }
+            return Err(e);
+        }
+    };
+    if !is_native_load_token_current(&state.native_load_watermark, token) {
         let mut ctrl = state.native_audio.lock().await;
         return Ok(ctrl.diagnostics());
     }
@@ -5304,13 +5340,16 @@ pub async fn native_audio_manual_skip_load(
         _ => flowly_audio::ManualSkipStyle::FilterCut,
     };
     let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
-    let seq_arc = std::sync::Arc::clone(&state.native_load_seq);
+    let wm_arc = std::sync::Arc::clone(&state.native_load_watermark);
     tokio::task::spawn_blocking(move || {
         let mut ctrl = ctrl_arc.blocking_lock();
-        if !is_native_load_seq_current(&seq_arc, seq) {
+        if !is_native_load_token_current(&wm_arc, token) {
             return Ok(ctrl.diagnostics());
         }
-        ctrl.load_and_manual_skip_prepared(prepared, volume, skip_style)?;
+        if let Err(e) = ctrl.load_and_manual_skip_prepared(prepared, volume, skip_style) {
+            ctrl.stop();
+            return Err(e);
+        }
         Ok(ctrl.diagnostics())
     })
     .await
@@ -5347,27 +5386,30 @@ pub async fn native_audio_preload(
     state: State<'_, AppState>,
     url: String,
     cue_sec: Option<f64>,
+    load_epoch: Option<u64>,
     load_seq: Option<u64>,
 ) -> Result<(), String> {
-    let seq = load_seq.unwrap_or_else(|| {
-        state
-            .native_load_seq
-            .load(std::sync::atomic::Ordering::SeqCst)
-    });
-    if seq < state.native_load_seq.load(std::sync::atomic::Ordering::SeqCst) {
+    let token = {
+        let guard = state
+            .native_load_watermark
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        (load_epoch.unwrap_or(guard.0), load_seq.unwrap_or(guard.1))
+    };
+    if !is_native_load_token_current(&state.native_load_watermark, token) {
         return Ok(());
     }
     let rt = tokio::runtime::Handle::current();
     let prepared = crate::native_audio::prepare_native_source(&url, rt).await?;
-    if seq < state.native_load_seq.load(std::sync::atomic::Ordering::SeqCst) {
+    if !is_native_load_token_current(&state.native_load_watermark, token) {
         return Ok(());
     }
     let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
-    let seq_arc = std::sync::Arc::clone(&state.native_load_seq);
+    let wm_arc = std::sync::Arc::clone(&state.native_load_watermark);
     let cue = cue_sec.unwrap_or(0.0);
     tokio::task::spawn_blocking(move || {
         let mut ctrl = ctrl_arc.blocking_lock();
-        if seq < seq_arc.load(std::sync::atomic::Ordering::SeqCst) {
+        if !is_native_load_token_current(&wm_arc, token) {
             return Ok(());
         }
         ctrl.preload_prepared_at_cue(prepared, cue)
@@ -6102,31 +6144,38 @@ mod wave_regression_tests {
 
     #[test]
     fn fast_skip_latest_request_wins_in_bursts_and_reverse_order() {
-        use std::sync::atomic::{AtomicU64, Ordering};
+        let wm = std::sync::Mutex::new((0_u64, 0_u64));
+        let epoch = 1700000000_u64;
 
         for burst in [2_u64, 3, 5, 10] {
-            let latest = AtomicU64::new(0);
-            let claimed: Vec<u64> = (1..=burst)
-                .map(|client_seq| claim_native_load_seq(&latest, Some(client_seq)))
-                .collect();
+            let iter_epoch = epoch + burst * 10;
+            let mut claimed = Vec::new();
+            for client_seq in 1..=burst {
+                claimed.push(claim_native_load_token(&wm, Some(iter_epoch), Some(client_seq)));
+            }
 
-            // Simulate reverse-order completion (last request finishes first, older requests finish after)
-            assert!(is_native_load_seq_current(&latest, claimed[(burst - 1) as usize]));
-            for &stale_seq in claimed[..(burst - 1) as usize].iter().rev() {
+            let last_tok = claimed[(burst - 1) as usize];
+            assert!(is_native_load_token_current(&wm, last_tok));
+            for &stale in claimed[..(burst - 1) as usize].iter().rev() {
                 assert!(
-                    !is_native_load_seq_current(&latest, stale_seq),
-                    "stale seq {stale_seq} must be rejected in burst {burst}"
+                    !is_native_load_token_current(&wm, stale),
+                    "stale token {:?} must be rejected in burst {burst}",
+                    stale
                 );
             }
         }
 
         // Simulate IPC arrival out-of-order: seq=5 arrives before seq=2
-        let latest = AtomicU64::new(0);
-        let s5 = claim_native_load_seq(&latest, Some(5));
-        let s2 = claim_native_load_seq(&latest, Some(2));
-        assert_eq!(latest.load(Ordering::SeqCst), 5);
-        assert!(is_native_load_seq_current(&latest, s5));
-        assert!(!is_native_load_seq_current(&latest, s2));
+        let wm2 = std::sync::Mutex::new((0_u64, 0_u64));
+        let s5 = claim_native_load_token(&wm2, Some(100), Some(5));
+        let s2 = claim_native_load_token(&wm2, Some(100), Some(2));
+        assert!(is_native_load_token_current(&wm2, s5));
+        assert!(!is_native_load_token_current(&wm2, s2));
+
+        // Simulate WebView reload: new higher epoch with seq=1 must beat old epoch seq=99
+        let s_reload = claim_native_load_token(&wm2, Some(200), Some(1));
+        assert!(is_native_load_token_current(&wm2, s_reload));
+        assert!(!is_native_load_token_current(&wm2, s5));
     }
 }
 

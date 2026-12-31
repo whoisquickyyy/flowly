@@ -932,6 +932,7 @@ export async function nativeAudioLoadAndPlay(
   url: string,
   volume: number,
   startPlaying: boolean,
+  loadEpoch?: number,
   loadSeq?: number,
 ): Promise<import('./types').NativeAudioDiagnostics | null> {
   if (!isTauri()) return null;
@@ -939,6 +940,7 @@ export async function nativeAudioLoadAndPlay(
     url,
     volume,
     startPlaying,
+    loadEpoch,
     loadSeq,
   });
 }
@@ -947,6 +949,7 @@ export async function nativeAudioManualSkipLoad(
   url: string,
   volume: number,
   style: 'filter-cut' | 'vinyl-brake' | 'tape-whoosh' | 'clean-whip' | 'echo-tail' = 'filter-cut',
+  loadEpoch?: number,
   loadSeq?: number,
 ): Promise<import('./types').NativeAudioDiagnostics | null> {
   if (!isTauri()) return null;
@@ -954,6 +957,7 @@ export async function nativeAudioManualSkipLoad(
     url,
     volume,
     style,
+    loadEpoch,
     loadSeq,
   });
 }
@@ -985,10 +989,11 @@ export async function nativeAudioCancelTransition(): Promise<void> {
 export async function nativeAudioPreload(
   url: string,
   cueSec?: number,
+  loadEpoch?: number,
   loadSeq?: number,
 ): Promise<boolean> {
   if (!isTauri()) return false;
-  return invoke<void>('native_audio_preload', { url, cueSec, loadSeq })
+  return invoke<void>('native_audio_preload', { url, cueSec, loadEpoch, loadSeq })
     .then(() => true)
     .catch(() => false);
 }

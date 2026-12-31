@@ -141,7 +141,7 @@ pub struct AppState {
     pub smart_queue_diag: Arc<std::sync::Mutex<Option<SmartQueueDiagnostics>>>,
     pub native_audio: Arc<tokio::sync::Mutex<crate::native_audio::NativeAudioController>>,
     pub playback_request_seq: Arc<std::sync::atomic::AtomicU64>,
-    pub native_load_seq: Arc<std::sync::atomic::AtomicU64>,
+    pub native_load_watermark: Arc<std::sync::Mutex<(u64, u64)>>,
 }
 
 impl AppState {
@@ -387,7 +387,7 @@ impl AppState {
             smart_queue_diag: Arc::new(std::sync::Mutex::new(None)),
             native_audio: Arc::new(tokio::sync::Mutex::new(crate::native_audio::NativeAudioController::new())),
             playback_request_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            native_load_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            native_load_watermark: Arc::new(std::sync::Mutex::new((0, 0))),
         }
     }
 }
