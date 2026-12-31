@@ -671,6 +671,8 @@ export async function ingestListeningEventsRpc(
 ): Promise<{
   inserted_count: number;
   added_seconds: number;
+  actual_seconds: number;
+  legacy_migrated_seconds: number;
   total_seconds: number;
   total_minutes: number;
   total_plays: number;
@@ -697,9 +699,10 @@ export async function migrateLegacyListeningStatsRpc(
   legacyPlays: number,
 ): Promise<{
   already_migrated: boolean;
+  actual_seconds: number;
+  legacy_migrated_seconds: number;
   total_seconds: number;
   total_minutes: number;
-  legacy_migrated_seconds: number;
 } | null> {
   if (!session?.access_token) return null;
   try {

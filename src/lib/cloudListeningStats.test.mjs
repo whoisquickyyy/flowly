@@ -46,28 +46,34 @@ test('ListeningTracker excludes pause, buffering, seek jumps and avoids AutoMix 
   }
   assert.equal(tracker.currentSegmentSeconds, 10);
 
-  // Pause for 5s -> position unchanged, isPlaying=false -> must not accumulate
+  // Pause for 5s -> flushes accumulated 10s immediately on playing -> paused transition
   tracker.update({ track: t1, positionSec: 10, isPlaying: false, nowMs: 16000 });
   tracker.update({ track: t1, positionSec: 10, isPlaying: false, nowMs: 20000 });
-  assert.equal(tracker.currentSegmentSeconds, 10);
+  assert.equal(segments.length, 1);
+  assert.equal(segments[0].listened_seconds, 10);
+  assert.equal(tracker.currentSegmentSeconds, 0);
 
-  // Buffering stall (delta === 0 while playing) -> must not accumulate
+  // Resume & buffering stall (delta === 0 while playing) -> must not accumulate
   tracker.update({ track: t1, positionSec: 10, isPlaying: true, nowMs: 21000 });
-  assert.equal(tracker.currentSegmentSeconds, 10);
+  assert.equal(tracker.currentSegmentSeconds, 0);
 
-  // Seek forward to 90s (delta = 80 > 2.5s) -> must not credit 80s
-  tracker.update({ track: t1, positionSec: 90, isPlaying: true, nowMs: 22000 });
-  assert.equal(tracker.currentSegmentSeconds, 10);
+  // 1s normal play
+  tracker.update({ track: t1, positionSec: 11, isPlaying: true, nowMs: 22000 });
+  assert.equal(tracker.currentSegmentSeconds, 1);
+
+  // Seek forward to 90s (delta = 79 > 2.5s) -> must not credit 79s
+  tracker.update({ track: t1, positionSec: 90, isPlaying: true, nowMs: 23000 });
+  assert.equal(tracker.currentSegmentSeconds, 1);
 
   // Seek backward (Previous restart to 0s, delta < 0) -> must not credit
-  tracker.update({ track: t1, positionSec: 0, isPlaying: true, nowMs: 23000 });
-  assert.equal(tracker.currentSegmentSeconds, 10);
+  tracker.update({ track: t1, positionSec: 0, isPlaying: true, nowMs: 24000 });
+  assert.equal(tracker.currentSegmentSeconds, 1);
 
-  // AutoMix / Next switch to t2 -> flushes t1's exact 10s once, starts t2 cleanly
-  tracker.update({ track: t2, positionSec: 0, isPlaying: true, nowMs: 24000 });
-  assert.equal(segments.length, 1);
-  assert.equal(segments[0].track_id, 't1');
-  assert.equal(segments[0].listened_seconds, 10);
+  // AutoMix / Next switch to t2 -> flushes t1's remaining 1s once, starts t2 cleanly
+  tracker.update({ track: t2, positionSec: 0, isPlaying: true, nowMs: 25000 });
+  assert.equal(segments.length, 2);
+  assert.equal(segments[1].track_id, 't1');
+  assert.equal(segments[1].listened_seconds, 1);
   assert.equal(tracker.currentSegmentSeconds, 0);
 });
 

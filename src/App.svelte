@@ -933,6 +933,22 @@
             player.position_sec = sec;
           }
         }
+        // Feed ListeningTracker directly from real Rust audio engine position (works even when minimized/hidden)
+        listeningTracker.update({
+          track: player.current_track,
+          positionSec: nativeClockAnchorPosSec,
+          isPlaying: Boolean(diagPlaying && player.is_playing),
+          isBuffering: diag.state === 'Buffering',
+          nowMs: Date.now(),
+        });
+      } else if (diag.state === 'Buffering' && player.current_track) {
+        listeningTracker.update({
+          track: player.current_track,
+          positionSec: nativeClockAnchorPosSec,
+          isPlaying: Boolean(player.is_playing),
+          isBuffering: true,
+          nowMs: Date.now(),
+        });
       }
       const diagTid = diag.transitionId ?? 0;
       if (
@@ -1182,19 +1198,6 @@
         if (player.position_sec !== sec) {
           player.position_sec = sec;
         }
-        listeningTracker.update({
-          track: player.current_track,
-          positionSec: clamped,
-          isPlaying: true,
-          nowMs: Date.now(),
-        });
-      } else if (player.current_track) {
-        listeningTracker.update({
-          track: player.current_track,
-          positionSec: player.position_sec,
-          isPlaying: false,
-          nowMs: Date.now(),
-        });
       }
     };
 
@@ -1836,6 +1839,9 @@
   let cloudSyncStatus = $state<CloudSyncStatus>('idle');
   let cloudPendingCount = $state(0);
   let cloudPendingSeconds = $state(0);
+  let cloudPendingDaySeconds = $state(0);
+  let cloudPendingWeekSeconds = $state(0);
+  let cloudPendingMonthSeconds = $state(0);
   const flowlyDeviceId = getOrCreateDeviceId();
   let activeCloudSync: CloudStatsSync | null = null;
 
@@ -1845,12 +1851,20 @@
       cloudSyncStatus = 'idle';
       cloudPendingCount = 0;
       cloudPendingSeconds = 0;
+      cloudPendingDaySeconds = 0;
+      cloudPendingWeekSeconds = 0;
+      cloudPendingMonthSeconds = 0;
       return;
     }
+    const tz = -new Date().getTimezoneOffset();
+    const b = activeCloudSync.getPendingBreakdown(tz);
     cloudStatsState = activeCloudSync.getCachedStats();
     cloudSyncStatus = activeCloudSync.getStatus();
     cloudPendingCount = activeCloudSync.getPendingCount();
-    cloudPendingSeconds = activeCloudSync.getPendingSeconds();
+    cloudPendingSeconds = b.totalPending;
+    cloudPendingDaySeconds = b.dayPending;
+    cloudPendingWeekSeconds = b.weekPending;
+    cloudPendingMonthSeconds = b.monthPending;
   }
 
   const listeningTracker = new ListeningTracker({
@@ -1880,15 +1894,29 @@
     refreshCloudSyncReactive();
 
     // Safe one-time legacy migration preserving existing 238h+ baseline
+    // Snapshot legacy baseline once before new Phase 5.2 plays can be added to RecapStore
     void (async () => {
       try {
-        const [recap, liked] = await Promise.all([
-          api.getListeningRecap('all').catch(() => null),
-          api.getLibrarySection('likedSongs', null).catch(() => []),
-        ]);
-        const col = computeCollectionStats(liked);
-        const legacySec = (recap?.totalSec ?? 0) + col.collectionMinutes * 60;
-        const legacyPlays = (recap?.totalPlays ?? 0) + col.likedCount;
+        const snapKey = `flowly_legacy_snapshot_v1:${uid}`;
+        let legacySec = 0;
+        let legacyPlays = 0;
+        const savedSnap = typeof localStorage !== 'undefined' ? localStorage.getItem(snapKey) : null;
+        if (savedSnap) {
+          const parsed = JSON.parse(savedSnap);
+          legacySec = Number(parsed?.legacySec ?? 0) || 0;
+          legacyPlays = Number(parsed?.legacyPlays ?? 0) || 0;
+        } else {
+          const [recap, liked] = await Promise.all([
+            api.getListeningRecap('all').catch(() => null),
+            api.getLibrarySection('likedSongs', null).catch(() => []),
+          ]);
+          const col = computeCollectionStats(liked);
+          legacySec = (recap?.totalSec ?? 0) + col.collectionMinutes * 60;
+          legacyPlays = (recap?.totalPlays ?? 0) + col.likedCount;
+          if (typeof localStorage !== 'undefined') {
+            localStorage.setItem(snapKey, JSON.stringify({ legacySec, legacyPlays }));
+          }
+        }
         await sync.ensureLegacyMigration(legacySec, legacyPlays);
         await sync.flushNow();
         await sync.refreshStats(-new Date().getTimezoneOffset());
@@ -6358,6 +6386,9 @@
             {cloudSyncStatus}
             {cloudPendingCount}
             {cloudPendingSeconds}
+            {cloudPendingDaySeconds}
+            {cloudPendingWeekSeconds}
+            {cloudPendingMonthSeconds}
             onSyncStatsNow={() => {
               listeningTracker.flush();
               if (activeCloudSync) {

@@ -69,6 +69,9 @@
     cloudSyncStatus?: CloudSyncStatus;
     cloudPendingCount?: number;
     cloudPendingSeconds?: number;
+    cloudPendingDaySeconds?: number;
+    cloudPendingWeekSeconds?: number;
+    cloudPendingMonthSeconds?: number;
     onSyncStatsNow?: () => void;
     onPlayTrack?: (track: Track, queue?: Track[], source?: string) => void;
     onAuthChange: (session: SupabaseSession | null, profile: FlowlyProfile | null) => void;
@@ -86,6 +89,9 @@
     cloudSyncStatus = 'idle',
     cloudPendingCount = 0,
     cloudPendingSeconds = 0,
+    cloudPendingDaySeconds = 0,
+    cloudPendingWeekSeconds = 0,
+    cloudPendingMonthSeconds = 0,
     onSyncStatsNow,
     onPlayTrack = () => {},
     onAuthChange,
@@ -318,22 +324,41 @@
       Math.floor(((cloudStats?.total_seconds ?? 0) + cloudPendingSeconds) / 60),
     ),
   );
+  const legacyBaselineMinutes = $derived(
+    Math.floor((cloudStats?.legacy_migrated_seconds ?? 0) / 60),
+  );
+  const effectiveRankProgress = $derived.by(() => {
+    if (totalListeningMinutes <= rankProgress.totalMinutes) return rankProgress;
+    const base = rankProgress;
+    const next = base.next;
+    const minutesToNext = next ? Math.max(0, next.minMinutes - totalListeningMinutes) : 0;
+    const span = next ? Math.max(1, next.minMinutes - base.current.minMinutes) : 1;
+    const progressPct = next
+      ? Math.min(100, Math.max(0, Math.round(((totalListeningMinutes - base.current.minMinutes) / span) * 100)))
+      : 100;
+    return {
+      ...base,
+      totalMinutes: totalListeningMinutes,
+      minutesToNext,
+      progressPct,
+    };
+  });
   const periodDayMin = $derived(
     Math.max(
       Math.floor((dayRecap?.totalSec ?? 0) / 60),
-      Math.floor(((cloudStats?.day_seconds ?? 0) + cloudPendingSeconds) / 60),
+      Math.floor(((cloudStats?.day_seconds ?? 0) + cloudPendingDaySeconds) / 60),
     ),
   );
   const periodWeekMin = $derived(
     Math.max(
       Math.floor((weekRecap?.totalSec ?? 0) / 60),
-      Math.floor(((cloudStats?.week_seconds ?? 0) + cloudPendingSeconds) / 60),
+      Math.floor(((cloudStats?.week_seconds ?? 0) + cloudPendingWeekSeconds) / 60),
     ),
   );
   const periodMonthMin = $derived(
     Math.max(
       Math.floor((monthRecap?.totalSec ?? 0) / 60),
-      Math.floor(((cloudStats?.month_seconds ?? 0) + cloudPendingSeconds) / 60),
+      Math.floor(((cloudStats?.month_seconds ?? 0) + cloudPendingMonthSeconds) / 60),
     ),
   );
   const achievements = $derived(computeAchievements(allTimeRecap, collectionStats));
@@ -683,20 +708,20 @@
             {rankProgress.current.title}
           </strong>
         </div>
-        {#if rankProgress.next}
+        {#if effectiveRankProgress.next}
           <div class="rank-bar">
             <i
-              style={`width: ${rankProgress.progressPct}%; background: linear-gradient(90deg, ${rankProgress.current.gradient[0]}, ${rankProgress.current.gradient[1]})`}
+              style={`width: ${effectiveRankProgress.progressPct}%; background: linear-gradient(90deg, ${effectiveRankProgress.current.gradient[0]}, ${effectiveRankProgress.current.gradient[1]})`}
             ></i>
           </div>
           <div class="rank-sub">
-            {rankProgress.totalMinutes} мин · до «{rankProgress.next.title}» ещё {rankProgress.minutesToNext} мин
+            {effectiveRankProgress.totalMinutes} мин · до «{effectiveRankProgress.next.title}» ещё {effectiveRankProgress.minutesToNext} мин
             {#if collectionStats && collectionStats.yandexCount > 0}
               · учтено {collectionStats.yandexCount} тр. Яндекса
             {/if}
           </div>
         {:else}
-          <div class="rank-sub">{rankProgress.totalMinutes} мин · максимальное звание!</div>
+          <div class="rank-sub">{effectiveRankProgress.totalMinutes} мин · максимальное звание!</div>
         {/if}
       </div>
     </div>
@@ -1386,7 +1411,9 @@
                 </div>
                 <div class="period-cell">
                   <span class="period-val">{Math.floor(totalListeningMinutes / 60)}ч {totalListeningMinutes % 60}м</span>
-                  <span class="period-lbl">За всё время</span>
+                  <span class="period-lbl">
+                    За всё время{legacyBaselineMinutes > 0 ? ` (история: ${Math.floor(legacyBaselineMinutes / 60)}ч ${legacyBaselineMinutes % 60}м)` : ''}
+                  </span>
                 </div>
               </div>
             </section>
@@ -1704,7 +1731,7 @@
           {@const topList = [
             {
               ...profile,
-              total_minutes: Math.max(profile.total_minutes ?? 0, rankProgress.totalMinutes),
+              total_minutes: Math.max(profile.total_minutes ?? 0, totalListeningMinutes),
               isMe: true,
             },
             ...acceptedFriends.map((f) => ({ ...f.profile, isMe: false })),

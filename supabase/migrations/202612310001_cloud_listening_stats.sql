@@ -34,17 +34,18 @@ create index if not exists idx_listening_events_user_played_at
 create index if not exists idx_listening_events_user_type
   on public.listening_events (user_id, event_type);
 
--- 3. Atomic per-user aggregated totals
+-- 3. Atomic per-user aggregated totals (separating actual measured vs historical baseline)
 create table if not exists public.user_listening_totals (
   user_id uuid primary key references auth.users(id) on delete cascade,
-  total_seconds bigint not null default 0 check (total_seconds >= 0),
+  actual_seconds bigint not null default 0 check (actual_seconds >= 0),
   legacy_migrated_seconds bigint not null default 0 check (legacy_migrated_seconds >= 0),
+  total_seconds bigint not null default 0 check (total_seconds >= 0),
   legacy_migration_id text,
   total_plays bigint not null default 0 check (total_plays >= 0),
   updated_at timestamptz not null default now()
 );
 
--- 4. Row Level Security (strict account isolation)
+-- 4. Row Level Security (strict account isolation; all writes go through SECURITY DEFINER RPCs)
 alter table public.listening_events enable row level security;
 alter table public.user_listening_totals enable row level security;
 
@@ -56,11 +57,6 @@ create policy "Users can read own listening events"
   using (auth.uid() = user_id);
 
 drop policy if exists "Users can insert own listening events" on public.listening_events;
-create policy "Users can insert own listening events"
-  on public.listening_events
-  for insert
-  to authenticated
-  with check (auth.uid() = user_id);
 
 drop policy if exists "Users can read own listening totals" on public.user_listening_totals;
 create policy "Users can read own listening totals"
@@ -68,9 +64,6 @@ create policy "Users can read own listening totals"
   for select
   to authenticated
   using (auth.uid() = user_id);
-
--- Direct client writes to user_listening_totals are intentionally blocked;
--- updates happen exclusively through SECURITY DEFINER RPCs below.
 
 -- 5. Idempotent batch ingestion RPC (max 100 events per batch)
 create or replace function public.ingest_listening_events(
@@ -80,12 +73,14 @@ create or replace function public.ingest_listening_events(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 declare
   v_uid uuid := auth.uid();
   v_inserted_count integer := 0;
   v_added_seconds bigint := 0;
+  v_actual_seconds bigint := 0;
+  v_legacy_seconds bigint := 0;
   v_total_seconds bigint := 0;
   v_total_minutes integer := 0;
   v_total_plays bigint := 0;
@@ -108,16 +103,17 @@ begin
 
   with parsed as (
     select
-      nullif(trim(e->>'client_event_id'), '') as client_event_id,
-      nullif(trim(e->>'track_id'), '') as track_id,
+      left(nullif(trim(e->>'client_event_id'), ''), 200) as client_event_id,
+      left(nullif(trim(e->>'track_id'), ''), 200) as track_id,
       left(nullif(trim(e->>'track_title'), ''), 300) as track_title,
       left(nullif(trim(e->>'artist_name'), ''), 300) as artist_name,
       left(nullif(trim(e->>'source'), ''), 40) as source,
-      greatest(1, least(7200, coalesce((e->>'listened_seconds')::bigint, 0))) as listened_seconds,
+      greatest(1, least(7200, (e->>'listened_seconds')::bigint)) as listened_seconds,
       coalesce((e->>'played_at')::timestamptz, now()) as played_at
     from jsonb_array_elements(p_events) as e
     where nullif(trim(e->>'client_event_id'), '') is not null
-      and coalesce((e->>'listened_seconds')::bigint, 0) > 0
+      and (e->>'listened_seconds') ~ '^\d+$'
+      and (e->>'listened_seconds')::bigint > 0
       and coalesce((e->>'played_at')::timestamptz, now()) <= now() + interval '5 minutes'
       and coalesce((e->>'played_at')::timestamptz, now()) >= now() - interval '90 days'
   ),
@@ -136,7 +132,7 @@ begin
     )
     select
       v_uid,
-      p_device_id,
+      trim(p_device_id),
       p.client_event_id,
       'listen',
       p.track_id,
@@ -155,15 +151,23 @@ begin
   into v_inserted_count, v_added_seconds
   from inserted;
 
-  insert into public.user_listening_totals (user_id, total_seconds, total_plays, updated_at)
-  values (v_uid, v_added_seconds, v_inserted_count, now())
+  insert into public.user_listening_totals (
+    user_id,
+    actual_seconds,
+    legacy_migrated_seconds,
+    total_seconds,
+    total_plays,
+    updated_at
+  )
+  values (v_uid, v_added_seconds, 0, v_added_seconds, v_inserted_count, now())
   on conflict (user_id) do update
   set
-    total_seconds = public.user_listening_totals.total_seconds + excluded.total_seconds,
+    actual_seconds = public.user_listening_totals.actual_seconds + excluded.actual_seconds,
+    total_seconds = public.user_listening_totals.actual_seconds + excluded.actual_seconds + public.user_listening_totals.legacy_migrated_seconds,
     total_plays = public.user_listening_totals.total_plays + excluded.total_plays,
     updated_at = now()
-  returning total_seconds, total_plays
-  into v_total_seconds, v_total_plays;
+  returning actual_seconds, legacy_migrated_seconds, total_seconds, total_plays
+  into v_actual_seconds, v_legacy_seconds, v_total_seconds, v_total_plays;
 
   v_total_minutes := floor(v_total_seconds / 60.0)::integer;
 
@@ -176,6 +180,8 @@ begin
   return jsonb_build_object(
     'inserted_count', v_inserted_count,
     'added_seconds', v_added_seconds,
+    'actual_seconds', v_actual_seconds,
+    'legacy_migrated_seconds', v_legacy_seconds,
     'total_seconds', v_total_seconds,
     'total_minutes', v_total_minutes,
     'total_plays', v_total_plays
@@ -183,7 +189,7 @@ begin
 end;
 $$;
 
--- 6. Safe one-time legacy stats migration RPC (preserves existing 238h+ without zeroing or double-counting)
+-- 6. Safe one-time legacy stats migration RPC (never swallows concurrent actual_seconds)
 create or replace function public.migrate_legacy_listening_stats(
   p_migration_id text,
   p_device_id text,
@@ -193,14 +199,14 @@ create or replace function public.migrate_legacy_listening_stats(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 declare
   v_uid uuid := auth.uid();
   v_existing public.user_listening_totals%rowtype;
   v_profile_minutes integer := 0;
-  v_target_seconds bigint := 0;
-  v_delta_seconds bigint := 0;
+  v_legacy_baseline bigint := 0;
+  v_actual_seconds bigint := 0;
   v_total_seconds bigint := 0;
   v_total_minutes integer := 0;
   v_event_key text;
@@ -209,7 +215,7 @@ begin
     raise exception 'Not authenticated';
   end if;
 
-  if p_migration_id is null or length(trim(p_migration_id)) = 0 then
+  if p_migration_id is null or length(trim(p_migration_id)) = 0 or length(p_migration_id) > 200 then
     raise exception 'Invalid migration_id';
   end if;
 
@@ -217,8 +223,8 @@ begin
     raise exception 'Invalid legacy_seconds';
   end if;
 
-  insert into public.user_listening_totals (user_id, total_seconds, total_plays, updated_at)
-  values (v_uid, 0, 0, now())
+  insert into public.user_listening_totals (user_id, actual_seconds, legacy_migrated_seconds, total_seconds, total_plays, updated_at)
+  values (v_uid, 0, 0, 0, 0, now())
   on conflict (user_id) do nothing;
 
   select * into v_existing
@@ -231,9 +237,10 @@ begin
     return jsonb_build_object(
       'already_migrated', true,
       'migration_id', v_existing.legacy_migration_id,
+      'actual_seconds', v_existing.actual_seconds,
+      'legacy_migrated_seconds', v_existing.legacy_migrated_seconds,
       'total_seconds', v_existing.total_seconds,
-      'total_minutes', v_total_minutes,
-      'legacy_migrated_seconds', v_existing.legacy_migrated_seconds
+      'total_minutes', v_total_minutes
     );
   end if;
 
@@ -241,16 +248,14 @@ begin
   from public.profiles
   where id = v_uid;
 
-  -- Preserve the highest trustworthy baseline without double-counting
-  v_target_seconds := greatest(
-    v_existing.total_seconds,
+  -- Preserve historical baseline cleanly without overwriting concurrent actual_seconds
+  v_legacy_baseline := greatest(
     p_legacy_seconds,
-    v_profile_minutes::bigint * 60
+    greatest(0, (v_profile_minutes::bigint * 60) - v_existing.actual_seconds)
   );
-  v_delta_seconds := greatest(0, v_target_seconds - v_existing.total_seconds);
-  v_event_key := 'legacy_migration:' || trim(p_migration_id);
+  v_event_key := 'legacy_migration:' || left(trim(p_migration_id), 180);
 
-  if v_delta_seconds > 0 then
+  if v_legacy_baseline > 0 then
     insert into public.listening_events (
       user_id,
       device_id,
@@ -265,14 +270,14 @@ begin
     )
     values (
       v_uid,
-      coalesce(nullif(trim(p_device_id), ''), 'desktop-legacy'),
+      coalesce(nullif(left(trim(p_device_id), 128), ''), 'desktop-legacy'),
       v_event_key,
       'legacy_migration',
       null,
       'Legacy Listening History',
       'Flowly',
       'legacy',
-      v_delta_seconds,
+      v_legacy_baseline,
       now()
     )
     on conflict (user_id, client_event_id) do nothing;
@@ -280,13 +285,13 @@ begin
 
   update public.user_listening_totals
   set
-    total_seconds = total_seconds + v_delta_seconds,
-    legacy_migrated_seconds = p_legacy_seconds,
-    legacy_migration_id = trim(p_migration_id),
+    legacy_migrated_seconds = v_legacy_baseline,
+    total_seconds = actual_seconds + v_legacy_baseline,
+    legacy_migration_id = left(trim(p_migration_id), 200),
     total_plays = greatest(total_plays, coalesce(p_legacy_plays, 0)),
     updated_at = now()
   where user_id = v_uid
-  returning total_seconds into v_total_seconds;
+  returning actual_seconds, total_seconds into v_actual_seconds, v_total_seconds;
 
   v_total_minutes := floor(v_total_seconds / 60.0)::integer;
 
@@ -298,11 +303,11 @@ begin
 
   return jsonb_build_object(
     'already_migrated', false,
-    'migration_id', trim(p_migration_id),
-    'added_seconds', v_delta_seconds,
+    'migration_id', left(trim(p_migration_id), 200),
+    'actual_seconds', v_actual_seconds,
+    'legacy_migrated_seconds', v_legacy_baseline,
     'total_seconds', v_total_seconds,
-    'total_minutes', v_total_minutes,
-    'legacy_migrated_seconds', p_legacy_seconds
+    'total_minutes', v_total_minutes
   );
 end;
 $$;
@@ -314,7 +319,7 @@ create or replace function public.get_my_listening_stats(
 returns jsonb
 language plpgsql
 security definer
-set search_path = public
+set search_path = public, pg_temp
 as $$
 declare
   v_uid uuid := auth.uid();
@@ -328,7 +333,6 @@ begin
     raise exception 'Not authenticated';
   end if;
 
-  -- Compute local midnight using client tz_offset_min (clamped to valid UTC offsets)
   v_day_start := (
     date_trunc('day', now() + make_interval(mins => greatest(-840, least(840, coalesce(p_tz_offset_min, 0)))))
     - make_interval(mins => greatest(-840, least(840, coalesce(p_tz_offset_min, 0))))
@@ -345,21 +349,27 @@ begin
   into v_day_sec, v_week_sec, v_month_sec
   from public.listening_events
   where user_id = v_uid
+    and event_type = 'listen'
     and played_at >= now() - interval '31 days';
 
   return jsonb_build_object(
+    'actual_seconds', coalesce(v_totals.actual_seconds, 0),
+    'legacy_migrated_seconds', coalesce(v_totals.legacy_migrated_seconds, 0),
     'total_seconds', coalesce(v_totals.total_seconds, 0),
     'total_minutes', floor(coalesce(v_totals.total_seconds, 0) / 60.0)::integer,
     'day_seconds', v_day_sec,
     'week_seconds', v_week_sec,
     'month_seconds', v_month_sec,
     'total_plays', coalesce(v_totals.total_plays, 0),
-    'legacy_migrated_seconds', coalesce(v_totals.legacy_migrated_seconds, 0),
     'legacy_migration_id', v_totals.legacy_migration_id,
     'updated_at', v_totals.updated_at
   );
 end;
 $$;
+
+revoke all on function public.ingest_listening_events(text, jsonb) from public, anon;
+revoke all on function public.migrate_legacy_listening_stats(text, text, bigint, bigint) from public, anon;
+revoke all on function public.get_my_listening_stats(integer) from public, anon;
 
 grant execute on function public.ingest_listening_events(text, jsonb) to authenticated;
 grant execute on function public.migrate_legacy_listening_stats(text, text, bigint, bigint) to authenticated;

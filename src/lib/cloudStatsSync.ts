@@ -1,13 +1,14 @@
 import type { QueuedListenEvent } from './listeningTracker';
 
 export interface CloudListeningStats {
+  actual_seconds: number;
+  legacy_migrated_seconds: number;
   total_seconds: number;
   total_minutes: number;
   day_seconds: number;
   week_seconds: number;
   month_seconds: number;
   total_plays: number;
-  legacy_migrated_seconds: number;
   updated_at: string | null;
 }
 
@@ -27,6 +28,8 @@ export interface CloudStatsTransport {
   ) => Promise<{
     inserted_count: number;
     added_seconds: number;
+    actual_seconds: number;
+    legacy_migrated_seconds: number;
     total_seconds: number;
     total_minutes: number;
     total_plays: number;
@@ -38,9 +41,10 @@ export interface CloudStatsTransport {
     legacyPlays: number,
   ) => Promise<{
     already_migrated: boolean;
+    actual_seconds: number;
+    legacy_migrated_seconds: number;
     total_seconds: number;
     total_minutes: number;
-    legacy_migrated_seconds: number;
   } | null>;
   fetchStats: (tzOffsetMin: number) => Promise<CloudListeningStats | null>;
 }
@@ -182,6 +186,37 @@ export class CloudStatsSync {
     return this.queue.reduce((acc, e) => acc + Math.max(0, e.listened_seconds || 0), 0);
   }
 
+  getPendingBreakdown(tzOffsetMin: number, nowMs = Date.now()): {
+    totalPending: number;
+    dayPending: number;
+    weekPending: number;
+    monthPending: number;
+  } {
+    const offsetMs = Math.max(-840, Math.min(840, tzOffsetMin)) * 60_000;
+    const localNow = new Date(nowMs + offsetMs);
+    const localMidnightMs =
+      Date.UTC(localNow.getUTCFullYear(), localNow.getUTCMonth(), localNow.getUTCDate()) - offsetMs;
+    const weekCutoffMs = nowMs - 7 * 86_400_000;
+    const monthCutoffMs = nowMs - 30 * 86_400_000;
+
+    let totalPending = 0;
+    let dayPending = 0;
+    let weekPending = 0;
+    let monthPending = 0;
+
+    for (const ev of this.queue) {
+      const sec = Math.max(0, ev.listened_seconds || 0);
+      totalPending += sec;
+      const t = Date.parse(ev.played_at);
+      if (!Number.isFinite(t)) continue;
+      if (t >= localMidnightMs) dayPending += sec;
+      if (t >= weekCutoffMs) weekPending += sec;
+      if (t >= monthCutoffMs) monthPending += sec;
+    }
+
+    return { totalPending, dayPending, weekPending, monthPending };
+  }
+
   getStatus(): CloudSyncStatus {
     return this.status;
   }
@@ -239,21 +274,23 @@ export class CloudStatsSync {
       this.saveMigration();
       if (!this.cachedStats) {
         this.cachedStats = {
+          actual_seconds: res.actual_seconds,
+          legacy_migrated_seconds: res.legacy_migrated_seconds,
           total_seconds: res.total_seconds,
           total_minutes: res.total_minutes,
           day_seconds: 0,
           week_seconds: 0,
           month_seconds: 0,
           total_plays: safePlays,
-          legacy_migrated_seconds: res.legacy_migrated_seconds,
           updated_at: new Date().toISOString(),
         };
       } else {
         this.cachedStats = {
           ...this.cachedStats,
+          actual_seconds: Math.max(this.cachedStats.actual_seconds, res.actual_seconds),
+          legacy_migrated_seconds: res.legacy_migrated_seconds,
           total_seconds: Math.max(this.cachedStats.total_seconds, res.total_seconds),
           total_minutes: Math.max(this.cachedStats.total_minutes, res.total_minutes),
-          legacy_migrated_seconds: res.legacy_migrated_seconds,
         };
       }
       this.saveCache();
@@ -287,13 +324,14 @@ export class CloudStatsSync {
         this.saveQueue();
         const prev = this.cachedStats;
         this.cachedStats = {
+          actual_seconds: res.actual_seconds,
+          legacy_migrated_seconds: res.legacy_migrated_seconds,
           total_seconds: res.total_seconds,
           total_minutes: res.total_minutes,
           day_seconds: (prev?.day_seconds ?? 0) + res.added_seconds,
           week_seconds: (prev?.week_seconds ?? 0) + res.added_seconds,
           month_seconds: (prev?.month_seconds ?? 0) + res.added_seconds,
           total_plays: res.total_plays,
-          legacy_migrated_seconds: prev?.legacy_migrated_seconds ?? 0,
           updated_at: new Date().toISOString(),
         };
         this.saveCache();

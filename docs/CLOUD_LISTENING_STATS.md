@@ -50,12 +50,13 @@ All platforms share the same Supabase RPCs and event payload:
 
 ## 5. Safe Production Apply & Rollback Plan
 - **Apply**: Run `supabase/migrations/202612310001_cloud_listening_stats.sql` in Supabase SQL Editor (or `supabase db push`) **only after user confirmation**. All DDL uses `if not exists` / `create or replace`.
-- **Rollback**:
+- **Non-destructive Rollback** (preserves all accumulated `listening_events` and `user_listening_totals` data):
   ```sql
+  revoke execute on function public.get_my_listening_stats(integer) from authenticated;
+  revoke execute on function public.migrate_legacy_listening_stats(text, text, bigint, bigint) from authenticated;
+  revoke execute on function public.ingest_listening_events(text, jsonb) from authenticated;
   drop function if exists public.get_my_listening_stats(integer);
   drop function if exists public.migrate_legacy_listening_stats(text, text, bigint, bigint);
   drop function if exists public.ingest_listening_events(text, jsonb);
-  drop table if exists public.user_listening_totals;
-  drop table if exists public.listening_events;
-  -- Keep profiles.total_minutes untouched so existing clients do not break.
+  -- Keep listening_events, user_listening_totals, and profiles.total_minutes intact so zero events are lost.
   ```

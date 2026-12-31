@@ -33,6 +33,7 @@ export interface ListeningTrackerCallbacks {
 export class ListeningTracker {
   private activeTrack: Track | null = null;
   private lastPositionSec = 0;
+  private wasPlaying = false;
   private segmentSeconds = 0;
   private sessionSeconds = 0;
   private localRecorded = false;
@@ -72,6 +73,7 @@ export class ListeningTracker {
       this.flush(nowMs);
       this.activeTrack = nextTrack;
       this.lastPositionSec = pos;
+      this.wasPlaying = Boolean(input.isPlaying && !input.isBuffering && !input.isSeeking);
       this.segmentSeconds = 0;
       this.sessionSeconds = 0;
       this.localRecorded = false;
@@ -79,10 +81,15 @@ export class ListeningTracker {
     }
 
     if (!this.activeTrack || !input.isPlaying || input.isBuffering || input.isSeeking) {
+      if (this.wasPlaying && !input.isPlaying) {
+        this.flush(nowMs);
+      }
+      this.wasPlaying = false;
       this.lastPositionSec = pos;
       return;
     }
 
+    this.wasPlaying = true;
     const delta = pos - this.lastPositionSec;
     this.lastPositionSec = pos;
 
@@ -106,8 +113,8 @@ export class ListeningTracker {
       }
     }
 
-    // Flush in 60s chunks so long tracks survive unexpected crashes
-    if (this.segmentSeconds >= 60) {
+    // Flush in 15s chunks to localStorage so even hard crashes lose <15s (independent of beforeunload)
+    if (this.segmentSeconds >= 15) {
       this.flush(nowMs);
     }
   }
