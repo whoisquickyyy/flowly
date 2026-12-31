@@ -1,8 +1,8 @@
 # Flowly Desktop 2.0 — Silk (`desktop-silk`)
 
 ## Current State
-- **Branch**: `desktop-silk` (checkpoint `67e06b9`; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: **Flowly 2.0 Silk Redesign Complete** (Phases 4.1–4.4, Audio Regression `ManualSkip`, and Phase 5 cleanup & regression checks verified)
+- **Branch**: `desktop-silk` (Phase 5.1 Final Refinement complete; `main`, OTA, installer, and mobile branches untouched)
+- **Phase**: **Flowly 2.0 Silk — Phase 5.1 Final Refinement Complete & Verified**
 
 ## Implemented & Verified
 - **Now Playing Final Polish (`DetailsView.svelte`)**:
@@ -96,9 +96,15 @@
   - Resolved all 82 Svelte warnings down to **0 errors, 0 warnings** without formal suppressions (`untrack`, `$state`, `<svelte:window>` hotkey capture, `line-clamp`, ARIA roles, dead CSS cleanup).
   - Verified backward compatibility of `groupLyricsWordSegments` with old cached lyrics and confirmed Recap/Jam/Snippets exclusion from navigation and background init.
 
+- **Phase 5.1 Final Refinement**:
+  - **Silk Profile (`ProfileView.svelte`, `SilkFloatingDock.svelte`, `App.svelte`, `CommandPalette.svelte`)**: Split Profile (`profile` tab) and Settings (`settings` tab) with independent Dock routes and `Unbounded` Artist-inspired Profile page (large circular avatar, personal banner, status & role badges, listening stats, rank & achievements shelf, Overview / Friends / Friends Leaderboard, Track of the Day, Pinned Playlists, inline editor, and cloud sync).
+  - **Settings & Typography (`SettingsView.svelte`, `index.html`, `app.css`, `App.svelte`)**: Collapsed Yandex Music instructions/token form under `"Управление подключением"` when connected; removed UI font switcher & Google Fonts loading (standardized on `Expressway`, `Manrope`, `Unbounded` with migration of `flowly_ui_font`); redesigned `Цензура` (`FckCensorData`) and `ИИ-музыка` (`Slopless`) cards so category icons sit on headers with consistent row hierarchy.
+  - **Silk Titlebar & Floating Dock (`App.svelte`, `SilkFloatingDock.svelte`)**: Integrated borderless Titlebar into dynamic Now Playing background with subtle top readability gradient and accent-tinted Spotlight trigger; refined Floating Dock with higher-opacity accent-tinted surface, no outer border, pill active indicator, 20px icons, and `:focus-visible`-only outlines.
+  - **Playback Previous (`prevDecision.ts`, `prevDecision.test.mjs`, `App.svelte`, `native_audio.rs`, `commands.rs`)**: Restored standard Previous behavior across all controls (`> 3s` restarts current track preserving play/pause state without `ManualSkip`, `<= 3s` or fast double-press switches to previous track, no previous track restarts current track) plus `native_audio_cancel_transition`.
+
 ## Checks
 - `npm run check`: **0 errors, 0 warnings**
-- `node --test src/lib/*.test.mjs`: **19/19 passed**
+- `node --test src/lib/*.test.mjs`: **23/23 passed** (including `prevDecision.test.mjs`)
 - `cargo check` & `cargo test -p flowly-audio`: **22/22 passed**
 - `cargo build`: **succeeded**
-- Live acceptance (Dev, `desktop-silk`): verified Now Playing, Equalizer, Mini-player, Settings + Performance Lab (`Native Rust · 48000 Hz`, `buffer 99%`, `underruns 0`), Auth (`whoisquinckyyy`), UNCUT (`Обход цензуры ON`), Manual Skip `FilterCut` (Next/Prev/fast consecutive skips), and runtime footprint (`flowly.exe` `99.6–100.8 MB WS`, paused CPU `6.3%` of 1 core, Top WebView2 `282–311 MB WS`).
+- Live acceptance (Dev, `desktop-silk`, Flowly-only processes): verified Silk Profile, collapsed Yandex auth, redesigned Censor/AI cards, borderless Titlebar, Floating Dock, `Previous` `>3s` restart, and runtime footprint (`flowly.exe` `93.2 MB WS`, Flowly+child WebView2 `225.2 MB WS`, `5.7%` of 1 core during playback).
