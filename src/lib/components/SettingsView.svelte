@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import QRCode from 'qrcode';
-  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle, Heart, Crown, Bug, Copy, Check, ChevronDown } from 'lucide-svelte';
+  import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Gauge, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle, Heart, Crown, Bug, Copy, Check, ChevronDown } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
   import { detectDefaultUiLang } from '../changelogParser';
   import { behavior, updateBehavior } from '../behavior.svelte';
@@ -373,6 +373,28 @@
   async function refreshNativeAudioDiag() {
     nativeAudioDiag = await api.getNativeAudioDiagnostics();
   }
+
+  let perfLabRefreshing = $state(false);
+  async function refreshPerfSnapshot() {
+    perfLabRefreshing = true;
+    try {
+      await Promise.all([
+        audioEngineBackend === 'native' ? refreshNativeAudioDiag() : Promise.resolve(),
+        api.getHybridPrerenderStats().then((s) => {
+          if (s) prerenderStats = s;
+        }),
+        refreshCacheStats(),
+      ]);
+    } finally {
+      perfLabRefreshing = false;
+    }
+  }
+
+  $effect(() => {
+    if (settingsTab === 'performance') {
+      void refreshPerfSnapshot();
+    }
+  });
 
   $effect(() => {
     if (!devToolsOpen) return;
@@ -752,6 +774,7 @@
     { title: 'Нормализация (EBU R128)', path: 'Звук и AutoMix', tab: 'sound', kw: 'баланс громкость lufs нормализация' },
     { title: tr('Настройки микса (AutoMix)', 'Mix settings (AutoMix)'), path: tr('Звук и AutoMix', 'Sound & AutoMix'), tab: 'sound', kw: 'кроссфейд automix микс переход настройки микса mix settings classic intelligent dj mix индикатор indicator' },
     { title: 'Режим экономии ОЗУ', path: 'Производительность', tab: 'performance', kw: 'озу память ресурсы экономия' },
+    { title: 'Performance Lab и телеметрия', path: 'Производительность', tab: 'performance', kw: 'performance lab телеметрия rss буфер underruns native rust prerender движок' },
     { title: 'Предзагрузка при наведении', path: 'Производительность', tab: 'performance', kw: 'предзагрузка наведение hover' },
     { title: 'Кэш и офлайн-лайки', path: 'Хранилище и кэш', tab: 'storage', kw: 'кэш очистка лайки офлайн скачать' },
     { title: 'Лимиты и папка кэша', path: 'Хранилище и кэш', tab: 'storage', kw: 'лимит папка хранилище диск' },
@@ -1757,6 +1780,115 @@
           ariaLabel="Предзагрузка при наведении"
           onCheckedChange={(v) => updateBehavior({ hoverPreload: v })}
         />
+      </div>
+    </div>
+  </div>
+
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><Gauge size={15} /></span>
+        <div>
+          <div class="net-title">Performance Lab</div>
+          <div class="sc-sub-desc">Аудиодвижок, предрендер переходов и снимок телеметрии без фонового опроса</div>
+        </div>
+      </div>
+      <button
+        type="button"
+        class="btn-sm"
+        disabled={perfLabRefreshing}
+        onclick={() => void refreshPerfSnapshot()}
+      >
+        <RefreshCw size={12} />
+        <span>{perfLabRefreshing ? 'Замер...' : 'Обновить'}</span>
+      </button>
+    </div>
+    <div class="sc-card-body">
+      <div class="perf-lab-grid">
+        <div class="perf-stat-card">
+          <span class="perf-stat-lbl">Аудиодвижок</span>
+          <strong class="perf-stat-val">{audioEngineBackend === 'native' ? 'Native Rust' : 'WebAudio'}</strong>
+          <span class="perf-stat-sub">
+            {#if audioEngineBackend === 'native' && nativeAudioDiag}
+              {nativeAudioDiag.state} · {nativeAudioDiag.sampleRate || '—'} Hz
+            {:else}
+              WebAudio DSP pipeline
+            {/if}
+          </span>
+        </div>
+        <div class="perf-stat-card">
+          <span class="perf-stat-lbl">Память и буфер</span>
+          <strong class="perf-stat-val">
+            {audioEngineBackend === 'native' && nativeAudioDiag ? `${nativeAudioDiag.processRssMb} MB` : '—'}
+          </strong>
+          <span class="perf-stat-sub">
+            {#if audioEngineBackend === 'native' && nativeAudioDiag}
+              Буфер {nativeAudioDiag.bufferFillPct}% · underruns {nativeAudioDiag.underrunCount}
+            {:else}
+              Доступно для Native Rust
+            {/if}
+          </span>
+        </div>
+        <div class="perf-stat-card">
+          <span class="perf-stat-lbl">Кэш и Pre-render</span>
+          <strong class="perf-stat-val">{formatBytes(cacheStats.audioBytes + cacheStats.loudnessBytes)}</strong>
+          <span class="perf-stat-sub">
+            {cacheStats.audioFiles} треков · {prerenderStats ? `${prerenderStats.entryCount}/${prerenderStats.maxEntries} миксов` : '0 миксов'}
+          </span>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Движок воспроизведения</div>
+          <div class="sc-row-desc">Native Rust снижает нагрузку на WebView2 и даёт точный AutoMix DSP</div>
+        </div>
+        <div class="sc-seg" role="radiogroup" aria-label="Движок воспроизведения">
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={audioEngineBackend === 'native' ? 'true' : 'false'}
+            onclick={() => {
+              setAudioEngineBackend('native');
+              void refreshPerfSnapshot();
+            }}
+          >
+            Native Rust
+          </button>
+          <button
+            type="button"
+            class="sc-seg-item"
+            data-active={audioEngineBackend === 'webaudio' ? 'true' : 'false'}
+            onclick={() => setAudioEngineBackend('webaudio')}
+          >
+            WebAudio
+          </button>
+        </div>
+      </div>
+
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Hybrid Pre-render (Эксперимент)</div>
+          <div class="sc-row-desc">
+            Предварительный рендер переходов AutoMix в фоне для мгновенного бесшовного старта
+          </div>
+        </div>
+        <div style="display:flex;align-items:center;gap:8px;">
+          {#if prerenderStats && prerenderStats.entryCount > 0}
+            <button
+              type="button"
+              class="btn-sm"
+              onclick={() => void api.clearHybridPrerenderCache().then(() => refreshPerfSnapshot())}
+            >
+              Очистить
+            </button>
+          {/if}
+          <RadixSwitch
+            checked={hybridPrerenderEnabled}
+            ariaLabel="Hybrid Pre-render"
+            onCheckedChange={toggleHybridPrerender}
+          />
+        </div>
       </div>
     </div>
   </div>
@@ -5008,6 +5140,49 @@
     .doh-grid {
       grid-template-columns: 1fr;
     }
+  }
+
+  .perf-lab-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  @media (max-width: 760px) {
+    .perf-lab-grid {
+      grid-template-columns: 1fr;
+    }
+  }
+
+  .perf-stat-card {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 14px;
+    border-radius: var(--radius-md);
+    background: rgba(255, 240, 236, 0.03);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .perf-stat-lbl {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-muted);
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+  }
+
+  .perf-stat-val {
+    font-family: var(--font-display);
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .perf-stat-sub {
+    font-size: 11px;
+    color: var(--text-secondary);
   }
 
   .doh-card {
