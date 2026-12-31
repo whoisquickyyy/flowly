@@ -6084,6 +6084,15 @@
     animation-delay: 0.4s;
   }
 
+  @keyframes eqPulse {
+    0% {
+      transform: scaleY(0.32);
+    }
+    100% {
+      transform: scaleY(1);
+    }
+  }
+
   .silk-friend-song {
     font-size: 11.5px;
     color: rgba(255, 242, 238, 0.72);

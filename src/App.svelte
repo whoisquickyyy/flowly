@@ -2548,6 +2548,10 @@
   const accentColor = $derived(normalizeAccentHex(rawAccentColor));
   const onAccentColor = $derived(getOnAccentColor(accentColor));
   const accentTextColor = $derived(getAccentTextColor(accentColor));
+  let shellPalette = $state(untrack(() => palette));
+  let shellAccent = $state('#ffb1a3');
+  let shellOnAccent = $state('#181316');
+  let shellAccentText = $state('#ffd2c9');
   let lastRootAccent = '';
   let lastRootAccentUpdateAt = 0;
   $effect(() => {
@@ -2555,14 +2559,19 @@
     const nextAccent = accentColor;
     const nextOn = onAccentColor;
     const nextText = accentTextColor;
-    if (nextAccent === lastRootAccent) return;
+    const nextPal = effectivePalette;
+    if (nextAccent === lastRootAccent && !visualTransition.active) return;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    // During active visual transitions, throttle :root CSS var updates to ~12fps to avoid 60fps full-DOM style recalcs
+    // During active visual transitions, throttle :root & .shell CSS var updates to ~12fps to avoid 60fps full-DOM style recalcs
     if (visualTransition.active && visualTransition.progress > 0.02 && visualTransition.progress < 0.98 && now - lastRootAccentUpdateAt < 80) {
       return;
     }
     lastRootAccent = nextAccent;
     lastRootAccentUpdateAt = now;
+    shellPalette = nextPal;
+    shellAccent = nextAccent;
+    shellOnAccent = nextOn;
+    shellAccentText = nextText;
     const rootStyle = document.documentElement.style;
     rootStyle.setProperty('--accent', nextAccent);
     rootStyle.setProperty('--on-accent', nextOn);
@@ -5944,7 +5953,7 @@
 <div
   class="shell"
   class:list-tab={!bgFullView}
-  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --tb-ambient: {collectionAmbient ?? accentColor}; --tb-ambient-2: {collectionAmbient2 ?? effectivePalette.secondary}; --tb-ambient-3: {collectionAmbient3 ?? effectivePalette.tertiary}; --ambient-1: {effectivePalette.primary}; --ambient-2: {effectivePalette.secondary}; --ambient-3: {effectivePalette.tertiary}; --ambient-4: {effectivePalette.quaternary}; --ambient-5: {effectivePalette.quinary}"
+  style="--accent: {shellAccent}; --on-accent: {shellOnAccent}; --accent-text: {shellAccentText}; --tb-ambient: {collectionAmbient ?? shellAccent}; --tb-ambient-2: {collectionAmbient2 ?? shellPalette.secondary}; --tb-ambient-3: {collectionAmbient3 ?? shellPalette.tertiary}; --ambient-1: {shellPalette.primary}; --ambient-2: {shellPalette.secondary}; --ambient-3: {shellPalette.tertiary}; --ambient-4: {shellPalette.quaternary}; --ambient-5: {shellPalette.quinary}"
 >
   {#if bgMode === 'custom-image' && customBgUrl && (!customBgConfig.detailsOnly || bgFullView)}
     <div class="bg-layer bg-custom-wrap">
@@ -7116,12 +7125,11 @@
       radial-gradient(circle 360px at 34% 68%, color-mix(in srgb, var(--ambient-4) 44%, transparent) 0%, transparent 76%),
       radial-gradient(circle 320px at 76% 72%, color-mix(in srgb, var(--ambient-5) 40%, transparent) 0%, transparent 78%),
       radial-gradient(circle 340px at 28% 32%, color-mix(in srgb, var(--ambient-1) 42%, transparent) 0%, transparent 76%);
-    opacity: 0.6;
-    mix-blend-mode: screen;
+    opacity: 0.45;
   }
 
   .bg-ambient-orb.playing {
-    opacity: 0.85;
+    opacity: 0.62;
     animation: ambient-drift-b 15s ease-in-out infinite alternate;
   }
 
@@ -7179,7 +7187,9 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    .bg-ambient.playing {
+    .bg-ambient.playing,
+    .bg-ambient-orb.playing,
+    .bg-custom-img.motion {
       animation: none;
     }
   }
@@ -7637,8 +7647,6 @@
 
   .main-area.dock-pad {
     padding-bottom: 104px;
-    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
-    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
   }
 
   .global-unauth-banner {

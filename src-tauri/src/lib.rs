@@ -388,12 +388,29 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            static LAST_SAVE_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             match event {
                 tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-                    if let Some(win) = window.app_handle().get_webview_window("main") {
-                        if win.is_visible().unwrap_or(false) {
-                            let dir = window.state::<AppState>().app_data_dir.clone();
-                            save_window_state(&win, &dir);
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    let prev = LAST_SAVE_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if now_ms.saturating_sub(prev) >= 500
+                        && LAST_SAVE_MS
+                            .compare_exchange(
+                                prev,
+                                now_ms,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            )
+                            .is_ok()
+                    {
+                        if let Some(win) = window.app_handle().get_webview_window("main") {
+                            if win.is_visible().unwrap_or(false) {
+                                let dir = window.state::<AppState>().app_data_dir.clone();
+                                save_window_state(&win, &dir);
+                            }
                         }
                     }
                 }

@@ -3301,28 +3301,30 @@
     </div>
 
     {#if sbSession}
-      <div class="setting-row" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(255,240,236,0.06);">
-        <div class="setting-copy">
-          <div class="setting-title">Показывать друзьям, что я слушаю</div>
-          <div class="setting-desc">Транслирует текущий трек и статус воспроизведения подтверждённым друзьям (без позиции и потоковых ссылок)</div>
+      <div class="sc-card-body">
+        <div class="sc-row">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Показывать друзьям, что я слушаю</div>
+            <div class="sc-row-desc">Транслирует текущий трек и статус воспроизведения подтверждённым друзьям (без позиции и потоковых ссылок)</div>
+          </div>
+          <RadixSwitch
+            checked={friendsPrivacy.shareNowPlaying}
+            onCheckedChange={(v) => void onFriendsPrivacyChange({ ...friendsPrivacy, shareNowPlaying: v })}
+            ariaLabel="Показывать друзьям, что я слушаю"
+          />
         </div>
-        <RadixSwitch
-          checked={friendsPrivacy.shareNowPlaying}
-          onCheckedChange={(v) => void onFriendsPrivacyChange({ ...friendsPrivacy, shareNowPlaying: v })}
-          ariaLabel="Показывать друзьям, что я слушаю"
-        />
-      </div>
 
-      <div class="setting-row" style="margin-top: 8px;">
-        <div class="setting-copy">
-          <div class="setting-title">Показывать последний прослушанный трек</div>
-          <div class="setting-desc">Позволяет друзьям видеть последний прослушанный трек, когда вы не в сети</div>
+        <div class="sc-row">
+          <div class="sc-row-info">
+            <div class="sc-row-title">Показывать последний прослушанный трек</div>
+            <div class="sc-row-desc">Позволяет друзьям видеть последний прослушанный трек, когда вы не в сети</div>
+          </div>
+          <RadixSwitch
+            checked={friendsPrivacy.shareLastTrack}
+            onCheckedChange={(v) => void onFriendsPrivacyChange({ ...friendsPrivacy, shareLastTrack: v })}
+            ariaLabel="Показывать последний прослушанный трек"
+          />
         </div>
-        <RadixSwitch
-          checked={friendsPrivacy.shareLastTrack}
-          onCheckedChange={(v) => void onFriendsPrivacyChange({ ...friendsPrivacy, shareLastTrack: v })}
-          ariaLabel="Показывать последний прослушанный трек"
-        />
       </div>
     {/if}
   </div>

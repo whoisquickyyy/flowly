@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import { Loader2, Music } from 'lucide-svelte';
   import * as api from '../api';
   import { audioEngine } from '../audioEngine';
@@ -49,24 +50,41 @@
     return Math.min(1, Math.max(0, (dotsFill / 100) * 3 - n));
   }
 
-  // Плавное обновление времени: RAF крутится ТОЛЬКО для играющего синхронного текста
-  // (как tickOn в yamusic-client) — иначе пустой цикл жжет CPU впустую
+  let lastSyncBaseMs = 0;
+  let lastSyncPerf = 0;
+
   $effect(() => {
     const offsetMs = (lyrics?.providerOffsetMs ?? 0) + (lyrics?.userOffsetMs ?? 0);
-    const baseMs = Math.max(0, positionSec * 1000 + offsetMs);
-    smoothMs = baseMs;
+    const nextBase = Math.max(0, positionSec * 1000 + offsetMs);
+    if (!isPlaying || lyrics?.syncType !== 'wordSynced') {
+      smoothMs = nextBase;
+      lastSyncBaseMs = nextBase;
+      return;
+    }
+    // Only snap smoothMs when seek/track jump exceeds 1.5s; avoid tearing down rAF every 1s
+    if (Math.abs(nextBase - smoothMs) > 1500) {
+      smoothMs = nextBase;
+      lastSyncBaseMs = nextBase;
+      lastSyncPerf = performance.now();
+    }
+  });
+
+  // Плавное обновление времени: RAF крутится ТОЛЬКО для играющего пословного текста
+  $effect(() => {
     if (!isPlaying) return;
     const synced = !!lyrics?.synced && lyrics.lines.length > 0;
     if (!synced) return;
-    // Для обычного lineSynced (без пословных таймингов) не крутим 60fps RAF — хватает тиков positionSec
     const needsRaf = lyrics?.syncType === 'wordSynced';
     if (!needsRaf) {
       updateDots();
       return;
     }
 
-    const startPerf = performance.now();
-    let lastPush = startPerf;
+    const offsetMs = (lyrics?.providerOffsetMs ?? 0) + (lyrics?.userOffsetMs ?? 0);
+    lastSyncBaseMs = Math.max(0, untrack(() => positionSec) * 1000 + offsetMs);
+    lastSyncPerf = performance.now();
+    smoothMs = lastSyncBaseMs;
+    let lastPush = lastSyncPerf;
     let raf = 0;
     function tick(now: number) {
       if (typeof document !== 'undefined' && document.hidden) {
@@ -76,7 +94,7 @@
       if (now - lastPush >= 33) {
         lastPush = now;
         const speed = audioEngine.getPlaybackSpeed();
-        smoothMs = baseMs + Math.min(980 * speed, (now - startPerf) * speed);
+        smoothMs = lastSyncBaseMs + (now - lastSyncPerf) * speed;
         updateDots();
       }
       raf = requestAnimationFrame(tick);
@@ -84,6 +102,8 @@
     const onVis = () => {
       cancelAnimationFrame(raf);
       if (typeof document !== 'undefined' && !document.hidden) {
+        lastSyncBaseMs = Math.max(0, untrack(() => positionSec) * 1000 + offsetMs);
+        lastSyncPerf = performance.now();
         raf = requestAnimationFrame(tick);
       }
     };

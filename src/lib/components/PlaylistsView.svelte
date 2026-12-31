@@ -1226,8 +1226,6 @@
     overflow-y: auto;
     overflow-x: clip;
     padding: 20px 32px 0 20px;
-    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
-    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
   }
 
   .pl-shell {

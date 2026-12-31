@@ -129,11 +129,22 @@
     updateCachedRect();
   }
 
+  let moveRaf = 0;
+  let pendingMoveEvent: PointerEvent | null = null;
+
   function handlePointerMove(e: PointerEvent) {
-    if (!cachedRect) updateCachedRect();
-    const pct = pctFromEvent(e);
-    hoverPct = pct;
-    if (dragging) dragPct = pct;
+    pendingMoveEvent = e;
+    if (moveRaf) return;
+    moveRaf = requestAnimationFrame(() => {
+      moveRaf = 0;
+      const ev = pendingMoveEvent;
+      pendingMoveEvent = null;
+      if (!ev) return;
+      if (!cachedRect) updateCachedRect();
+      const pct = pctFromEvent(ev);
+      hoverPct = pct;
+      if (dragging) dragPct = pct;
+    });
   }
 
   function handlePointerUp(e: PointerEvent) {
@@ -263,9 +274,10 @@
   .silk-wave-track {
     position: relative;
     flex: 1;
-    height: 38px;
+    height: 44px;
+    padding-top: 2px;
     display: flex;
-    align-items: center;
+    align-items: flex-start;
     cursor: pointer;
     touch-action: none;
     outline: none;
@@ -283,7 +295,7 @@
 
   .silk-bars {
     width: 100%;
-    height: 32px;
+    height: 24px;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -303,7 +315,7 @@
   .silk-playhead {
     position: absolute;
     top: 2px;
-    bottom: 2px;
+    height: 24px;
     width: 2.5px;
     border-radius: 999px;
     background: #ffffff;
@@ -342,29 +354,31 @@
 
   .silk-mix-bracket {
     position: absolute;
-    bottom: 2px;
-    height: 28px;
+    bottom: 0;
+    height: 13px;
     pointer-events: none;
     display: flex;
     flex-direction: column;
-    justify-content: flex-end;
+    justify-content: flex-start;
     align-items: center;
-    background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--accent) 11%, transparent) 100%);
-    border-radius: 4px;
     z-index: 1;
   }
 
   .silk-mix-line {
     position: relative;
     width: 100%;
-    height: 3px;
-    border-bottom: 1.5px solid color-mix(in srgb, var(--accent) 68%, transparent);
-    border-radius: 2px;
+    height: 4px;
+    border-left: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
+    border-right: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
+    border-bottom: 1.5px solid color-mix(in srgb, var(--accent) 62%, transparent);
+    border-radius: 0 0 3px 3px;
     overflow: hidden;
     transition: border-color 0.25s ease;
   }
 
   .silk-mix-bracket.active .silk-mix-line {
+    border-left-color: var(--accent);
+    border-right-color: var(--accent);
     border-bottom-color: var(--accent);
   }
 
@@ -376,13 +390,12 @@
   }
 
   .silk-mix-lbl {
-    position: absolute;
-    top: 1px;
+    margin-top: 2px;
     font-size: 8.5px;
     font-weight: 700;
     letter-spacing: 0.05em;
     text-transform: uppercase;
-    color: color-mix(in srgb, var(--accent-text, var(--accent)) 86%, transparent);
+    color: color-mix(in srgb, var(--accent-text, var(--accent)) 88%, transparent);
     line-height: 1;
   }
 
