@@ -1,8 +1,8 @@
 # Flowly Desktop 2.0 — Silk (`desktop-silk`)
 
 ## Current State
-- **Branch**: `desktop-silk` (Phase 5.1 Final Refinement complete; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: **Flowly 2.0 Silk — Phase 5.1 Final Refinement Complete & Verified**
+- **Branch**: `desktop-silk` (Phase 5.2 Cloud Listening Stats implemented locally; **production Supabase migration prepared in `supabase/migrations/` and awaiting user confirmation before apply**; `main`, OTA, installer, and mobile branches untouched)
+- **Phase**: **Flowly 2.0 Silk — Phase 5.2 Cloud Listening Stats Ready for Production Migration Review**
 
 ## Implemented & Verified
 - **Now Playing Final Polish (`DetailsView.svelte`)**:
@@ -102,9 +102,14 @@
   - **Silk Titlebar & Floating Dock (`App.svelte`, `SilkFloatingDock.svelte`)**: Integrated borderless Titlebar into dynamic Now Playing background with subtle top readability gradient and accent-tinted Spotlight trigger; refined Floating Dock with higher-opacity accent-tinted surface, no outer border, pill active indicator, 20px icons, and `:focus-visible`-only outlines.
   - **Playback Previous (`prevDecision.ts`, `prevDecision.test.mjs`, `App.svelte`, `native_audio.rs`, `commands.rs`)**: Restored standard Previous behavior across all controls (`> 3s` restarts current track preserving play/pause state without `ManualSkip`, `<= 3s` or fast double-press switches to previous track, no previous track restarts current track) plus `native_audio_cancel_transition`.
 
+- **Phase 5.2 Cloud Listening Stats**:
+  - **SQL Migration & Contract (`supabase/migrations/202612310001_cloud_listening_stats.sql`, `docs/CLOUD_LISTENING_STATS.md`)**: Prepared idempotent `listening_events` + `user_listening_totals` tables with strict RLS (`auth.uid() = user_id`), `SECURITY DEFINER` RPCs (`ingest_listening_events`, `migrate_legacy_listening_stats`, `get_my_listening_stats`), and cross-platform iOS/Android contract. **Not yet applied to production.**
+  - **Desktop Tracking & Sync (`src/lib/listeningTracker.ts`, `src/lib/cloudStatsSync.ts`, `src/lib/supabase.ts`, `src/App.svelte`)**: Unified actual playback tracking for both Native Rust and WebAudio backends (excluding pause, buffering, seek jumps, and AutoMix double-counting), persistent offline queue with 5-minute batching + graceful shutdown flush + exponential backoff, and safe one-time legacy migration preserving the 238h+ baseline.
+  - **Silk Profile Integration (`src/lib/components/ProfileView.svelte`)**: Integrated cloud + pending + local period stats (`За день`, `За неделю`, `За месяц`, `За всё время`) and unobtrusive sync status pill.
+
 ## Checks
 - `npm run check`: **0 errors, 0 warnings**
-- `node --test src/lib/*.test.mjs`: **23/23 passed** (including `prevDecision.test.mjs`)
+- `node --test src/lib/*.test.mjs`: **26/26 passed** (including `prevDecision.test.mjs` and `cloudListeningStats.test.mjs`)
 - `cargo check` & `cargo test -p flowly-audio`: **22/22 passed**
 - `cargo build`: **succeeded**
 - Live acceptance (Dev, `desktop-silk`, Flowly-only processes): verified Silk Profile, collapsed Yandex auth, redesigned Censor/AI cards, borderless Titlebar, Floating Dock, `Previous` `>3s` restart, and runtime footprint (`flowly.exe` `93.2 MB WS`, Flowly+child WebView2 `225.2 MB WS`, `5.7%` of 1 core during playback).
