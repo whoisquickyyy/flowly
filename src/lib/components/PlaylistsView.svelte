@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     ChevronDown,
     ChevronRight,
@@ -88,7 +89,7 @@
   let playlistFilter = $state<PlaylistFilter>('all');
   let trackQuery = $state('');
   let trackSort = $state<TrackSort>('default');
-  let selectedId = $state<string | null>(initialPlaylistId);
+  let selectedId = $state<string | null>(untrack(() => initialPlaylistId));
   let sidebarMode = $state<'list' | 'grid'>('list');
   let showStickyBar = $state(false);
 
@@ -146,7 +147,7 @@
     }
   }
 
-  let lastInitialPlaylistId = initialPlaylistId;
+  let lastInitialPlaylistId = untrack(() => initialPlaylistId);
   $effect(() => {
     if (initialPlaylistId && initialPlaylistId !== lastInitialPlaylistId) {
       lastInitialPlaylistId = initialPlaylistId;
@@ -1361,6 +1362,7 @@
     overflow: hidden;
     display: -webkit-box;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     -webkit-box-orient: vertical;
   }
 

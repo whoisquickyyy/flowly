@@ -315,7 +315,7 @@
   let activeArtworkTrackId = '';
   let activeArtworkUrl = '';
   let artworkFadeTimer: ReturnType<typeof setTimeout> | null = null;
-  let lastHandoffIncomingId = '';
+  let lastHandoffIncomingId = $state('');
   let suppressCoverEnter = $state(false);
 
   const decodedArtworks = new Set<string>();
@@ -1848,6 +1848,7 @@
   {/snippet}
   <section
     class="sc-stage tab-enter"
+    role="presentation"
     class:jam-stage={jamActive}
     class:focus-stage={focusMode || clipMode === 'cinema'}
     class:cinema-stage={clipMode === 'cinema' && !!clipInfo?.streamUrl}
@@ -3220,33 +3221,6 @@
     gap: 4px;
   }
 
-  .wave-sources button {
-    flex: 1;
-    padding: 4px 8px;
-    border-radius: 999px;
-    border: 1px solid var(--glass-border);
-    background: var(--glass-pill-bg);
-    box-shadow: var(--glass-highlight);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
-    color: var(--text-secondary);
-    font-size: 10px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-  }
-
-  .wave-sources button:hover:not(.active) {
-    background: var(--glass-pill-hover);
-    color: var(--text-primary);
-  }
-
-  .wave-sources button.active {
-    background: color-mix(in srgb, var(--accent) 24%, rgba(255, 255, 255, 0.06));
-    border-color: color-mix(in srgb, var(--accent) 55%, transparent);
-    color: #fff;
-  }
-
   .track-stack {
     display: flex;
     flex-direction: column;
@@ -3932,6 +3906,7 @@
     overflow-wrap: anywhere;
     display: -webkit-box;
     -webkit-line-clamp: 2;
+    line-clamp: 2;
     -webkit-box-orient: vertical;
     overflow: hidden;
     color: var(--text-primary);
@@ -6108,10 +6083,6 @@
     text-align: center;
     font-size: clamp(14.5px, 1.05vw, 19px);
     font-weight: 700;
-  }
-
-  .silk-next-meta .s-link {
-    font-size: clamp(12.5px, 0.85vw, 15px);
   }
 
   .meta-line :global(.micro-badge),

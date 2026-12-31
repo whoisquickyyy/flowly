@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import QRCode from 'qrcode';
   import { CheckCircle2, XCircle, RefreshCw, KeyRound, LogOut, ExternalLink, Shield, Globe, Sparkles, Download, Upload, Cpu, Gauge, Search, Palette, Layers, Headphones, Info, User, Ban, Bot, History, X, Trash2, Play, Image as ImageIcon, MessageCircle, Heart, Crown, Bug, Copy, Check, ChevronDown } from 'lucide-svelte';
   import SourceBadge from './SourceBadge.svelte';
@@ -308,7 +308,7 @@
   let labForceRecipe = $state('Auto');
   let labResult = $state<api.TransitionQualityLabResult | null>(null);
   let labError = $state('');
-  let labAudioEl: HTMLAudioElement | null = null;
+  let labAudioEl = $state<HTMLAudioElement | null>(null);
 
   async function runQualityLab(exportWav = false) {
     if (labBusy) return;
@@ -657,7 +657,7 @@
   let updateVersion = $state('');
   let updateNotes = $state('');
   let updateError = $state('');
-  let betaUpdatesEnabled = $state(api.isBetaUpdatesEnabled(sbProfile?.is_beta));
+  let betaUpdatesEnabled = $state(api.isBetaUpdatesEnabled(untrack(() => sbProfile?.is_beta)));
 
   $effect(() => {
     betaUpdatesEnabled = api.isBetaUpdatesEnabled(sbProfile?.is_beta);
@@ -1512,6 +1512,8 @@
   }
 </script>
 
+<svelte:window onkeydown={recordingHotkey ? handleHotkeyRecord : undefined} />
+
 <section class="settings-shell tab-enter">
   <aside class="settings-sidebar">
     <div class="settings-search-box">
@@ -1934,7 +1936,7 @@
   </div>
 
   <!-- Горячие клавиши -->
-  <div class="service-card sc-card" role="group" aria-label="Настройка горячих клавиш" onkeydown={handleHotkeyRecord}>
+  <div class="service-card sc-card" role="group" aria-label="Настройка горячих клавиш">
     <div class="sc-card-head">
       <div class="about-card-head">
         <span class="sc-icon-box"><Headphones size={15} /></span>
@@ -4888,11 +4890,11 @@
     color: #fca5a5;
   }
 
-  :is(button, [role='button']):focus:not(:focus-visible) {
+  button:focus:not(:focus-visible) {
     outline: none;
   }
 
-  :is(button, [role='button']):focus-visible {
+  button:focus-visible {
     outline: 2px solid color-mix(in srgb, var(--accent) 72%, #fff);
     outline-offset: 2px;
   }
@@ -5053,14 +5055,6 @@
   .btn-sm.danger:hover {
     border-color: rgba(244, 63, 94, 0.5);
     color: #fb7185;
-  }
-
-  .row-lbl {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    font-size: 12px;
-    color: var(--text-secondary);
   }
 
   .caps-row {

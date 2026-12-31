@@ -257,6 +257,7 @@
     <div class="l-fade">
       <div
         class="l-scroll"
+        role="presentation"
         bind:this={scrollEl}
         onwheel={() => { userScrollUntil = Date.now() + 2800; }}
         ontouchstart={() => { userScrollUntil = Date.now() + 2800; }}

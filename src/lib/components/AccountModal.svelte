@@ -1456,49 +1456,6 @@
     color: var(--text-secondary);
   }
 
-  .badges-grid {
-    display: grid;
-    grid-template-columns: repeat(4, 1fr);
-    gap: 8px;
-  }
-
-  .badge-tile {
-    padding: 8px 6px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    background: rgba(255, 255, 255, 0.03);
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: 5px;
-    cursor: default;
-    color: var(--text-muted);
-    transition: transform 0.14s, border-color 0.15s, background 0.15s;
-  }
-
-  .badge-tile.unlocked {
-    cursor: pointer;
-    color: var(--text-primary);
-    background: rgba(255, 255, 255, 0.06);
-  }
-
-  .badge-tile.unlocked:hover {
-    transform: translateY(-2px);
-    border-color: rgba(255, 255, 255, 0.24);
-  }
-
-  .badge-tile.equipped {
-    border-color: var(--accent);
-    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 255, 255, 0.06));
-  }
-
-  .bt-name {
-    font-size: 10px;
-    font-weight: 600;
-    text-align: center;
-    line-height: 1.15;
-  }
-
   .modal-head {
     display: flex;
     align-items: center;
@@ -2469,32 +2426,6 @@
     display: flex;
     gap: 8px;
     align-items: center;
-  }
-
-  .btn-cloud {
-    padding: 9px 12px;
-    border-radius: 10px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
-    background: rgba(255, 255, 255, 0.06);
-    color: var(--text-primary);
-    font-size: 12px;
-    font-weight: 600;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: background 140ms ease, border-color 140ms ease;
-  }
-
-  .btn-cloud:hover:not(:disabled) {
-    background: rgba(255, 255, 255, 0.11);
-    border-color: rgba(255, 255, 255, 0.24);
-  }
-
-  .btn-cloud:disabled {
-    opacity: 0.5;
-    cursor: not-allowed;
   }
 
   .btn-primary {

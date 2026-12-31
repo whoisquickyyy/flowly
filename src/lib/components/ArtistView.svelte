@@ -1555,8 +1555,7 @@
     color: var(--silk-text-primary, var(--text-primary));
   }
 
-  .sec-more,
-  .grp-count {
+  .sec-more {
     font-size: 12.5px;
     color: var(--silk-text-secondary, var(--text-secondary));
     background: transparent;
@@ -1617,7 +1616,6 @@
 
   .ar-track-row:focus,
   .ar-track-row:focus:not(:focus-visible),
-  .tk-card:focus,
   .release-card button:focus,
   .similar-card:focus,
   .back-btn:focus,
@@ -1660,16 +1658,14 @@
     font-variant-numeric: tabular-nums;
   }
 
-  .ar-eq,
-  .tk-eq {
+  .ar-eq {
     display: flex;
     align-items: flex-end;
     gap: 2px;
     height: 14px;
   }
 
-  .ar-eq i,
-  .tk-eq i {
+  .ar-eq i {
     width: 2.5px;
     border-radius: 2px;
     background: var(--artist-accent-text);
@@ -1677,18 +1673,14 @@
     animation: artistEqBounce 0.9s ease-in-out infinite;
   }
 
-  .ar-eq.paused i,
-  .tk-eq.paused i {
+  .ar-eq.paused i {
     animation-play-state: paused;
     transform: scaleY(0.42);
   }
 
-  .ar-eq i:nth-child(1),
-  .tk-eq i:nth-child(1) { height: 8px; animation-delay: 0s; }
-  .ar-eq i:nth-child(2),
-  .tk-eq i:nth-child(2) { height: 13px; animation-delay: 0.22s; }
-  .ar-eq i:nth-child(3),
-  .tk-eq i:nth-child(3) { height: 10px; animation-delay: 0.44s; }
+  .ar-eq i:nth-child(1) { height: 8px; animation-delay: 0s; }
+  .ar-eq i:nth-child(2) { height: 13px; animation-delay: 0.22s; }
+  .ar-eq i:nth-child(3) { height: 10px; animation-delay: 0.44s; }
 
   @keyframes artistEqBounce {
     0%, 100% { transform: scaleY(0.38); }
@@ -1989,140 +1981,6 @@
     display: grid;
     place-items: center;
     color: var(--silk-text-muted, var(--text-muted));
-  }
-
-  .tracks-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
-    gap: 16px 14px;
-  }
-
-  .tk-card {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    min-width: 0;
-    content-visibility: auto;
-    contain-intrinsic-size: 160px 210px;
-  }
-
-  .tk-cover {
-    position: relative;
-    aspect-ratio: 1;
-    border-radius: 14px;
-    overflow: hidden;
-    background: var(--silk-bg-surface, var(--bg-surface));
-    border: 1px solid rgba(255, 240, 236, 0.06);
-  }
-
-  .tk-open {
-    width: 100%;
-    height: 100%;
-    padding: 0;
-    border: none;
-    background: transparent;
-    cursor: pointer;
-    display: block;
-    outline: none;
-  }
-
-  .tk-open img {
-    width: 100%;
-    height: 100%;
-    object-fit: cover;
-    display: block;
-  }
-
-  .tk-play,
-  .tk-like {
-    position: absolute;
-    border: none;
-    border-radius: 50%;
-    display: grid;
-    place-items: center;
-    cursor: pointer;
-    opacity: 0;
-    transition: opacity 150ms ease;
-  }
-
-  .tk-play {
-    right: 8px;
-    bottom: 8px;
-    width: 32px;
-    height: 32px;
-    background: var(--artist-accent);
-    color: var(--artist-on-accent);
-  }
-
-  .tk-like {
-    top: 8px;
-    right: 8px;
-    width: 26px;
-    height: 26px;
-    background: rgba(13, 11, 12, 0.68);
-    color: #fff;
-  }
-
-  .tk-like.liked {
-    color: var(--artist-accent-text);
-  }
-
-  .tk-card:hover .tk-play,
-  .tk-card:hover .tk-like,
-  .tk-card:focus-within .tk-play,
-  .tk-card:focus-within .tk-like {
-    opacity: 1;
-  }
-
-  .tk-eq {
-    position: absolute;
-    right: 8px;
-    bottom: 8px;
-    padding: 4px 6px;
-    border-radius: 7px;
-    background: rgba(13, 11, 12, 0.64);
-  }
-
-  .tk-title {
-    border: none;
-    background: transparent;
-    padding: 0;
-    text-align: left;
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--silk-text-primary, var(--text-primary));
-    cursor: pointer;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .tk-card.active .tk-title {
-    color: var(--artist-accent-text);
-  }
-
-  .tk-sub {
-    font-size: 11.5px;
-    color: var(--silk-text-muted, var(--text-muted));
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .inline-album-btn {
-    border: none;
-    background: transparent;
-    padding: 0;
-    color: inherit;
-    font: inherit;
-    cursor: pointer;
-    text-align: left;
-    outline: none;
-  }
-
-  .inline-album-btn:hover {
-    color: var(--artist-accent-text);
-    text-decoration: underline;
   }
 
   .load-more-wrap {

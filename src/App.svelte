@@ -6467,8 +6467,7 @@
     <div
       class="mini-player-shell"
       data-tauri-drag-region
-      role="region"
-      aria-label="Мини-плеер"
+      role="presentation"
       onmousedown={(e) => {
         if (e.button === 0 && api.isTauri() && !(e.target as HTMLElement)?.closest('button, a, input')) {
           void getCurrentWindow().startDragging();

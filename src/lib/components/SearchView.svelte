@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from 'svelte';
   import {
     Search,
     Play,
@@ -83,9 +84,9 @@
     onOpenAuth,
   }: Props = $props();
 
-  let query = $state(initialQuery);
-  let sourceFilter = $state<SourceKind | null>(initialSourceFilter);
-  let typeFilter = $state<SearchCategoryFilter>(initialTypeFilter);
+  let query = $state(untrack(() => initialQuery));
+  let sourceFilter = $state<SourceKind | null>(untrack(() => initialSourceFilter));
+  let typeFilter = $state<SearchCategoryFilter>(untrack(() => initialTypeFilter));
   let groups = $state<GroupedSearchResult[]>([]);
   let loading = $state(false);
   let searchInputEl: HTMLInputElement | undefined = $state();
@@ -103,7 +104,7 @@
   }
 
   // Sync external initialQuery changes (e.g. from Spotlight)
-  let lastSyncedInitial = initialQuery;
+  let lastSyncedInitial = untrack(() => initialQuery);
   $effect(() => {
     if (initialQuery !== lastSyncedInitial) {
       lastSyncedInitial = initialQuery;
@@ -1943,30 +1944,6 @@
     display: grid;
     place-items: center;
     color: var(--text-muted);
-  }
-
-  .sc-play {
-    position: absolute;
-    right: 10px;
-    bottom: 10px;
-    width: 38px;
-    height: 38px;
-    border-radius: 50%;
-    border: none;
-    background: var(--accent);
-    color: var(--on-accent, #181316);
-    display: grid;
-    place-items: center;
-    opacity: 0;
-    transform: translateY(4px);
-    transition: opacity 150ms ease, transform 150ms ease;
-    cursor: pointer;
-    box-shadow: 0 6px 16px rgba(0, 0, 0, 0.45);
-  }
-
-  .square-card:hover .sc-play {
-    opacity: 1;
-    transform: translateY(0);
   }
 
   .sc-title {

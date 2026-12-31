@@ -716,64 +716,6 @@
     text-decoration: underline;
   }
 
-  .aside-rel-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
-
-  .aside-rel-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 6px;
-    border-radius: 10px;
-    border: none;
-    background: transparent;
-    text-align: left;
-    cursor: pointer;
-    outline: none;
-    transition: background-color 140ms var(--silk-ease, ease);
-  }
-
-  .aside-rel-item:hover {
-    background: rgba(255, 245, 242, 0.06);
-  }
-
-  .aside-rel-item img,
-  .aside-rel-empty {
-    width: 42px;
-    height: 42px;
-    border-radius: 8px;
-    object-fit: cover;
-    flex-shrink: 0;
-    background: var(--silk-bg-surface, var(--bg-surface));
-    display: grid;
-    place-items: center;
-    color: var(--silk-text-muted, var(--text-muted));
-  }
-
-  .aside-rel-meta {
-    min-width: 0;
-    display: flex;
-    flex-direction: column;
-    gap: 2px;
-  }
-
-  .aside-rel-title {
-    font-size: 13px;
-    font-weight: 600;
-    color: var(--silk-text-primary, var(--text-primary));
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  .aside-rel-sub {
-    font-size: 11.5px;
-    color: var(--silk-text-muted, var(--text-muted));
-  }
-
   .album-more-section {
     display: flex;
     flex-direction: column;

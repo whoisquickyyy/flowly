@@ -285,17 +285,6 @@
     place-items: center;
   }
 
-  .dock-live-dot {
-    position: absolute;
-    top: -1px;
-    right: -1px;
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    background: #34d399;
-    box-shadow: 0 0 6px #34d399;
-  }
-
   .dock-btn[data-tip]:hover::after {
     content: attr(data-tip);
     position: absolute;
