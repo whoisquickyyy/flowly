@@ -170,6 +170,8 @@
 
   let activeTab = $state<TabId>('details');
   let collectionAmbient = $state<string | null>(null);
+  let collectionAmbient2 = $state<string | null>(null);
+  let collectionAmbient3 = $state<string | null>(null);
   let collectionAmbientSource: string | null = null;
   let quickSearch = $state('');
   let searchTypeFilter = $state<'all' | 'tracks' | 'albums' | 'artists' | 'playlists'>('all');
@@ -2626,12 +2628,16 @@
 
   onMount(async () => {
     mountOnCollectionPalette = (e: Event) => {
-      const detail = (e as CustomEvent<{ source?: string; color?: string | null }>).detail;
+      const detail = (e as CustomEvent<{ source?: string; color?: string | null; color2?: string | null; color3?: string | null }>).detail;
       if (detail?.color) {
         collectionAmbient = detail.color;
+        collectionAmbient2 = detail.color2 ?? null;
+        collectionAmbient3 = detail.color3 ?? null;
         collectionAmbientSource = detail.source ?? null;
       } else if (!detail?.source || collectionAmbientSource === detail.source) {
         collectionAmbient = null;
+        collectionAmbient2 = null;
+        collectionAmbient3 = null;
         collectionAmbientSource = null;
       }
     };
@@ -5865,7 +5871,7 @@
 <div
   class="shell"
   class:list-tab={!bgFullView}
-  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --tb-ambient: {collectionAmbient ?? accentColor}; --ambient-1: {effectivePalette.primary}; --ambient-2: {effectivePalette.secondary}; --ambient-3: {effectivePalette.tertiary}; --ambient-4: {effectivePalette.quaternary}; --ambient-5: {effectivePalette.quinary}"
+  style="--accent: {accentColor}; --on-accent: {onAccentColor}; --accent-text: {accentTextColor}; --tb-ambient: {collectionAmbient ?? accentColor}; --tb-ambient-2: {collectionAmbient2 ?? effectivePalette.secondary}; --tb-ambient-3: {collectionAmbient3 ?? effectivePalette.tertiary}; --ambient-1: {effectivePalette.primary}; --ambient-2: {effectivePalette.secondary}; --ambient-3: {effectivePalette.tertiary}; --ambient-4: {effectivePalette.quaternary}; --ambient-5: {effectivePalette.quinary}"
 >
   {#if bgMode === 'custom-image' && customBgUrl && (!customBgConfig.detailsOnly || bgFullView)}
     <div class="bg-layer bg-custom-wrap">
@@ -5929,6 +5935,10 @@
     />
   {/if}
 
+
+  {#if !bgFullView && collectionAmbient}
+    <div class="bg-layer bg-collection-atmo" aria-hidden="true"></div>
+  {/if}
 
   <!-- Верхняя панель -->
   <header class="topbar" class:jam-lock={jamRoom.connected} class:mini-hidden={miniMode} data-tauri-drag-region>
@@ -6180,7 +6190,7 @@
 
   <!-- Тело: основная область + плавающий Silk Dock -->
   <div class="body-frame" class:mini-hidden={miniMode}>
-    <main class="main-area" class:dock-pad={activeTab !== 'details' || !!activeArtist} bind:this={mainAreaEl}>
+    <main class="main-area" class:dock-pad={(activeTab !== 'details' && activeTab !== 'playlists') || !!activeArtist || !!activeAlbumTarget} bind:this={mainAreaEl}>
       {#if sources.length > 0 && !anyEnabledServiceConnected && activeTab !== 'settings'}
         <div class="global-unauth-banner">
           <div class="global-unauth-copy">
@@ -7146,8 +7156,21 @@
   }
 
   .shell.list-tab .topbar {
-    background-color: color-mix(in srgb, var(--tb-ambient, var(--accent)) 10%, rgba(13, 11, 12, 0.84));
-    background-image: linear-gradient(180deg, rgba(13, 11, 12, 0.24) 0%, rgba(13, 11, 12, 0.04) 100%);
+    background: linear-gradient(180deg, rgba(13, 11, 12, 0.34) 0%, rgba(13, 11, 12, 0.08) 72%, transparent 100%);
+  }
+
+  .bg-collection-atmo {
+    position: absolute;
+    inset: 0 0 auto 0;
+    height: 490px;
+    pointer-events: none;
+    z-index: 0;
+    background:
+      radial-gradient(ellipse 68% 76% at 24% 16%, color-mix(in srgb, var(--tb-ambient, var(--accent)) 30%, transparent), transparent 72%),
+      radial-gradient(ellipse 56% 68% at 64% 12%, color-mix(in srgb, var(--tb-ambient-2, var(--ambient-2)) 20%, transparent), transparent 70%),
+      radial-gradient(ellipse 52% 60% at 88% 30%, color-mix(in srgb, var(--tb-ambient-3, var(--ambient-3)) 14%, transparent), transparent 72%);
+    mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.98) 0%, rgba(0, 0, 0, 0) 100%);
+    -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.98) 0%, rgba(0, 0, 0, 0) 100%);
   }
 
   /* В Jam-комнате поиск скрыт — окно контролов прижимается к правому краю */
@@ -7209,10 +7232,9 @@
   }
 
   .top-search:hover,
-  .top-search:focus-visible {
+  :global(html[data-input-modality='keyboard']) .top-search:focus-visible {
     background: color-mix(in srgb, var(--accent) 8%, rgba(255, 245, 242, 0.055));
     border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-    outline: none;
   }
 
   .top-search-text {
@@ -7527,8 +7549,8 @@
 
   .main-area.dock-pad {
     padding-bottom: 104px;
-    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 72px), transparent 100%);
-    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 72px), transparent 100%);
+    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
   }
 
   .global-unauth-banner {

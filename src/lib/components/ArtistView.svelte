@@ -191,7 +191,9 @@
 
   $effect(() => {
     const color = artistAccent;
-    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'artist', color } }));
+    const color2 = artistPalette.secondary;
+    const color3 = artistPalette.tertiary;
+    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'artist', color, color2, color3 } }));
     return () => {
       window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'artist', color: null } }));
     };
@@ -549,8 +551,6 @@
     --artist-amb-3: {artistPalette.tertiary};
   "
 >
-  <div class="artist-atmo" aria-hidden="true"></div>
-
   <div class="artist-shell">
     <div class="artist-top">
       <button type="button" class="back-btn" onclick={onBack}>
@@ -1129,20 +1129,6 @@
     padding: 20px 32px 104px;
     min-height: 100%;
     overflow-x: clip;
-  }
-
-  .artist-atmo {
-    position: absolute;
-    inset: -40px -20px auto -20px;
-    height: 460px;
-    pointer-events: none;
-    z-index: 0;
-    background:
-      radial-gradient(ellipse 68% 72% at 18% 22%, color-mix(in srgb, var(--artist-amb-1) 34%, transparent), transparent 72%),
-      radial-gradient(ellipse 56% 68% at 62% 14%, color-mix(in srgb, var(--artist-amb-2) 22%, transparent), transparent 70%),
-      radial-gradient(ellipse 52% 60% at 88% 36%, color-mix(in srgb, var(--artist-amb-3) 16%, transparent), transparent 72%);
-    mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
-    -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
   }
 
   .artist-shell {

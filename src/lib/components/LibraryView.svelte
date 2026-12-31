@@ -1256,7 +1256,7 @@
   }
 
   .lib-card:hover .lc-play-pill,
-  .lib-card:focus-visible .lc-play-pill {
+  :global(html[data-input-modality='keyboard']) .lib-card:focus-visible .lc-play-pill {
     opacity: 1;
     transform: translateY(0) scale(1);
   }
@@ -1268,7 +1268,7 @@
   }
 
   .lib-card.artist-card:hover .lc-play-pill,
-  .lib-card.artist-card:focus-visible .lc-play-pill {
+  :global(html[data-input-modality='keyboard']) .lib-card.artist-card:focus-visible .lc-play-pill {
     transform: translateX(50%) translateY(0) scale(1);
   }
 
@@ -1509,7 +1509,7 @@
     box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
   }
 
-  .bento-tile:focus-visible .bento-cover {
+  :global(html[data-input-modality='keyboard']) .bento-tile:focus-visible .bento-cover {
     border-color: transparent;
     box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--accent) 80%, white), 0 10px 28px rgba(0, 0, 0, 0.42);
   }
@@ -1547,7 +1547,7 @@
   }
 
   .bento-tile:hover .bento-hover-top,
-  .bento-tile:focus-visible .bento-hover-top {
+  :global(html[data-input-modality='keyboard']) .bento-tile:focus-visible .bento-hover-top {
     opacity: 1;
   }
 
@@ -1570,7 +1570,7 @@
   }
 
   .bento-tile:hover .bento-like,
-  .bento-tile:focus-visible .bento-like {
+  :global(html[data-input-modality='keyboard']) .bento-tile:focus-visible .bento-like {
     opacity: 1;
     visibility: visible;
   }
@@ -1626,7 +1626,7 @@
   }
 
   .bento-tile:hover .bento-play-pill,
-  .bento-tile:focus-visible .bento-play-pill {
+  :global(html[data-input-modality='keyboard']) .bento-tile:focus-visible .bento-play-pill {
     opacity: 1;
     transform: translateY(0);
   }

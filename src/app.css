@@ -87,12 +87,12 @@ input[type='range'] {
    - Never show visual focus rings on mouse/pointer/touch interaction.
    - Show a single minimalist Silk indicator only during keyboard navigation. */
 :focus:not(:focus-visible),
-html[data-input-modality='pointer'] :is(button, a, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [tabindex]):focus,
-html[data-input-modality='pointer'] :is(button, a, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [tabindex]):focus-visible {
+html[data-input-modality='pointer'] :is(button, a, select, summary, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [role='combobox'], [role='option'], [role='radio'], [role='checkbox'], input[type='checkbox'], input[type='radio'], [tabindex]):focus,
+html[data-input-modality='pointer'] :is(button, a, select, summary, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [role='combobox'], [role='option'], [role='radio'], [role='checkbox'], input[type='checkbox'], input[type='radio'], [tabindex]):focus-visible {
   outline: none !important;
 }
 
-html[data-input-modality='keyboard'] :is(button, a, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [tabindex]):focus-visible {
+html[data-input-modality='keyboard'] :is(button, a, select, summary, [role='button'], [role='slider'], [role='switch'], [role='tab'], [role='menuitem'], [role='combobox'], [role='option'], [role='radio'], [role='checkbox'], input[type='checkbox'], input[type='radio'], [tabindex]):focus-visible {
   outline: 1.5px solid color-mix(in srgb, var(--accent) 55%, transparent);
   outline-offset: 2px;
 }

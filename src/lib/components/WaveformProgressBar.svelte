@@ -269,7 +269,7 @@
     outline: none;
   }
 
-  .silk-wave-track:focus-visible .silk-bars {
+  :global(html[data-input-modality='keyboard']) .silk-wave-track:focus-visible .silk-bars {
     outline: 1.5px solid color-mix(in srgb, var(--accent) 82%, white);
     outline-offset: 4px;
     border-radius: 6px;

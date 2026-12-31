@@ -116,7 +116,9 @@
 
   $effect(() => {
     const color = albumAccent;
-    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'album', color } }));
+    const color2 = albumPalette.secondary;
+    const color3 = albumPalette.tertiary;
+    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'album', color, color2, color3 } }));
     return () => {
       window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'album', color: null } }));
     };
@@ -236,8 +238,6 @@
     --album-amb-3: {albumPalette.tertiary};
   "
 >
-  <div class="album-atmo" aria-hidden="true"></div>
-
   <div class="album-shell">
     <div class="album-top-nav">
       <button type="button" class="album-back-btn" onclick={onBack}>
@@ -792,20 +792,6 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-  }
-
-  .album-atmo {
-    position: absolute;
-    inset: -40px -20px auto -20px;
-    height: 440px;
-    pointer-events: none;
-    z-index: 0;
-    background:
-      radial-gradient(ellipse 68% 72% at 18% 22%, color-mix(in srgb, var(--album-amb-1) 28%, transparent), transparent 72%),
-      radial-gradient(ellipse 56% 68% at 62% 14%, color-mix(in srgb, var(--album-amb-2) 18%, transparent), transparent 70%),
-      radial-gradient(ellipse 52% 60% at 88% 36%, color-mix(in srgb, var(--album-amb-3) 14%, transparent), transparent 72%);
-    mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
-    -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0) 100%);
   }
 
   .album-top-nav,

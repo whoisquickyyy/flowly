@@ -1,10 +1,14 @@
 # Flowly Desktop 2.0 — Silk (`desktop-silk`)
 
 ## Current State
-- **Branch**: `desktop-silk` (Phase 5.2 Cloud Listening Stats + Trends hotfix + Collection Polish & Titlebar Integration verified locally; **production Supabase migration prepared in `supabase/migrations/` and awaiting user confirmation before apply**; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: **Flowly 2.0 Silk — Collection Polish & Titlebar Integration Complete (Phase 5.2 migration awaiting confirmation)**
+- **Branch**: `desktop-silk` (Phase 5.3 Silk Final Visual Consistency complete; **production Supabase migration prepared in `supabase/migrations/` and awaiting user confirmation before apply**; `main`, OTA, installer, and mobile branches untouched)
+- **Phase**: **Flowly 2.0 Silk — Phase 5.3 Final Visual Consistency Complete (Phase 5.2 migration awaiting confirmation)**
 
 ## Implemented & Verified
+- **Phase 5.3 — Silk Final Visual Consistency (`TrendsView.svelte`, `App.svelte`, `PlaylistsView.svelte`, `AlbumPage.svelte`, `ArtistView.svelte`, `app.css`, `LibraryView.svelte`, `SilkWaveDial.svelte`, `WaveformProgressBar.svelte`, `ChangelogContent.svelte`)**:
+  - **Trends Layout & Cards**: Fixed initial-render vertical card stretch on «Для вас» (`align-items: flex-start` on `.card-row` + explicit `168×124` dimensions and `contain-intrinsic-size` on `.l-card.vibe`), removed `card.bg` from outer `.l-card` (eliminating rectangular colored bars under covers), and redesigned AI-set / wave cards with Silk typography (`Unbounded`), subtle orbital ring geometry, and masked artwork while preserving `Новые релизы`.
+  - **Unified Titlebar & Playlists**: Moved collection atmospheric glow to shared `.bg-collection-atmo` in `App.svelte` behind transparent `.topbar` and `.body-frame`, removing the horizontal Titlebar seam and the `.pl-sidebar` rectangular border/background, replacing the active playlist border with a soft accent fill, and removing `"Плейлист подключённого стримингового сервиса"`.
+  - **Bottom Fade & Global Focus**: Eliminated nested `mask-image` double-fading between `.main-area.dock-pad` and `.pl-content` (short 28px edge fade only), and gated remaining `:focus-visible` `box-shadow`/`outline` rules (`LibraryView`, `SilkWaveDial`, `WaveformProgressBar`, `ChangelogContent`, `App.svelte`, `TrendsView`, plus `select`/control selectors in `app.css`) under `html[data-input-modality='keyboard']`.
 - **Hotfix — Trends Null/Empty Safety (`TrendsView.svelte`)**:
   - Prevented caching `null` or empty `trendsSkeleton()` payloads and added a visible `{:else}` retry fallback so `Тренды` never renders a blank page.
 - **Collection Polish & Titlebar Integration (`PlaylistsView.svelte`, `AlbumPage.svelte`, `ArtistView.svelte`, `App.svelte`)**:

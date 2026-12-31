@@ -212,7 +212,9 @@
 
   $effect(() => {
     const color = plAmb1;
-    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'playlists', color } }));
+    const color2 = plAmb2;
+    const color3 = plAmb3;
+    window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'playlists', color, color2, color3 } }));
     return () => {
       window.dispatchEvent(new CustomEvent('flowly:collection-palette', { detail: { source: 'playlists', color: null } }));
     };
@@ -572,7 +574,6 @@
   </aside>
 
   <div class="pl-content" onscroll={handleContentScroll}>
-    <div class="pl-atmo" aria-hidden="true"></div>
     <div class="pl-shell">
       {#if activePlaylist}
         {#if showStickyBar}
@@ -616,12 +617,11 @@
               <span>{sourceLabel(activePlaylist.source, activePlaylist.isLocal)}</span>
             </div>
             <h2 title={activePlaylist.title}>{activePlaylist.title}</h2>
-            <p class="pl-hero-desc">
-              {activePlaylist.description ||
-                (activePlaylist.isLocal
-                  ? 'Локальная подборка треков'
-                  : 'Плейлист подключённого стримингового сервиса')}
-            </p>
+            {#if activePlaylist.description || activePlaylist.isLocal}
+              <p class="pl-hero-desc">
+                {activePlaylist.description || 'Локальная подборка треков'}
+              </p>
+            {/if}
             <div class="pl-hero-stats">
               <span>{pluralTracks(activePlaylist.tracks.length)}</span>
               {#if totalDurationLabel}
@@ -868,12 +868,11 @@
   }
 
   .pl-sidebar {
-    border-right: 1px solid rgba(255, 240, 236, 0.045);
-    padding: 16px 12px 96px;
+    padding: 16px 12px 0;
     display: flex;
     flex-direction: column;
     gap: 10px;
-    background: linear-gradient(180deg, rgba(255, 245, 242, 0.022) 0%, rgba(255, 245, 242, 0.006) 100%);
+    background: transparent;
     min-height: 0;
   }
 
@@ -1047,7 +1046,7 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
-    padding-right: 2px;
+    padding: 0 2px 96px 0;
   }
 
   .pl-list.grid-view {
@@ -1133,8 +1132,8 @@
   }
 
   .pl-item.active {
-    background: color-mix(in srgb, var(--pl-accent) 13%, transparent);
-    border-color: color-mix(in srgb, var(--pl-accent) 24%, transparent);
+    background: color-mix(in srgb, var(--pl-accent) 16%, transparent);
+    border-color: transparent;
   }
 
   .pl-thumb {
@@ -1224,23 +1223,9 @@
     height: 100%;
     overflow-y: auto;
     overflow-x: clip;
-    padding: 24px 32px 116px;
-    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 76px), transparent 100%);
-    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 76px), transparent 100%);
-  }
-
-  .pl-atmo {
-    position: absolute;
-    inset: -30px -20px auto -20px;
-    height: 440px;
-    pointer-events: none;
-    z-index: 0;
-    background:
-      radial-gradient(ellipse 68% 76% at 16% 20%, color-mix(in srgb, var(--pl-amb-1) 36%, transparent), transparent 72%),
-      radial-gradient(ellipse 56% 70% at 62% 14%, color-mix(in srgb, var(--pl-amb-2) 24%, transparent), transparent 70%),
-      radial-gradient(ellipse 52% 62% at 88% 36%, color-mix(in srgb, var(--pl-amb-3) 18%, transparent), transparent 72%);
-    mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0) 100%);
-    -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.96) 0%, rgba(0, 0, 0, 0) 100%);
+    padding: 24px 32px 104px;
+    mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
+    -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 calc(100% - 28px), transparent 100%);
   }
 
   .pl-shell {

@@ -425,7 +425,7 @@
     cursor: grabbing;
   }
 
-  .silk-dial:focus-visible {
+  :global(html[data-input-modality='keyboard']) .silk-dial:focus-visible {
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 55%, transparent);
     border-radius: 20px;
   }

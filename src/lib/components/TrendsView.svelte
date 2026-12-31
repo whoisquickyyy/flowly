@@ -480,15 +480,16 @@
     {@const cards = block.tabs.length > 0 ? (block.tabs[inner]?.cards ?? []) : block.cards}
     <div class="card-row" use:hscroll>
       {#each cards as card (card.title + card.target)}
+        {@const isVibe = card.target.startsWith('station:')}
         {@const canQuickPlay = card.target.startsWith('album:') || card.target.startsWith('playlist:')}
         <div
           role="button"
           tabindex="0"
           class="l-card"
           class:round={card.round}
-          class:vibe={card.target.startsWith('station:')}
+          class:vibe={isVibe}
           class:loading={loadingTarget === card.target}
-          style={card.bg ? `background: linear-gradient(135deg, ${card.bg}, ${card.fg ?? card.bg})` : ''}
+          style={card.bg ? `--card-bg: ${card.bg}` : ''}
           onclick={() => openCard(card, blockLabel(def.kind))}
           onkeydown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
@@ -509,7 +510,7 @@
                 (e.currentTarget as HTMLImageElement).style.display = 'none';
               }}
             />
-          {:else if card.bg && !card.target.startsWith('station:')}
+          {:else if !isVibe}
             <span class="card-placeholder">{card.title.slice(0, 1)}</span>
           {/if}
           {#if canQuickPlay}
@@ -710,6 +711,7 @@
   /* Горизонтальная лента карточек — без скроллбара, крутится колесом мыши */
   .card-row {
     display: flex;
+    align-items: flex-start;
     gap: 12px;
     overflow-x: auto;
     padding-bottom: 4px;
@@ -750,19 +752,41 @@
   }
 
   .l-card.vibe {
-    border-radius: 14px;
-    padding: 10px 12px 12px;
+    flex: 0 0 168px;
+    width: 168px;
+    height: 124px;
     min-height: 124px;
+    border-radius: 14px;
+    padding: 12px 14px;
     justify-content: flex-end;
     overflow: hidden;
     isolation: isolate;
-    box-shadow: inset 0 -58px 44px -18px rgba(0, 0, 0, 0.55);
-    transition: transform 0.16s ease, box-shadow 0.16s ease;
+    background:
+      radial-gradient(circle at 86% 18%, color-mix(in srgb, var(--card-bg, var(--accent)) 42%, transparent), transparent 64%),
+      linear-gradient(145deg, color-mix(in srgb, var(--card-bg, var(--accent)) 24%, #17131a) 0%, color-mix(in srgb, var(--card-bg, var(--accent)) 10%, #110f14) 100%);
+    border: 1px solid rgba(255, 240, 236, 0.08);
+    box-shadow: inset 0 -46px 36px -18px rgba(10, 8, 12, 0.72);
+    transition: transform 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  }
+
+  .l-card.vibe::before {
+    content: '';
+    position: absolute;
+    top: -22px;
+    right: -22px;
+    width: 84px;
+    height: 84px;
+    border-radius: 50%;
+    border: 1px solid color-mix(in srgb, var(--card-bg, var(--accent)) 36%, rgba(255, 240, 236, 0.16));
+    background: radial-gradient(circle, color-mix(in srgb, var(--card-bg, var(--accent)) 22%, transparent), transparent 70%);
+    pointer-events: none;
+    z-index: 0;
   }
 
   .l-card.vibe:hover {
     transform: translateY(-2px);
-    box-shadow: inset 0 -58px 44px -18px rgba(0, 0, 0, 0.65), 0 10px 24px rgba(0, 0, 0, 0.35);
+    border-color: color-mix(in srgb, var(--card-bg, var(--accent)) 40%, rgba(255, 240, 236, 0.18));
+    box-shadow: inset 0 -46px 36px -18px rgba(10, 8, 12, 0.78), 0 10px 24px rgba(0, 0, 0, 0.32);
   }
 
   .card-play-fab {
@@ -786,7 +810,7 @@
   }
 
   .l-card:hover .card-play-fab,
-  .card-play-fab:focus-visible {
+  :global(html[data-input-modality='keyboard']) .card-play-fab:focus-visible {
     opacity: 1;
     transform: translateY(0);
   }
@@ -805,25 +829,51 @@
     object-fit: cover;
     margin-bottom: 0;
     z-index: -1;
-    opacity: 0.85;
+    opacity: 0.42;
+    mask-image: radial-gradient(circle at 82% 24%, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0.35) 54%, transparent 84%);
+    -webkit-mask-image: radial-gradient(circle at 82% 24%, rgba(0, 0, 0, 0.95) 0%, rgba(0, 0, 0, 0.35) 54%, transparent 84%);
   }
 
-  .l-card.vibe .card-title,
+  .l-card.vibe .card-title {
+    position: relative;
+    z-index: 1;
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: 12.5px;
+    font-weight: 600;
+    line-height: 1.28;
+    color: #fff;
+    white-space: normal;
+    display: -webkit-box;
+    line-clamp: 2;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+  }
+
   .l-card.vibe .card-extra {
     position: relative;
-    color: #fff;
-    text-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+    z-index: 1;
+    font-family: 'Expressway', sans-serif;
+    font-size: 9.5px;
+    color: color-mix(in srgb, var(--card-bg, var(--accent)) 36%, #fff);
+    opacity: 0.88;
+    margin-bottom: 2px;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
   }
 
   .card-placeholder {
     width: 148px;
-    height: 96px;
-    border-radius: 14px;
+    height: 148px;
+    border-radius: 12px;
     display: grid;
     place-items: center;
-    font-size: 34px;
-    font-weight: 800;
-    color: rgba(255, 255, 255, 0.85);
+    font-family: 'Unbounded', 'Expressway', sans-serif;
+    font-size: 32px;
+    font-weight: 700;
+    color: rgba(255, 255, 255, 0.88);
+    background:
+      radial-gradient(circle at 28% 24%, color-mix(in srgb, var(--card-bg, var(--accent)) 56%, #2a222c), color-mix(in srgb, var(--card-bg, var(--accent)) 20%, #131017) 78%);
+    border: 1px solid rgba(255, 240, 236, 0.08);
     margin-bottom: 6px;
   }
 
@@ -1102,7 +1152,11 @@
 
   .l-card {
     content-visibility: auto;
-    contain-intrinsic-size: 148px 200px;
+    contain-intrinsic-size: 148px 196px;
+  }
+
+  .l-card.vibe {
+    contain-intrinsic-size: 168px 124px;
   }
 
   .tl-row {
