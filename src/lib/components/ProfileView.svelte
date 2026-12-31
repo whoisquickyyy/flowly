@@ -80,6 +80,8 @@
     onOpenTrack?: (track: Track) => void;
     initialTab?: 'overview' | 'friends' | 'top';
     initialFriendId?: string | null;
+    friendsPrivacy?: import('../friendsActivity').FriendsPrivacySettings;
+    onFriendsPrivacyChange?: (next: import('../friendsActivity').FriendsPrivacySettings) => Promise<void> | void;
   }
 
   let {
@@ -102,6 +104,8 @@
     onOpenTrack,
     initialTab = 'overview',
     initialFriendId = null,
+    friendsPrivacy,
+    onFriendsPrivacyChange,
   }: Props = $props();
 
   const BANNER_PRESETS = [
@@ -1577,10 +1581,19 @@
                 <button
                   type="button"
                   class="pill-toggle"
-                  class:on={shareListening}
-                  onclick={toggleShareListening}
+                  class:on={friendsPrivacy ? friendsPrivacy.shareNowPlaying : shareListening}
+                  onclick={() => {
+                    if (friendsPrivacy && onFriendsPrivacyChange) {
+                      void onFriendsPrivacyChange({
+                        ...friendsPrivacy,
+                        shareNowPlaying: !friendsPrivacy.shareNowPlaying,
+                      });
+                    } else {
+                      toggleShareListening();
+                    }
+                  }}
                 >
-                  {shareListening ? 'Вкл' : 'Выкл'}
+                  {(friendsPrivacy ? friendsPrivacy.shareNowPlaying : shareListening) ? 'Вкл' : 'Выкл'}
                 </button>
               </div>
               <div class="friend-search-row">

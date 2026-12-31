@@ -908,6 +908,7 @@ mod tests {
             accent_color: "#ffffff".into(),
             background_video_url: None,
             version: None,
+            disc: None,
         }
     }
 

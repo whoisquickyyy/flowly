@@ -1758,6 +1758,9 @@
     supabaseAnonKey: sb.SUPABASE_ANON_KEY,
     realtimeWsUrl: sb.getSupabaseRealtimeWsUrl(),
     fallbackFetchFriends: sb.fetchFriendships,
+    clearLegacyNowPlaying: async (s) => {
+      await sb.updateProfileSocial(s, { now_playing: null, now_playing_at: null });
+    },
     onFriendsChange: (list) => {
       friendsActivityList = list;
     },
@@ -4666,7 +4669,12 @@
       pendingDuckAt = 0;
       pendingSkipIntent = true;
       if (audioEngineBackend === 'native') {
+        const wasTransitionActive =
+          nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing';
         clearNativeArmedTransition();
+        if (wasTransitionActive) {
+          void api.nativeAudioCancelTransition();
+        }
       }
     }
     const token = ++switchToken;
@@ -4679,11 +4687,6 @@
         skipTelemetry.urlResolveMs = Math.round(performance.now() - ipcStart);
       }
       if (token !== switchToken) {
-        if (manual) {
-          pendingManualSkipAt = 0;
-          pendingDuckAt = 0;
-          audioEngine.restoreDeck(activeDeck);
-        }
         console.info(`[advance] результат ${token} отброшен — пришёл более новый запрос`);
         return;
       }
@@ -4903,9 +4906,6 @@
     try {
       const next = await api.prevTrack();
       if (token !== switchToken) {
-        pendingManualSkipAt = 0;
-        pendingDuckAt = 0;
-        audioEngine.restoreDeck(activeDeck);
         return;
       }
       if (!isFreshSnapshot(next)) return;
@@ -6518,6 +6518,10 @@
             onOpenTrack={handleOpenTrack}
             initialTab={profileInitialTab}
             initialFriendId={profileInitialFriendId}
+            {friendsPrivacy}
+            onFriendsPrivacyChange={async (next) => {
+              await friendsActivityMgr.updatePrivacy(next);
+            }}
           />
         {/await}
       {:else if !activeArtist && activeTab === 'settings'}
@@ -7158,9 +7162,9 @@
     width: calc(100% + 80px);
     height: calc(100% + 80px);
     object-fit: cover;
-    filter: blur(42px) saturate(1.28) brightness(0.58);
-    opacity: 0.74;
-    transform: scale(1.08);
+    filter: blur(30px) saturate(1.22) brightness(0.62);
+    opacity: 0.78;
+    transform: scale(1.06);
   }
 
   .bg-vibe-scrim {
@@ -7168,9 +7172,9 @@
     inset: 0;
     background: radial-gradient(
       ellipse 85% 80% at 50% 42%,
-      rgba(13, 11, 12, 0.16) 0%,
-      rgba(13, 11, 12, 0.48) 65%,
-      rgba(13, 11, 12, 0.72) 100%
+      rgba(13, 11, 12, 0.12) 0%,
+      rgba(13, 11, 12, 0.42) 65%,
+      rgba(13, 11, 12, 0.68) 100%
     );
   }
 
@@ -7250,9 +7254,9 @@
     pointer-events: none;
     z-index: 0;
     background:
-      radial-gradient(ellipse 68% 76% at 24% 16%, color-mix(in srgb, var(--tb-ambient, var(--accent)) 30%, transparent), transparent 72%),
-      radial-gradient(ellipse 56% 68% at 64% 12%, color-mix(in srgb, var(--tb-ambient-2, var(--ambient-2)) 20%, transparent), transparent 70%),
-      radial-gradient(ellipse 52% 60% at 88% 30%, color-mix(in srgb, var(--tb-ambient-3, var(--ambient-3)) 14%, transparent), transparent 72%);
+      radial-gradient(ellipse 68% 76% at 24% 16%, color-mix(in srgb, var(--tb-ambient, var(--accent)) 36%, transparent), transparent 72%),
+      radial-gradient(ellipse 56% 68% at 64% 12%, color-mix(in srgb, var(--tb-ambient-2, var(--ambient-2)) 24%, transparent), transparent 70%),
+      radial-gradient(ellipse 52% 60% at 88% 30%, color-mix(in srgb, var(--tb-ambient-3, var(--ambient-3)) 16%, transparent), transparent 72%);
     mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.98) 0%, rgba(0, 0, 0, 0) 100%);
     -webkit-mask-image: linear-gradient(180deg, rgba(0, 0, 0, 0.98) 0%, rgba(0, 0, 0, 0) 100%);
   }

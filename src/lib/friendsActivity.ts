@@ -102,6 +102,7 @@ export interface FriendsActivityManagerOptions {
   supabaseAnonKey?: string;
   realtimeWsUrl?: string;
   fallbackFetchFriends?: (userId: string, accessToken: string) => Promise<FriendshipEntry[]>;
+  clearLegacyNowPlaying?: (session: SupabaseSession) => Promise<void>;
   storage?: StorageLike | null;
   fetchFn?: typeof fetch;
   wsFactory?: (url: string) => WebSocketLike;
@@ -115,6 +116,7 @@ export class FriendsActivityManager {
   private supabaseAnonKey: string;
   private realtimeWsUrl: string;
   private fallbackFetchFriends?: (userId: string, accessToken: string) => Promise<FriendshipEntry[]>;
+  private clearLegacyNowPlaying?: (session: SupabaseSession) => Promise<void>;
   private storage: StorageLike | null;
   private fetchFn: typeof fetch;
   private wsFactory: ((url: string) => WebSocketLike) | null;
@@ -141,6 +143,7 @@ export class FriendsActivityManager {
     this.supabaseAnonKey = opts.supabaseAnonKey ?? '';
     this.realtimeWsUrl = opts.realtimeWsUrl ?? '';
     this.fallbackFetchFriends = opts.fallbackFetchFriends;
+    this.clearLegacyNowPlaying = opts.clearLegacyNowPlaying;
     this.storage = opts.storage ?? (typeof localStorage !== 'undefined' ? localStorage : null);
     this.fetchFn = opts.fetchFn ?? fetch;
     this.wsFactory = opts.wsFactory ?? (typeof WebSocket !== 'undefined' ? (u) => new WebSocket(u) : null);
@@ -206,6 +209,9 @@ export class FriendsActivityManager {
 
     if (prevUid !== nextUid || tokenChanged) {
       await this.syncPrivacyFromServer();
+      if (!this.privacy.shareNowPlaying && this.clearLegacyNowPlaying) {
+        void this.clearLegacyNowPlaying(session).catch(() => {});
+      }
       await this.refreshFriends();
       this.connectRealtime();
     }
@@ -222,6 +228,9 @@ export class FriendsActivityManager {
 
     if (!normalized.shareNowPlaying) {
       this.stopActiveHeartbeat();
+      if (this.session && this.clearLegacyNowPlaying) {
+        void this.clearLegacyNowPlaying(this.session).catch(() => {});
+      }
     } else if (this.lastPlayback.isPlaying && this.lastPlayback.track) {
       this.startActiveHeartbeat();
     }

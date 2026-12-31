@@ -342,29 +342,29 @@
 
   .silk-mix-bracket {
     position: absolute;
-    bottom: -4px;
-    height: 7px;
+    bottom: 2px;
+    height: 28px;
     pointer-events: none;
     display: flex;
     flex-direction: column;
+    justify-content: flex-end;
     align-items: center;
+    background: linear-gradient(180deg, transparent 0%, color-mix(in srgb, var(--accent) 11%, transparent) 100%);
+    border-radius: 4px;
+    z-index: 1;
   }
 
   .silk-mix-line {
     position: relative;
     width: 100%;
-    height: 5px;
-    border-left: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
-    border-right: 1.5px solid color-mix(in srgb, var(--accent) 72%, transparent);
-    border-bottom: 1.5px solid color-mix(in srgb, var(--accent) 60%, transparent);
-    border-radius: 0 0 3px 3px;
+    height: 3px;
+    border-bottom: 1.5px solid color-mix(in srgb, var(--accent) 68%, transparent);
+    border-radius: 2px;
     overflow: hidden;
     transition: border-color 0.25s ease;
   }
 
   .silk-mix-bracket.active .silk-mix-line {
-    border-left-color: var(--accent);
-    border-right-color: var(--accent);
     border-bottom-color: var(--accent);
   }
 
@@ -376,12 +376,13 @@
   }
 
   .silk-mix-lbl {
-    margin-top: 1px;
-    font-size: 9px;
-    font-weight: 600;
-    letter-spacing: 0.04em;
+    position: absolute;
+    top: 1px;
+    font-size: 8.5px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
     text-transform: uppercase;
-    color: color-mix(in srgb, var(--accent-text, var(--accent)) 82%, transparent);
+    color: color-mix(in srgb, var(--accent-text, var(--accent)) 86%, transparent);
     line-height: 1;
   }
 

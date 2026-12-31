@@ -1504,7 +1504,7 @@
   }
 
   .pl-row.current {
-    background: color-mix(in srgb, var(--pl-accent) 10%, transparent);
+    background: color-mix(in srgb, var(--pl-accent) 15%, transparent);
   }
 
   .col-num-btn {

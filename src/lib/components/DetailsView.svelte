@@ -2409,7 +2409,7 @@
               title={viewLiked ? 'Убрать из любимых' : 'Добавить в любимые'}
               aria-label="Лайк"
             >
-              <Heart size={14} fill={viewLiked ? 'currentColor' : 'none'} />
+              <Heart size={16} fill={viewLiked ? 'currentColor' : 'none'} />
             </button>
 
             <button
@@ -2419,7 +2419,7 @@
               title="Не нравится (пропустить и не включать)"
               aria-label="Дизлайк"
             >
-              <ThumbsDown size={13} />
+              <ThumbsDown size={15} />
             </button>
 
             <span class="wave-timecode">{formatDuration(positionSec)}</span>
@@ -4168,19 +4168,20 @@
     }
   }
 
-  .artist-link {
+  :global(.artist-link) {
     border: none;
     background: transparent;
     font-size: clamp(15px, 1.25vw, 23px);
     font-weight: 600;
-    color: var(--text-primary);
+    color: rgba(255, 250, 248, 0.94);
+    text-shadow: 0 2px 14px rgba(0, 0, 0, 0.72);
     cursor: pointer;
     padding: 0;
     transition: color 0.14s ease;
   }
 
-  .artist-link:hover {
-    color: var(--text-primary);
+  :global(.artist-link:hover) {
+    color: #ffffff;
     text-decoration: underline;
     text-underline-offset: 3px;
   }
@@ -4670,9 +4671,9 @@
   }
 
   .wave-timecode {
-    font-size: 11px;
+    font-size: 12px;
     font-weight: 600;
-    color: var(--text-muted);
+    color: rgba(255, 246, 242, 0.74);
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
   }
@@ -5971,13 +5972,13 @@
 
   .silk-friend-ava {
     position: relative;
-    width: 30px;
-    height: 30px;
+    width: 34px;
+    height: 34px;
     border-radius: 50%;
-    border: 1px solid rgba(255, 240, 236, 0.14);
+    border: 1px solid rgba(255, 240, 236, 0.16);
     background: rgba(255, 245, 242, 0.08);
     color: var(--text-primary);
-    font-size: 12px;
+    font-size: 13px;
     font-weight: 700;
     display: grid;
     place-items: center;
@@ -6043,9 +6044,9 @@
   }
 
   .silk-friend-name {
-    font-size: 12px;
+    font-size: 12.5px;
     font-weight: 600;
-    color: var(--text-primary);
+    color: rgba(255, 250, 248, 0.94);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -6084,8 +6085,8 @@
   }
 
   .silk-friend-song {
-    font-size: 11px;
-    color: var(--text-secondary);
+    font-size: 11.5px;
+    color: rgba(255, 242, 238, 0.72);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -6096,9 +6097,9 @@
   }
 
   .silk-friend-art {
-    width: 28px;
-    height: 28px;
-    border-radius: 6px;
+    width: 32px;
+    height: 32px;
+    border-radius: 7px;
     object-fit: cover;
     flex-shrink: 0;
     background: rgba(255, 245, 242, 0.06);
@@ -6118,20 +6119,20 @@
 
   .silk-friends-all-btn {
     align-self: center;
-    padding: 4px 10px;
-    border-radius: 999px;
-    border: 1px solid rgba(255, 240, 236, 0.08);
-    background: rgba(255, 245, 242, 0.03);
+    padding: 2px 6px;
+    border: none;
+    background: transparent;
     color: var(--text-secondary);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 600;
     cursor: pointer;
-    transition: background-color 140ms ease, color 140ms ease;
+    transition: color 140ms ease;
   }
 
   .silk-friends-all-btn:hover {
-    background: rgba(255, 245, 242, 0.08);
-    color: var(--text-primary);
+    color: var(--accent-text, var(--accent));
+    text-decoration: underline;
+    text-underline-offset: 3px;
   }
 
   .silk-lib-cnt {
@@ -6195,9 +6196,9 @@
     background: transparent;
     border: none;
     box-shadow: none;
-    width: 28px;
-    height: 28px;
-    color: var(--text-secondary);
+    width: 32px;
+    height: 32px;
+    color: rgba(255, 246, 242, 0.78);
   }
 
   .wave-pill-row .circle-act:hover {

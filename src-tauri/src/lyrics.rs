@@ -220,6 +220,7 @@ mod tests {
             accent_color: "#a855f7".to_string(),
             background_video_url: None,
             version: None,
+            disc: None,
         }
     }
 

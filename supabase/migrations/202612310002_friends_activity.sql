@@ -1,6 +1,11 @@
 -- Flowly 2.0 — Phase 5.4: Friends Activity & Privacy
 -- Versioned, idempotent migration. DO NOT apply to production without explicit review/confirmation.
 
+-- 0. Ensure profiles has legacy now_playing columns so privacy clear is always safe
+alter table public.profiles
+  add column if not exists now_playing jsonb,
+  add column if not exists now_playing_at timestamptz;
+
 -- 1. Per-user privacy settings (opt-in by default)
 create table if not exists public.user_privacy_settings (
   user_id uuid primary key references auth.users(id) on delete cascade,
@@ -165,6 +170,13 @@ begin
     set share_now_playing = excluded.share_now_playing,
         share_last_track = excluded.share_last_track,
         updated_at = now();
+
+  if not v_now then
+    update public.profiles
+      set now_playing = null,
+          now_playing_at = null
+    where id = v_uid;
+  end if;
 
   if not v_now and not v_last then
     update public.friends_activity
