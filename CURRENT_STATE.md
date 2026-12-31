@@ -1,8 +1,8 @@
 # Flowly Desktop 2.0 — Silk (`desktop-silk`)
 
 ## Current State
-- **Branch**: `desktop-silk` (local checkpoint; `main`, OTA, installer, and mobile branches untouched)
-- **Phase**: Now Playing Final Polish & Phase 4.1 Silk Settings completed and verified on `desktop-silk` (Now Playing composition approved & locked).
+- **Branch**: `desktop-silk` (checkpoint `67e06b9`; `main`, OTA, installer, and mobile branches untouched)
+- **Phase**: **Flowly 2.0 Silk Redesign Complete** (Phases 4.1–4.4, Audio Regression `ManualSkip`, and Phase 5 cleanup & regression checks verified)
 
 ## Implemented & Verified
 - **Now Playing Final Polish (`DetailsView.svelte`)**:
@@ -78,10 +78,27 @@
   - Cancelled Phase 3.2 (Recap) and Phase 3.3 (Jam): removed `Recap` and `Jam` from `SilkFloatingDock`, `CommandPalette` (Spotlight), and `App.svelte` navigation/background init (`jam.bindListeners`, `jam.restoreSession`, `wrappedEventActive`), deleted unused `RecapView.svelte` and `WrappedStoryModal.svelte`, and kept `RecapStore` + `RoomView.svelte` intact for Artist stats and future server use. Re-centered `SilkFloatingDock` without changing button sizes or spacing.
 
 - **Phase 4.1 Silk Settings (`SettingsView.svelte`)**:
-  - Applied Silk `Unbounded` section headings, accent-tinted active sidebar pills and header icon, warm Silk card/search surfaces, `104px` Dock bottom clearance, responsive single-column collapse below `860px`, and `:focus-visible`-only focus rings.
+  - Reorganized settings into 9 Silk categories (`Аккаунт и источники`, `Внешний вид`, `Воспроизведение`, `Звук и AutoMix`, `Производительность`, `Хранилище и кэш`, `Система и интеграции`, `О приложении`, `Расширенные настройки`) with `Unbounded` headings, Silk surfaces, `RadixSlider`/`RadixSelect` for cache limit & Quality Lab recipe, `:focus-visible` input rings, responsive `.doh-grid`, collapsible Developer Tools, and 2-step confirmation for destructive cache clearing.
+
+- **Phase 4.2 Sound, EQ & AutoMix (`EqualizerPanel.svelte`, `SpectrumVisualizer.svelte`, `SettingsView.svelte`)**:
+  - Migrated `EqualizerPanel.svelte` to warm Silk tokens, `Unbounded` heading, unified card surfaces, `104px` Dock bottom clearance, and Silk-styled `.eq-seg-group` / `.eq-seg-btn` for AutoMix Style (`Classic` / `Intelligent` / `DJ Mix`); aligned `mix.preset` (`Auto` / `Fade`) across `EqualizerPanel` and `SettingsView`.
+
+- **Phase 4.3 Mini-player & Modals (`App.svelte`, `radix-ui.css`, `WhatsNewModal.svelte`, `OnboardingModal.svelte`, `AccountModal.svelte`)**:
+  - Redesigned `.mini-player-shell` in warm Silk glass with cover-accent radial glow, interactive click-to-seek `.mini-progress`, and `:focus-visible` rings; updated `.tb-vol-popover`, `radix-ui.css` primitives, OTA Update Modal, `WhatsNewModal`, `OnboardingModal` (updated Silk Dock/Tools copy), and `AccountModal` to Silk tokens and `Unbounded`.
+
+- **Phase 4.4 Performance Lab (`SettingsView.svelte`)**:
+  - Added on-demand **Performance Lab** card in the `Производительность` tab (zero background polling): displays active audio engine (`Native Rust` / `WebAudio`), process RSS & buffer fill/underruns, audio cache & `Hybrid Pre-render` stats, engine switcher, and cache clear action.
+
+- **Audio Regression — Manual Skip Smooth Fade-Out (`native_audio.rs`, `commands.rs`, `lib.rs`, `api.ts`, `App.svelte`)**:
+  - Wired `ManualSkipStyle::FilterCut` (`crates/flowly-audio`) via `native_audio_manual_skip_load` for manual `handleNext`/`handlePrev` skips in Native Rust mode, holding the outgoing deck until incoming readiness and executing smooth lowpass/highpass + gain cross-handoff without hard cuts or volume lock.
+
+- **Phase 5 Cleanup & Regression Verification**:
+  - Resolved all 82 Svelte warnings down to **0 errors, 0 warnings** without formal suppressions (`untrack`, `$state`, `<svelte:window>` hotkey capture, `line-clamp`, ARIA roles, dead CSS cleanup).
+  - Verified backward compatibility of `groupLyricsWordSegments` with old cached lyrics and confirmed Recap/Jam/Snippets exclusion from navigation and background init.
 
 ## Checks
-- `npm run check`: 0 errors
-- `node --test src/lib/*.test.mjs`: 17/17 passed
-- `cargo build`: succeeded
-- Live runtime sample (Dev, 15s): WebView2 TopRenderer stabilized at `281–302 MB WS / 209–229 MB PM` (down from `1923–2749 MB` +41 MB/s leak)
+- `npm run check`: **0 errors, 0 warnings**
+- `node --test src/lib/*.test.mjs`: **19/19 passed**
+- `cargo check` & `cargo test -p flowly-audio`: **22/22 passed**
+- `cargo build`: **succeeded**
+- Live acceptance (Dev, `desktop-silk`): verified Now Playing, Equalizer, Mini-player, Settings + Performance Lab (`Native Rust · 48000 Hz`, `buffer 99%`, `underruns 0`), Auth (`whoisquinckyyy`), UNCUT (`Обход цензуры ON`), Manual Skip `FilterCut` (Next/Prev/fast consecutive skips), and runtime footprint (`flowly.exe` `99.6–100.8 MB WS`, paused CPU `6.3%` of 1 core, Top WebView2 `282–311 MB WS`).
