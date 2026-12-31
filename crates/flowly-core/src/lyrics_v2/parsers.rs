@@ -166,19 +166,53 @@ fn parse_enhanced_lrc_words(content: &str) -> (String, Vec<LyricsWord>) {
         let tag = &after_lt[..gt];
         let after_gt = &after_lt[gt + 1..];
         let next_lt = after_gt.find('<').unwrap_or(after_gt.len());
-        let word_text = after_gt[..next_lt].trim();
+        let raw_seg = &after_gt[..next_lt];
+        let has_leading_ws = raw_seg.chars().next().is_some_and(char::is_whitespace);
+        let has_trailing_ws = raw_seg.chars().last().is_some_and(char::is_whitespace);
+        let trimmed_seg = raw_seg.trim();
 
         if let Some(ms) = parse_lrc_timestamp(tag) {
-            if !word_text.is_empty() {
+            if !trimmed_seg.is_empty() {
+                if has_leading_ws {
+                    if let Some(prev) = words.last_mut() {
+                        if !prev.text.ends_with(' ') {
+                            prev.text.push(' ');
+                        }
+                    }
+                    if let Some(prev_p) = plain_parts.last_mut() {
+                        if !prev_p.ends_with(' ') {
+                            prev_p.push(' ');
+                        }
+                    }
+                }
+                let mut seg_text = trimmed_seg.to_string();
+                if has_trailing_ws {
+                    seg_text.push(' ');
+                }
                 words.push(LyricsWord {
                     start_ms: ms,
                     end_ms: None,
-                    text: word_text.to_string(),
+                    text: trimmed_seg.to_string(),
                 });
-                plain_parts.push(word_text.to_string());
+                plain_parts.push(seg_text);
+            } else if (has_leading_ws || has_trailing_ws) && !words.is_empty() {
+                if let Some(prev) = words.last_mut() {
+                    if !prev.text.ends_with(' ') {
+                        prev.text.push(' ');
+                    }
+                }
+                if let Some(prev_p) = plain_parts.last_mut() {
+                    if !prev_p.ends_with(' ') {
+                        prev_p.push(' ');
+                    }
+                }
             }
-        } else if !word_text.is_empty() {
-            plain_parts.push(word_text.to_string());
+        } else if !trimmed_seg.is_empty() {
+            let mut seg_text = trimmed_seg.to_string();
+            if has_trailing_ws {
+                seg_text.push(' ');
+            }
+            plain_parts.push(seg_text);
         }
 
         rest = &after_gt[next_lt..];
@@ -197,7 +231,7 @@ fn parse_enhanced_lrc_words(content: &str) -> (String, Vec<LyricsWord>) {
         }
     }
 
-    let joined = plain_parts.join(" ");
+    let joined = plain_parts.concat().trim().to_string();
     let final_text = if joined.is_empty() {
         content.to_string()
     } else {
@@ -289,14 +323,10 @@ pub fn parse_ttml(ttml: &str) -> ParsedLyrics {
         };
         let line_end = extract_xml_attr(open_tag, "end").and_then(|v| parse_clock_ms(&v));
 
-        let words = parse_ttml_spans(p_body);
+        let (text, words) = parse_ttml_spans(p_body);
         if !words.is_empty() {
             has_word_sync = true;
-            let text = words
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
+            let text = text.trim().to_string();
             lines.push(LyricsLine {
                 start_ms: Some(line_begin),
                 end_ms: line_end,
@@ -363,11 +393,16 @@ fn extract_xml_attr(tag: &str, attr: &str) -> Option<String> {
     None
 }
 
-fn parse_ttml_spans(p_body: &str) -> Vec<LyricsWord> {
-    let mut words = Vec::new();
+fn parse_ttml_spans(p_body: &str) -> (String, Vec<LyricsWord>) {
+    let mut words: Vec<LyricsWord> = Vec::new();
+    let mut plain_text = String::new();
     let mut cursor = p_body;
 
     while let Some(span_start) = find_tag_start(cursor, "span") {
+        let between = &cursor[..span_start];
+        if between.chars().any(char::is_whitespace) && !plain_text.is_empty() && !plain_text.ends_with(' ') {
+            plain_text.push(' ');
+        }
         let after_span = &cursor[span_start..];
         let Some(open_end) = after_span.find('>') else {
             break;
@@ -382,7 +417,8 @@ fn parse_ttml_spans(p_body: &str) -> Vec<LyricsWord> {
 
         // Skip wrapper spans that contain nested spans
         if find_tag_start(inner, "span").is_some() {
-            let nested = parse_ttml_spans(inner);
+            let (nested_txt, nested) = parse_ttml_spans(inner);
+            plain_text.push_str(&nested_txt);
             words.extend(nested);
             continue;
         }
@@ -392,17 +428,27 @@ fn parse_ttml_spans(p_body: &str) -> Vec<LyricsWord> {
             continue;
         };
         let end_ms = extract_xml_attr(open_tag, "end").and_then(|v| parse_clock_ms(&v));
-        let txt = decode_xml_entities(inner).trim().to_string();
-        if !txt.is_empty() {
+        let decoded = decode_xml_entities(inner);
+        let has_leading_ws = decoded.chars().next().is_some_and(char::is_whitespace);
+        let has_trailing_ws = decoded.chars().last().is_some_and(char::is_whitespace);
+        let trimmed = decoded.trim();
+        if !trimmed.is_empty() {
+            if has_leading_ws && !plain_text.is_empty() && !plain_text.ends_with(' ') {
+                plain_text.push(' ');
+            }
+            plain_text.push_str(trimmed);
+            if has_trailing_ws && !plain_text.ends_with(' ') {
+                plain_text.push(' ');
+            }
             words.push(LyricsWord {
                 start_ms,
                 end_ms,
-                text: txt,
+                text: trimmed.to_string(),
             });
         }
     }
 
-    words
+    (plain_text, words)
 }
 
 fn strip_xml_tags(raw: &str) -> String {

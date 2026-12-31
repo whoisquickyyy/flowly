@@ -36,6 +36,7 @@ fn sample_track(id: &str, title: &str, artist: &str, duration: u32) -> Track {
         accent_color: "#FF2D55".to_string(),
         background_video_url: None,
         version: None,
+        disc: None,
     }
 }
 
@@ -832,4 +833,23 @@ async fn lrc_red_provider_fetches_word_synced_ttml_by_isrc() {
         }
         other => panic!("expected Found word-synced, got {other:?}"),
     }
+}
+
+#[test]
+fn ttml_and_lrc_preserve_syllable_boundaries_without_extra_spaces() {
+    use crate::lyrics_v2::parsers::{parse_lrc, parse_ttml};
+
+    let ttml = r#"<tt><body><div><p begin="00:01.000" end="00:03.000"><span begin="00:01.000" end="00:01.200">Hel</span><span begin="00:01.200" end="00:01.500">lo</span> <span begin="00:01.500" end="00:01.800">I</span><span begin="00:01.800" end="00:02.100">&apos;ll</span> <span begin="00:02.100" end="00:02.400">во</span><span begin="00:02.400" end="00:02.700">да</span></p></div></body></tt>"#;
+    let parsed_ttml = parse_ttml(ttml);
+    assert_eq!(parsed_ttml.sync_type, LyricsSyncType::WordSynced);
+    assert_eq!(parsed_ttml.lines[0].text, "Hello I'll вода");
+    assert_eq!(parsed_ttml.lines[0].words.len(), 6);
+    assert_eq!(parsed_ttml.lines[0].words[0].text, "Hel");
+    assert_eq!(parsed_ttml.lines[0].words[1].text, "lo");
+
+    let lrc = "[00:01.00]<00:01.00>Hel<00:01.20>lo <00:01.50>во<00:01.80>да";
+    let parsed_lrc = parse_lrc(lrc);
+    assert_eq!(parsed_lrc.sync_type, LyricsSyncType::WordSynced);
+    assert_eq!(parsed_lrc.lines[0].text, "Hello вода");
+    assert_eq!(parsed_lrc.lines[0].words.len(), 4);
 }

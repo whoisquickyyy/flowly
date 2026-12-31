@@ -2,6 +2,7 @@
   import { Loader2, Music } from 'lucide-svelte';
   import * as api from '../api';
   import { audioEngine } from '../audioEngine';
+  import { groupLyricsWordSegments } from '../lyricsWords';
   import type { LyricsLine, LyricsResponse, Track } from '../types';
 
   interface Props {
@@ -294,21 +295,15 @@
                 <i style="--f: {isActive ? dotLevel(1) : 0}"></i>
                 <i style="--f: {isActive ? dotLevel(2) : 0}"></i>
               </span>
-            {:else if isActive && lyrics.syncType === 'wordSynced' && line.words}
-              {@const words = line.text.split(' ')}
-              {#if line.words.length === words.length}
-                {@const nextLineMs = lyrics.lines[idx + 1]?.timeMs ?? null}
-                {#each words as word, wIdx (wIdx)}
-                  {@const wFill = calcWordFill(line, words, wIdx, nextLineMs)}
-                  <span
-                    class="l-word"
-                    class:lit={wFill > 18}
-                    style="--wfill: {wFill.toFixed(1)}%"
-                  >{word}{wIdx < words.length - 1 ? ' ' : ''}</span>
-                {/each}
-              {:else}
-                {line.text}
-              {/if}
+            {:else if isActive && lyrics.syncType === 'wordSynced' && line.words && line.words.length > 0}
+              {@const wordGroups = groupLyricsWordSegments(line.text, line.words)}
+              {@const flatWords = line.words.map((w) => w.text)}
+              {@const nextLineMs = lyrics.lines[idx + 1]?.timeMs ?? null}
+              {#each wordGroups as group, gIdx (gIdx)}<span class="l-word-group">{#each group.segments as seg (seg.wordIdx)}{@const wFill = calcWordFill(line, flatWords, seg.wordIdx, nextLineMs)}<span
+                      class="l-word"
+                      class:lit={wFill > 18}
+                      style="--wfill: {wFill.toFixed(1)}%"
+                    >{seg.text}</span>{/each}</span>{#if gIdx < wordGroups.length - 1}{' '}{/if}{/each}
             {:else if line.text !== ''}
               {line.text}
             {/if}
@@ -374,6 +369,8 @@
     font-weight: 700;
     line-height: 1.38;
     letter-spacing: -0.015em;
+    word-break: normal;
+    overflow-wrap: break-word;
     color: rgba(246, 240, 237, 0.42);
     transform-origin: center center;
     transform: scale(0.92);
@@ -471,10 +468,15 @@
     }
   }
 
+  .l-word-group {
+    display: inline-block;
+    white-space: nowrap;
+  }
+
   .l-word {
     --sweep: calc(var(--wfill, 0%) * 1.28 - 14%);
-    display: inline-block;
-    white-space: pre;
+    display: inline;
+    white-space: normal;
     background: linear-gradient(
       90deg,
       #ffffff calc(var(--sweep) - 14%),
