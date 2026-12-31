@@ -762,13 +762,13 @@
   const SETTINGS_SEARCH_INDEX: { title: string; path: string; tab: SettingsTabId; devTools?: boolean; kw: string }[] = [
     { title: 'Профиль Flowly и друзья', path: 'Аккаунт и источники', tab: 'account', kw: 'аккаунт профиль друзья вход авторизация' },
     { title: 'Подключение Яндекс Музыки', path: 'Аккаунт и источники', tab: 'account', kw: 'яндекс вход токен площадки сервисы подключения' },
-    { title: 'Масштаб и шрифт интерфейса', path: 'Внешний вид', tab: 'appearance', kw: 'масштаб zoom размер шрифт inter manrope jetbrains' },
+    { title: 'Масштаб интерфейса', path: 'Внешний вид', tab: 'appearance', kw: 'масштаб zoom размер интерфейс' },
     { title: 'Акцентный цвет по обложке', path: 'Внешний вид', tab: 'appearance', kw: 'цвет акцент обложка адаптивный' },
     { title: 'Свой фон приложения', path: 'Внешний вид', tab: 'appearance', kw: 'фон обои картинка gif размытие' },
     { title: 'Макет и темы CSS', path: 'Внешний вид', tab: 'appearance', kw: 'макет студия кинозал тема css стиль' },
     { title: 'Восстановление сессии', path: 'Воспроизведение', tab: 'playback', kw: 'перезапуск сессия очередь автозапуск' },
     { title: 'Горячие клавиши', path: 'Воспроизведение', tab: 'playback', kw: 'горячие клавиши шорткаты бинды' },
-    { title: 'Обход цензуры (FckCensorData)', path: 'Воспроизведение', tab: 'playback', kw: 'цензура fckcensordata мат оригинал' },
+    { title: 'Цензура (FckCensorData)', path: 'Воспроизведение', tab: 'playback', kw: 'цензура fckcensordata мат оригинал' },
     { title: 'ИИ-музыка (Slopless)', path: 'Воспроизведение', tab: 'playback', kw: 'ии ai slopless автопропуск' },
     { title: 'Качество звука и Ynison', path: 'Звук и AutoMix', tab: 'sound', kw: 'flac качество 320 192 ynison синхронизация' },
     { title: 'Устройство вывода звука', path: 'Звук и AutoMix', tab: 'sound', kw: 'устройство вывод наушники колонки звук' },
@@ -1197,29 +1197,11 @@
   let uiScale = $state<number>(
     typeof localStorage !== 'undefined' ? Number(localStorage.getItem('flowly_ui_scale') || '1') || 1 : 1,
   );
-  const UI_FONTS = [
-    { id: 'silk', label: 'Expressway / Manrope (Silk)', css: "'Expressway', 'Manrope', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'inter', label: 'Inter', css: "'Inter', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'manrope', label: 'Manrope', css: "'Manrope', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'ibm', label: 'IBM Plex Sans', css: "'IBM Plex Sans', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'roboto', label: 'Roboto', css: "'Roboto', 'Segoe UI', system-ui, sans-serif" },
-    { id: 'segoe', label: 'Segoe UI (Системный)', css: "'Segoe UI', system-ui, sans-serif" },
-    { id: 'mono', label: 'JetBrains Mono', css: "'JetBrains Mono', Consolas, monospace" },
-  ];
-  let uiFontCss = $state<string>(
-    (typeof localStorage !== 'undefined' && localStorage.getItem('flowly_ui_font')) || UI_FONTS[0].css,
-  );
 
   function applyUiScale(val: number) {
     uiScale = val;
     if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_ui_scale', String(val));
     if (typeof document !== 'undefined') document.documentElement.style.zoom = String(val);
-  }
-
-  function applyUiFont(css: string) {
-    uiFontCss = css;
-    if (typeof localStorage !== 'undefined') localStorage.setItem('flowly_ui_font', css);
-    if (typeof document !== 'undefined') document.documentElement.style.setProperty('--ui-font', css);
   }
 
   let webRemote = $state<api.WebRemoteStatus>({ enabled: false, url: '', pin: '' });
@@ -2002,23 +1984,30 @@
   {/if}
 
   {#if settingsTab === 'playback'}
-  <!-- Обход цензуры (FckCensorData) -->
+  <!-- Цензура -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
       <div class="about-card-head">
         <span class="sc-icon-box"><Ban size={15} /></span>
         <div>
-          <div class="net-title">Обход цензуры (FckCensorData)</div>
+          <div class="net-title">Цензура</div>
           <div class="sc-sub-desc">Автозамена цензурных треков Яндекса на версии без цензуры (обновление раз в сутки)</div>
         </div>
       </div>
-      <RadixSwitch
-        checked={behavior.censorBypass}
-        ariaLabel="Обход цензуры"
-        onCheckedChange={(v) => updateBehavior({ censorBypass: v })}
-      />
+      <span class="sc-source-tag">FckCensorData</span>
     </div>
     <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Обход цензуры</div>
+          <div class="sc-row-desc">Автоматически подменять цензурированные треки оригинальными версиями</div>
+        </div>
+        <RadixSwitch
+          checked={behavior.censorBypass}
+          ariaLabel="Обход цензуры"
+          onCheckedChange={(v) => updateBehavior({ censorBypass: v })}
+        />
+      </div>
       <div class="sc-row">
         <div class="sc-row-info">
           <div class="sc-row-title">Метка в плеере</div>
@@ -2033,23 +2022,30 @@
     </div>
   </div>
 
-  <!-- ИИ-музыка (Slopless) -->
+  <!-- ИИ-музыка -->
   <div class="service-card sc-card">
     <div class="sc-card-head">
       <div class="about-card-head">
         <span class="sc-icon-box"><Bot size={15} /></span>
         <div>
-          <div class="net-title">ИИ-музыка (Slopless)</div>
-          <div class="sc-sub-desc">Помечает ИИ-артистов красной меткой AI (slopless.art)</div>
+          <div class="net-title">ИИ-музыка</div>
+          <div class="sc-sub-desc">Помечает ИИ-артистов и позволяет автоматически пропускать их треки</div>
         </div>
       </div>
-      <RadixSwitch
-        checked={behavior.aiLabels}
-        ariaLabel="Метки ИИ-музыки"
-        onCheckedChange={(v) => updateBehavior({ aiLabels: v })}
-      />
+      <span class="sc-source-tag">Slopless</span>
     </div>
     <div class="sc-card-body">
+      <div class="sc-row">
+        <div class="sc-row-info">
+          <div class="sc-row-title">Распознавание ИИ-артистов</div>
+          <div class="sc-row-desc">Помечать ИИ-артистов красной меткой AI в плеере и списках</div>
+        </div>
+        <RadixSwitch
+          checked={behavior.aiLabels}
+          ariaLabel="Метки ИИ-музыки"
+          onCheckedChange={(v) => updateBehavior({ aiLabels: v })}
+        />
+      </div>
       <div class="sc-row">
         <div class="sc-row-info">
           <div class="sc-row-title">Автопропуск ИИ-треков</div>
@@ -2619,14 +2615,14 @@
 
   {#if settingsTab === 'appearance'}
   <div class="themes-section">
-    <!-- Масштаб и шрифт интерфейса -->
+    <!-- Масштаб интерфейса -->
     <div class="service-card sc-card">
       <div class="sc-card-head">
         <div class="about-card-head">
           <span class="sc-icon-box"><Palette size={15} /></span>
           <div>
-            <div class="net-title">Шрифт и масштаб интерфейса</div>
-            <div class="sc-sub-desc">Настройте размер элементов и гарнитуру текста</div>
+            <div class="net-title">Масштаб интерфейса</div>
+            <div class="sc-sub-desc">Настройте размер элементов интерфейса под ваш экран</div>
           </div>
         </div>
         <span class="cache-total-pill">{Math.round(uiScale * 100)}%</span>
@@ -2634,7 +2630,7 @@
       <div class="sc-card-body">
         <div class="sc-row sc-row-stacked">
           <div class="sc-row-info">
-            <div class="sc-row-title">Масштаб интерфейса</div>
+            <div class="sc-row-title">Масштаб</div>
           </div>
           <div class="sc-seg sc-seg-full" role="radiogroup" aria-label="Масштаб интерфейса">
             {#each [0.85, 0.9, 0.95, 1, 1.05, 1.1, 1.15, 1.25] as s (s)}
@@ -2645,25 +2641,6 @@
                 onclick={() => applyUiScale(s)}
               >
                 {Math.round(s * 100)}%
-              </button>
-            {/each}
-          </div>
-        </div>
-
-        <div class="sc-row sc-row-stacked">
-          <div class="sc-row-info">
-            <div class="sc-row-title">Шрифт интерфейса</div>
-          </div>
-          <div class="sc-seg sc-seg-wrap" role="radiogroup" aria-label="Шрифт интерфейса">
-            {#each UI_FONTS as f (f.id)}
-              <button
-                type="button"
-                class="sc-seg-item"
-                data-active={uiFontCss === f.css ? 'true' : 'false'}
-                style="font-family: {f.css}"
-                onclick={() => applyUiFont(f.css)}
-              >
-                {f.label}
               </button>
             {/each}
           </div>
@@ -4660,6 +4637,17 @@
     flex-shrink: 0;
   }
 
+  .sc-source-tag {
+    flex-shrink: 0;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    background: rgba(255, 240, 236, 0.04);
+    border: 1px solid var(--border-subtle);
+  }
+
   .sc-sub-desc {
     font-size: 11.5px;
     color: var(--text-muted);
@@ -5729,12 +5717,6 @@
   }
 
   .sc-seg-full {
-    width: 100%;
-  }
-
-  .sc-seg-wrap {
-    display: flex;
-    flex-wrap: wrap;
     width: 100%;
   }
 

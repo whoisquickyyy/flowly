@@ -44,7 +44,7 @@ body,
   overflow: hidden;
   background: var(--bg-graphite);
   color: var(--text-primary);
-  font-family: var(--ui-font, 'Inter', 'Segoe UI', system-ui, -apple-system, sans-serif);
+  font-family: var(--font-ui-silk);
   user-select: none;
   -webkit-font-smoothing: antialiased;
 }
