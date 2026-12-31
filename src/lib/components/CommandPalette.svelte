@@ -43,7 +43,7 @@
     sleepActive?: boolean;
     ramSaverEnabled?: boolean;
     onClose: () => void;
-    onGoTab: (tab: 'details' | 'trends' | 'library' | 'playlists' | 'search' | 'equalizer' | 'settings') => void;
+    onGoTab: (tab: 'details' | 'trends' | 'library' | 'playlists' | 'search' | 'equalizer' | 'profile' | 'settings') => void;
     onPlayTrack: (track: Track, queue?: Track[], source?: string) => void;
     onOpenArtist?: (artist: string) => void;
     onOpenAlbum?: (artist: string, album: string) => void;
@@ -208,6 +208,7 @@
       { id: 'nav-trends', group: 'Навигация', title: 'Тренды', subtitle: 'Чарты, новинки, волны', keywords: 'тренды чарты новинки trends', icon: 'nav', run: () => onGoTab('trends') },
       { id: 'nav-search', group: 'Навигация', title: 'Поиск', subtitle: 'Полная страница результатов', keywords: 'поиск search найти', icon: 'search', run: () => onGoTab('search') },
       { id: 'nav-eq', group: 'Навигация', title: 'Эквалайзер', subtitle: '10-полосный EQ и эффекты', keywords: 'эквалайзер звук eq', icon: 'nav', run: () => onGoTab('equalizer') },
+      { id: 'nav-profile', group: 'Навигация', title: 'Профиль Flowly', subtitle: 'Статистика, достижения, друзья и трек дня', keywords: 'профиль аккаунт друзья достижения profile', icon: 'nav', run: () => onGoTab('profile') },
       { id: 'nav-settings', group: 'Навигация', title: 'Настройки', subtitle: 'Сервисы, темы, хоткеи, бэкап', keywords: 'настройки темы хоткеи settings', icon: 'nav', run: () => onGoTab('settings') },
     ];
 

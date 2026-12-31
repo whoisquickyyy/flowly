@@ -6,7 +6,6 @@
   import { detectDefaultUiLang } from '../changelogParser';
   import { behavior, updateBehavior } from '../behavior.svelte';
   import FlowlyLogo from './FlowlyLogo.svelte';
-  import AccountModal from './AccountModal.svelte';
   import RadixSelect from './ui/RadixSelect.svelte';
   import RadixSwitch from './ui/RadixSwitch.svelte';
   import RadixSlider from './ui/RadixSlider.svelte';
@@ -51,6 +50,7 @@
     onSourcesChanged: (next: SourceStatus[]) => void;
     onOpenGuide?: () => void;
     onOpenWhatsNew?: () => void;
+    onOpenProfile?: () => void;
     activityConfig?: ActivityConfig;
     onActivityConfigChange?: (next: ActivityConfig) => void;
     playlists?: Playlist[];
@@ -88,6 +88,7 @@
     onSourcesChanged,
     onOpenGuide = () => {},
     onOpenWhatsNew = () => {},
+    onOpenProfile = () => {},
     activityConfig = {
       enabled: false,
       codingPlaylistId: '',
@@ -1015,6 +1016,7 @@
   }
 
   let yandexToken = $state('');
+  let yandexAuthExpanded = $state(false);
   let scToken = $state('');
   let scClientId = $state('');
   let scProfileInput = $state('');
@@ -2111,56 +2113,68 @@
         <!-- Авторизация -->
         <div class="auth-block">
           {#if src.source === 'yandex'}
-            <div class="auth-row" style="margin-bottom: 10px;">
+            {#if src.auth.connected}
               <button
                 type="button"
-                class="btn-accent"
-                disabled={busy.yandex}
-                onclick={handleStartYandexDeviceAuth}
+                class="btn-sm"
+                onclick={() => (yandexAuthExpanded = !yandexAuthExpanded)}
               >
-                <KeyRound size={13} />
-                <span>{ymUserCode ? `Код: ${ymUserCode} (ожидание...)` : 'Войти по коду (ya.ru/device)'}</span>
+                <ChevronDown size={13} style={yandexAuthExpanded ? 'transform: rotate(180deg); transition: transform 150ms ease;' : 'transition: transform 150ms ease;'} />
+                <span>{yandexAuthExpanded ? 'Скрыть управление подключением' : 'Управление подключением'}</span>
               </button>
-              {#if ymUserCode}
+            {/if}
+            {#if !src.auth.connected || yandexAuthExpanded}
+              <div class="auth-row" style="margin-bottom: 10px; margin-top: {src.auth.connected ? '10px' : '0'};">
                 <button
                   type="button"
+                  class="btn-accent"
+                  disabled={busy.yandex}
+                  onclick={handleStartYandexDeviceAuth}
+                >
+                  <KeyRound size={13} />
+                  <span>{ymUserCode ? `Код: ${ymUserCode} (ожидание...)` : 'Войти по коду (ya.ru/device)'}</span>
+                </button>
+                {#if ymUserCode}
+                  <button
+                    type="button"
+                    class="btn-sm"
+                    onclick={() => api.openExternalUrl('https://ya.ru/device')}
+                  >
+                    <ExternalLink size={12} />
+                    <span>Открыть ya.ru/device</span>
+                  </button>
+                {/if}
+              </div>
+              <div class="guide-box">
+                <strong>Как подключить Яндекс Музыку:</strong>
+                <ol>
+                  <li>Нажмите <b>«Открыть вход Яндекс»</b> — в браузере откроется страница авторизации.</li>
+                  <li>Войдите в свой аккаунт Яндекса и разрешите доступ.</li>
+                  <li>Когда страница перенаправит вас, скопируйте <b>всю ссылку из адресной строки</b> (или только <code>access_token</code>) и вставьте ниже.</li>
+                </ol>
+              </div>
+              <div class="auth-row">
+                <input
+                  type="password"
+                  bind:value={yandexToken}
+                  placeholder="Вставьте скопированную ссылку или OAuth-токен..."
+                />
+                <button
                   class="btn-sm"
-                  onclick={() => api.openExternalUrl('https://ya.ru/device')}
+                  onclick={() =>
+                    api.openExternalUrl(
+                      'https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d'
+                    )}
                 >
                   <ExternalLink size={12} />
-                  <span>Открыть ya.ru/device</span>
+                  <span>Открыть вход Яндекс</span>
                 </button>
-              {/if}
-            </div>
-            <div class="guide-box">
-              <strong>Как подключить Яндекс Музыку:</strong>
-              <ol>
-                <li>Нажмите <b>«Открыть вход Яндекс»</b> — в браузере откроется страница авторизации.</li>
-                <li>Войдите в свой аккаунт Яндекса и разрешите доступ.</li>
-                <li>Когда страница перенаправит вас, скопируйте <b>всю ссылку из адресной строки</b> (или только <code>access_token</code>) и вставьте ниже.</li>
-              </ol>
-            </div>
-            <div class="auth-row">
-              <input
-                type="password"
-                bind:value={yandexToken}
-                placeholder="Вставьте скопированную ссылку или OAuth-токен..."
-              />
-              <button
-                class="btn-sm"
-                onclick={() =>
-                  api.openExternalUrl(
-                    'https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d'
-                  )}
-              >
-                <ExternalLink size={12} />
-                <span>Открыть вход Яндекс</span>
-              </button>
-              <button class="btn-accent" disabled={busy.yandex} onclick={handleConnectYandex}>
-                <KeyRound size={13} />
-                <span>{busy.yandex ? 'Проверка...' : 'Подключить'}</span>
-              </button>
-            </div>
+                <button class="btn-accent" disabled={busy.yandex} onclick={handleConnectYandex}>
+                  <KeyRound size={13} />
+                  <span>{busy.yandex ? 'Проверка...' : 'Подключить'}</span>
+                </button>
+              </div>
+            {/if}
           {:else}
             <div class="guide-box">
               <strong>Вход через SoundCloud OAuth:</strong>
@@ -3274,18 +3288,35 @@
   {/if}
 
   {#if settingsTab === 'account'}
-  <AccountModal
-    embedded={true}
-    open={true}
-    session={sbSession}
-    profile={sbProfile}
-    onClose={() => {}}
-    {onAuthChange}
-    {onSyncCloudSettings}
-    {playlists}
-    {currentTrack}
-    {onPlayTrack}
-  />
+  <div class="service-card sc-card">
+    <div class="sc-card-head">
+      <div class="about-card-head">
+        <span class="sc-icon-box"><User size={15} /></span>
+        <div>
+          <div class="net-title">Аккаунт Flowly</div>
+          <div class="sc-sub-desc">
+            {#if sbSession && sbProfile}
+              Вошли как {sbProfile.username}{sbProfile.tag ? ` #${sbProfile.tag}` : ''}
+            {:else}
+              Облачная синхронизация настроек, друзья и достижения
+            {/if}
+          </div>
+        </div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;">
+        {#if sbSession && onSyncCloudSettings}
+          <button type="button" class="btn-sm" onclick={() => void onSyncCloudSettings()}>
+            <RefreshCw size={12} />
+            <span>В облако</span>
+          </button>
+        {/if}
+        <button type="button" class="btn-accent" onclick={onOpenProfile}>
+          <User size={13} />
+          <span>{sbSession ? 'Открыть профиль' : 'Войти / Профиль'}</span>
+        </button>
+      </div>
+    </div>
+  </div>
   {/if}
 
   {#if settingsTab === 'storage'}

@@ -128,7 +128,7 @@
     ActivityConfig,
   } from './lib/types';
 
-  type TabId = 'details' | 'trends' | 'snippets' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'settings';
+  type TabId = 'details' | 'trends' | 'snippets' | 'library' | 'search' | 'playlists' | 'recap' | 'room' | 'equalizer' | 'profile' | 'settings';
 
   const ALL_SOURCES: import('./lib/types').SourceKind[] = ['yandex'];
 
@@ -5358,7 +5358,7 @@
     });
   }
 
-  const TAB_ORDER: TabId[] = ['details', 'library', 'playlists', 'trends', 'search', 'equalizer', 'settings'];
+  const TAB_ORDER: TabId[] = ['details', 'library', 'playlists', 'trends', 'search', 'equalizer', 'profile', 'settings'];
 
   $effect(() => {
     if (activeTab === 'snippets' || activeTab === 'recap' || activeTab === 'room') {
@@ -6240,6 +6240,31 @@
             />
           {/await}
 </div>
+      {:else if !activeArtist && activeTab === 'profile'}
+        {#await import('./lib/components/ProfileView.svelte') then { default: ProfileView }}
+          <ProfileView
+            session={sbSession}
+            profile={sbProfile}
+            {playlists}
+            currentTrack={player.current_track}
+            onPlayTrack={handlePlayTrack}
+            onAuthChange={async (s, p) => {
+              sbSession = s;
+              sbProfile = p;
+              if (s) {
+                const cloud = await sb.loadCloudSettings(s).catch(() => null);
+                await applyCloudSettings(cloud);
+              }
+            }}
+            onSyncCloudSettings={async () => {
+              if (sbSession) {
+                await sb.saveCloudSettings(sbSession, buildCloudSettingsPayload());
+              }
+            }}
+            onOpenSettings={() => goTab('settings')}
+            onOpenTrack={handleOpenTrack}
+          />
+        {/await}
       {:else if !activeArtist && activeTab === 'settings'}
         {#await import('./lib/components/SettingsView.svelte') then { default: SettingsView }}
           <SettingsView
@@ -6251,6 +6276,7 @@
             }}
             onOpenGuide={() => (showOnboarding = true)}
             onOpenWhatsNew={() => (showWhatsNewModal = true)}
+            onOpenProfile={() => goTab('profile')}
 
             {activityConfig}
             onActivityConfigChange={updateActivityConfig}
@@ -6496,20 +6522,14 @@
   <SilkFloatingDock
     {activeTab}
     {activeArtist}
-    {settingsInitialTab}
     jamConnected={jamRoom.connected}
     profile={sbProfile}
     hidden={miniMode || (focusMode && !activeArtist && activeTab === 'details')}
     onSelectTab={(tab: DockTab) => {
-      if (tab === 'account') {
-        settingsInitialTab = 'account';
-        goTab('settings');
-      } else if (tab === 'settings') {
-        if (settingsInitialTab === 'account') settingsInitialTab = 'services';
-        goTab('settings');
-      } else {
-        goTab(tab);
+      if (tab === 'settings' && settingsInitialTab === 'account') {
+        settingsInitialTab = 'services';
       }
+      goTab(tab);
     }}
   />
 

@@ -14,13 +14,12 @@
     | 'trends'
     | 'library'
     | 'playlists'
-    | 'settings'
-    | 'account';
+    | 'profile'
+    | 'settings';
 
   interface Props {
     activeTab: string;
     activeArtist: string | null;
-    settingsInitialTab: string;
     jamConnected: boolean;
     profile: { username: string; tag?: string; avatar_url?: string | null } | null;
     hidden?: boolean;
@@ -30,7 +29,6 @@
   let {
     activeTab,
     activeArtist,
-    settingsInitialTab,
     jamConnected,
     profile,
     hidden = false,
@@ -54,7 +52,7 @@
     }
     list.push(
       {
-        id: 'account',
+        id: 'profile',
         label: profile ? profile.username : 'Профиль',
         dividerBefore: true,
       },
@@ -65,14 +63,13 @@
 
   const resolvedActive = $derived.by((): DockTab | null => {
     if (activeArtist) return null;
-    if (activeTab === 'settings') {
-      return settingsInitialTab === 'account' ? 'account' : 'settings';
-    }
     if (
       activeTab === 'details' ||
       activeTab === 'trends' ||
       activeTab === 'library' ||
-      activeTab === 'playlists'
+      activeTab === 'playlists' ||
+      activeTab === 'profile' ||
+      activeTab === 'settings'
     ) {
       return activeTab;
     }
@@ -167,7 +164,7 @@
             <Library size={18} />
           {:else if item.id === 'playlists'}
             <ListMusic size={18} />
-          {:else if item.id === 'account'}
+          {:else if item.id === 'profile'}
             {#if profile?.avatar_url}
               <img class="dock-avatar" src={profile.avatar_url} alt={profile.username} />
             {:else if profile}
