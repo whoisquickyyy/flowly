@@ -649,6 +649,12 @@ impl NativeAudioController {
         }
     }
 
+    pub fn cancel_transition(&mut self) {
+        if let Some(eng) = self.engine.as_mut() {
+            eng.cancel_transition();
+        }
+    }
+
     pub fn preload_prepared(
         &mut self,
         prepared: PreparedNativeSource,

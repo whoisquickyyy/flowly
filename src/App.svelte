@@ -100,6 +100,7 @@
   } from './lib/hybridTransitionAdapter';
   import { withFxPlanTiming } from './lib/transitionFxPlan';
   import { formatTrackTitle } from './lib/trackTitle';
+  import { decidePrevAction } from './lib/prevDecision';
   import type {
     AudioEngineBackend,
     AutoMixHybridDiagnostics,
@@ -4587,16 +4588,87 @@
     return { icon: 'repeat-linear', label: 'По порядку (Sequential)', active: false };
   });
 
+  let lastPrevClickAt = 0;
+
+  async function restartCurrentTrackFromPrev() {
+    pendingManualSkipAt = 0;
+    pendingDuckAt = 0;
+    if (audioEngineBackend === 'native') {
+      const wasTransitionActive =
+        nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing';
+      clearNativeArmedTransition();
+      clearHybridTriggerTimer('seek');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'seek');
+      if (wasTransitionActive) {
+        void api.nativeAudioCancelTransition();
+      }
+      nativeClockAnchorPosSec = 0;
+      nativeClockAnchorPerfMs = performance.now();
+      player.position_sec = 0;
+      nativeSeekInFlightCount += 1;
+      try {
+        const d = await api.nativeAudioSeek(0);
+        if (d) {
+          nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+          nativeClockAnchorPosSec = Number.isFinite(d.positionSec) ? Math.max(0, d.positionSec) : 0;
+          nativeClockAnchorPerfMs = performance.now();
+        }
+      } finally {
+        nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+      }
+      void api.seekTo(0);
+    } else {
+      resetVisualTransition();
+      clearHybridTriggerTimer('seek');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'seek');
+      const cur = getActiveAudio();
+      if (cur) cur.currentTime = 0;
+      player.position_sec = 0;
+      void api.seekTo(0);
+    }
+  }
+
   async function handlePrev() {
     if (jamRoom.connected && !jamRoom.isHost) {
       jamRoom.statusText = 'В Jam-комнате переключением управляет хост';
       return;
     }
+    if (!player.current_track) return;
+
+    const nowMs = performance.now();
+    const hasPreviousTrack = waveActive || player.queue.length > 1;
+    const action = decidePrevAction({
+      positionSec: player.position_sec,
+      lastPrevPressAtMs: lastPrevClickAt,
+      nowMs,
+      hasPreviousTrack,
+    });
+
+    if (action === 'restart') {
+      lastPrevClickAt = nowMs;
+      await restartCurrentTrackFromPrev();
+      return;
+    }
+
+    lastPrevClickAt = 0;
+    const prevTrackId = player.current_track.id;
     // Ручное «Назад»: синхронизированный handoff при готовности входящей деки без преждевременного приглушения
-    pendingManualSkipAt = performance.now();
+    pendingManualSkipAt = nowMs;
     pendingDuckAt = 0;
-    if (audioEngineBackend === 'native') clearNativeArmedTransition();
-    else resetVisualTransition();
+    if (audioEngineBackend === 'native') {
+      const wasTransitionActive =
+        nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing';
+      clearNativeArmedTransition();
+      clearHybridTriggerTimer('skip');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'skip');
+      if (wasTransitionActive) {
+        void api.nativeAudioCancelTransition();
+      }
+    } else {
+      resetVisualTransition();
+      clearHybridTriggerTimer('skip');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'skip');
+    }
     advanceInFlight = false;
     const token = ++switchToken;
     try {
@@ -4608,6 +4680,11 @@
         return;
       }
       if (!isFreshSnapshot(next)) return;
+      if (next.current_track?.id === prevTrackId) {
+        pendingManualSkipAt = 0;
+        await restartCurrentTrackFromPrev();
+        return;
+      }
       player = next;
     } catch (e) {
       pendingManualSkipAt = 0;

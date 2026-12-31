@@ -973,6 +973,11 @@ export async function nativeAudioSetVolume(volume: number): Promise<void> {
   return invoke<void>('native_audio_set_volume', { volume }).catch(() => {});
 }
 
+export async function nativeAudioCancelTransition(): Promise<void> {
+  if (!isTauri()) return;
+  return invoke<void>('native_audio_cancel_transition').catch(() => {});
+}
+
 export async function nativeAudioPreload(url: string, cueSec?: number): Promise<boolean> {
   if (!isTauri()) return false;
   return invoke<void>('native_audio_preload', { url, cueSec })

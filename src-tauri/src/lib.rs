@@ -552,6 +552,7 @@ pub fn run() {
             commands::native_audio_set_eq,
             commands::native_audio_set_normalization,
             commands::native_audio_set_volume,
+            commands::native_audio_cancel_transition,
             commands::native_audio_stop,
             commands::get_native_audio_diagnostics,
             commands::prerender_hybrid_transition,

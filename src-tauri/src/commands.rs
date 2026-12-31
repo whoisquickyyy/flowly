@@ -5403,6 +5403,13 @@ pub async fn native_audio_set_volume(
 }
 
 #[tauri::command]
+pub async fn native_audio_cancel_transition(state: State<'_, AppState>) -> Result<(), String> {
+    let mut ctrl = state.native_audio.lock().await;
+    ctrl.cancel_transition();
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn native_audio_stop(state: State<'_, AppState>) -> Result<(), String> {
     let mut ctrl = state.native_audio.lock().await;
     ctrl.stop();
