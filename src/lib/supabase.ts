@@ -663,3 +663,99 @@ export function computeTasteMatch(a?: string[], b?: string[]): number | null {
   const union = new Set([...setA, ...setB]).size;
   return union ? Math.round((shared / union) * 100) : 0;
 }
+
+export async function ingestListeningEventsRpc(
+  session: SupabaseSession,
+  deviceId: string,
+  events: import('./listeningTracker').QueuedListenEvent[],
+): Promise<{
+  inserted_count: number;
+  added_seconds: number;
+  total_seconds: number;
+  total_minutes: number;
+  total_plays: number;
+} | null> {
+  if (!session?.access_token) return null;
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/ingest_listening_events`, {
+      method: 'POST',
+      headers: baseHeaders(session.access_token),
+      body: JSON.stringify({ p_device_id: deviceId, p_events: events }),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function migrateLegacyListeningStatsRpc(
+  session: SupabaseSession,
+  migrationId: string,
+  deviceId: string,
+  legacySeconds: number,
+  legacyPlays: number,
+): Promise<{
+  already_migrated: boolean;
+  total_seconds: number;
+  total_minutes: number;
+  legacy_migrated_seconds: number;
+} | null> {
+  if (!session?.access_token) return null;
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/migrate_legacy_listening_stats`, {
+      method: 'POST',
+      headers: baseHeaders(session.access_token),
+      body: JSON.stringify({
+        p_migration_id: migrationId,
+        p_device_id: deviceId,
+        p_legacy_seconds: legacySeconds,
+        p_legacy_plays: legacyPlays,
+      }),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchMyCloudListeningStatsRpc(
+  session: SupabaseSession,
+  tzOffsetMin: number,
+): Promise<import('./cloudStatsSync').CloudListeningStats | null> {
+  if (!session?.access_token) return null;
+  try {
+    const resp = await fetch(`${SUPABASE_URL}/rest/v1/rpc/get_my_listening_stats`, {
+      method: 'POST',
+      headers: baseHeaders(session.access_token),
+      body: JSON.stringify({ p_tz_offset_min: tzOffsetMin }),
+    });
+    if (!resp.ok) return null;
+    return await resp.json();
+  } catch {
+    return null;
+  }
+}
+
+export function createSupabaseStatsTransport(
+  getSession: () => SupabaseSession | null,
+): import('./cloudStatsSync').CloudStatsTransport {
+  return {
+    ingestEvents: (deviceId, events) => {
+      const s = getSession();
+      if (!s) return Promise.resolve(null);
+      return ingestListeningEventsRpc(s, deviceId, events);
+    },
+    migrateLegacy: (migrationId, deviceId, legacySeconds, legacyPlays) => {
+      const s = getSession();
+      if (!s) return Promise.resolve(null);
+      return migrateLegacyListeningStatsRpc(s, migrationId, deviceId, legacySeconds, legacyPlays);
+    },
+    fetchStats: (tzOffsetMin) => {
+      const s = getSession();
+      if (!s) return Promise.resolve(null);
+      return fetchMyCloudListeningStatsRpc(s, tzOffsetMin);
+    },
+  };
+}

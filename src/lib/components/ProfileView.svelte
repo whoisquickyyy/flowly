@@ -3,6 +3,7 @@
   import {
     ArrowLeft,
     Check,
+    Clock,
     CloudUpload,
     Crop,
     Disc3,
@@ -48,6 +49,10 @@
   } from '../badges';
   import type { ListeningRecap, Playlist, Track } from '../types';
   import type {
+    CloudListeningStats,
+    CloudSyncStatus,
+  } from '../cloudStatsSync';
+  import type {
     FlowlyProfile,
     FriendshipEntry,
     PinnedPlaylistSnapshot,
@@ -60,6 +65,11 @@
     profile: FlowlyProfile | null;
     playlists?: Playlist[];
     currentTrack?: Track | null;
+    cloudStats?: CloudListeningStats | null;
+    cloudSyncStatus?: CloudSyncStatus;
+    cloudPendingCount?: number;
+    cloudPendingSeconds?: number;
+    onSyncStatsNow?: () => void;
     onPlayTrack?: (track: Track, queue?: Track[], source?: string) => void;
     onAuthChange: (session: SupabaseSession | null, profile: FlowlyProfile | null) => void;
     onSyncCloudSettings?: () => Promise<void> | void;
@@ -72,6 +82,11 @@
     profile,
     playlists = [],
     currentTrack = null,
+    cloudStats = null,
+    cloudSyncStatus = 'idle',
+    cloudPendingCount = 0,
+    cloudPendingSeconds = 0,
+    onSyncStatsNow,
     onPlayTrack = () => {},
     onAuthChange,
     onSyncCloudSettings,
@@ -229,11 +244,33 @@
     }
   });
 
+  let dayRecap = $state<ListeningRecap | null>(null);
+  let weekRecap = $state<ListeningRecap | null>(null);
+  let monthRecap = $state<ListeningRecap | null>(null);
+
   $effect(() => {
     api
       .getListeningRecap('all')
       .then((res) => {
         allTimeRecap = res;
+      })
+      .catch(() => {});
+    api
+      .getListeningRecap('day')
+      .then((res) => {
+        dayRecap = res;
+      })
+      .catch(() => {});
+    api
+      .getListeningRecap('week')
+      .then((res) => {
+        weekRecap = res;
+      })
+      .catch(() => {});
+    api
+      .getListeningRecap('month')
+      .then((res) => {
+        monthRecap = res;
       })
       .catch(() => {});
     api
@@ -275,6 +312,30 @@
   );
 
   const rankProgress = $derived(getRankProgress(allTimeRecap, collectionStats));
+  const totalListeningMinutes = $derived(
+    Math.max(
+      rankProgress.totalMinutes,
+      Math.floor(((cloudStats?.total_seconds ?? 0) + cloudPendingSeconds) / 60),
+    ),
+  );
+  const periodDayMin = $derived(
+    Math.max(
+      Math.floor((dayRecap?.totalSec ?? 0) / 60),
+      Math.floor(((cloudStats?.day_seconds ?? 0) + cloudPendingSeconds) / 60),
+    ),
+  );
+  const periodWeekMin = $derived(
+    Math.max(
+      Math.floor((weekRecap?.totalSec ?? 0) / 60),
+      Math.floor(((cloudStats?.week_seconds ?? 0) + cloudPendingSeconds) / 60),
+    ),
+  );
+  const periodMonthMin = $derived(
+    Math.max(
+      Math.floor((monthRecap?.totalSec ?? 0) / 60),
+      Math.floor(((cloudStats?.month_seconds ?? 0) + cloudPendingSeconds) / 60),
+    ),
+  );
   const achievements = $derived(computeAchievements(allTimeRecap, collectionStats));
   const unlockedCount = $derived(achievements.filter((a) => a.unlocked).length);
   const equippedBadge = $derived(
@@ -1075,7 +1136,7 @@
         <section class="stats-row">
           <div class="stat-pill">
             <span class="stat-val">
-              {Math.floor(rankProgress.totalMinutes / 60)}ч {rankProgress.totalMinutes % 60}м
+              {Math.floor(totalListeningMinutes / 60)}ч {totalListeningMinutes % 60}м
             </span>
             <span class="stat-lbl">Прослушано</span>
           </div>
@@ -1286,6 +1347,50 @@
 
         {#if profileTab === 'overview'}
           <div class="overview-stack">
+            <section class="silk-card period-stats-card">
+              <div class="sc-head-row">
+                <div class="sc-head-sm"><Clock size={14} /><span>Активность прослушивания</span></div>
+                <div class="fr-btns">
+                  <span class="sync-pill" class:offline={cloudSyncStatus === 'offline' || cloudSyncStatus === 'error'}>
+                    {#if cloudSyncStatus === 'syncing'}
+                      Синхронизация...
+                    {:else if cloudPendingCount > 0}
+                      В очереди: {cloudPendingCount}
+                    {:else if cloudSyncStatus === 'synced'}
+                      Облако синхронизировано
+                    {:else if cloudSyncStatus === 'offline'}
+                      Офлайн (локально)
+                    {:else}
+                      Локально
+                    {/if}
+                  </span>
+                  {#if onSyncStatsNow}
+                    <button type="button" class="btn-icon-sm" onclick={onSyncStatsNow} title="Синхронизировать статистику" aria-label="Синхронизировать статистику">
+                      <CloudUpload size={12} />
+                    </button>
+                  {/if}
+                </div>
+              </div>
+              <div class="period-grid">
+                <div class="period-cell">
+                  <span class="period-val">{Math.floor(periodDayMin / 60)}ч {periodDayMin % 60}м</span>
+                  <span class="period-lbl">За день</span>
+                </div>
+                <div class="period-cell">
+                  <span class="period-val">{Math.floor(periodWeekMin / 60)}ч {periodWeekMin % 60}м</span>
+                  <span class="period-lbl">За неделю</span>
+                </div>
+                <div class="period-cell">
+                  <span class="period-val">{Math.floor(periodMonthMin / 60)}ч {periodMonthMin % 60}м</span>
+                  <span class="period-lbl">За месяц</span>
+                </div>
+                <div class="period-cell">
+                  <span class="period-val">{Math.floor(totalListeningMinutes / 60)}ч {totalListeningMinutes % 60}м</span>
+                  <span class="period-lbl">За всё время</span>
+                </div>
+              </div>
+            </section>
+
             {@render rankAndTrophiesCard()}
 
             <div class="overview-grid-2">
@@ -2848,7 +2953,54 @@
     align-items: center;
   }
 
+  .sync-pill {
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--silk-text-secondary, var(--text-secondary));
+    background: rgba(255, 240, 236, 0.05);
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.08));
+  }
+
+  .sync-pill.offline {
+    color: #fca5a5;
+    border-color: rgba(248, 113, 113, 0.25);
+  }
+
+  .period-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+
+  .period-cell {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    padding: 10px 12px;
+    border-radius: 12px;
+    background: rgba(255, 240, 236, 0.025);
+    border: 1px solid var(--silk-divider, rgba(255, 240, 236, 0.07));
+  }
+
+  .period-val {
+    font-family: var(--font-display);
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--silk-text-primary, var(--text-primary));
+    font-variant-numeric: tabular-nums;
+  }
+
+  .period-lbl {
+    font-size: 11px;
+    color: var(--silk-text-muted, var(--text-muted));
+  }
+
   @media (max-width: 860px) {
+    .period-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
     .stats-row {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }

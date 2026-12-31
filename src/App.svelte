@@ -101,6 +101,14 @@
   import { withFxPlanTiming } from './lib/transitionFxPlan';
   import { formatTrackTitle } from './lib/trackTitle';
   import { decidePrevAction } from './lib/prevDecision';
+  import { ListeningTracker } from './lib/listeningTracker';
+  import {
+    CloudStatsSync,
+    getOrCreateDeviceId,
+    type CloudListeningStats,
+    type CloudSyncStatus,
+  } from './lib/cloudStatsSync';
+  import { computeCollectionStats } from './lib/badges';
   import type {
     AudioEngineBackend,
     AutoMixHybridDiagnostics,
@@ -1174,6 +1182,19 @@
         if (player.position_sec !== sec) {
           player.position_sec = sec;
         }
+        listeningTracker.update({
+          track: player.current_track,
+          positionSec: clamped,
+          isPlaying: true,
+          nowMs: Date.now(),
+        });
+      } else if (player.current_track) {
+        listeningTracker.update({
+          track: player.current_track,
+          positionSec: player.position_sec,
+          isPlaying: false,
+          nowMs: Date.now(),
+        });
       }
     };
 
@@ -1811,6 +1832,92 @@
   let sbSession = $state<SupabaseSession | null>(null);
   let sbProfile = $state<FlowlyProfile | null>(sb.getCachedProfile());
   let showAccountModal = $state(false);
+  let cloudStatsState = $state<CloudListeningStats | null>(null);
+  let cloudSyncStatus = $state<CloudSyncStatus>('idle');
+  let cloudPendingCount = $state(0);
+  let cloudPendingSeconds = $state(0);
+  const flowlyDeviceId = getOrCreateDeviceId();
+  let activeCloudSync: CloudStatsSync | null = null;
+
+  function refreshCloudSyncReactive() {
+    if (!activeCloudSync) {
+      cloudStatsState = null;
+      cloudSyncStatus = 'idle';
+      cloudPendingCount = 0;
+      cloudPendingSeconds = 0;
+      return;
+    }
+    cloudStatsState = activeCloudSync.getCachedStats();
+    cloudSyncStatus = activeCloudSync.getStatus();
+    cloudPendingCount = activeCloudSync.getPendingCount();
+    cloudPendingSeconds = activeCloudSync.getPendingSeconds();
+  }
+
+  const listeningTracker = new ListeningTracker({
+    deviceId: flowlyDeviceId,
+    onSegmentReady: (ev) => {
+      activeCloudSync?.enqueue(ev);
+    },
+    onLocalRecordReady: (tr, creditedSec) => {
+      api.recordListen(tr, creditedSec).catch(() => {});
+    },
+  });
+
+  $effect(() => {
+    const uid = sbSession?.user?.id ?? '';
+    if (!uid) {
+      activeCloudSync = null;
+      refreshCloudSyncReactive();
+      return;
+    }
+    const sync = new CloudStatsSync({
+      userId: uid,
+      deviceId: flowlyDeviceId,
+      transport: sb.createSupabaseStatsTransport(() => sbSession),
+      onStateChange: refreshCloudSyncReactive,
+    });
+    activeCloudSync = sync;
+    refreshCloudSyncReactive();
+
+    // Safe one-time legacy migration preserving existing 238h+ baseline
+    void (async () => {
+      try {
+        const [recap, liked] = await Promise.all([
+          api.getListeningRecap('all').catch(() => null),
+          api.getLibrarySection('likedSongs', null).catch(() => []),
+        ]);
+        const col = computeCollectionStats(liked);
+        const legacySec = (recap?.totalSec ?? 0) + col.collectionMinutes * 60;
+        const legacyPlays = (recap?.totalPlays ?? 0) + col.likedCount;
+        await sync.ensureLegacyMigration(legacySec, legacyPlays);
+        await sync.flushNow();
+        await sync.refreshStats(-new Date().getTimezoneOffset());
+      } catch {
+        // Non-blocking
+      }
+    })();
+
+    // Batch flush every 5 minutes (no per-second polling)
+    const batchTimer = setInterval(() => {
+      void sync.flushNow();
+    }, 5 * 60 * 1000);
+
+    const onOnline = () => {
+      void sync.flushNow({ force: true });
+    };
+    const onBeforeUnload = () => {
+      listeningTracker.flush();
+      void sync.flushNow({ force: true });
+    };
+    window.addEventListener('online', onOnline);
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    return () => {
+      clearInterval(batchTimer);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  });
   let railExpanded = $state(
     typeof localStorage !== 'undefined' && localStorage.getItem('flowly_rail_expanded') === '1'
   );
@@ -4879,8 +4986,14 @@
       player.position_sec = nextSec;
     }
 
-    // Трекинг честных прослушиваний для вкладки «Итоги»
+    // Трекинг фактического времени прослушивания и локальных прослушиваний
     const curTrack = player.current_track;
+    listeningTracker.update({
+      track: curTrack,
+      positionSec: el.currentTime,
+      isPlaying: Boolean(curTrack && player.is_playing && !el.paused),
+      nowMs: Date.now(),
+    });
     if (curTrack && player.is_playing && !el.paused) {
       const now = Date.now();
       if (recapSession.trackId !== curTrack.id) {
@@ -4889,12 +5002,6 @@
         const dt = Math.min(2, Math.max(0, (now - recapSession.lastTickMs) / 1000));
         recapSession.lastTickMs = now;
         recapSession.listenedSec += dt;
-        const threshold = Math.min(25, Math.max(8, Math.floor((curTrack.duration || 60) * 0.35)));
-        if (!recapSession.recorded && recapSession.listenedSec >= threshold) {
-          recapSession.recorded = true;
-          const creditedSec = curTrack.duration > 0 ? curTrack.duration : Math.round(recapSession.listenedSec);
-          api.recordListen(curTrack, creditedSec).catch(() => {});
-        }
       }
     }
 
@@ -6247,6 +6354,18 @@
             profile={sbProfile}
             {playlists}
             currentTrack={player.current_track}
+            cloudStats={cloudStatsState}
+            {cloudSyncStatus}
+            {cloudPendingCount}
+            {cloudPendingSeconds}
+            onSyncStatsNow={() => {
+              listeningTracker.flush();
+              if (activeCloudSync) {
+                void activeCloudSync.flushNow({ force: true }).then(() =>
+                  activeCloudSync?.refreshStats(-new Date().getTimezoneOffset()),
+                );
+              }
+            }}
             onPlayTrack={handlePlayTrack}
             onAuthChange={async (s, p) => {
               sbSession = s;
