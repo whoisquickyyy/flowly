@@ -2043,10 +2043,10 @@
     if (Number.isFinite(savedScale) && savedScale >= 0.8 && savedScale <= 1.3) {
       document.documentElement.style.zoom = String(savedScale);
     }
-    const savedFont = localStorage.getItem('flowly_ui_font');
-    if (savedFont) {
-      document.documentElement.style.setProperty('--ui-font', savedFont);
+    if (localStorage.getItem('flowly_ui_font')) {
+      localStorage.removeItem('flowly_ui_font');
     }
+    document.documentElement.style.removeProperty('--ui-font');
     let styleEl = document.getElementById('flowly-custom-theme') as HTMLStyleElement | null;
     if (!styleEl) {
       styleEl = document.createElement('style');
@@ -6980,14 +6980,17 @@
     flex-shrink: 0;
     height: clamp(50px, 5.4vh, 56px);
     padding: 0 14px 0 18px;
-    border-bottom: 1px solid var(--border-subtle);
-    background: color-mix(in srgb, var(--bg-surface) 78%, transparent);
-    -webkit-backdrop-filter: var(--glass-blur);
-    backdrop-filter: var(--glass-blur);
+    border-bottom: none;
+    background: linear-gradient(180deg, rgba(13, 11, 12, 0.42) 0%, rgba(13, 11, 12, 0.12) 72%, transparent 100%);
     display: grid;
     grid-template-columns: 1fr auto 1fr;
     align-items: center;
     gap: 12px;
+    transition: background-color var(--dur-silk-base) var(--silk-ease);
+  }
+
+  .shell.list-tab .topbar {
+    background: color-mix(in srgb, var(--accent) 3%, rgba(13, 11, 12, 0.84));
   }
 
   /* В Jam-комнате поиск скрыт — окно контролов прижимается к правому краю */
@@ -7039,19 +7042,19 @@
     align-items: center;
     gap: 9px;
     padding: 6px 12px;
-    border-radius: 10px;
-    background: rgba(255, 255, 255, 0.04);
-    border: 1px solid rgba(255, 255, 255, 0.07);
+    border-radius: 12px;
+    background: color-mix(in srgb, var(--accent) 4%, rgba(255, 245, 242, 0.036));
+    border: 1px solid color-mix(in srgb, var(--accent) 10%, rgba(255, 240, 236, 0.05));
     color: var(--text-secondary);
     cursor: pointer;
     text-align: left;
-    transition: border-color 140ms ease, background-color 140ms ease;
+    transition: border-color var(--dur-silk-fast) var(--silk-ease), background-color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .top-search:hover,
   .top-search:focus-visible {
-    background: rgba(255, 255, 255, 0.065);
-    border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+    background: color-mix(in srgb, var(--accent) 8%, rgba(255, 245, 242, 0.055));
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
     outline: none;
   }
 
@@ -7075,9 +7078,9 @@
     font-size: 10px;
     font-weight: 600;
     color: var(--text-muted);
-    background: rgba(255, 255, 255, 0.06);
-    border: 1px solid rgba(255, 255, 255, 0.08);
-    border-radius: 5px;
+    background: rgba(255, 245, 242, 0.045);
+    border: 1px solid rgba(255, 240, 236, 0.065);
+    border-radius: 6px;
     padding: 1px 6px;
     pointer-events: none;
   }
@@ -7366,7 +7369,7 @@
   }
 
   .main-area.dock-pad {
-    padding-bottom: 92px;
+    padding-bottom: 104px;
   }
 
   .global-unauth-banner {
@@ -7430,11 +7433,12 @@
     height: 34px;
     width: clamp(236px, 21vw, 286px);
     padding: 0 8px 2px 5px;
-    border-radius: 10px;
-    border: none;
-    background: rgba(255, 245, 242, 0.042);
+    border-radius: 12px;
+    border: 1px solid color-mix(in srgb, var(--accent) 10%, rgba(255, 240, 236, 0.05));
+    background: color-mix(in srgb, var(--accent) 4%, rgba(255, 245, 242, 0.036));
     overflow: visible;
     flex-shrink: 0;
+    transition: border-color var(--dur-silk-fast) var(--silk-ease), background-color var(--dur-silk-fast) var(--silk-ease);
   }
 
   .tb-mini-track {

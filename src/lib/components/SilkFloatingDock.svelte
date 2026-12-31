@@ -157,23 +157,23 @@
       >
         <span class="dock-ico">
           {#if item.id === 'details'}
-            <Disc3 size={18} />
+            <Disc3 size={20} />
           {:else if item.id === 'trends'}
-            <Flame size={18} />
+            <Flame size={20} />
           {:else if item.id === 'library'}
-            <Library size={18} />
+            <Library size={20} />
           {:else if item.id === 'playlists'}
-            <ListMusic size={18} />
+            <ListMusic size={20} />
           {:else if item.id === 'profile'}
             {#if profile?.avatar_url}
               <img class="dock-avatar" src={profile.avatar_url} alt={profile.username} />
             {:else if profile}
               <span class="dock-initial">{profile.username.slice(0, 1).toUpperCase()}</span>
             {:else}
-              <User size={18} />
+              <User size={20} />
             {/if}
           {:else}
-            <Settings size={18} />
+            <Settings size={20} />
           {/if}
         </span>
       </button>
@@ -190,15 +190,16 @@
     z-index: 45;
     height: 58px;
     padding: 0 10px;
-    border-radius: 20px;
-    background: rgba(20, 16, 18, 0.88);
-    border: 1px solid var(--border-subtle);
+    border-radius: 24px;
+    background: color-mix(in srgb, var(--accent) 5%, rgba(19, 15, 17, 0.94));
+    border: none;
     box-shadow:
-      0 16px 42px rgba(0, 0, 0, 0.56),
-      inset 0 1px 0 rgba(255, 245, 242, 0.08);
+      0 18px 46px rgba(0, 0, 0, 0.6),
+      inset 0 1px 0 rgba(255, 245, 242, 0.07);
     display: flex;
     align-items: center;
     gap: 4px;
+    transition: background-color var(--dur-silk-base) var(--silk-ease);
   }
 
   .dock-active-pill {
@@ -206,9 +207,9 @@
     left: 0;
     top: 7px;
     height: 44px;
-    border-radius: 14px;
-    background: color-mix(in srgb, var(--accent) 16%, rgba(255, 245, 242, 0.03));
-    border: 1px solid color-mix(in srgb, var(--accent) 32%, transparent);
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 14%, rgba(255, 245, 242, 0.04));
+    border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
     pointer-events: none;
     transition:
       transform var(--dur-silk-base, 240ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1)),
@@ -230,14 +231,19 @@
     z-index: 1;
     width: 44px;
     height: 44px;
-    border-radius: 14px;
+    border-radius: 999px;
     border: none;
     background: transparent;
     color: var(--text-secondary);
     display: grid;
     place-items: center;
     cursor: pointer;
+    outline: none;
     transition: color var(--dur-silk-fast, 145ms) ease, transform var(--dur-silk-fast, 145ms) var(--ease-silk, cubic-bezier(0.22, 1, 0.36, 1));
+  }
+
+  .dock-btn:focus:not(:focus-visible) {
+    outline: none;
   }
 
   .dock-btn:hover {
@@ -256,27 +262,27 @@
 
   .dock-ico {
     position: relative;
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     display: grid;
     place-items: center;
   }
 
   .dock-avatar {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     object-fit: cover;
     border: 1px solid var(--border-strong);
   }
 
   .dock-initial {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     background: color-mix(in srgb, var(--accent) 22%, var(--bg-elevated));
     color: var(--text-primary);
-    font-size: 11px;
+    font-size: 11.5px;
     font-weight: 700;
     display: grid;
     place-items: center;
