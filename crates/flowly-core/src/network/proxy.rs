@@ -78,7 +78,9 @@ where
                 return Ok(resp);
             }
             Err(err) => {
-                if attempt < max_retries && (err.is_timeout() || err.is_connect()) {
+                if attempt < max_retries
+                    && (err.is_timeout() || err.is_connect() || err.is_request())
+                {
                     let delay_ms = 200 * (1u64 << attempt.min(3));
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(delay_ms)).await;

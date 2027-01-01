@@ -78,6 +78,7 @@ pub enum MixerCommand {
     SetMasterVolume(f32),
     SetMasterEq(MasterEqSettings),
     CancelTransition,
+    CompleteTransition,
     SchedulePrerenderTransition {
         from: DeckId,
         to: DeckId,
@@ -486,11 +487,58 @@ impl DualDeckCallbackState {
                     self.dsp.apply_master_eq(&settings);
                 }
                 MixerCommand::CancelTransition => {
+                    let to = self.clock.transition_to_deck();
+                    if to != self.clock.active_deck() {
+                        self.clock.deck(to).set_state(EngineState::Stopped);
+                        self.clock.deck(to).set_intended_playing(false);
+                    }
                     self.transition = PendingTransition::None;
                     self.prerender_pcm = None;
                     self.outgoing_tail_deck = None;
                     self.clock.set_crossfade_active(false);
                     self.clock.set_transition_phase(TransitionPhase::Cancelled);
+                    self.dsp.reset_deck_dsp(false);
+                    self.dsp.reset_deck_dsp(true);
+                    self.dsp.lock_deck_normalization(false, false);
+                    self.dsp.lock_deck_normalization(true, false);
+                    self.varispeed_a.reset();
+                    self.varispeed_b.reset();
+                    self.clock.deck(DeckId::A).set_tempo_ratio(1.0);
+                    self.clock.deck(DeckId::B).set_tempo_ratio(1.0);
+                }
+                MixerCommand::CompleteTransition => {
+                    let (from, to) = match &self.transition {
+                        PendingTransition::Crossfade { from, to, .. }
+                        | PendingTransition::Gapless { from, to, .. }
+                        | PendingTransition::RecipeCrossfade { from, to, .. }
+                        | PendingTransition::Prerendered { from, to, .. }
+                        | PendingTransition::ManualSkip { from, to, .. } => (*from, *to),
+                        PendingTransition::None => (
+                            self.clock.active_deck(),
+                            self.clock.transition_to_deck(),
+                        ),
+                    };
+                    self.transition = PendingTransition::None;
+                    self.prerender_pcm = None;
+                    self.outgoing_tail_deck = None;
+                    let from_playing = self.clock.deck(from).state() == EngineState::Playing;
+                    let to_dc = self.clock.deck(to);
+                    let should_play = from_playing
+                        || to_dc.state() == EngineState::Playing
+                        || to_dc.is_intended_playing();
+                    if from != to {
+                        self.clock.deck(from).set_state(EngineState::Stopped);
+                    }
+                    if should_play {
+                        if to_dc.state() != EngineState::Buffering {
+                            to_dc.set_state(EngineState::Playing);
+                        }
+                    } else if to_dc.state() == EngineState::Playing {
+                        to_dc.set_state(EngineState::Paused);
+                    }
+                    self.clock.set_active_deck(to);
+                    self.clock.set_crossfade_active(false);
+                    self.clock.set_transition_phase(TransitionPhase::Completed);
                     self.dsp.reset_deck_dsp(false);
                     self.dsp.reset_deck_dsp(true);
                     self.dsp.lock_deck_normalization(false, false);
@@ -632,6 +680,11 @@ impl DualDeckCallbackState {
             started,
         } = self.transition
         {
+            if self.clock.deck(from).state() == EngineState::Paused {
+                self.mix_scratch[..samples].fill(0.0);
+                self.finish_master_chain(samples, sample_rate, batch_frames);
+                return;
+            }
             if block_end_frame > start_output_frame {
                 if self.clock.deck(to).generation() != to_gen {
                     self.transition = PendingTransition::None;
@@ -735,6 +788,11 @@ impl DualDeckCallbackState {
             started,
         } = self.transition
         {
+            if self.clock.deck(from).state() == EngineState::Paused {
+                self.mix_scratch[..samples].fill(0.0);
+                self.finish_master_chain(samples, sample_rate, batch_frames);
+                return;
+            }
             if block_end_frame > start_output_frame {
                 let valid_gens = self.clock.deck(from).generation() == from_gen
                     && self.clock.deck(to).generation() == to_gen;
@@ -871,6 +929,11 @@ impl DualDeckCallbackState {
             started,
         } = self.transition
         {
+            if self.clock.deck(from).state() == EngineState::Paused {
+                self.mix_scratch[..samples].fill(0.0);
+                self.finish_master_chain(samples, sample_rate, batch_frames);
+                return;
+            }
             if block_end_frame > start_output_frame {
                 let valid_gens = self.clock.deck(from).generation() == from_gen
                     && self.clock.deck(to).generation() == to_gen;
@@ -1188,6 +1251,11 @@ impl DualDeckCallbackState {
             mut started,
         } = self.transition
         {
+            if self.clock.deck(from).state() == EngineState::Paused {
+                self.mix_scratch[..samples].fill(0.0);
+                self.finish_master_chain(samples, sample_rate, batch_frames);
+                return;
+            }
             if block_end_frame > start_output_frame {
                 let valid_gens = self.clock.deck(from).generation() == from_gen
                     && self.clock.deck(to).generation() == to_gen;
@@ -1239,6 +1307,9 @@ impl DualDeckCallbackState {
                             self.mix_scratch[pre_samples..pre_samples + copy_samples]
                                 .copy_from_slice(&pre_pcm[cursor..cursor + copy_samples]);
                         }
+                        self.clock
+                            .deck(to)
+                            .record_frames_consumed((copy_samples / 2) as u64);
                         cursor += copy_samples;
                     }
 
@@ -1323,7 +1394,9 @@ impl DualDeckCallbackState {
         let pos = self.clock.position_sec();
         self.fx_stage
             .process_interleaved(&mut self.mix_scratch[..samples], sample_rate, 2, pos);
-        self.clock.advance_output_frames(batch_frames as u64);
+        if self.clock.deck(self.clock.active_deck()).state() == EngineState::Playing {
+            self.clock.advance_output_frames(batch_frames as u64);
+        }
     }
 
     fn process_output_f32(&mut self, output: &mut [f32], device_channels: u16, sample_rate: u32) {

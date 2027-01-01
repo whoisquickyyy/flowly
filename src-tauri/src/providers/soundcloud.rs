@@ -8,6 +8,7 @@ use crate::models::{
 use crate::network::proxy::build_client;
 use crate::providers::{MusicProvider, ProviderError};
 
+#[derive(Clone)]
 pub struct SoundCloudProvider {
     proxy: ProxyConfig,
     client: Client,
@@ -51,6 +52,18 @@ impl SoundCloudProvider {
     pub fn reset_wave_session(&mut self) {
         self.wave_seeds.clear();
         self.wave_seen.clear();
+    }
+
+    pub fn wave_seeds_snapshot(&self) -> Vec<String> {
+        self.wave_seeds.clone()
+    }
+
+    pub fn take_wave_seen(&mut self) -> std::collections::HashSet<String> {
+        std::mem::take(&mut self.wave_seen)
+    }
+
+    pub fn replace_wave_seen(&mut self, seen: std::collections::HashSet<String>) {
+        self.wave_seen = seen;
     }
 
     pub fn sc_endpoint(&self, target: &str) -> String {

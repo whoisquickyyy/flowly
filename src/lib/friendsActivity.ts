@@ -17,6 +17,7 @@ export interface FriendActivityItem {
   artist: string | null;
   artwork: string | null;
   isPlaying: boolean;
+  isOnline?: boolean;
   updatedAt: string | null;
   lastPlayedAt: string | null;
 }
@@ -54,11 +55,21 @@ export function isFriendLive(item: Pick<FriendActivityItem, 'isPlaying' | 'updat
   return nowMs - ts <= LIVE_TTL_MS;
 }
 
+export function isFriendOnline(
+  item: Pick<FriendActivityItem, 'isOnline' | 'isPlaying' | 'updatedAt' | 'trackId'>,
+  nowMs = Date.now(),
+): boolean {
+  return Boolean(item.isOnline) || isFriendLive(item, nowMs);
+}
+
 export function sortFriendsActivity(items: FriendActivityItem[], nowMs = Date.now()): FriendActivityItem[] {
   return [...items].sort((a, b) => {
     const aLive = isFriendLive(a, nowMs) ? 1 : 0;
     const bLive = isFriendLive(b, nowMs) ? 1 : 0;
     if (aLive !== bLive) return bLive - aLive;
+    const aOnline = a.isOnline ? 1 : 0;
+    const bOnline = b.isOnline ? 1 : 0;
+    if (aOnline !== bOnline) return bOnline - aOnline;
     const aTs = Date.parse(a.lastPlayedAt || a.updatedAt || '') || 0;
     const bTs = Date.parse(b.lastPlayedAt || b.updatedAt || '') || 0;
     if (aTs !== bTs) return bTs - aTs;
@@ -133,6 +144,8 @@ export class FriendsActivityManager {
   private activeHeartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempt = 0;
   private msgRef = 1;
+  private joinRef: string | null = null;
+  private onlineUserIds = new Set<string>();
   private disposed = false;
   private rpcSupported = true;
   private lastPlayback: { track: Track | null; isPlaying: boolean } = { track: null, isPlaying: false };
@@ -200,6 +213,7 @@ export class FriendsActivityManager {
       this.disconnectRealtime();
       this.stopActiveHeartbeat();
       this.lastSentKey = '';
+      this.onlineUserIds.clear();
       if (!session) {
         this.friends = [];
         this.onFriendsChange?.(this.friends);
@@ -213,7 +227,27 @@ export class FriendsActivityManager {
         void this.clearLegacyNowPlaying(session).catch(() => {});
       }
       await this.refreshFriends();
-      this.connectRealtime();
+      if (this.ws && this.ws.readyState === 1 && tokenChanged && prevUid === nextUid) {
+        this.ws.send(
+          JSON.stringify({
+            topic: 'realtime:public:friends_activity',
+            event: 'access_token',
+            payload: { access_token: session.access_token },
+            ref: String(this.msgRef++),
+          }),
+        );
+      } else {
+        this.connectRealtime();
+      }
+      // Если воспроизведение началось до завершения restoreSession(), догоняем статус на сервере
+      if (this.lastPlayback.track) {
+        this.lastSentKey = '';
+        await this.notifyPlaybackEvent({
+          reason: 'heartbeat',
+          track: this.lastPlayback.track,
+          isPlaying: this.lastPlayback.isPlaying,
+        });
+      }
     }
   }
 
@@ -225,6 +259,39 @@ export class FriendsActivityManager {
     this.privacy = normalized;
     this.saveLocalPrivacy(normalized);
     this.onPrivacyChange?.(this.getPrivacy());
+
+    if (!normalized.shareNowPlaying && !normalized.shareLastTrack) {
+      if (this.ws && this.ws.readyState === 1) {
+        try {
+          this.ws.send(
+            JSON.stringify({
+              topic: 'realtime:public:friends_activity',
+              event: 'presence',
+              payload: { type: 'untrack', event: 'untrack' },
+              ref: String(this.msgRef++),
+            }),
+          );
+        } catch {}
+      }
+    } else if (this.ws && this.ws.readyState === 1 && this.session) {
+      try {
+        this.ws.send(
+          JSON.stringify({
+            topic: 'realtime:public:friends_activity',
+            event: 'presence',
+            payload: {
+              type: 'track',
+              event: 'track',
+              payload: {
+                user_id: this.session.user.id,
+                online_at: new Date().toISOString(),
+              },
+            },
+            ref: String(this.msgRef++),
+          }),
+        );
+      } catch {}
+    }
 
     if (!normalized.shareNowPlaying) {
       this.stopActiveHeartbeat();
@@ -325,6 +392,7 @@ export class FriendsActivityManager {
               artist: r.artist ?? null,
               artwork: sanitizePublicArtwork(r.artwork),
               isPlaying: Boolean(r.is_playing),
+              isOnline: this.onlineUserIds.has(r.user_id),
               updatedAt: r.updated_at ?? null,
               lastPlayedAt: r.last_played_at ?? null,
             })),
@@ -357,6 +425,7 @@ export class FriendsActivityManager {
           artist: e.profile.now_playing?.artist ?? null,
           artwork: sanitizePublicArtwork(e.profile.now_playing?.artwork),
           isPlaying: false,
+          isOnline: this.onlineUserIds.has(e.profile.id),
           updatedAt: e.profile.now_playing_at ?? null,
           lastPlayedAt: e.profile.now_playing_at ?? null,
         })),
@@ -439,6 +508,7 @@ export class FriendsActivityManager {
         if (this.ws !== ws || !this.session) return;
         this.reconnectAttempt = 0;
         const ref = String(this.msgRef++);
+        this.joinRef = ref;
         ws.send(
           JSON.stringify({
             topic: 'realtime:public:friends_activity',
@@ -446,7 +516,7 @@ export class FriendsActivityManager {
             payload: {
               config: {
                 broadcast: { self: false },
-                presence: { key: '' },
+                presence: { key: this.session.user.id },
                 postgres_changes: [{ event: '*', schema: 'public', table: 'friends_activity' }],
               },
               access_token: this.session.access_token,
@@ -462,17 +532,66 @@ export class FriendsActivityManager {
         try {
           const msg = JSON.parse(ev.data) as {
             event?: string;
+            ref?: string;
             payload?: {
+              status?: string;
+              joins?: Record<string, unknown>;
+              leaves?: Record<string, unknown>;
               data?: {
                 type?: string;
                 record?: Record<string, unknown>;
                 old_record?: Record<string, unknown>;
               };
+              [key: string]: unknown;
             };
           };
           if (msg.event === 'postgres_changes' && msg.payload?.data) {
             this.handleRealtimeChange(msg.payload.data);
+          } else if (msg.event === 'presence_state' && msg.payload) {
+            const nextOnline = new Set<string>();
+            for (const key of Object.keys(msg.payload)) {
+              if (key) nextOnline.add(key);
+            }
+            this.onlineUserIds = nextOnline;
+            this.applyPresenceToFriends();
+          } else if (msg.event === 'presence_diff' && msg.payload) {
+            const joins = msg.payload.joins;
+            const leaves = msg.payload.leaves;
+            if (joins && typeof joins === 'object') {
+              for (const key of Object.keys(joins)) {
+                if (key) this.onlineUserIds.add(key);
+              }
+            }
+            if (leaves && typeof leaves === 'object') {
+              for (const key of Object.keys(leaves)) {
+                this.onlineUserIds.delete(key);
+              }
+            }
+            this.applyPresenceToFriends();
           } else if (msg.event === 'phx_reply') {
+            if (
+              msg.ref &&
+              msg.ref === this.joinRef &&
+              msg.payload?.status === 'ok' &&
+              this.session &&
+              (this.privacy.shareNowPlaying || this.privacy.shareLastTrack)
+            ) {
+              ws.send(
+                JSON.stringify({
+                  topic: 'realtime:public:friends_activity',
+                  event: 'presence',
+                  payload: {
+                    type: 'track',
+                    event: 'track',
+                    payload: {
+                      user_id: this.session.user.id,
+                      online_at: new Date().toISOString(),
+                    },
+                  },
+                  ref: String(this.msgRef++),
+                }),
+              );
+            }
             void this.refreshFriends();
           }
         } catch {}
@@ -530,6 +649,7 @@ export class FriendsActivityManager {
       artist: (rec.artist as string | null) ?? null,
       artwork: sanitizePublicArtwork((rec.artwork as string | null) ?? null),
       isPlaying: Boolean(rec.is_playing),
+      isOnline: this.onlineUserIds.has(uid),
       updatedAt: (rec.updated_at as string | null) ?? null,
       lastPlayedAt: (rec.last_played_at as string | null) ?? this.friends[idx].lastPlayedAt,
     };
@@ -537,6 +657,35 @@ export class FriendsActivityManager {
     next[idx] = updated;
     this.friends = sortFriendsActivity(next);
     this.onFriendsChange?.(this.friends);
+  }
+
+  private applyPresenceToFriends(): void {
+    if (!this.friends.length) return;
+    this.friends = sortFriendsActivity(
+      this.friends.map((f) => ({
+        ...f,
+        isOnline: this.onlineUserIds.has(f.userId),
+      })),
+    );
+    this.onFriendsChange?.(this.friends);
+  }
+
+  async handleNetworkOrWake(): Promise<void> {
+    if (this.disposed || !this.session) return;
+    this.reconnectAttempt = 0;
+    if (!this.ws || this.ws.readyState !== 1) {
+      this.disconnectRealtime();
+      this.connectRealtime();
+    }
+    await this.refreshFriends();
+    if (this.lastPlayback.track && this.lastPlayback.isPlaying) {
+      this.lastSentKey = '';
+      await this.notifyPlaybackEvent({
+        reason: 'heartbeat',
+        track: this.lastPlayback.track,
+        isPlaying: true,
+      });
+    }
   }
 
   private startWsHeartbeat(): void {

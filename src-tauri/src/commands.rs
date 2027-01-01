@@ -8,7 +8,7 @@ use crate::models::{
     ProxyMode, RepeatMode, SourceKind, SourceStatus, Track,
 };
 use crate::player::AppState;
-use crate::providers::MusicProvider;
+use crate::providers::{MusicProvider, ProviderRegistry};
 
 /// Запас до истечения access_token, за который начинаем обновлять (3 мин)
 const SC_TOKEN_REFRESH_MARGIN_SECS: u64 = 180;
@@ -464,9 +464,21 @@ async fn play_track_inner_with_order(
     }
     *state.current_play_id.write().await = Some(flowly_core::providers::yandex::new_play_id());
     if track.source != SourceKind::Local {
-        let registry = state.registry.read().await;
-        if let Ok(Some(url)) = registry.resolve_playback_url(track.source, &track.id).await {
-            track.playback_url = Some(url);
+        for attempt in 0..2 {
+            if req_seq != state.playback_request_seq.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(state.player.read().await.clone());
+            }
+            let resolved =
+                ProviderRegistry::resolve_playback_url_lockfree(&state.registry, track.source, &track.id).await;
+            if let Ok(Some(url)) = resolved {
+                if !url.trim().is_empty() {
+                    track.playback_url = Some(url);
+                    break;
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
         }
     }
     if req_seq != state.playback_request_seq.load(std::sync::atomic::Ordering::SeqCst) {
@@ -871,8 +883,9 @@ pub async fn toggle_playback(state: State<'_, AppState>) -> Result<PlayerState, 
     if need_resolve {
         let target = { state.player.read().await.current_track.clone() };
         if let Some(tr) = target {
-            let registry = state.registry.read().await;
-            if let Ok(Some(url)) = registry.resolve_playback_url(tr.source, &tr.id).await {
+            if let Ok(Some(url)) =
+                ProviderRegistry::resolve_playback_url_lockfree(&state.registry, tr.source, &tr.id).await
+            {
                 let mut player = state.player.write().await;
                 if let Some(ref mut cur) = player.current_track {
                     if cur.id == tr.id {
@@ -1632,6 +1645,12 @@ pub async fn next_track(
         let mut maybe_next_track: Option<Track> = None;
         let mut outgoing_for_bg_analysis: Option<Track> = None;
         let mut ended_queue = false;
+        let mut rollback_snap: Option<(
+            PlayerState,
+            Option<flowly_core::smart_queue::timeline::PlaybackTimeline>,
+            Vec<Track>,
+            u64,
+        )> = None;
         {
             let mut player = state.player.write().await;
             if player.queue.is_empty() {
@@ -1639,6 +1658,9 @@ pub async fn next_track(
             }
             let mut tl_guard = state.timeline.write().await;
             if let Some(ref mut tl) = *tl_guard {
+                let player_snap = player.clone();
+                let tl_snap = Some(tl.clone());
+                let hist_snap = state.play_history.read().await.clone();
                 tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
                 let finished = !manual.unwrap_or(false);
                 if let Some(next_entry) = tl.next(finished).cloned() {
@@ -1683,6 +1705,9 @@ pub async fn next_track(
                         .iter()
                         .find(|t| t.id == next_entry.track_id)
                         .cloned();
+                    if maybe_next_track.is_some() {
+                        rollback_snap = Some((player_snap, tl_snap, hist_snap, player.queue_revision));
+                    }
                 } else {
                     player.is_playing = false;
                     ended_queue = true;
@@ -1708,7 +1733,35 @@ pub async fn next_track(
             return Ok(state.player.read().await.clone());
         }
         if let Some(next_item) = maybe_next_track {
-            return play_track_inner(&state, next_item, None, false, None).await;
+            let res = play_track_inner(&state, next_item.clone(), None, false, None).await;
+            let should_rollback = match &res {
+                Err(_) => true,
+                Ok(st) => st.current_track.as_ref().map(|t| t.id.as_str()) != Some(next_item.id.as_str()),
+            };
+            if should_rollback {
+                if let Some((player_snap, tl_snap, hist_snap, mutated_rev)) = rollback_snap {
+                    let mut p = state.player.write().await;
+                    if p.queue_revision == mutated_rev {
+                        *p = player_snap;
+                        *state.timeline.write().await = tl_snap;
+                        *state.play_history.write().await = hist_snap;
+                    }
+                }
+                if let Ok(_) = res {
+                    return Ok(state.player.read().await.clone());
+                }
+            }
+            return res;
+        }
+    }
+
+    if !manual.unwrap_or(false) && {
+        let player = state.player.read().await;
+        player.repeat == RepeatMode::One && player.current_track.is_some()
+    } {
+        let curr = state.player.read().await.current_track.clone();
+        if let Some(track) = curr {
+            return play_track_inner(&state, track, None, false, None).await;
         }
     }
 
@@ -1724,25 +1777,56 @@ pub async fn next_track(
         if player.shuffle && !wave_on && player.queue.len() > 1 {
             None
         } else {
-            pick_next_index_no_shuffle(curr_idx, player.queue.len(), player.repeat, wave_on)
-                .map(|idx| player.queue[idx].clone())
+            let picked = pick_next_index_no_shuffle(curr_idx, player.queue.len(), player.repeat, wave_on)
+                .map(|idx| player.queue[idx].clone());
+            if let Some(ref next_item) = picked {
+                if let Some(curr) = player.current_track.clone() {
+                    let mut hist = state.play_history.write().await;
+                    if hist.last().map(|t| &t.id) != Some(&curr.id) {
+                        hist.push(curr);
+                        if hist.len() > 100 {
+                            hist.remove(0);
+                        }
+                    }
+                }
+                player.current_track = Some(next_item.clone());
+            }
+            picked
         }
     };
 
     if let Some(next_item) = immediate_next {
-        {
-            let player = state.player.read().await;
-            if let Some(curr) = player.current_track.clone() {
-                let mut hist = state.play_history.write().await;
-                if hist.last().map(|t| &t.id) != Some(&curr.id) {
-                    hist.push(curr);
-                    if hist.len() > 100 {
-                        hist.remove(0);
-                    }
-                }
+        let first_err = match play_track_inner(&state, next_item.clone(), None, false, None).await {
+            Ok(st) => return Ok(st),
+            Err(e) => e,
+        };
+        let wave_on = *state.wave_active.read().await;
+        if !wave_on {
+            return Err(first_err);
+        }
+        // В Моей волне при сбое одного трека пробуем до 2 следующих в очереди, не останавливая волну
+        let mut last_err = first_err;
+        let mut failed_id = next_item.id;
+        for _ in 0..2 {
+            let candidate = {
+                let player = state.player.read().await;
+                let failed_idx = player.queue.iter().position(|t| t.id == failed_id);
+                pick_next_index_no_shuffle(failed_idx, player.queue.len(), player.repeat, true)
+                    .map(|idx| player.queue[idx].clone())
+            };
+            let Some(cand) = candidate else {
+                break;
+            };
+            if cand.id == failed_id {
+                break;
+            }
+            failed_id = cand.id.clone();
+            match play_track_inner(&state, cand, None, false, None).await {
+                Ok(st) => return Ok(st),
+                Err(e) => last_err = e,
             }
         }
-        return play_track_inner(&state, next_item, None, false, None).await;
+        return Err(last_err);
     }
 
     // Если дошли до конца очереди Волны (или шафл), подкачиваем следующий батч и продолжаем
@@ -1809,10 +1893,17 @@ pub async fn prev_track(state: State<'_, AppState>) -> Result<PlayerState, Strin
     let wave_on = *state.wave_active.read().await;
     if !wave_on {
         let mut prev_from_tl: Option<Track> = None;
+        let mut rollback_snap: Option<(
+            PlayerState,
+            Option<flowly_core::smart_queue::timeline::PlaybackTimeline>,
+            u64,
+        )> = None;
         {
             let mut player = state.player.write().await;
             let mut tl_guard = state.timeline.write().await;
             if let Some(ref mut tl) = *tl_guard {
+                let player_snap = player.clone();
+                let tl_snap = Some(tl.clone());
                 if let Some(prev_entry) = tl.previous().cloned() {
                     crate::smart_timeline::sync_player_from_timeline(
                         &mut player,
@@ -1824,11 +1915,31 @@ pub async fn prev_track(state: State<'_, AppState>) -> Result<PlayerState, Strin
                         .iter()
                         .find(|t| t.id == prev_entry.track_id)
                         .cloned();
+                    if prev_from_tl.is_some() {
+                        rollback_snap = Some((player_snap, tl_snap, player.queue_revision));
+                    }
                 }
             }
         }
         if let Some(prev) = prev_from_tl {
-            return play_track_inner(&state, prev, None, false, None).await;
+            let res = play_track_inner(&state, prev.clone(), None, false, None).await;
+            let should_rollback = match &res {
+                Err(_) => true,
+                Ok(st) => st.current_track.as_ref().map(|t| t.id.as_str()) != Some(prev.id.as_str()),
+            };
+            if should_rollback {
+                if let Some((player_snap, tl_snap, mutated_rev)) = rollback_snap {
+                    let mut p = state.player.write().await;
+                    if p.queue_revision == mutated_rev {
+                        *p = player_snap;
+                        *state.timeline.write().await = tl_snap;
+                    }
+                }
+                if res.is_ok() {
+                    return Ok(state.player.read().await.clone());
+                }
+            }
+            return res;
         }
     }
 
@@ -1967,11 +2078,29 @@ pub async fn update_queue(
     let (snapshot, tl_to_save) = {
         let mut player = state.player.write().await;
         player.queue = queue;
+        if player.queue.is_empty() {
+            player.current_track = None;
+            player.current_queue_entry_id = None;
+            player.is_playing = false;
+        } else if let Some(ref cur) = player.current_track {
+            if !player.queue.iter().any(|t| t.id == cur.id) {
+                if wave_on {
+                    player.current_queue_entry_id = None;
+                } else {
+                    player.current_track = None;
+                    player.current_queue_entry_id = None;
+                    player.is_playing = false;
+                }
+            }
+        }
         if !wave_on {
             let ids: Vec<String> = player.queue.iter().map(|t| t.id.clone()).collect();
             let cur_id = player.current_track.as_ref().map(|t| t.id.clone());
             let mut tl_guard = state.timeline.write().await;
-            if let Some(ref mut tl) = *tl_guard {
+            if player.queue.is_empty() {
+                *tl_guard = None;
+                sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
+            } else if let Some(ref mut tl) = *tl_guard {
                 tl.repeat_mode = crate::smart_timeline::to_timeline_repeat(player.repeat);
                 tl.reconcile_queue_order(&ids, cur_id.as_deref());
                 crate::smart_timeline::sync_player_from_timeline(
@@ -2755,16 +2884,6 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
             bag.retain(|id| id != &tid);
             player.shuffle_order = bag.iter().rev().cloned().collect();
         }
-        if !is_wave {
-            if let Some(ref mut tl) = *state.timeline.write().await {
-                let _ = tl.remove_track_id(&tid);
-                crate::smart_timeline::sync_player_from_timeline(
-                    &mut player,
-                    tl,
-                    &state.queue_entry_seq,
-                );
-            }
-        }
         let next_item = if is_cur {
             let next_idx = match removed_idx {
                 Some(i) if i < player.queue.len() => Some(i),
@@ -2780,6 +2899,24 @@ pub async fn dislike_track(state: State<'_, AppState>, track: Track) -> Result<P
         } else {
             None
         };
+        if !is_wave {
+            if let Some(ref mut tl) = *state.timeline.write().await {
+                let _ = tl.remove_track_id(&tid);
+                if !(is_cur && player.repeat == RepeatMode::Off && next_item.is_none()) {
+                    crate::smart_timeline::sync_player_from_timeline(
+                        &mut player,
+                        tl,
+                        &state.queue_entry_seq,
+                    );
+                } else {
+                    player.current_queue_entry_id = None;
+                    if player.queue.is_empty() {
+                        player.current_track = None;
+                    }
+                    sync_queue_entries_and_bump_revision(&mut player, &state.queue_entry_seq, false);
+                }
+            }
+        }
         (is_cur, next_item, removed_idx.map(|i| i + 1))
     };
 
@@ -2912,6 +3049,7 @@ pub async fn start_my_wave(
     {
         let mut player = state.player.write().await;
         player.shuffle = false;
+        player.order_mode = crate::models::PlaybackOrderMode::Original;
         player.shuffle_order.clear();
         player.repeat = RepeatMode::Off;
     }
@@ -2925,6 +3063,7 @@ pub async fn start_my_wave(
     )
     .await?;
     res.shuffle = false;
+    res.order_mode = crate::models::PlaybackOrderMode::Original;
     res.shuffle_order.clear();
     res.repeat = RepeatMode::Off;
     {
@@ -3390,6 +3529,8 @@ pub async fn preload_next_track(state: State<'_, AppState>) -> Result<Option<Tra
                     }
                 }
             }
+        } else if player.repeat == RepeatMode::One {
+            player.current_track.clone()
         } else {
             let curr_id = player.current_track.as_ref().map(|c| c.id.as_str());
             let curr_idx = curr_id.and_then(|id| player.queue.iter().position(|t| t.id == id));
@@ -3411,9 +3552,18 @@ pub async fn preload_next_track(state: State<'_, AppState>) -> Result<Option<Tra
         return Ok(None);
     };
     if track.source != SourceKind::Local {
-        let registry = state.registry.read().await;
-        if let Ok(Some(url)) = registry.resolve_playback_url(track.source, &track.id).await {
-            track.playback_url = Some(url);
+        for attempt in 0..2 {
+            let resolved =
+                ProviderRegistry::resolve_playback_url_lockfree(&state.registry, track.source, &track.id).await;
+            if let Ok(Some(url)) = resolved {
+                if !url.trim().is_empty() {
+                    track.playback_url = Some(url);
+                    break;
+                }
+            }
+            if attempt == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            }
         }
     }
     {
@@ -3660,9 +3810,7 @@ pub async fn revalidate_playback_url(
     if track.source == SourceKind::Local {
         return Ok(track.playback_url);
     }
-    let registry = state.registry.read().await;
-    registry
-        .resolve_playback_url(track.source, &track.id)
+    ProviderRegistry::resolve_playback_url_lockfree(&state.registry, track.source, &track.id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -3723,12 +3871,9 @@ pub async fn warm_up_next_tracks(
         if track.source != SourceKind::SoundCloud {
             continue;
         }
-        let url = {
-            let registry = state.registry.read().await;
-            match registry.resolve_playback_url(track.source, &track.id).await {
-                Ok(Some(u)) => u,
-                _ => continue,
-            }
+        let url = match ProviderRegistry::resolve_playback_url_lockfree(&state.registry, track.source, &track.id).await {
+            Ok(Some(u)) => u,
+            _ => continue,
         };
         if !url.to_lowercase().contains("m3u8") {
             continue;
@@ -3877,8 +4022,9 @@ async fn fill_missing_playback_url(state: &AppState, track: &mut Track) {
         }
     }
     if track.playback_url.is_none() && track.source != SourceKind::Local {
-        let registry = state.registry.read().await;
-        if let Ok(Some(url)) = registry.resolve_playback_url(track.source, &track.id).await {
+        if let Ok(Some(url)) =
+            ProviderRegistry::resolve_playback_url_lockfree(&state.registry, track.source, &track.id).await
+        {
             track.playback_url = Some(url);
         }
     }
@@ -4805,13 +4951,17 @@ pub async fn run_network_diagnostics() -> Vec<NetCheckItem> {
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(4))
         .timeout(std::time::Duration::from_secs(5))
+        .http1_only()
+        .no_proxy()
         .dns_resolver(crate::network::proxy::shared_doh())
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
     let targets = [
         ("Яндекс Музыка API", "api.music.yandex.net", "https://api.music.yandex.net/account/status"),
+        ("Яндекс OAuth", "oauth.yandex.ru", "https://oauth.yandex.ru"),
         ("Яндекс CDN (обложки)", "avatars.yandex.net", "https://avatars.yandex.net"),
+        ("Flowly Auth (Supabase)", "vgdypuwsofnunubthwhr.supabase.co", "https://vgdypuwsofnunubthwhr.supabase.co/auth/v1/health"),
         ("DoH Cloudflare (1.1.1.1)", "1.1.1.1", "https://1.1.1.1/dns-query?name=api.music.yandex.net&type=A"),
         ("DoH Google (8.8.8.8)", "8.8.8.8", "https://8.8.8.8"),
     ];
@@ -4844,6 +4994,114 @@ pub async fn run_network_diagnostics() -> Vec<NetCheckItem> {
         });
     }
     futures_util::future::join_all(futs).await
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupabaseHttpProxyResponse {
+    pub status: u16,
+    pub body: String,
+}
+
+#[tauri::command]
+pub async fn supabase_http_proxy(
+    url: String,
+    method: String,
+    headers: std::collections::HashMap<String, String>,
+    body: Option<String>,
+) -> Result<SupabaseHttpProxyResponse, String> {
+    const MAX_REQ_BYTES: usize = 1024 * 1024;
+    const MAX_RESP_BYTES: usize = 4 * 1024 * 1024;
+
+    let parsed = url::Url::parse(&url).map_err(|_| "Некорректный URL".to_string())?;
+    let path = parsed.path();
+    if parsed.scheme() != "https"
+        || parsed.host_str() != Some("vgdypuwsofnunubthwhr.supabase.co")
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || path.contains("..")
+        || !(path.starts_with("/auth/v1/") || path.starts_with("/rest/v1/"))
+    {
+        return Err("Недопустимый URL для прокси авторизации".to_string());
+    }
+
+    let req_method = match method.trim().to_uppercase().as_str() {
+        "GET" => reqwest::Method::GET,
+        "POST" => reqwest::Method::POST,
+        "PUT" => reqwest::Method::PUT,
+        "PATCH" => reqwest::Method::PATCH,
+        "DELETE" => reqwest::Method::DELETE,
+        "HEAD" => reqwest::Method::HEAD,
+        _ => return Err("Недопустимый HTTP-метод".to_string()),
+    };
+
+    if let Some(ref b) = body {
+        if b.len() > MAX_REQ_BYTES {
+            return Err("Превышен допустимый размер тела запроса".to_string());
+        }
+    }
+
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .connect_timeout(std::time::Duration::from_secs(10))
+        .http1_only()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .dns_resolver(crate::network::proxy::shared_doh())
+        .user_agent("FlowlyMusicPlayer/0.1.0")
+        .build()
+        .map_err(|_| "Ошибка сборки HTTP-клиента".to_string())?;
+
+    let mut req = client.request(req_method, parsed);
+    for (k, v) in headers {
+        let kl = k.trim().to_ascii_lowercase();
+        let allowed = matches!(
+            kl.as_str(),
+            "apikey"
+                | "authorization"
+                | "content-type"
+                | "accept"
+                | "prefer"
+                | "range"
+                | "x-client-info"
+        );
+        if !allowed {
+            continue;
+        }
+        if let (Ok(hk), Ok(hv)) = (
+            reqwest::header::HeaderName::from_bytes(kl.as_bytes()),
+            reqwest::header::HeaderValue::from_str(&v),
+        ) {
+            req = req.header(hk, hv);
+        }
+    }
+    if let Some(b) = body {
+        req = req.body(b);
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Сетевая ошибка (DNS/TLS): {}", e.without_url()))?;
+    let status = resp.status().as_u16();
+    if let Some(len) = resp.content_length() {
+        if len > MAX_RESP_BYTES as u64 {
+            return Err("Превышен допустимый размер ответа сервера".to_string());
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Ошибка чтения ответа: {}", e.without_url()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_RESP_BYTES {
+            return Err("Превышен допустимый размер ответа сервера".to_string());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    Ok(SupabaseHttpProxyResponse { status, body: text })
 }
 
 #[derive(serde::Serialize)]
@@ -5050,10 +5308,11 @@ pub async fn cache_liked_tracks(state: State<'_, AppState>) -> Result<(usize, us
         if tr.source == SourceKind::Local {
             continue;
         }
-        let url_opt = {
-            let reg = state.registry.read().await;
-            reg.resolve_playback_url(tr.source, &tr.id).await.ok().flatten()
-        };
+        let url_opt =
+            ProviderRegistry::resolve_playback_url_lockfree(&state.registry, tr.source, &tr.id)
+                .await
+                .ok()
+                .flatten();
         let Some(url) = url_opt else { continue };
         if !url.starts_with("http") {
             continue;
@@ -5520,6 +5779,21 @@ pub async fn native_audio_cancel_transition(state: State<'_, AppState>) -> Resul
     let mut ctrl = state.native_audio.lock().await;
     ctrl.cancel_transition();
     Ok(())
+}
+
+#[tauri::command]
+pub async fn native_audio_complete_transition_and_seek(
+    state: State<'_, AppState>,
+    position_sec: f64,
+) -> Result<crate::native_audio::NativeAudioDiagnostics, String> {
+    let ctrl_arc = std::sync::Arc::clone(&state.native_audio);
+    tokio::task::spawn_blocking(move || {
+        let mut ctrl = ctrl_arc.blocking_lock();
+        ctrl.complete_transition_and_seek(position_sec)?;
+        Ok(ctrl.diagnostics())
+    })
+    .await
+    .map_err(|e| format!("native audio task join error: {e}"))?
 }
 
 #[tauri::command]

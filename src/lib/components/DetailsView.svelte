@@ -44,6 +44,7 @@
   import {
     formatRelativeListenTime,
     isFriendLive,
+    isFriendOnline,
     type FriendActivityItem,
   } from '../friendsActivity';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -2080,12 +2081,13 @@
               <div class="silk-friends-list">
                 {#each visibleFriends as friend (friend.userId)}
                   {@const live = isFriendLive(friend)}
+                  {@const online = isFriendOnline(friend)}
                   {@const hasTrack = Boolean(friend.trackId && friend.title)}
                   <div class="silk-friend-row" class:live>
                     <button
                       type="button"
                       class="silk-friend-ava"
-                      class:live
+                      class:live={live || online}
                       onclick={() => onOpenFriendProfile(friend.userId)}
                       title={`Открыть профиль ${friend.username}`}
                     >
@@ -2094,7 +2096,7 @@
                       {:else}
                         <span>{friend.username.slice(0, 1).toUpperCase()}</span>
                       {/if}
-                      {#if live}
+                      {#if live || online}
                         <i class="silk-friend-dot" aria-hidden="true"></i>
                       {/if}
                     </button>
@@ -2121,6 +2123,8 @@
                         </span>
                         {#if hasTrack}
                           <span class="silk-friend-song">{friend.title} · {friend.artist}</span>
+                        {:else if online}
+                          <span class="silk-friend-song">В сети</span>
                         {:else}
                           <span class="silk-friend-song muted">Не в сети</span>
                         {/if}

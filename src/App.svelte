@@ -1244,7 +1244,8 @@
         }
         if (!nativeMidpointClockApplied && nextP >= 0.5) {
           nativeMidpointClockApplied = true;
-          const cueFallback = Math.max(0, pendingHybridPlan?.inStartSourceSec ?? 0);
+          const activePlan = hybridPlanSlots.executingPlan?.plan ?? pendingHybridPlan;
+          const cueFallback = Math.max(0, activePlan?.inStartSourceSec ?? 0);
           nativeClockAnchorPosSec = cueFallback + nextP * nativeTransDurationSec;
           nativeClockAnchorPerfMs = performance.now();
         }
@@ -1539,6 +1540,7 @@
   // и переключением activeDeck в эффекте давал повторный handleNext (двойной скип).
   let advanceInFlight = false;
   let preloadedForTrackId: string | null = null;
+  let webPreloadInFlightForId = '';
   let audioProxyPort = $state(0);
   let likePulse = $state(0);
   // Живой анализ BPM/тональности: после ~11с прослушивания трека кэш получает
@@ -2100,9 +2102,31 @@
   }
 
   function updateMixConfig(next: MixConfig) {
-    mixConfig = { ...next, preset: normalizeMixPreset(next.preset) };
+    const normalized = { ...next, preset: normalizeMixPreset(next.preset) };
+    mixConfig = normalized;
     if (typeof localStorage !== 'undefined') {
       localStorage.setItem('flowly_mix_config', JSON.stringify(next));
+    }
+    if (!normalized.enabled) {
+      clearHybridTriggerTimer('mode_change');
+      clearHybridPrerenderState();
+      hybridPlanSlots = {
+        ...cancelPendingTransition(hybridPlanSlots, 'mode_change'),
+        executingPlan: null,
+        planPhase: 'idle',
+      };
+      pendingHybridPlan = null;
+      if (audioEngineBackend === 'native') {
+        const wasActive =
+          nativeTransitionPhase === 'Scheduled' ||
+          nativeTransitionPhase === 'Mixing' ||
+          Boolean(nativeArmedFromTrackId);
+        clearNativeArmedTransition();
+        if (wasActive) {
+          void api.nativeAudioCancelTransition();
+        }
+      }
+      resetVisualTransition();
     }
   }
 
@@ -2676,7 +2700,26 @@
   $effect(() => {
     const tr = player.current_track;
     const playing = player.is_playing;
-    if (!tr) return;
+    if (!tr) {
+      api.updateSmtcState({
+        title: '',
+        artist: '',
+        album: '',
+        coverUrl: null,
+        durationSec: 0,
+        playing: false,
+        positionSec: 0,
+      });
+      if (typeof navigator !== 'undefined' && 'mediaSession' in navigator) {
+        try {
+          navigator.mediaSession.metadata = null;
+          navigator.mediaSession.playbackState = 'none';
+        } catch {
+          // ignore
+        }
+      }
+      return;
+    }
     const formattedTitle = formatTrackTitle(tr);
     const posSec = untrack(() => player.position_sec || 0);
     api.updateSmtcState({
@@ -2708,6 +2751,8 @@
   let mountStallWatchdog: ReturnType<typeof setInterval> | null = null;
   let mountAnalyzeTimer: ReturnType<typeof setInterval> | null = null;
   let mountActTimer: ReturnType<typeof setInterval> | null = null;
+  let mountJwtTimer: ReturnType<typeof setInterval> | null = null;
+  let mountOnVisibilityChange: (() => void) | null = null;
   let mountOnOnline: (() => void) | null = null;
   let mountOnOffline: (() => void) | null = null;
   let mountOnCollectionPalette: ((e: Event) => void) | null = null;
@@ -2719,6 +2764,8 @@
     if (mountStallWatchdog) clearInterval(mountStallWatchdog);
     if (mountAnalyzeTimer) clearInterval(mountAnalyzeTimer);
     if (mountActTimer) clearInterval(mountActTimer);
+    if (mountJwtTimer) clearInterval(mountJwtTimer);
+    if (mountOnVisibilityChange) document.removeEventListener('visibilitychange', mountOnVisibilityChange);
     if (mountOnOnline) window.removeEventListener('online', mountOnOnline);
     if (mountOnOffline) window.removeEventListener('offline', mountOnOffline);
     if (mountOnCollectionPalette) window.removeEventListener('flowly:collection-palette', mountOnCollectionPalette);
@@ -3076,17 +3123,41 @@
     mountStallWatchdog = stallWatchdog;
     mountAnalyzeTimer = analyzeTimer;
 
+    const syncAuthAndSocialOnWake = async () => {
+      if (!sbSession) return;
+      const fresh = await sb.ensureFreshSession(sbSession);
+      if (fresh !== sbSession) {
+        sbSession = fresh;
+      }
+      if (fresh) {
+        await friendsActivityMgr.handleNetworkOrWake();
+      }
+    };
     mountOnOnline = () => {
       isOffline = false;
+      void syncAuthAndSocialOnWake();
     };
     mountOnOffline = () => {
       isOffline = true;
     };
     window.addEventListener('online', mountOnOnline);
     window.addEventListener('offline', mountOnOffline);
+    mountOnVisibilityChange = () => {
+      if (!document.hidden) {
+        void syncAuthAndSocialOnWake();
+      }
+    };
+    document.addEventListener('visibilitychange', mountOnVisibilityChange);
+    mountJwtTimer = setInterval(() => {
+      if (sbSession) {
+        void sb.ensureFreshSession(sbSession).then((fresh) => {
+          if (fresh !== sbSession) sbSession = fresh;
+        });
+      }
+    }, 60_000);
 
     // Детектор активности (опрос раз в 2 сек с debounce 2 тика = ~4 сек)
-    const actTimer = setInterval(async () => {
+    mountActTimer = setInterval(async () => {
       if (!activityConfig.enabled || (typeof document !== 'undefined' && document.hidden)) return;
       try {
         const customList = activityConfig.customGames
@@ -3109,7 +3180,6 @@
         // ignore
       }
     }, 2000);
-    void actTimer;
 
     // Загружаем сетевую медиатеку в фоне независимо друг от друга
     void api.getAllPlaylists().then((pls) => {
@@ -3618,7 +3688,8 @@
           if (wasScheduledRecipe && outgoingTrackForMix && player.current_track) {
             const preservedIncomingPos =
               visualTransition.active && visualTransition.toTrack?.id === trackId && visualTransition.progress >= 0.5
-                ? player.position_sec
+                ? nativeClockAnchorPosSec +
+                  (nativeClockPlaying ? Math.max(0, (performance.now() - nativeClockAnchorPerfMs) / 1000) : 0)
                 : null;
             resetVisualTransition();
             const nextDeck: 'A' | 'B' = nativeActiveDeck === 'A' ? 'B' : 'A';
@@ -4475,9 +4546,33 @@
       return idx >= 0 && idx + 1 < merged.queue.length ? merged.queue[idx + 1]?.id ?? null : null;
     })();
 
-    // Cancel stale preload on the inactive deck ONLY if the upcoming track actually changed
-    if (prevNextId && nextNextId !== prevNextId) {
+    const modeChanged =
+      next.repeat !== player.repeat || next.order_mode !== player.order_mode || next.shuffle !== player.shuffle;
+    // Cancel stale preload/armed transition when upcoming track or playback mode changes
+    if (modeChanged || (prevNextId && nextNextId !== prevNextId) || (next.repeat === 'one' && (nativeArmedToTrackId || hybridPreloadedNextTrack))) {
       preloadedForTrackId = null;
+      hybridPreloadedNextTrack = null;
+      nativePreloadedForTrackId = '';
+      nativePreloadInFlightForId = '';
+      clearHybridTriggerTimer('mode_change');
+      clearHybridPrerenderState();
+      hybridPlanSlots = {
+        ...cancelPendingTransition(hybridPlanSlots, 'mode_change'),
+        executingPlan: null,
+        planPhase: 'idle',
+      };
+      pendingHybridPlan = null;
+      if (audioEngineBackend === 'native') {
+        const wasArmed =
+          nativeTransitionPhase === 'Scheduled' ||
+          nativeTransitionPhase === 'Mixing' ||
+          Boolean(nativeArmedFromTrackId);
+        clearNativeArmedTransition();
+        if (wasArmed) {
+          void api.nativeAudioCancelTransition();
+        }
+      }
+      resetVisualTransition();
       const inactive = activeDeck === 'A' ? audioB : audioA;
       if (inactive && inactive.paused && inactive.src) {
         inactive.removeAttribute('src');
@@ -4504,6 +4599,10 @@
       return;
     }
     if (source !== undefined) playSource = source;
+    if (seekSaveTimer) {
+      clearTimeout(seekSaveTimer);
+      seekSaveTimer = null;
+    }
     const token = ++switchToken;
     advanceInFlight = false;
     if (audioEngineBackend === 'native') {
@@ -4707,10 +4806,16 @@
         reason,
       );
     }
+    if (seekSaveTimer) {
+      clearTimeout(seekSaveTimer);
+      seekSaveTimer = null;
+    }
     if (manual) {
       pendingManualSkipAt = performance.now();
       pendingDuckAt = 0;
       pendingSkipIntent = true;
+      clearHybridTriggerTimer('skip');
+      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'skip');
       if (audioEngineBackend === 'native') {
         const wasTransitionActive =
           nativeTransitionPhase === 'Scheduled' || nativeTransitionPhase === 'Mixing';
@@ -4718,6 +4823,8 @@
         if (wasTransitionActive) {
           void api.nativeAudioCancelTransition();
         }
+      } else {
+        resetVisualTransition();
       }
     }
     const token = ++switchToken;
@@ -4725,7 +4832,7 @@
     try {
       const prevLen = player.queue.length;
       const ipcStart = performance.now();
-      const next = await api.nextTrack(manual);
+      let next = await api.nextTrack(manual);
       if (manual) {
         skipTelemetry.urlResolveMs = Math.round(performance.now() - ipcStart);
       }
@@ -4734,17 +4841,29 @@
         return;
       }
       let resolvedNext = next;
-      if (waveActive && !resolvedNext.is_playing && (!manual || pendingSkipIntent)) {
-        try {
-          const topped = await api.topUpWave();
-          if (token !== switchToken) return;
-          const curIdx = topped.queue.findIndex((t) => t.id === topped.current_track?.id);
-          if (curIdx >= 0 && curIdx + 1 < topped.queue.length && (!manual || pendingSkipIntent)) {
-            resolvedNext = await api.nextTrack(manual);
+      const maxAutoRetries = !manual && waveActive ? 2 : 0;
+      for (let retry = 0; retry <= maxAutoRetries; retry++) {
+        if (waveActive && !resolvedNext.is_playing && (!manual || pendingSkipIntent)) {
+          try {
+            const topped = await api.topUpWave();
             if (token !== switchToken) return;
+            const curIdx = topped.queue.findIndex((t) => t.id === topped.current_track?.id);
+            if (curIdx >= 0 && curIdx + 1 < topped.queue.length && (!manual || pendingSkipIntent)) {
+              resolvedNext = await api.nextTrack(manual);
+              if (token !== switchToken) return;
+            }
+          } catch {
+            // bounded retry below
           }
-        } catch {
-          // ignore
+        }
+        if (resolvedNext.is_playing || retry === maxAutoRetries) break;
+        await new Promise((r) => setTimeout(r, 400 * (retry + 1)));
+        if (token !== switchToken) return;
+        try {
+          resolvedNext = await api.nextTrack(manual);
+          if (token !== switchToken) return;
+        } catch (retryErr) {
+          if (retry === maxAutoRetries - 1) throw retryErr;
         }
       }
       pendingSkipIntent = false;
@@ -4789,8 +4908,33 @@
         }
       }
     } catch (e) {
-      if (token === switchToken) advanceInFlight = false;
-      audioEngine.restoreDeck(activeDeck);
+      if (!manual && waveActive && token === switchToken) {
+        for (let retry = 0; retry < 2; retry++) {
+          await new Promise((r) => setTimeout(r, 450 * (retry + 1)));
+          if (token !== switchToken) return;
+          try {
+            const recovered = await api.nextTrack(false);
+            if (token !== switchToken) return;
+            if (recovered.is_playing && isFreshSnapshot(recovered)) {
+              player = recovered;
+              advanceInFlight = false;
+              if (waveActive) {
+                waveTracks = recovered.queue;
+                if (recovered.current_track?.source === 'yandex') {
+                  void api.rotorTrackStarted(recovered.current_track);
+                }
+              }
+              return;
+            }
+          } catch {
+            // continue bounded retries
+          }
+        }
+      }
+      if (token === switchToken) {
+        advanceInFlight = false;
+        audioEngine.restoreDeck(activeDeck);
+      }
       console.error('Ошибка переключения вперёд:', e);
     }
   }
@@ -4866,6 +5010,8 @@
   let lastPrevClickAt = 0;
 
   async function restartCurrentTrackFromPrev() {
+    const token = switchToken;
+    const trackId = player.current_track?.id ?? '';
     pendingManualSkipAt = 0;
     pendingDuckAt = 0;
     if (audioEngineBackend === 'native') {
@@ -4883,6 +5029,7 @@
       nativeSeekInFlightCount += 1;
       try {
         const d = await api.nativeAudioSeek(0);
+        if (token !== switchToken || (player.current_track?.id ?? '') !== trackId) return;
         if (d) {
           nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
           nativeClockAnchorPosSec = Number.isFinite(d.positionSec) ? Math.max(0, d.positionSec) : 0;
@@ -4891,6 +5038,7 @@
       } finally {
         nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
       }
+      if (token !== switchToken || (player.current_track?.id ?? '') !== trackId) return;
       void api.seekTo(0);
     } else {
       resetVisualTransition();
@@ -4944,6 +5092,10 @@
       clearHybridTriggerTimer('skip');
       hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'skip');
     }
+    if (seekSaveTimer) {
+      clearTimeout(seekSaveTimer);
+      seekSaveTimer = null;
+    }
     advanceInFlight = false;
     const token = ++switchToken;
     try {
@@ -4961,7 +5113,9 @@
     } catch (e) {
       pendingManualSkipAt = 0;
       pendingDuckAt = 0;
-      audioEngine.restoreDeck(activeDeck);
+      if (token === switchToken) {
+        audioEngine.restoreDeck(activeDeck);
+      }
       console.error('Ошибка переключения назад:', e);
     }
   }
@@ -5181,11 +5335,13 @@
       player.is_playing &&
       player.repeat !== 'one' &&
       trackId &&
+      !webPreloadInFlightForId &&
       preloadedForTrackId !== trackId &&
       Number.isFinite(el.duration) &&
       el.duration > 18 &&
       el.duration - el.currentTime <= 14
     ) {
+      webPreloadInFlightForId = trackId;
       api
         .preloadNextTrack()
         .then((nextTr) => {
@@ -5262,7 +5418,10 @@
               .catch(() => {});
           }
         })
-        .catch(() => {});
+        .catch(() => {})
+        .finally(() => {
+          if (webPreloadInFlightForId === trackId) webPreloadInFlightForId = '';
+        });
       // Мульти-прогрев: собираем HLS следующих 2-3 треков цепочки в кэш,
       // чтобы переходы не ждали загрузки сегментов
       void api.warmUpNextTracks(3);
@@ -5339,6 +5498,7 @@
 
     const fireAutoMixTrigger = (expectedTransitionId?: number) => {
       if (
+        !mixConfig.enabled ||
         crossfadeTriggeredForId === trackId ||
         !player.is_playing ||
         player.current_track?.id !== trackId
@@ -5416,8 +5576,103 @@
   let seekSaveTimer: ReturnType<typeof setTimeout> | null = null;
 
   async function handleSeekVal(val: number) {
-    const wasArmed = activeScheduledTransitionId > 0 || hybridTriggerTimer !== null;
+    const incomingDisplayed = Boolean(
+      visualTransition.active && visualTransition.toTrack && visualTransition.progress >= 0.5,
+    );
+    const wasArmed =
+      activeScheduledTransitionId > 0 ||
+      hybridTriggerTimer !== null ||
+      Boolean(hybridPlanSlots.executingPlan) ||
+      Boolean(nativeArmedFromTrackId);
     clearHybridTriggerTimer();
+
+    // Если отображается входящий трек (вторая половина AutoMix-перехода), завершаем переход и перематываем его без отката UI
+    if (incomingDisplayed && visualTransition.toTrack) {
+      const toTr = visualTransition.toTrack;
+      const fromTr = player.current_track;
+      clearNativeArmedTransition();
+      clearHybridPrerenderState();
+      if (fromTr) {
+        const consumedExec = consumeExecutingTransition(hybridPlanSlots, fromTr.id, toTr.id);
+        hybridPlanSlots = consumedExec.nextState;
+      } else {
+        hybridPlanSlots = { ...hybridPlanSlots, executingPlan: null, pendingPlan: null, planPhase: 'idle' };
+      }
+      pendingHybridPlan = hybridPlanSlots.pendingPlan;
+      seekReplanPending = false;
+      nativeScheduledTransitionTrackId = toTr.id;
+      nativeScheduledFromTrackId = '';
+      nativePreloadedForTrackId = '';
+      nativePreloadInFlightForId = '';
+      nativeEofAdvanceTrackId = '';
+      const nextDeck: 'A' | 'B' = nativeActiveDeck === 'A' ? 'B' : 'A';
+      if (audioEngineBackend === 'native') {
+        nativeActiveDeck = nextDeck;
+        nativeClockDeck = nextDeck;
+        nativeClockTrackId = toTr.id;
+        nativeClockAnchorPosSec = Math.max(0, val);
+        nativeClockAnchorPerfMs = performance.now();
+      }
+      // Сначала переключаем current_track на входящий трек, затем сбрасываем visualTransition — ноль отката метаданных/обложки/waveform
+      player = {
+        ...player,
+        current_track: toTr,
+        position_sec: Math.max(0, val),
+        is_playing: true,
+      };
+      resetVisualTransition();
+
+      if (audioEngineBackend === 'native') {
+        const reqId = ++nativeSeekRequestId;
+        if (nativeSeekDebounceTimer) {
+          clearTimeout(nativeSeekDebounceTimer);
+          nativeSeekDebounceTimer = null;
+          nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+        }
+        nativeSeekInFlightCount += 1;
+        void api
+          .nativeAudioCompleteTransitionAndSeek(val)
+          .then((d) => {
+            if (d) {
+              nativeConfirmedSeekSeq = Math.max(nativeConfirmedSeekSeq, d.seekSeq);
+              if (reqId === nativeSeekRequestId) {
+                nativeClockAnchorPosSec = Number.isFinite(d.positionSec) ? Math.max(0, d.positionSec) : val;
+                nativeClockAnchorPerfMs = performance.now();
+              }
+            }
+          })
+          .finally(() => {
+            nativeSeekInFlightCount = Math.max(0, nativeSeekInFlightCount - 1);
+          });
+      }
+      if (seekSaveTimer) clearTimeout(seekSaveTimer);
+      seekSaveTimer = setTimeout(async () => {
+        try {
+          isNaturalEndTransition = true;
+          const synced = await api.nextTrack(false);
+          if (synced.current_track?.id === toTr.id) {
+            player = {
+              ...synced,
+              position_sec: Math.max(0, val),
+            };
+            if (waveActive) {
+              waveTracks = synced.queue;
+              if (synced.current_track?.source === 'yandex') {
+                void api.rotorTrackStarted(synced.current_track);
+              }
+            }
+            const nextPos = await api.seekTo(val);
+            if (audioEngineBackend !== 'native') {
+              player.position_sec = nextPos;
+            }
+          }
+        } catch {
+          // ignore transient ipc errors
+        }
+      }, 60);
+      return;
+    }
+
     const curTr = player.current_track;
     const curPlan = hybridPlanSlots.pendingPlan;
     const curXf = effectiveCrossfadeSec() + (mixConfig.preset === 'auto' ? 2.5 : 0);
@@ -5431,18 +5686,22 @@
       curLockedStart === null ||
       val >= curLockedStart - 1.5;
 
-    if (curPlan && seekingIntoOrPastTrigger) {
+    if ((curPlan && seekingIntoOrPastTrigger) || hybridPlanSlots.executingPlan || visualTransition.active) {
       seekReplanPending = true;
       console.debug('[automix-timeline]', {
         planId: hybridPlanSlots.pendingTransitionId,
         generation: hybridPlanSlots.pendingQueueGeneration,
         fromTrackId: curTr?.id,
-        toTrackId: curPlan.toTrackId,
+        toTrackId: curPlan?.toTrackId,
         seekVal: val,
         lockedStart: curLockedStart,
         reason: 'seek-into-or-past-trigger',
       });
-      hybridPlanSlots = cancelPendingTransition(hybridPlanSlots, 'seek');
+      hybridPlanSlots = {
+        ...cancelPendingTransition(hybridPlanSlots, 'seek'),
+        executingPlan: null,
+        planPhase: 'idle',
+      };
       pendingHybridPlan = null;
       if (wasArmed) {
         hybridDiag = {
@@ -5454,7 +5713,9 @@
       }
     }
     if (audioEngineBackend === 'native') {
-      if (seekingIntoOrPastTrigger || visualTransition.active) {
+      if (seekingIntoOrPastTrigger || visualTransition.active || nativeArmedFromTrackId) {
+        clearNativeArmedTransition();
+        void api.nativeAudioCancelTransition();
         resetVisualTransition();
       }
       if (!readyPrerenderForPair || val >= readyPrerenderForPair.res.outStartSec - 1.0) {
@@ -6534,6 +6795,8 @@
             profile={sbProfile}
             {playlists}
             currentTrack={player.current_track}
+            {friendsActivityList}
+            onFriendsMutated={() => { void friendsActivityMgr.refreshFriends(); }}
             cloudStats={cloudStatsState}
             {cloudSyncStatus}
             {cloudPendingCount}

@@ -152,6 +152,75 @@ function baseHeaders(accessToken?: string): Record<string, string> {
   return headers;
 }
 
+interface SupabaseHttpResponse {
+  ok: boolean;
+  status: number;
+  json: () => Promise<any>;
+  text: () => Promise<string>;
+}
+
+async function supabaseFetch(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 10000,
+): Promise<SupabaseHttpResponse> {
+  if (!url.startsWith(`${SUPABASE_URL}/`)) {
+    throw new Error('Недопустимый URL запроса.');
+  }
+  const method = (init.method ?? 'GET').toUpperCase();
+  const headers: Record<string, string> = {};
+  if (init.headers && typeof init.headers === 'object' && !Array.isArray(init.headers)) {
+    for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+      if (v !== undefined) headers[k] = String(v);
+    }
+  }
+  const bodyStr = typeof init.body === 'string' ? init.body : undefined;
+
+  let lastErr: unknown = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const signal =
+        init.signal ??
+        (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(timeoutMs)
+          : undefined);
+      return await fetch(url, { ...init, signal });
+    } catch (err) {
+      lastErr = err;
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+    }
+  }
+
+  // Fallback через Rust HTTP-клиент (http1_only + no_proxy + DoH), если WebView2 заблокирован/сброшен Zapret
+  if (typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window) {
+    try {
+      const { invoke } = await import('@tauri-apps/api/core');
+      const res = await invoke<{ status: number; body: string }>('supabase_http_proxy', {
+        url,
+        method,
+        headers,
+        body: bodyStr ?? null,
+      });
+      return {
+        ok: res.status >= 200 && res.status < 300,
+        status: res.status,
+        json: async () => JSON.parse(res.body || 'null'),
+        text: async () => res.body ?? '',
+      };
+    } catch (proxyErr) {
+      lastErr = proxyErr;
+    }
+  }
+
+  const msg = lastErr instanceof Error ? lastErr.message : String(lastErr ?? '');
+  if (/abort|timeout/i.test(msg)) {
+    throw new Error('Таймаут подключения к серверу авторизации. Проверьте сеть или Zapret.');
+  }
+  throw new Error('Сетевая ошибка при подключении к серверу авторизации (DNS/TLS).');
+}
+
 function randomTag(): string {
   return Math.floor(1000 + Math.random() * 9000).toString();
 }
@@ -198,13 +267,18 @@ export function signInAsGuest(username: string): FlowlyProfile {
 
 export async function fetchProfile(userId: string, accessToken: string): Promise<FlowlyProfile | null> {
   if (!isSupabaseConfigured()) return null;
-  const resp = await fetch(
-    `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*`,
-    { headers: baseHeaders(accessToken) }
-  );
-  if (!resp.ok) return null;
-  const rows = (await resp.json()) as FlowlyProfile[];
-  return rows[0] ?? null;
+  try {
+    const resp = await supabaseFetch(
+      `${SUPABASE_URL}/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*`,
+      { headers: baseHeaders(accessToken) },
+      8000,
+    );
+    if (!resp.ok) return null;
+    const rows = (await resp.json()) as FlowlyProfile[];
+    return rows[0] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export interface HallOfFameEntry {
@@ -257,7 +331,7 @@ export async function signUp(
   }
   const cleanName = username.trim() || 'Слушатель';
   const tag = randomTag();
-  const resp = await fetch(`${SUPABASE_URL}/auth/v1/signup`, {
+  const resp = await supabaseFetch(`${SUPABASE_URL}/auth/v1/signup`, {
     method: 'POST',
     headers: baseHeaders(),
     body: JSON.stringify({
@@ -314,7 +388,7 @@ export async function signIn(
   if (!isSupabaseConfigured()) {
     throw new Error('Supabase ещё не настроен (не указаны URL и anon key).');
   }
-  const resp = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+  const resp = await supabaseFetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
     method: 'POST',
     headers: baseHeaders(),
     body: JSON.stringify({ email: email.trim(), password }),
@@ -368,26 +442,34 @@ export async function restoreSession(): Promise<{
     const now = Math.floor(Date.now() / 1000);
 
     if (session.expires_at - 60 <= now && session.refresh_token) {
-      const resp = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
-        method: 'POST',
-        headers: baseHeaders(),
-        body: JSON.stringify({ refresh_token: session.refresh_token }),
-        signal: AbortSignal.timeout(6000),
-      });
-      if (!resp.ok) {
-        if (resp.status === 400 || resp.status === 401) {
-          saveSession(null, null);
-          return { session: null, profile: null };
+      try {
+        const resp = await supabaseFetch(
+          `${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`,
+          {
+            method: 'POST',
+            headers: baseHeaders(),
+            body: JSON.stringify({ refresh_token: session.refresh_token }),
+          },
+          8000,
+        );
+        if (!resp.ok) {
+          if (resp.status === 400 || resp.status === 401) {
+            saveSession(null, null);
+            return { session: null, profile: null };
+          }
+          return { session, profile: getCachedProfile() };
         }
+        const data = await resp.json();
+        session = {
+          access_token: data.access_token,
+          refresh_token: data.refresh_token,
+          expires_at: Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600),
+          user: { id: data.user.id, email: data.user.email },
+        };
+      } catch {
+        // Сетевая ошибка / таймаут (напр. при Zapret или оффлайне) — не сбрасываем сохранённую сессию
         return { session, profile: getCachedProfile() };
       }
-      const data = await resp.json();
-      session = {
-        access_token: data.access_token,
-        refresh_token: data.refresh_token,
-        expires_at: Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600),
-        user: { id: data.user.id, email: data.user.email },
-      };
     }
 
     const profile = (await fetchProfile(session.user.id, session.access_token)) ?? getCachedProfile();
@@ -395,6 +477,43 @@ export async function restoreSession(): Promise<{
     return { session, profile };
   } catch {
     return { session: null, profile: null };
+  }
+}
+
+export async function ensureFreshSession(session: SupabaseSession): Promise<SupabaseSession | null> {
+  if (!isSupabaseConfigured()) return session;
+  const now = Math.floor(Date.now() / 1000);
+  if (session.expires_at - 120 > now || !session.refresh_token) {
+    return session;
+  }
+  try {
+    const resp = await supabaseFetch(
+      `${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`,
+      {
+        method: 'POST',
+        headers: baseHeaders(),
+        body: JSON.stringify({ refresh_token: session.refresh_token }),
+      },
+      8000,
+    );
+    if (!resp.ok) {
+      if (resp.status === 400 || resp.status === 401) {
+        saveSession(null, null);
+        return null;
+      }
+      return session;
+    }
+    const data = await resp.json();
+    const refreshed: SupabaseSession = {
+      access_token: data.access_token,
+      refresh_token: data.refresh_token,
+      expires_at: Math.floor(Date.now() / 1000) + Number(data.expires_in || 3600),
+      user: { id: data.user.id, email: data.user.email },
+    };
+    saveSession(refreshed, getCachedProfile());
+    return refreshed;
+  } catch {
+    return session;
   }
 }
 
@@ -556,53 +675,55 @@ export async function fetchFriendships(
   accessToken: string,
 ): Promise<FriendshipEntry[]> {
   if (!isSupabaseConfigured()) return [];
-  try {
-    const resp = await fetch(
-      `${SUPABASE_URL}/rest/v1/friendships?or=(user_id.eq.${encodeURIComponent(userId)},friend_id.eq.${encodeURIComponent(userId)})&select=id,user_id,friend_id,status`,
-      { headers: baseHeaders(accessToken) },
-    );
-    if (!resp.ok) return [];
-    const rows = (await resp.json()) as Array<{
-      id: string;
-      user_id: string;
-      friend_id: string;
-      status: 'pending' | 'accepted';
-    }>;
-    if (!rows.length) return [];
-
-    const otherIds = Array.from(
-      new Set(rows.map((r) => (r.user_id === userId ? r.friend_id : r.user_id))),
-    );
-    const profResp = await fetch(
-      `${SUPABASE_URL}/rest/v1/profiles?id=in.(${otherIds.map((id) => encodeURIComponent(id)).join(',')})&select=*`,
-      { headers: baseHeaders(accessToken) },
-    );
-    if (!profResp.ok) return [];
-    const profiles = (await profResp.json()) as FlowlyProfile[];
-    const byId = new Map(profiles.map((p) => [p.id, p]));
-
-    const out: FriendshipEntry[] = [];
-    for (const r of rows) {
-      const otherId = r.user_id === userId ? r.friend_id : r.user_id;
-      const prof = byId.get(otherId);
-      if (!prof) continue;
-      const direction =
-        r.status === 'accepted'
-          ? 'accepted'
-          : r.user_id === userId
-            ? 'outgoing'
-            : 'incoming';
-      out.push({
-        friendshipId: r.id,
-        status: r.status,
-        direction,
-        profile: prof,
-      });
-    }
-    return out;
-  } catch {
-    return [];
+  const resp = await supabaseFetch(
+    `${SUPABASE_URL}/rest/v1/friendships?or=(user_id.eq.${encodeURIComponent(userId)},friend_id.eq.${encodeURIComponent(userId)})&select=id,user_id,friend_id,status`,
+    { headers: baseHeaders(accessToken) },
+    8000,
+  );
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status}`);
   }
+  const rows = (await resp.json()) as Array<{
+    id: string;
+    user_id: string;
+    friend_id: string;
+    status: 'pending' | 'accepted';
+  }>;
+  if (!rows.length) return [];
+
+  const otherIds = Array.from(
+    new Set(rows.map((r) => (r.user_id === userId ? r.friend_id : r.user_id))),
+  );
+  const profResp = await supabaseFetch(
+    `${SUPABASE_URL}/rest/v1/profiles?id=in.(${otherIds.map((id) => encodeURIComponent(id)).join(',')})&select=*`,
+    { headers: baseHeaders(accessToken) },
+    8000,
+  );
+  if (!profResp.ok) {
+    throw new Error(`HTTP ${profResp.status}`);
+  }
+  const profiles = (await profResp.json()) as FlowlyProfile[];
+  const byId = new Map(profiles.map((p) => [p.id, p]));
+
+  const out: FriendshipEntry[] = [];
+  for (const r of rows) {
+    const otherId = r.user_id === userId ? r.friend_id : r.user_id;
+    const prof = byId.get(otherId);
+    if (!prof) continue;
+    const direction =
+      r.status === 'accepted'
+        ? 'accepted'
+        : r.user_id === userId
+          ? 'outgoing'
+          : 'incoming';
+    out.push({
+      friendshipId: r.id,
+      status: r.status,
+      direction,
+      profile: prof,
+    });
+  }
+  return out;
 }
 
 export async function sendFriendRequest(

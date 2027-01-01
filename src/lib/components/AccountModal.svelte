@@ -201,10 +201,15 @@
   }
 
   async function refreshFriends() {
-    if (!session || !profile) return;
+    if (!session) return;
     friendsLoading = true;
-    friendships = await sb.fetchFriendships(session.user.id, session.access_token);
-    friendsLoading = false;
+    try {
+      friendships = await sb.fetchFriendships(session.user.id, session.access_token);
+    } catch {
+      // Preserve existing list on transient error
+    } finally {
+      friendsLoading = false;
+    }
   }
 
   async function handleSearchFriends() {

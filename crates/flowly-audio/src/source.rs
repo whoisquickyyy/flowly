@@ -28,6 +28,12 @@ pub enum AudioSourceKind {
 
 pub trait StreamingMediaSource: MediaSource + Send + Sync {
     fn readiness(&self) -> StreamReadiness;
+
+    /// Optionally create a fresh stream handle positioned at byte 0 so
+    /// `NativeAudioEngine` can reopen custom/HTTP streams on device switches.
+    fn reopen_source(&self) -> Option<Box<dyn StreamingMediaSource>> {
+        None
+    }
 }
 
 pub struct LocalFileSource {

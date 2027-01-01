@@ -762,6 +762,177 @@ mod tests {
     }
 
     #[test]
+    fn prerender_advances_incoming_deck_clock_and_complete_transition_switches_deck() {
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 4, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 4, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.deck(DeckId::B).reset_position(sr as u64 * 10); // cue at 10.0s
+        clock.set_active_deck(DeckId::A);
+        let _ = prod_a.push_slice(&vec![0.1f32; sr as usize * 2]);
+        let _ = prod_b.push_slice(&vec![0.2f32; sr as usize * 2]);
+
+        let _tid = clock.begin_transition_schedule(DeckId::B);
+        let pcm = std::sync::Arc::new(vec![0.15f32; sr as usize * 2]); // 1.0s stereo prerender
+        let _ = cmd_prod.try_push(output::MixerCommand::SchedulePrerenderTransition {
+            from: DeckId::A,
+            to: DeckId::B,
+            start_output_frame: clock.output_frames(),
+            from_gen: clock.deck(DeckId::A).generation(),
+            to_gen: clock.deck(DeckId::B).generation(),
+            pcm_stereo: pcm,
+        });
+
+        let mut out = Vec::new();
+        harness.render_stereo_frames(4800, &mut out); // 0.1s
+        let pos_b = clock.deck_position_sec(DeckId::B);
+        assert!(pos_b > 10.05 && pos_b < 10.15, "incoming deck clock must advance during prerender, got {pos_b}");
+
+        let _ = cmd_prod.try_push(output::MixerCommand::CompleteTransition);
+        harness.render_stereo_frames(1024, &mut out);
+        assert_eq!(clock.active_deck(), DeckId::B);
+        assert_eq!(clock.transition_phase(), TransitionPhase::Completed);
+        assert_eq!(clock.deck(DeckId::A).state(), EngineState::Stopped);
+        assert_eq!(clock.deck(DeckId::B).state(), EngineState::Playing);
+    }
+
+    #[test]
+    fn pause_freezes_prerender_and_output_frames_and_cancel_stops_incoming_deck() {
+        use ringbuf::traits::Producer;
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 4, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 4, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.deck(DeckId::B).set_state(EngineState::Ready);
+        clock.set_active_deck(DeckId::A);
+        let _ = prod_a.push_slice(&vec![0.25f32; sr as usize * 2]);
+        let _ = prod_b.push_slice(&vec![0.25f32; sr as usize * 2]);
+
+        let _tid = clock.begin_transition_schedule(DeckId::B);
+        let pcm = std::sync::Arc::new(vec![0.2f32; sr as usize * 2]);
+        let _ = cmd_prod.try_push(output::MixerCommand::SchedulePrerenderTransition {
+            from: DeckId::A,
+            to: DeckId::B,
+            start_output_frame: clock.output_frames(),
+            from_gen: clock.deck(DeckId::A).generation(),
+            to_gen: clock.deck(DeckId::B).generation(),
+            pcm_stereo: pcm,
+        });
+
+        let mut out = Vec::new();
+        harness.render_stereo_frames(4800, &mut out);
+        let frames_before_pause = clock.output_frames();
+        let pos_b_before_pause = clock.deck_position_sec(DeckId::B);
+        assert!(pos_b_before_pause > 0.05);
+
+        // Simulate pause()
+        clock.deck(DeckId::A).set_state(EngineState::Paused);
+        harness.render_stereo_frames(4800, &mut out);
+        assert!(out.iter().all(|&s| s == 0.0), "paused prerender must output silence");
+        assert_eq!(clock.output_frames(), frames_before_pause, "paused output_frames must freeze");
+        assert!((clock.deck_position_sec(DeckId::B) - pos_b_before_pause).abs() < 1e-6);
+
+        // Cancel mid-transition must stop incoming deck B
+        let _ = cmd_prod.try_push(output::MixerCommand::CancelTransition);
+        harness.render_stereo_frames(512, &mut out);
+        assert_eq!(clock.transition_phase(), TransitionPhase::Cancelled);
+        assert_eq!(clock.deck(DeckId::B).state(), EngineState::Stopped);
+    }
+
+    #[test]
+    fn seeded_fuzz_playback_and_automix_invariants() {
+        use ringbuf::traits::Producer;
+
+        let seed: u64 = 0x5EED_0203;
+        let mut rng = seed;
+        let mut next_u32 = || -> u32 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (rng >> 32) as u32
+        };
+
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 8, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 8, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness = output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        clock.deck(DeckId::A).set_state(EngineState::Playing);
+        clock.set_active_deck(DeckId::A);
+        let mut out = Vec::new();
+        let mut trace = Vec::new();
+
+        for step in 0..120 {
+            let _ = prod_a.push_slice(&vec![0.1f32; 2048]);
+            let _ = prod_b.push_slice(&vec![0.1f32; 2048]);
+            let op = next_u32() % 6;
+            trace.push(format!("step={step} op={op} active={:?} phase={:?}", clock.active_deck(), clock.transition_phase()));
+
+            let active = clock.active_deck();
+            let other = active.other();
+            match op {
+                0 => {
+                    clock.deck(active).set_state(EngineState::Paused);
+                }
+                1 => {
+                    clock.deck(active).set_state(EngineState::Playing);
+                }
+                2 => {
+                    clock.deck(other).set_state(EngineState::Ready);
+                    let _ = clock.begin_transition_schedule(other);
+                    let _ = cmd_prod.try_push(output::MixerCommand::ScheduleCrossfade {
+                        from: active,
+                        to: other,
+                        start_output_frame: clock.output_frames() + 1024,
+                        duration_frames: 4096,
+                        from_gen: clock.deck(active).generation(),
+                        to_gen: clock.deck(other).generation(),
+                        preset: LegacyFxPreset::Fade,
+                        curve: FxVolumeCurve::EqualPower,
+                    });
+                }
+                3 => {
+                    let _ = cmd_prod.try_push(output::MixerCommand::CancelTransition);
+                }
+                4 => {
+                    clock.deck(other).set_state(EngineState::Ready);
+                    let _ = clock.begin_transition_schedule(other);
+                    let _ = cmd_prod.try_push(output::MixerCommand::CompleteTransition);
+                }
+                _ => {}
+            }
+
+            let prev_frames = clock.output_frames();
+            let was_paused = clock.deck(clock.active_deck()).state() == EngineState::Paused;
+            harness.render_stereo_frames(1024, &mut out);
+
+            assert!(
+                out.iter().all(|s| s.is_finite() && s.abs() <= 4.0),
+                "Fuzz PCM invariant failed at seed={seed:#x}, step={step}: trace={trace:?}"
+            );
+            if was_paused && op != 4 && clock.deck(clock.active_deck()).state() == EngineState::Paused {
+                assert_eq!(
+                    clock.output_frames(),
+                    prev_frames,
+                    "Fuzz pause invariant failed at seed={seed:#x}, step={step}: trace={trace:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn recipe_transition_overlaps_both_decks_pcm_and_incoming_continues_after_handoff() {
         use flowly_core::transition_planner::{
             TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle, TransitionLoopMode,
@@ -1499,5 +1670,325 @@ mod tests {
             "playback EOF must become true once ring buffer drains after decoder EOF"
         );
         assert_eq!(clock.underruns(), 0);
+    }
+
+    #[test]
+    fn complete_transition_and_seek_while_paused_does_not_autostart() {
+        use ringbuf::traits::Producer;
+
+        // 1. Control-plane check on NativeAudioEngine
+        let mut eng = NativeAudioEngine::new();
+        eng.clock().deck(DeckId::A).set_state(EngineState::Paused);
+        eng.clock().deck(DeckId::A).set_intended_playing(false);
+        eng.clock().deck(DeckId::B).set_state(EngineState::Paused);
+        eng.clock().deck(DeckId::B).set_intended_playing(false);
+        eng.clock().set_active_deck(DeckId::A);
+        let _tid = eng.clock().begin_transition_schedule(DeckId::B);
+        eng.clock().set_crossfade_active(true);
+        eng.clock().set_transition_phase(TransitionPhase::Mixing);
+
+        // No decoder is spawned so seek_deck returns NotPlaying, but transition
+        // completion must still keep Deck B paused and intended_playing == false.
+        let _ = eng.complete_transition_and_seek(12.0);
+        assert_eq!(eng.clock().active_deck(), DeckId::B);
+        assert_eq!(eng.clock().transition_phase(), TransitionPhase::Completed);
+        assert!(!eng.clock().is_crossfade_active());
+        assert!(!eng.clock().deck(DeckId::B).is_intended_playing());
+        assert_ne!(eng.clock().deck(DeckId::B).state(), EngineState::Playing);
+
+        // 2. Audio-callback check on OfflineMixerHarness for MixerCommand::CompleteTransition
+        let sr = 48_000u32;
+        let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 2, 2);
+        let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 2, 2);
+        let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+        let clock = AudioClock::new(sr);
+        let mut harness =
+            output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+        clock.deck(DeckId::A).set_state(EngineState::Paused);
+        clock.deck(DeckId::A).set_intended_playing(false);
+        clock.deck(DeckId::B).set_state(EngineState::Paused);
+        clock.deck(DeckId::B).set_intended_playing(false);
+        clock.set_active_deck(DeckId::A);
+        let _ = clock.begin_transition_schedule(DeckId::B);
+        clock.set_crossfade_active(true);
+        clock.set_transition_phase(TransitionPhase::Mixing);
+        let _ = prod_a.push_slice(&vec![0.2f32; sr as usize]);
+        let _ = prod_b.push_slice(&vec![0.3f32; sr as usize]);
+
+        let _ = cmd_prod.try_push(output::MixerCommand::CompleteTransition);
+        let mut out = Vec::new();
+        harness.render_stereo_frames(1024, &mut out);
+
+        assert_eq!(clock.active_deck(), DeckId::B);
+        assert_eq!(clock.transition_phase(), TransitionPhase::Completed);
+        assert!(!clock.deck(DeckId::B).is_intended_playing());
+        assert_ne!(clock.deck(DeckId::B).state(), EngineState::Playing);
+        assert!(
+            out.iter().all(|&s| s == 0.0),
+            "Paused CompleteTransition must output silence, not auto-start audio"
+        );
+    }
+
+    #[test]
+    fn device_switch_resets_stuck_transition_and_preserves_custom_source_and_failed_select() {
+        struct MockReopenableWav {
+            bytes: std::sync::Arc<Vec<u8>>,
+            pos: u64,
+        }
+        impl std::io::Read for MockReopenableWav {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let start = self.pos as usize;
+                if start >= self.bytes.len() {
+                    return Ok(0);
+                }
+                let n = (self.bytes.len() - start).min(buf.len());
+                buf[..n].copy_from_slice(&self.bytes[start..start + n]);
+                self.pos += n as u64;
+                Ok(n)
+            }
+        }
+        impl std::io::Seek for MockReopenableWav {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                let next = match pos {
+                    std::io::SeekFrom::Start(p) => p as i64,
+                    std::io::SeekFrom::Current(d) => self.pos as i64 + d,
+                    std::io::SeekFrom::End(d) => self.bytes.len() as i64 + d,
+                };
+                if next < 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "negative seek",
+                    ));
+                }
+                self.pos = next as u64;
+                Ok(self.pos)
+            }
+        }
+        impl symphonia::core::io::MediaSource for MockReopenableWav {
+            fn is_seekable(&self) -> bool {
+                true
+            }
+            fn byte_len(&self) -> Option<u64> {
+                Some(self.bytes.len() as u64)
+            }
+        }
+        impl StreamingMediaSource for MockReopenableWav {
+            fn readiness(&self) -> StreamReadiness {
+                StreamReadiness {
+                    available_bytes: self.bytes.len() as u64,
+                    total_bytes: Some(self.bytes.len() as u64),
+                    is_complete: true,
+                }
+            }
+            fn reopen_source(&self) -> Option<Box<dyn StreamingMediaSource>> {
+                Some(Box::new(Self {
+                    bytes: std::sync::Arc::clone(&self.bytes),
+                    pos: 0,
+                }))
+            }
+        }
+
+        // Build a minimal 2-second 48kHz stereo WAV in memory
+        let tmp = std::env::temp_dir().join("flowly_audio_reopen_custom_test.wav");
+        write_test_wav(&tmp, 48_000, 2.0);
+        let wav_bytes = std::sync::Arc::new(std::fs::read(&tmp).unwrap());
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut eng = NativeAudioEngine::new();
+        // Verify failed select_device does not destroy clock/playback state
+        eng.clock().deck(DeckId::A).set_state(EngineState::Playing);
+        eng.clock().deck(DeckId::A).set_intended_playing(true);
+        let err = eng.select_device(Some("__flowly_nonexistent_device_xyz__".to_string()));
+        assert!(err.is_err());
+        assert_eq!(eng.clock().deck(DeckId::A).state(), EngineState::Playing);
+        assert!(eng.clock().deck(DeckId::A).is_intended_playing());
+
+        // If a default output device exists on this host, test full Custom source reopen + transition reset
+        if eng
+            .load_deck_source(
+                DeckId::A,
+                AudioSourceKind::Custom {
+                    extension_hint: Some("wav".to_string()),
+                    source: Box::new(MockReopenableWav {
+                        bytes: std::sync::Arc::clone(&wav_bytes),
+                        pos: 0,
+                    }),
+                },
+                None,
+                true,
+            )
+            .is_ok()
+        {
+            eng.clock().deck(DeckId::A).reset_position(48_000); // 1.0s
+            let _ = eng.clock().begin_transition_schedule(DeckId::B);
+            eng.clock().set_crossfade_active(true);
+            eng.clock().set_transition_phase(TransitionPhase::Mixing);
+
+            eng.select_device(None).expect("reopen default device");
+            assert!(!eng.clock().is_crossfade_active());
+            assert_eq!(eng.clock().transition_phase(), TransitionPhase::Cancelled);
+            let snap = eng.snapshot();
+            assert!(
+                snap.deck_a.position_sec >= 0.9,
+                "Expected Custom stream position preserved across device switch, got {}",
+                snap.deck_a.position_sec
+            );
+            eng.stop_deck(DeckId::A);
+        }
+    }
+
+    #[test]
+    fn transition_audio_quality_no_clicks_drops_or_silence_across_modes() {
+        use ringbuf::traits::Producer;
+
+        fn push_sine(prod: &mut ring::PcmProducer, sr: u32, freq: f32, secs: f32, amp: f32) {
+            let frames = (sr as f32 * secs) as usize;
+            let mut buf = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let s = (2.0 * std::f32::consts::PI * freq * i as f32 / sr as f32).sin() * amp;
+                buf.push(s);
+                buf.push(s);
+            }
+            let _ = prod.push_slice(&buf);
+        }
+
+        fn check_pcm_quality(label: &str, pcm: &[f32]) {
+            assert!(!pcm.is_empty(), "{label}: empty output");
+            let mut max_step = 0.0f32;
+            let mut sum_sq = 0.0f64;
+            let mut prev = pcm[0];
+            for &s in pcm {
+                assert!(s.is_finite() && s.abs() <= 1.5, "{label}: invalid sample {s}");
+                max_step = max_step.max((s - prev).abs());
+                prev = s;
+                sum_sq += (s as f64) * (s as f64);
+            }
+            let rms = (sum_sq / pcm.len() as f64).sqrt();
+            assert!(
+                max_step < 0.12,
+                "{label}: click/discontinuity detected (max_step={max_step:.4})"
+            );
+            assert!(
+                rms > 0.15,
+                "{label}: unexpected silence or volume drop (rms={rms:.4})"
+            );
+        }
+
+        let sr = 48_000u32;
+
+        // 1. Crossfade (EqualPower)
+        {
+            let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 3, 2);
+            let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 3, 2);
+            let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+            let clock = AudioClock::new(sr);
+            let mut harness =
+                output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+            clock.deck(DeckId::A).set_state(EngineState::Playing);
+            clock.deck(DeckId::B).set_state(EngineState::Ready);
+            clock.set_active_deck(DeckId::A);
+            push_sine(&mut prod_a, sr, 220.0, 2.0, 0.5);
+            push_sine(&mut prod_b, sr, 330.0, 2.0, 0.5);
+            let _ = clock.begin_transition_schedule(DeckId::B);
+            let _ = cmd_prod.try_push(output::MixerCommand::ScheduleCrossfade {
+                from: DeckId::A,
+                to: DeckId::B,
+                start_output_frame: 0,
+                duration_frames: sr as u64 / 2,
+                from_gen: clock.deck(DeckId::A).generation(),
+                to_gen: clock.deck(DeckId::B).generation(),
+                preset: LegacyFxPreset::Fade,
+                curve: FxVolumeCurve::EqualPower,
+            });
+            let mut out = Vec::new();
+            harness.render_stereo_frames(sr as usize, &mut out);
+            check_pcm_quality("Crossfade", &out);
+        }
+
+        // 2. RecipeCrossfade
+        {
+            use flowly_core::transition_planner::{
+                TransitionEqPlanMode, TransitionFilterMode, TransitionFxStyle,
+                TransitionLoopMode, TransitionVolumeProfile,
+            };
+            let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 3, 2);
+            let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 3, 2);
+            let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+            let clock = AudioClock::new(sr);
+            let mut harness =
+                output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+            clock.deck(DeckId::A).set_state(EngineState::Playing);
+            clock.deck(DeckId::B).set_state(EngineState::Ready);
+            clock.set_active_deck(DeckId::A);
+            push_sine(&mut prod_a, sr, 220.0, 2.0, 0.5);
+            push_sine(&mut prod_b, sr, 330.0, 2.0, 0.5);
+            let _ = clock.begin_transition_schedule(DeckId::B);
+            let _ = cmd_prod.try_push(output::MixerCommand::ScheduleRecipeTransition {
+                from: DeckId::A,
+                to: DeckId::B,
+                start_output_frame: 0,
+                duration_frames: sr as u64 / 2,
+                from_gen: clock.deck(DeckId::A).generation(),
+                to_gen: clock.deck(DeckId::B).generation(),
+                fx_style: TransitionFxStyle::BassSwap,
+                volume_profile: TransitionVolumeProfile::Smooth,
+                eq_mode: TransitionEqPlanMode::CenterBassSwap,
+                filter_mode: TransitionFilterMode::None,
+                loop_mode: TransitionLoopMode::None,
+                loop_duration_beats: 4,
+                vocal_pocket_db: 0.0,
+                echo_tail_wet: 0.0,
+                reverb_wash_wet: 0.0,
+                from_bpm: None,
+                target_tempo_ratio: 1.0,
+            });
+            let mut out = Vec::new();
+            harness.render_stereo_frames(sr as usize, &mut out);
+            check_pcm_quality("RecipeCrossfade", &out);
+        }
+
+        // 3. Prerendered
+        {
+            let (mut prod_a, cons_a) = ring::create_pcm_ring(sr as usize * 3, 2);
+            let (mut prod_b, cons_b) = ring::create_pcm_ring(sr as usize * 3, 2);
+            let (mut cmd_prod, cmd_cons) = output::create_mixer_command_ring();
+            let clock = AudioClock::new(sr);
+            let mut harness =
+                output::OfflineMixerHarness::new(sr, cons_a, cons_b, cmd_cons, clock.clone());
+
+            clock.deck(DeckId::A).set_state(EngineState::Playing);
+            clock.deck(DeckId::B).set_state(EngineState::Ready);
+            clock.set_active_deck(DeckId::A);
+            push_sine(&mut prod_a, sr, 220.0, 2.0, 0.5);
+            push_sine(&mut prod_b, sr, 330.0, 2.0, 0.5);
+            let frames = sr as usize / 2;
+            let mut pre = Vec::with_capacity(frames * 2);
+            for i in 0..frames {
+                let t = i as f32 / frames as f32;
+                let a = (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin()
+                    * 0.5
+                    * (1.0 - t).sqrt();
+                let b = (2.0 * std::f32::consts::PI * 330.0 * i as f32 / sr as f32).sin()
+                    * 0.5
+                    * t.sqrt();
+                pre.push(a + b);
+                pre.push(a + b);
+            }
+            let _ = clock.begin_transition_schedule(DeckId::B);
+            let _ = cmd_prod.try_push(output::MixerCommand::SchedulePrerenderTransition {
+                from: DeckId::A,
+                to: DeckId::B,
+                start_output_frame: 0,
+                from_gen: clock.deck(DeckId::A).generation(),
+                to_gen: clock.deck(DeckId::B).generation(),
+                pcm_stereo: std::sync::Arc::new(pre),
+            });
+            let mut out = Vec::new();
+            harness.render_stereo_frames(frames, &mut out);
+            check_pcm_quality("Prerendered", &out);
+        }
     }
 }
