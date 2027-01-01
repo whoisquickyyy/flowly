@@ -32,6 +32,7 @@
   import BadgeEmblem from './BadgeEmblem.svelte';
   import * as api from '../api';
   import * as sb from '../supabase';
+  import { isFriendLive, isFriendOnline, type FriendActivityItem } from '../friendsActivity';
   import {
     extractCoverPalette,
     getAccentTextColor,
@@ -82,6 +83,8 @@
     initialFriendId?: string | null;
     friendsPrivacy?: import('../friendsActivity').FriendsPrivacySettings;
     onFriendsPrivacyChange?: (next: import('../friendsActivity').FriendsPrivacySettings) => Promise<void> | void;
+    friendsActivityList?: FriendActivityItem[];
+    onFriendsMutated?: () => Promise<void> | void;
   }
 
   let {
@@ -106,6 +109,8 @@
     initialFriendId = null,
     friendsPrivacy,
     onFriendsPrivacyChange,
+    friendsActivityList = [],
+    onFriendsMutated,
   }: Props = $props();
 
   const BANNER_PRESETS = [
@@ -253,7 +258,7 @@
   });
 
   $effect(() => {
-    if (session && profile) {
+    if (session) {
       void refreshFriends();
     }
   });
@@ -507,10 +512,12 @@
   }
 
   async function refreshFriends() {
-    if (!session || !profile) return;
+    if (!session) return;
     friendsLoading = true;
     try {
       friendships = await sb.fetchFriendships(session.user.id, session.access_token);
+    } catch {
+      // Не затираем список при временной сетевой ошибке или 401 до обновления токена
     } finally {
       friendsLoading = false;
     }
@@ -535,6 +542,7 @@
       friendSearchResults = [];
       friendQuery = '';
       await refreshFriends();
+      await onFriendsMutated?.();
     } catch (e) {
       friendMsgErr = true;
       friendMsg = e instanceof Error ? e.message : String(e);
@@ -970,17 +978,27 @@
             <span class="stat-lbl">Плейлистов</span>
           </div>
           <div class="stat-pill">
-            <span class="stat-val">{viewingFriend.now_playing ? 'Онлайн' : 'Офлайн'}</span>
+            <span class="stat-val">{(() => { const fa = friendsActivityList.find((a) => a.userId === viewingFriend!.id); return (fa ? isFriendOnline(fa) : Boolean(viewingFriend!.now_playing)) ? 'Онлайн' : 'Офлайн'; })()}</span>
             <span class="stat-lbl">Статус</span>
           </div>
         </section>
 
-        {#if viewingFriend.now_playing || viewingFriend.pinned_track}
-          {@const showTr = viewingFriend.now_playing ?? viewingFriend.pinned_track!}
+        {#if (friendsActivityList.find((a) => a.userId === viewingFriend!.id)?.trackId && friendsActivityList.find((a) => a.userId === viewingFriend!.id)?.title) || viewingFriend!.now_playing || viewingFriend!.pinned_track}
+          {@const friendAct = friendsActivityList.find((a) => a.userId === viewingFriend!.id)}
+          {@const showTr = (friendAct && friendAct.trackId && friendAct.title)
+            ? {
+                id: friendAct.trackId,
+                source: (friendAct.source ?? 'yandex') as 'yandex' | 'soundcloud' | 'local',
+                title: friendAct.title,
+                artist: friendAct.artist ?? '',
+                duration: 0,
+                artwork: friendAct.artwork ?? '',
+              }
+            : (viewingFriend!.now_playing ?? viewingFriend!.pinned_track!)}
           <section class="silk-card">
             <div class="sc-head-sm">
               <Music2 size={14} />
-              <span>{viewingFriend.now_playing ? 'Сейчас слушает' : 'Трек дня'}</span>
+              <span>{(friendAct && isFriendLive(friendAct)) || viewingFriend.now_playing ? 'Сейчас слушает' : (friendAct && friendAct.trackId ? 'Последний трек' : 'Трек дня')}</span>
             </div>
             <div class="mini-track-row">
               {#if showTr.artwork}
@@ -1045,7 +1063,28 @@
           </section>
         {/if}
       {:else}
-        {@const acceptedFriends = friendships.filter((f) => f.direction === 'accepted')}
+        {@const mergedAccepted = (() => {
+          const fromRest = friendships.filter((f) => f.direction === 'accepted');
+          const seenIds = new Set(fromRest.map((f) => f.profile.id));
+          const extra: FriendshipEntry[] = [];
+          for (const act of friendsActivityList) {
+            if (!seenIds.has(act.userId)) {
+              extra.push({
+                friendshipId: `activity-${act.userId}`,
+                status: 'accepted',
+                direction: 'accepted',
+                profile: {
+                  id: act.userId,
+                  username: act.username,
+                  tag: act.tag,
+                  avatar_url: act.avatarUrl ?? '',
+                },
+              });
+            }
+          }
+          return [...fromRest, ...extra];
+        })()}
+        {@const acceptedFriends = mergedAccepted}
         {@const incomingReqs = friendships.filter((f) => f.direction === 'incoming')}
         {@const outgoingReqs = friendships.filter((f) => f.direction === 'outgoing')}
 
@@ -1647,6 +1686,7 @@
                             if (!session) return;
                             await sb.acceptFriendRequest(req.friendshipId, session.access_token);
                             await refreshFriends();
+                            await onFriendsMutated?.();
                           }}
                         >
                           <Check size={12} />
@@ -1659,6 +1699,7 @@
                             if (!session) return;
                             await sb.removeFriendship(req.friendshipId, session.access_token);
                             await refreshFriends();
+                            await onFriendsMutated?.();
                           }}
                           title="Отклонить"
                           aria-label="Отклонить заявку"
@@ -1685,6 +1726,9 @@
                   {#each acceptedFriends as fr (fr.friendshipId)}
                     {@const fVis = sb.getRoleVisual(fr.profile.role, fr.profile.is_beta)}
                     {@const fMatch = sb.computeTasteMatch(profile.top_artists, fr.profile.top_artists)}
+                    {@const frAct = friendsActivityList.find((a) => a.userId === fr.profile.id)}
+                    {@const frLive = frAct ? isFriendLive(frAct) : false}
+                    {@const frOnline = frAct ? isFriendOnline(frAct) : false}
                     <div class="friend-card-row">
                       <button
                         type="button"
@@ -1708,18 +1752,32 @@
                             {/if}
                           </div>
                           <div class="fr-sub">
-                            {#if fr.profile.now_playing}
-                              Слушает: {fr.profile.now_playing.title} — {fr.profile.now_playing.artist}
+                            {#if frAct && frLive && frAct.title}
+                              Слушает: {frAct.title}{frAct.artist ? ` — ${frAct.artist}` : ''}
+                            {:else if frOnline}
+                              В сети
+                            {:else if frAct && frAct.title}
+                              Последний трек: {frAct.title}{frAct.artist ? ` — ${frAct.artist}` : ''}
                             {:else if fr.profile.pinned_track}
                               Трек дня: {fr.profile.pinned_track.title}
                             {:else}
-                              Нажмите, чтобы открыть профиль
+                              Не в сети
                             {/if}
                           </div>
                         </div>
                       </button>
                       <div class="fr-btns">
-                        {#if fr.profile.now_playing}
+                        {#if (frAct && frAct.trackId && frAct.title) || fr.profile.now_playing}
+                          {@const playSnap = (frAct && frAct.trackId && frAct.title)
+                            ? {
+                                id: frAct.trackId,
+                                source: (frAct.source ?? 'yandex') as 'yandex' | 'soundcloud' | 'local',
+                                title: frAct.title,
+                                artist: frAct.artist ?? '',
+                                duration: 0,
+                                artwork: frAct.artwork ?? '',
+                              }
+                            : fr.profile.now_playing!}
                           <button
                             type="button"
                             class="btn-play-sm"
@@ -1727,7 +1785,7 @@
                             aria-label="Включить трек друга"
                             onclick={() =>
                               onPlayTrack(
-                                toPlayableTrack(fr.profile.now_playing!),
+                                toPlayableTrack(playSnap),
                                 undefined,
                                 fr.profile.username,
                               )
@@ -1736,6 +1794,7 @@
                             <Play size={12} fill="currentColor" />
                           </button>
                         {/if}
+                        {#if !fr.friendshipId.startsWith('activity-')}
                         <button
                           type="button"
                           class="btn-icon-sm"
@@ -1745,10 +1804,12 @@
                             if (!session) return;
                             await sb.removeFriendship(fr.friendshipId, session.access_token);
                             await refreshFriends();
+                            await onFriendsMutated?.();
                           }}
                         >
                           <X size={12} />
                         </button>
+                        {/if}
                       </div>
                     </div>
                   {/each}

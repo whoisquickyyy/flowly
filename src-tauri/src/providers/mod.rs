@@ -378,6 +378,38 @@ impl ProviderRegistry {
         }
     }
 
+    pub async fn resolve_playback_url_lockfree(
+        registry: &std::sync::Arc<tokio::sync::RwLock<Self>>,
+        source: SourceKind,
+        track_id: &str,
+    ) -> Result<Option<String>, ProviderError> {
+        match source {
+            SourceKind::Local => Ok(None),
+            SourceKind::SoundCloud => {
+                let sc = {
+                    let r = registry.read().await;
+                    r.soundcloud.clone()
+                };
+                sc.resolve_playback_url(track_id).await
+            }
+            SourceKind::Yandex => {
+                let snap = {
+                    let r = registry.read().await;
+                    match r.yandex.prepare_resolve_playback_url(track_id)? {
+                        yandex::ResolveUrlPrepared::Cached(url) => return Ok(Some(url)),
+                        yandex::ResolveUrlPrepared::Fetch(s) => s,
+                    }
+                };
+                let url_opt = yandex::YandexMusicProvider::execute_resolve_playback_url(&snap).await?;
+                if let Some(ref url) = url_opt {
+                    let r = registry.read().await;
+                    r.yandex.commit_resolve_playback_url(&snap, url);
+                }
+                Ok(url_opt)
+            }
+        }
+    }
+
     /// Lock-free Rotor 2.0 wave fetch: prepares snapshot under short read lock,
     /// executes network request without holding any registry lock, then atomically commits
     /// if `wave_generation` and `auth_epoch` still match. Never falls back to liked tracks.
@@ -458,12 +490,20 @@ impl ProviderRegistry {
         };
 
         let sc = if want_sc {
-            let mut r = registry.write().await;
-            let mut list = r
-                .soundcloud
+            let (mut sc_snap, start_seeds) = {
+                let r = registry.read().await;
+                (r.soundcloud.clone(), r.soundcloud.wave_seeds_snapshot())
+            };
+            let mut list = sc_snap
                 .fetch_wave_tracks_with_options(exclude_ids, sc_weights)
                 .await
                 .unwrap_or_default();
+            {
+                let mut r = registry.write().await;
+                if r.soundcloud.wave_seeds_snapshot() == start_seeds {
+                    r.soundcloud.replace_wave_seen(sc_snap.take_wave_seen());
+                }
+            }
             list.retain(|t| !exclude_ids.contains(&t.id));
             list
         } else {

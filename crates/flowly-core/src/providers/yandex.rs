@@ -1048,16 +1048,18 @@ impl YandexMusicProvider {
         url: &str,
         body: &serde_json::Value,
     ) -> Result<Value, ProviderError> {
-        let resp = client
-            .post(url)
-            .header("Authorization", format!("OAuth {}", token))
-            .header("User-Agent", "Yandex-Music-API")
-            .header("X-Yandex-Music-Client", DESKTOP_CLIENT)
-            .header("X-Yandex-Music-Device", device_header)
-            .header("X-Yandex-Music-Without-Invocation-Info", "1")
-            .json(body)
-            .send()
-            .await?;
+        let resp = send_idempotent_with_retry(2, || {
+            client
+                .post(url)
+                .header("Authorization", format!("OAuth {}", token))
+                .header("User-Agent", "Yandex-Music-API")
+                .header("X-Yandex-Music-Client", DESKTOP_CLIENT)
+                .header("X-Yandex-Music-Device", device_header)
+                .header("X-Yandex-Music-Without-Invocation-Info", "1")
+                .json(body)
+                .send()
+        })
+        .await?;
         let ok = Self::check_response(resp)?;
         ok.json::<Value>()
             .await
@@ -2946,6 +2948,35 @@ impl MusicProvider for YandexMusicProvider {
     }
 
     async fn resolve_playback_url(&self, track_id: &str) -> Result<Option<String>, ProviderError> {
+        let snap = match self.prepare_resolve_playback_url(track_id)? {
+            ResolveUrlPrepared::Cached(url) => return Ok(Some(url)),
+            ResolveUrlPrepared::Fetch(s) => s,
+        };
+        let url_opt = Self::execute_resolve_playback_url(&snap).await?;
+        if let Some(ref url) = url_opt {
+            self.commit_resolve_playback_url(&snap, url);
+        }
+        Ok(url_opt)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolveUrlSnapshot {
+    pub client: Client,
+    pub token: String,
+    pub quality: u8,
+    pub start_epoch: u64,
+    pub raw_id: String,
+}
+
+#[derive(Debug, Clone)]
+pub enum ResolveUrlPrepared {
+    Cached(String),
+    Fetch(ResolveUrlSnapshot),
+}
+
+impl YandexMusicProvider {
+    pub fn prepare_resolve_playback_url(&self, track_id: &str) -> Result<ResolveUrlPrepared, ProviderError> {
         let token = self.token.as_ref().ok_or(ProviderError::Unauthorized)?;
         let raw_id = track_id.strip_prefix("ym:").unwrap_or(track_id);
         let start_epoch = self.auth_epoch();
@@ -2961,38 +2992,63 @@ impl MusicProvider for YandexMusicProvider {
                     && cached.quality == quality
                     && cached.epoch == start_epoch
                 {
-                    return Ok(Some(cached.url.clone()));
+                    return Ok(ResolveUrlPrepared::Cached(cached.url.clone()));
                 }
                 cache.remove(raw_id);
             }
         }
 
+        Ok(ResolveUrlPrepared::Fetch(ResolveUrlSnapshot {
+            client: self.client.clone(),
+            token: token.clone(),
+            quality,
+            start_epoch,
+            raw_id: raw_id.to_string(),
+        }))
+    }
+
+    pub fn commit_resolve_playback_url(&self, snap: &ResolveUrlSnapshot, url: &str) {
+        if self.auth_epoch() != snap.start_epoch {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let mut cache = self.resolve_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() > 64 {
+            cache.retain(|_, v| now < v.expires_at);
+            if cache.len() > 64 {
+                cache.clear();
+            }
+        }
+        cache.insert(
+            snap.raw_id.clone(),
+            CachedResolvedUrl {
+                url: url.to_string(),
+                expires_at: now + std::time::Duration::from_secs(RESOLVE_URL_TTL_SECS),
+                quality: snap.quality,
+                epoch: snap.start_epoch,
+            },
+        );
+    }
+
+    pub async fn execute_resolve_playback_url(
+        snap: &ResolveUrlSnapshot,
+    ) -> Result<Option<String>, ProviderError> {
+        let token = &snap.token;
+        let raw_id = &snap.raw_id;
+        let quality = snap.quality;
+
         // Если качество = 0 (Превосходное), сначала пробуем получить FLAC через get-file-info
         // (UGC-треки с UUID не бывают lossless FLAC — пропускаем лишний запрос)
         if quality == 0 && !raw_id.contains('-') {
-            if let Ok(Some(flac_url)) = self
-                .fetch_file_info_url(raw_id, "lossless", "flac-mp4,flac")
-                .await
+            if let Ok(Some(flac_url)) = Self::fetch_file_info_url_with_client(
+                &snap.client,
+                token,
+                raw_id,
+                "lossless",
+                "flac-mp4,flac",
+            )
+            .await
             {
-                if self.auth_epoch() == start_epoch {
-                    let mut cache = self.resolve_cache.lock().unwrap_or_else(|e| e.into_inner());
-                    if cache.len() > 64 {
-                        cache.retain(|_, v| now < v.expires_at);
-                        if cache.len() > 64 {
-                            cache.clear();
-                        }
-                    }
-                    cache.insert(
-                        raw_id.to_string(),
-                        CachedResolvedUrl {
-                            url: flac_url.clone(),
-                            expires_at: std::time::Instant::now()
-                                + std::time::Duration::from_secs(RESOLVE_URL_TTL_SECS),
-                            quality,
-                            epoch: start_epoch,
-                        },
-                    );
-                }
                 return Ok(Some(flac_url));
             }
         }
@@ -3002,7 +3058,7 @@ impl MusicProvider for YandexMusicProvider {
             raw_id
         );
         let info_resp = send_idempotent_with_retry(2, || {
-            self.client
+            snap.client
                 .get(&info_url)
                 .header("Authorization", format!("OAuth {}", token))
                 .send()
@@ -3031,7 +3087,7 @@ impl MusicProvider for YandexMusicProvider {
             .ok_or_else(|| ProviderError::Api("Отсутствует downloadInfoUrl".into()))?;
 
         let xml = send_idempotent_with_retry(1, || {
-            self.client
+            snap.client
                 .get(download_info_url)
                 .header("Authorization", format!("OAuth {}", token))
                 .send()
@@ -3060,30 +3116,9 @@ impl MusicProvider for YandexMusicProvider {
         let sign = format!("{:x}", hasher.finalize());
 
         let url = format!("https://{}/get-mp3/{}/{}{}", host, sign, ts, path);
-        if self.auth_epoch() == start_epoch {
-            let mut cache = self.resolve_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if cache.len() > 64 {
-                cache.retain(|_, v| now < v.expires_at);
-                if cache.len() > 64 {
-                    cache.clear();
-                }
-            }
-            cache.insert(
-                raw_id.to_string(),
-                CachedResolvedUrl {
-                    url: url.clone(),
-                    expires_at: std::time::Instant::now()
-                        + std::time::Duration::from_secs(RESOLVE_URL_TTL_SECS),
-                    quality,
-                    epoch: start_epoch,
-                },
-            );
-        }
         Ok(Some(url))
     }
-}
 
-impl YandexMusicProvider {
     /// Pure MP3 bitrate selector:
     /// - `quality == 2`: economical (lowest MP3 bitrate)
     /// - `quality == 1`: optimal (highest MP3 bitrate up to 320 kbps)
@@ -3107,13 +3142,13 @@ impl YandexMusicProvider {
         .or_else(|| arr.first())
     }
 
-    async fn fetch_file_info_url(
-        &self,
+    async fn fetch_file_info_url_with_client(
+        client: &Client,
+        token: &str,
         track_id: &str,
         quality: &str,
         codecs: &str,
     ) -> Result<Option<String>, ProviderError> {
-        let token = self.token.as_ref().ok_or(ProviderError::Unauthorized)?;
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -3127,8 +3162,7 @@ impl YandexMusicProvider {
         let mut sg = base64::engine::general_purpose::STANDARD.encode(mac.finalize().into_bytes());
         sg.pop();
 
-        let resp = self
-            .client
+        let resp = client
             .get("https://api.music.yandex.net/get-file-info")
             .header("Authorization", format!("OAuth {}", token))
             .header("User-Agent", "Yandex-Music-API")
@@ -3159,17 +3193,19 @@ impl YandexMusicProvider {
 
     /// Старт входа по коду устройства (ya.ru/device)
     pub async fn start_device_auth(&self) -> Result<(String, String, u64), ProviderError> {
-        let resp = self
-            .client
-            .post("https://oauth.yandex.ru/device/code")
-            .form(&[
-                ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
-                ("device_id", self.device_id.as_str()),
-                ("device_name", "Flowly (PC)"),
-                ("scope", "music:content music:read music:write"),
-            ])
-            .send()
-            .await?;
+        let form = [
+            ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
+            ("device_id", self.device_id.as_str()),
+            ("device_name", "Flowly (PC)"),
+            ("scope", "music:content music:read music:write"),
+        ];
+        let resp = send_idempotent_with_retry(2, || {
+            self.client
+                .post("https://oauth.yandex.ru/device/code")
+                .form(&form)
+                .send()
+        })
+        .await?;
         let v: Value = resp.json().await?;
         let device_code = v["device_code"].as_str().map(String::from).ok_or_else(|| {
             ProviderError::Api(
@@ -3192,17 +3228,19 @@ impl YandexMusicProvider {
         &self,
         device_code: &str,
     ) -> Result<Option<String>, ProviderError> {
-        let resp = self
-            .client
-            .post("https://oauth.yandex.ru/token")
-            .form(&[
-                ("grant_type", "device_code"),
-                ("code", device_code),
-                ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
-                ("client_secret", "53bc75238f0c4d08a118e51fe9203300"),
-            ])
-            .send()
-            .await?;
+        let form = [
+            ("grant_type", "device_code"),
+            ("code", device_code),
+            ("client_id", "23cabbbdc6cd418abb4b39c32c41195d"),
+            ("client_secret", "53bc75238f0c4d08a118e51fe9203300"),
+        ];
+        let resp = send_idempotent_with_retry(2, || {
+            self.client
+                .post("https://oauth.yandex.ru/token")
+                .form(&form)
+                .send()
+        })
+        .await?;
         let v: Value = resp.json().await?;
         if let Some(tok) = v["access_token"].as_str() {
             return Ok(Some(tok.to_string()));

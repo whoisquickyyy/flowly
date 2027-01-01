@@ -57,11 +57,34 @@ pub struct PlaybackSnapshot {
     pub deck_b: DeckSnapshot,
 }
 
+enum ReopenSource {
+    LocalFile(PathBuf),
+    Custom {
+        extension_hint: Option<String>,
+        prototype: Box<dyn crate::source::StreamingMediaSource>,
+    },
+}
+
+impl ReopenSource {
+    fn to_audio_source(&self) -> Option<AudioSourceKind> {
+        match self {
+            Self::LocalFile(p) => Some(AudioSourceKind::LocalFile(p.clone())),
+            Self::Custom {
+                extension_hint,
+                prototype,
+            } => prototype.reopen_source().map(|source| AudioSourceKind::Custom {
+                extension_hint: extension_hint.clone(),
+                source,
+            }),
+        }
+    }
+}
+
 struct DeckSlot {
     decoder: Option<DecoderHandle>,
     media_info: Option<TrackMediaInfo>,
     ring_producer: Option<PcmProducer>,
-    local_path: Option<PathBuf>,
+    reopen_source: Option<ReopenSource>,
 }
 
 impl DeckSlot {
@@ -70,7 +93,7 @@ impl DeckSlot {
             decoder: None,
             media_info: None,
             ring_producer: None,
-            local_path: None,
+            reopen_source: None,
         }
     }
 }
@@ -143,9 +166,28 @@ impl NativeAudioEngine {
         fx_stage: Box<dyn TransitionFxStage>,
     ) -> Result<u32, EngineError> {
         let (device, sample_rate) = self.supervisor.resolve_device()?;
+        self.open_or_reopen_output_with_device(device, sample_rate, fx_stage)
+    }
+
+    fn open_or_reopen_output_with_device(
+        &mut self,
+        device: cpal::Device,
+        sample_rate: u32,
+        fx_stage: Box<dyn TransitionFxStage>,
+    ) -> Result<u32, EngineError> {
         let (prod_a, cons_a) = create_pcm_ring(self.ring_capacity_frames, 2);
         let (prod_b, cons_b) = create_pcm_ring(self.ring_capacity_frames, 2);
         let (cmd_prod, cmd_cons) = create_mixer_command_ring();
+
+        if self.clock.is_crossfade_active()
+            || matches!(
+                self.clock.transition_phase(),
+                TransitionPhase::Scheduled | TransitionPhase::Mixing
+            )
+        {
+            self.clock.set_crossfade_active(false);
+            self.clock.set_transition_phase(TransitionPhase::Cancelled);
+        }
 
         self.output.take();
         let stream = open_dual_deck_stream(
@@ -229,6 +271,20 @@ impl NativeAudioEngine {
         let gen = dc.bump_generation();
         self.clock.bump_seek_seq();
 
+        let reopen_source = match &source {
+            AudioSourceKind::LocalFile(p) => Some(ReopenSource::LocalFile(p.clone())),
+            AudioSourceKind::Custom {
+                extension_hint,
+                source: s,
+            } => s
+                .reopen_source()
+                .map(|prototype| ReopenSource::Custom {
+                    extension_hint: extension_hint.clone(),
+                    prototype,
+                })
+                .or_else(|| local_path.clone().map(ReopenSource::LocalFile)),
+        };
+
         let (info, decoder) = spawn_source_decoder(
             deck,
             source,
@@ -242,7 +298,7 @@ impl NativeAudioEngine {
             let slot = self.slot_mut(deck);
             slot.decoder = Some(decoder);
             slot.media_info = Some(info.clone());
-            slot.local_path = local_path;
+            slot.reopen_source = reopen_source;
         }
 
         if start_playing {
@@ -260,13 +316,15 @@ impl NativeAudioEngine {
     }
 
     fn reopen_output_preserving_other(&mut self, _reloading_deck: DeckId) -> Result<(), EngineError> {
+        let (device, sample_rate) = self.supervisor.resolve_device()?;
+
         let pos_a = self.clock.deck_position_sec(DeckId::A);
         let state_a = self.clock.deck(DeckId::A).state();
-        let path_a = self.deck_a.local_path.clone();
+        let intended_a = self.clock.deck(DeckId::A).is_intended_playing();
 
         let pos_b = self.clock.deck_position_sec(DeckId::B);
         let state_b = self.clock.deck(DeckId::B).state();
-        let path_b = self.deck_b.local_path.clone();
+        let intended_b = self.clock.deck(DeckId::B).is_intended_playing();
 
         if let Some(mut d) = self.deck_a.decoder.take() {
             d.stop();
@@ -275,28 +333,42 @@ impl NativeAudioEngine {
             d.stop();
         }
 
-        let rate = self.open_or_reopen_output(Box::new(NoopTransitionFxStage))?;
+        let rate = self.open_or_reopen_output_with_device(
+            device,
+            sample_rate,
+            Box::new(NoopTransitionFxStage),
+        )?;
 
-        for (deck, path, pos, st) in [
-            (DeckId::A, path_a, pos_a, state_a),
-            (DeckId::B, path_b, pos_b, state_b),
+        for (deck, pos, st, intended) in [
+            (DeckId::A, pos_a, state_a, intended_a),
+            (DeckId::B, pos_b, state_b, intended_b),
         ] {
-            if let Some(p) = path {
-                if matches!(
-                    st,
-                    EngineState::Playing | EngineState::Paused | EngineState::Ready
-                ) {
+            if matches!(
+                st,
+                EngineState::Playing | EngineState::Paused | EngineState::Ready | EngineState::Buffering
+            ) {
+                if let Some(src) = self
+                    .slot(deck)
+                    .reopen_source
+                    .as_ref()
+                    .and_then(|r| r.to_audio_source())
+                {
                     if let Some(prod) = self.slot_mut(deck).ring_producer.take() {
-                        let want_play = st == EngineState::Playing;
+                        let want_play = st == EngineState::Playing
+                            || (st == EngineState::Buffering && intended);
+                        self.clock.deck(deck).set_intended_playing(want_play);
                         if let Ok((info, dec)) = spawn_source_decoder(
                             deck,
-                            AudioSourceKind::LocalFile(p),
+                            src,
                             rate,
                             prod,
                             self.clock.clone(),
                             want_play,
                         ) {
                             if pos > 0.05 {
+                                let target_frames =
+                                    (pos * rate.max(1) as f64).round() as u64;
+                                self.clock.deck(deck).reset_position(target_frames);
                                 dec.request_seek(pos, want_play);
                             }
                             self.slot_mut(deck).decoder = Some(dec);
@@ -343,7 +415,19 @@ impl NativeAudioEngine {
     }
 
     pub fn pause(&self) {
-        self.pause_deck(self.clock.active_deck());
+        let active = self.clock.active_deck();
+        self.pause_deck(active);
+        if self.clock.is_crossfade_active()
+            || matches!(
+                self.clock.transition_phase(),
+                TransitionPhase::Scheduled | TransitionPhase::Mixing
+            )
+        {
+            let to = self.clock.transition_to_deck();
+            if to != active {
+                self.pause_deck(to);
+            }
+        }
     }
 
     pub fn pause_deck(&self, deck: DeckId) {
@@ -355,7 +439,16 @@ impl NativeAudioEngine {
     }
 
     pub fn resume(&self) {
-        self.resume_deck(self.clock.active_deck());
+        let active = self.clock.active_deck();
+        self.resume_deck(active);
+        if self.clock.is_crossfade_active()
+            || self.clock.transition_phase() == TransitionPhase::Mixing
+        {
+            let to = self.clock.transition_to_deck();
+            if to != active && self.clock.deck(to).state() == EngineState::Paused {
+                self.resume_deck(to);
+            }
+        }
     }
 
     pub fn resume_deck(&self, deck: DeckId) {
@@ -674,10 +767,50 @@ impl NativeAudioEngine {
         self.send_cmd(MixerCommand::CancelTransition);
     }
 
+    pub fn complete_transition_and_seek(&mut self, position_sec: f64) -> Result<(), EngineError> {
+        let from = self.clock.active_deck();
+        let to = self.clock.transition_to_deck();
+        let is_deck_playing = |deck: DeckId| {
+            let dc = self.clock.deck(deck);
+            let st = dc.state();
+            st == EngineState::Playing
+                || (st == EngineState::Buffering && dc.is_intended_playing())
+        };
+        let was_playing = is_deck_playing(from)
+            || (from != to && is_deck_playing(to));
+
+        self.clock.set_crossfade_active(false);
+        self.clock.set_transition_phase(TransitionPhase::Completed);
+        if from != to {
+            self.stop_deck(from);
+        }
+        {
+            let to_dc = self.clock.deck(to);
+            to_dc.set_intended_playing(was_playing);
+            if was_playing {
+                to_dc.set_state(EngineState::Playing);
+            } else if matches!(to_dc.state(), EngineState::Playing | EngineState::Ready) {
+                to_dc.set_state(EngineState::Paused);
+            }
+        }
+        self.clock.set_active_deck(to);
+        self.send_cmd(MixerCommand::CompleteTransition);
+        self.seek_deck(to, position_sec)
+    }
+
     pub fn select_device(&mut self, name: Option<String>) -> Result<u32, EngineError> {
+        let prev_name = self.supervisor.selected_device_name().map(str::to_owned);
         self.supervisor.set_selected_device(name);
+        if let Err(e) = self.supervisor.resolve_device() {
+            self.supervisor.set_selected_device(prev_name);
+            return Err(e);
+        }
         self.supervisor.record_reconnect();
-        self.reopen_output_preserving_other(self.clock.active_deck())?;
+        if let Err(e) = self.reopen_output_preserving_other(self.clock.active_deck()) {
+            self.supervisor.set_selected_device(prev_name);
+            let _ = self.reopen_output_preserving_other(self.clock.active_deck());
+            return Err(e);
+        }
         Ok(self.supervisor.active_sample_rate())
     }
 
@@ -702,7 +835,7 @@ impl NativeAudioEngine {
             }
         }
         self.slot_mut(deck).media_info = None;
-        self.slot_mut(deck).local_path = None;
+        self.slot_mut(deck).reopen_source = None;
     }
 
     pub fn stop(&mut self) {

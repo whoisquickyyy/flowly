@@ -225,3 +225,76 @@ test('sortFriendsActivity puts live friends first and formatRelativeListenTime f
   assert.equal(sanitizePublicArtwork('file:///C:/a.png'), null);
   assert.equal(sanitizePublicArtwork('https://example.com/a.png'), 'https://example.com/a.png');
 });
+
+test('isFriendOnline detects presence even when track is hidden, and setSession replays startup playback', async () => {
+  const mod = await import('./friendsActivity.ts');
+  const { FriendsActivityManager, isFriendOnline } = mod;
+
+  assert.equal(
+    isFriendOnline({
+      isOnline: true,
+      isPlaying: false,
+      trackId: null,
+      updatedAt: null,
+    }),
+    true,
+  );
+  assert.equal(
+    isFriendOnline({
+      isOnline: false,
+      isPlaying: false,
+      trackId: null,
+      updatedAt: null,
+    }),
+    false,
+  );
+
+  const rpcCalls = [];
+  const fetchMock = async (url, init) => {
+    const name = String(url).split('/rpc/')[1] ?? '';
+    const body = init?.body ? JSON.parse(init.body) : {};
+    rpcCalls.push({ name, body });
+    if (name === 'get_my_friends_privacy') {
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          share_now_playing: true,
+          share_last_track: true,
+          updated_at: '2026-12-31T12:00:00.000Z',
+        }),
+      };
+    }
+    if (name === 'get_friends_activity') {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    return { ok: true, status: 204, json: async () => null };
+  };
+
+  const mgr = new FriendsActivityManager({
+    supabaseUrl: 'https://example.supabase.co',
+    supabaseAnonKey: 'anon',
+    fetchFn: fetchMock,
+  });
+
+  // Playback started before restoreSession() resolved
+  await mgr.notifyPlaybackEvent({
+    reason: 'track_change',
+    track: { id: 't-startup', source: 'yandex', title: 'Track', artist: 'Artist', duration: 180 },
+    isPlaying: true,
+  });
+  assert.equal(rpcCalls.filter((c) => c.name === 'upsert_friend_activity').length, 0);
+
+  await mgr.setSession({
+    access_token: 'tok-1',
+    refresh_token: 'ref-1',
+    expires_at: Math.floor(Date.now() / 1000) + 3600,
+    user: { id: 'u-1' },
+  });
+
+  const upserts = rpcCalls.filter((c) => c.name === 'upsert_friend_activity');
+  assert.equal(upserts.length, 1);
+  assert.equal(upserts[0].body.p_track_id, 't-startup');
+  assert.equal(upserts[0].body.p_is_playing, true);
+  mgr.dispose();
+});

@@ -986,6 +986,16 @@ export async function nativeAudioCancelTransition(): Promise<void> {
   return invoke<void>('native_audio_cancel_transition').catch(() => {});
 }
 
+export async function nativeAudioCompleteTransitionAndSeek(
+  positionSec: number,
+): Promise<import('./types').NativeAudioDiagnostics | null> {
+  if (!isTauri()) return null;
+  return invoke<import('./types').NativeAudioDiagnostics | null>(
+    'native_audio_complete_transition_and_seek',
+    { positionSec },
+  ).catch(() => null);
+}
+
 export async function nativeAudioPreload(
   url: string,
   cueSec?: number,

@@ -1343,10 +1343,12 @@
       ymDeviceCode = info.deviceCode;
       ymUserCode = info.userCode;
       void api.openExternalUrl(info.verificationUrl);
+      let consecutivePollErrors = 0;
       ymPollTimer = setInterval(async () => {
         if (!ymDeviceCode) return;
         try {
           const res = await api.pollYandexDeviceAuth(ymDeviceCode);
+          consecutivePollErrors = 0;
           if (res.done && res.statuses) {
             if (ymPollTimer) clearInterval(ymPollTimer);
             ymPollTimer = null;
@@ -1356,11 +1358,17 @@
             feedback.yandex = 'Аккаунт Яндекс Музыки подключён по коду!';
           }
         } catch (e) {
+          const msg = String(e);
+          const isTransient = /timeout|timed out|connect|dns|tls|reset|network|error sending request/i.test(msg);
+          consecutivePollErrors += 1;
+          if (isTransient && consecutivePollErrors < 4) {
+            return;
+          }
           if (ymPollTimer) clearInterval(ymPollTimer);
           ymPollTimer = null;
           ymDeviceCode = null;
           ymUserCode = null;
-          feedback.yandex = String(e);
+          feedback.yandex = msg;
         }
       }, Math.max(2500, (info.interval || 5) * 1000));
     } catch (e) {

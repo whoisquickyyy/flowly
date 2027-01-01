@@ -349,6 +349,23 @@ impl StreamingMediaSource for HttpRangeMediaSource {
             is_complete: self.complete.load(Ordering::Acquire),
         }
     }
+
+    fn reopen_source(&self) -> Option<Box<dyn StreamingMediaSource>> {
+        Some(Box::new(Self {
+            url: self.url.clone(),
+            client: self.client.clone(),
+            rt: self.rt.clone(),
+            pos: 0,
+            total_bytes: self.total_bytes,
+            seekable: self.seekable,
+            extension_hint: self.extension_hint.clone(),
+            chunk_start: 0,
+            chunk_buf: self.header_buf.clone(),
+            header_buf: self.header_buf.clone(),
+            available_bytes: Arc::clone(&self.available_bytes),
+            complete: Arc::clone(&self.complete),
+        }))
+    }
 }
 
 pub enum PreparedNativeSource {
@@ -652,6 +669,16 @@ impl NativeAudioController {
     pub fn cancel_transition(&mut self) {
         if let Some(eng) = self.engine.as_mut() {
             eng.cancel_transition();
+        }
+    }
+
+    pub fn complete_transition_and_seek(&mut self, position_sec: f64) -> Result<(), String> {
+        eprintln!("[native-audio] complete_transition_and_seek({:.2}s)", position_sec);
+        if let Some(eng) = self.engine.as_mut() {
+            eng.complete_transition_and_seek(position_sec)
+                .map_err(|e| e.to_string())
+        } else {
+            Ok(())
         }
     }
 
